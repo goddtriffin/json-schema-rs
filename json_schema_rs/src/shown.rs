@@ -6,8 +6,10 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// `key` as a message shows it: characters [`is_hidden`] names as JSON escapes (`\u001b`), cut
-/// after [`DISPLAY_LIMIT`] characters of the key and marked with `...` when cut.
-pub(crate) fn shown_key(key: &str) -> Cow<'_, str> {
+/// after [`DISPLAY_LIMIT`] characters of the key and marked with `...` when cut. Public for the
+/// CLI's own messages.
+#[must_use]
+pub fn shown_key(key: &str) -> Cow<'_, str> {
     // At most one character per byte: a key this short needs no counting.
     let end: Option<usize> = if key.len() <= DISPLAY_LIMIT {
         None
@@ -65,8 +67,12 @@ fn is_hidden(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{escaped, shown_key};
+    #[cfg(feature = "codegen")]
+    use crate::CustomizationError;
     use crate::lint::lint;
-    use crate::{ErrorMessages, JsonSchemaSettings, Schema, ValidateError, validate};
+    use crate::{
+        DereferenceError, ErrorMessages, JsonSchemaSettings, Schema, ValidateError, validate,
+    };
     use serde_json::{Value, json};
     use std::borrow::Cow;
 
@@ -180,6 +186,48 @@ mod tests {
         );
         let expected: String = r"no \u001b".to_owned();
         let actual: String = error.kind.with_messages(&messages).to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn replacement_errors_show_the_key_escaped() {
+        let key: String = "\u{1b}K".to_owned();
+        let expected: [bool; 3] = [true; 3];
+        let actual: [bool; 3] = [
+            CustomizationError::InvalidReplacementType {
+                key: key.clone(),
+                rust_type: "9".to_owned(),
+            },
+            CustomizationError::UnknownReplacementTarget { key: key.clone() },
+            CustomizationError::RootTypeReplacement { key },
+        ]
+        .map(|error: CustomizationError| {
+            error
+                .to_string()
+                .starts_with(r"replacement for `\u001bK`: ")
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dereference_errors_show_the_location_escaped() {
+        let location: String = "s.json#/properties/\u{1b}K".to_owned();
+        let expected: [bool; 2] = [true; 2];
+        let actual: [bool; 2] = [
+            DereferenceError::MixedDialects {
+                location: location.clone(),
+            },
+            DereferenceError::UnknownRef {
+                location,
+                reference: "r".to_owned(),
+            },
+        ]
+        .map(|error: DereferenceError| {
+            error
+                .to_string()
+                .starts_with(r"s.json#/properties/\u001bK: ")
+        });
         assert_eq!(expected, actual);
     }
 

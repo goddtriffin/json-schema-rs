@@ -53,7 +53,8 @@ pub use generated::{
 pub(crate) use instance::DISPLAY_LIMIT;
 pub use instance::{Instance, InstanceObject, InstanceRef};
 pub use instance_text::{
-    InstanceParseError, InstanceSettings, instance_value_from_slice, instance_value_from_str,
+    InstanceParseError, InstanceSettings, InstanceSettingsBuilder, instance_value_from_slice,
+    instance_value_from_str,
 };
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
 pub use mutate::{CoerceTypes, RemoveAdditional};

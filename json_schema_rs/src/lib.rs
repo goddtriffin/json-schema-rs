@@ -99,6 +99,8 @@ pub use reverse_code_gen::{
     ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings, SchemaGenerator,
     TargetDialect, ToJsonSchema, ToJsonSchemaKey, transform,
 };
+#[doc(hidden)]
+pub use shown::shown_key;
 pub use validated::Validated;
 #[cfg(feature = "linear-regex")]
 pub use validator::RegexEngine;
@@ -107,11 +109,11 @@ pub use validator::{
     CompiledSchemaBuilder, CustomKeyword, EmbeddedDocument, EmbeddedDocumentError,
     EmbeddedDocumentKind, EmbeddedSchemaError, ErrorIter, ErrorMessages, ErrorMessagesError,
     ErrorMessagesErrors, FlagOutput, Instance, InstanceObject, InstanceParseError, InstanceRef,
-    InstanceSettings, MaskedValidationError, MaskedValidationErrorKind, NewtypeValue, Output,
-    OutputFormat, OutputUnit, RemoveAdditional, SchemaError, TypeValidationError, TypeValidators,
-    UnionMatch, UnionVariants, ValidateError, ValidationError, ValidationErrorKind,
-    ValidationResult, WithMessages, best_match, instance_value_from_slice, instance_value_from_str,
-    validate,
+    InstanceSettings, InstanceSettingsBuilder, MaskedValidationError, MaskedValidationErrorKind,
+    NewtypeValue, Output, OutputFormat, OutputUnit, RemoveAdditional, SchemaError,
+    TypeValidationError, TypeValidators, UnionMatch, UnionVariants, ValidateError, ValidationError,
+    ValidationErrorKind, ValidationResult, WithMessages, best_match, instance_value_from_slice,
+    instance_value_from_str, validate,
 };
 
 /// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each

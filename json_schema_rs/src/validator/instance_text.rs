@@ -22,15 +22,50 @@ pub struct InstanceSettings {
     pub reject_duplicate_keys: bool,
 }
 
+impl InstanceSettings {
+    /// Start a builder with all options unset (each option's default applies on
+    /// [`build`](InstanceSettingsBuilder::build)).
+    #[must_use]
+    pub fn builder() -> InstanceSettingsBuilder {
+        InstanceSettingsBuilder::default()
+    }
+}
+
+/// Builder for [`InstanceSettings`].
+#[derive(Debug, Clone, Default)]
+pub struct InstanceSettingsBuilder {
+    reject_duplicate_keys: Option<bool>,
+}
+
+impl InstanceSettingsBuilder {
+    /// Sets [`InstanceSettings::reject_duplicate_keys`] (default `false`).
+    #[must_use]
+    pub fn reject_duplicate_keys(mut self, value: bool) -> Self {
+        self.reject_duplicate_keys = Some(value);
+        self
+    }
+
+    /// Build the settings, using the default for each option not set.
+    #[must_use]
+    pub fn build(self) -> InstanceSettings {
+        InstanceSettings {
+            reject_duplicate_keys: self.reject_duplicate_keys.unwrap_or(false),
+        }
+    }
+}
+
 /// Why an instance's text cannot be read.
+///
+/// New reasons may be added, so a `match` needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum InstanceParseError {
     /// The text is not JSON.
     InvalidJson(serde_json::Error),
-    /// The text is JSON, but an object repeats a key and
+    /// An object repeats a key and
     /// [`reject_duplicate_keys`](InstanceSettings::reject_duplicate_keys) is on. The message names
     /// the key; [`line`](serde_json::Error::line) and [`column`](serde_json::Error::column) are the
-    /// end of its second occurrence.
+    /// end of its second occurrence. Reading stops there, so what follows may not even be JSON.
     DuplicateKey(serde_json::Error),
 }
 
@@ -78,9 +113,9 @@ impl HasDiagnostic for InstanceParseError {
 /// let kept = instance_value_from_str(text, &InstanceSettings::default());
 /// assert_eq!(kept.expect("JSON"), serde_json::json!({"age": 5}));
 ///
-/// let settings: InstanceSettings = InstanceSettings {
-///     reject_duplicate_keys: true,
-/// };
+/// let settings: InstanceSettings = InstanceSettings::builder()
+///     .reject_duplicate_keys(true)
+///     .build();
 /// let actual: String = instance_value_from_str(text, &settings)
 ///     .expect_err("age is there twice")
 ///     .to_string();
@@ -138,9 +173,11 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    const STRICT: InstanceSettings = InstanceSettings {
-        reject_duplicate_keys: true,
-    };
+    fn strict() -> InstanceSettings {
+        InstanceSettings::builder()
+            .reject_duplicate_keys(true)
+            .build()
+    }
 
     /// What `text` reads as, from a string and from bytes: the value, or whether a repeated key
     /// was the problem, and the message.
@@ -163,7 +200,7 @@ mod tests {
         for (text, message) in cases {
             let expected: [Result<Value, (bool, String)>; 2] =
                 std::array::from_fn(|_| Err((true, (*message).to_owned())));
-            let actual: [Result<Value, (bool, String)>; 2] = reads(text, &STRICT);
+            let actual: [Result<Value, (bool, String)>; 2] = reads(text, &strict());
             assert_eq!(expected, actual, "{text}");
         }
     }
@@ -211,6 +248,45 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_after_the_repeated_key_does_not_move_its_position() {
+        assert_refused(&[
+            (
+                "{\"a\": 1,\n \"a\"\n: 2}",
+                "duplicate field `a` at line 2 column 4",
+            ),
+            (
+                r#"{"a":1,"a"   : 2}"#,
+                "duplicate field `a` at line 1 column 10",
+            ),
+            (
+                "\u{FEFF}{\"a\":1,\"a\" \t\r\n:2}",
+                "duplicate field `a` at line 1 column 10",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn text_after_the_repeated_key_is_not_read() {
+        assert_refused(&[
+            (
+                r#"{"a":1,"a":nope}"#,
+                "duplicate field `a` at line 1 column 10",
+            ),
+            (
+                r#"{"a":1,"a" nope"#,
+                "duplicate field `a` at line 1 column 10",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn builder_without_options_is_the_default() {
+        let expected: InstanceSettings = InstanceSettings::default();
+        let actual: InstanceSettings = InstanceSettings::builder().build();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn byte_order_mark_is_skipped_when_repeated_keys_are_refused() {
         assert_refused(&[(
             "\u{FEFF}{\"a\":1,\"a\":2}",
@@ -223,7 +299,7 @@ mod tests {
         let text: &str = r#"{"a":{"k":1},"b":{"k":1},"k":[{"k":1},{"k":1.50}],"A":-0.0,"n":null}"#;
         let expected: [Result<Value, (bool, String)>; 2] =
             reads(text, &InstanceSettings::default());
-        let actual: [Result<Value, (bool, String)>; 2] = reads(text, &STRICT);
+        let actual: [Result<Value, (bool, String)>; 2] = reads(text, &strict());
         assert_eq!(expected, actual);
     }
 
@@ -257,7 +333,7 @@ mod tests {
         ] {
             let expected: [Result<Value, (bool, String)>; 2] =
                 reads(text, &InstanceSettings::default());
-            let actual: [Result<Value, (bool, String)>; 2] = reads(text, &STRICT);
+            let actual: [Result<Value, (bool, String)>; 2] = reads(text, &strict());
             assert_eq!(expected, actual, "{text}");
         }
     }
@@ -269,7 +345,7 @@ mod tests {
         let expected: Vec<Option<bool>> = vec![Some(false); 2];
         let actual: Vec<Option<bool>> = reads(
             r#"{"$serde_json::private::Number":"duplicate field `a`"}"#,
-            &STRICT,
+            &strict(),
         )
         .into_iter()
         .map(|read| read.err().map(|(repeated, _)| repeated))

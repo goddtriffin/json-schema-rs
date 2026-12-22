@@ -326,9 +326,9 @@ keywords.
     with it: `DataValue` reads every data position of the model and every document that is needed as a
     `Value` (strict parsing, the metaschema check, OpenAPI, some draft-4 documents), and the public
     `schema_value_from_str` / `schema_value_from_slice` give it to `FileRetriever`, `HttpRetriever`, the
-    CLI's `lint`, `--cgs-convert` and `--cgs-patch`, the macro's `convert` and the playground. It finds a repeated key
-    as it inserts it, with one lookup per key. Rejected: a check of its own over the text, which reads
-    every document twice.
+    CLI's `lint`, `--cgs-convert`, `--cgs-patch` and `--messages`, the macro's `convert` and the playground.
+    It finds a repeated key as it inserts it, with one lookup per key. Rejected: a check of its own over the
+    text, which reads every document twice.
   - *What arrives as a `Value` cannot be checked*: `Schema::new_from_serde_value` (and
     `TryFrom<&Value>`), `RegistryBuilder::document`, a user's own `Retrieve` or `AsyncRetrieve`,
     `lint::lint` and `CodeGenSettings::convert`. Their callers read the text with `schema_value_from_str`.
@@ -3044,7 +3044,7 @@ to say what is wrong, for a CLI line or an API response that shows a single erro
 
 `{"age":"x","age":5}` against `{"properties":{"age":{"type":"integer"}}}` is valid: JSON readers keep the
 last value, so only 5 is validated. A program that keeps the first reads `"x"`, which nothing checked. An
-opt-in setting refuses such an instance (Todd, 2026-12-20, #814):
+opt-in setting refuses such an instance (Todd, 2026-12-22, #814):
 
 | | Off (default) | `reject_duplicate_keys` |
 |---|---|---|
@@ -3060,13 +3060,21 @@ opt-in setting refuses such an instance (Todd, 2026-12-20, #814):
   flag has no `--jss-` prefix for the same reason.
 - **One read.** Off is `serde_json::from_str` and nothing else. On reads the text once with `DataValue`, the
   reader schemas use, so a repeated key is found at any depth, compared unescaped, at the second key.
-- **Its own code**, `duplicate-key` (JSRS04045), not `invalid-json`: the text is JSON, and only the setting
-  refuses it. It is no `ValidationErrorKind`, because no schema keyword failed.
+- **The position is where the second key ends.** `serde_json` skips the whitespace after a key before it notes
+  the position (`"a"   : 2` would be off by three columns), and its errors' position cannot be set. So the
+  error, and only the error, reads the text again up to the end of the key. Schemas do the same.
+- **Its own code**, `duplicate-key` (JSRS04045), not `invalid-json`: the text repeats a key, which only the
+  setting refuses. Reading stops at the second key, so what follows it may not be JSON
+  (`{"a":1,"a":nope}` is a `duplicate-key` too). It is no `ValidationErrorKind`, because no schema keyword
+  failed.
+- **Room to grow.** `InstanceSettings` has a builder, as `JsonSchemaSettings` has, and `InstanceParseError` is
+  `#[non_exhaustive]`, as `RegistryError` is, so a new setting or reason does not break a caller.
 - **Not covered.** A `Value` the caller parsed; a generated type read straight from text with
   `serde_json::from_str` (read a `Value` with `instance_value_from_str`, then `serde_json::from_value`); JSON
   inside a string (`contentMediaType`), which is data of its own.
-- **YAML** payloads that repeat a key are refused with or without the setting, by `serde-saphyr`: YAML 1.2
-  requires a mapping's keys to be unique, and JSON (RFC 8259) only recommends it.
+- **YAML** payloads that repeat a key are refused with or without the setting: YAML 1.2 requires a mapping's
+  keys to be unique, and JSON (RFC 8259) only recommends it. `serde-saphyr` refuses equal YAML keys; `1` and
+  `"1"` are two YAML keys but one JSON key, so the CLI refuses those itself.
 
 ### Custom and localised messages
 

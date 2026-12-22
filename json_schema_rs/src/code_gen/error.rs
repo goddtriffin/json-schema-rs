@@ -2,6 +2,7 @@
 
 use crate::error_list::ErrorList;
 use crate::json_schema::{JsonSchemaParseErrors, RegistryErrors};
+use crate::shown::{escaped, shown_key};
 use crate::validator::EmbeddedSchemaError;
 use std::fmt;
 use std::sync::Arc;
@@ -99,7 +100,7 @@ impl fmt::Display for CodeGenError {
             CodeGenError::InexactNumber { number, location } => {
                 write!(f, "the enum / const value {number}")?;
                 if let Some(location) = location {
-                    write!(f, " at {location}")?;
+                    write!(f, " at {}", escaped(location))?;
                 }
                 write!(
                     f,
@@ -266,15 +267,18 @@ impl fmt::Display for CustomizationError {
             }
             CustomizationError::InvalidReplacementType { key, rust_type } => write!(
                 f,
-                "replacement for `{key}`: `{rust_type}` is not a Rust type"
+                "replacement for `{}`: `{rust_type}` is not a Rust type",
+                shown_key(key)
             ),
             CustomizationError::UnknownReplacementTarget { key } => write!(
                 f,
-                "replacement for `{key}`: no generated type has that name"
+                "replacement for `{}`: no generated type has that name",
+                shown_key(key)
             ),
             CustomizationError::RootTypeReplacement { key } => write!(
                 f,
-                "replacement for `{key}`: a schema's root type cannot be replaced"
+                "replacement for `{}`: a schema's root type cannot be replaced",
+                shown_key(key)
             ),
             CustomizationError::InvalidDerive { derive } => {
                 write!(f, "derive `{derive}` is not a Rust path")
@@ -303,17 +307,25 @@ impl fmt::Display for CustomizationError {
                 "{setting} `{path}` must name a crate: an extern crate path (`my_sdk::jsr`, `::my_sdk`) or a `crate::` path"
             ),
             CustomizationError::UnknownPatchTarget { key } => {
-                write!(f, "patch for `{key}`: no generated type has that name")
+                write!(
+                    f,
+                    "patch for `{}`: no generated type has that name",
+                    shown_key(key)
+                )
             }
             CustomizationError::InvalidPatchRename { key, rename } => {
-                write!(f, "patch for `{key}`: `{rename}` is not a Rust identifier")
+                write!(
+                    f,
+                    "patch for `{}`: `{rename}` is not a Rust identifier",
+                    shown_key(key)
+                )
             }
             CustomizationError::PatchRenameClash { name } => write!(
                 f,
                 "a patch renames a type to `{name}`, which another generated type in its module has"
             ),
             CustomizationError::MalformedRustTypeExtension { location, reason } => {
-                write!(f, "{location} is malformed: {reason}")
+                write!(f, "{} is malformed: {reason}", escaped(location))
             }
             CustomizationError::InvalidRustTypeVersion {
                 location,
@@ -321,7 +333,8 @@ impl fmt::Display for CustomizationError {
                 reason,
             } => write!(
                 f,
-                "{location}: `{version}` is not a version requirement: {reason}"
+                "{}: `{version}` is not a version requirement: {reason}",
+                escaped(location)
             ),
             CustomizationError::InvalidRustTypePath {
                 location,
@@ -329,7 +342,8 @@ impl fmt::Display for CustomizationError {
                 crate_name,
             } => write!(
                 f,
-                "{location}: path `{path}` is not a Rust path in crate `{crate_name}`"
+                "{}: path `{path}` is not a Rust path in crate `{crate_name}`",
+                escaped(location)
             ),
             CustomizationError::UnknownRustTypeCrate {
                 location,
@@ -337,15 +351,17 @@ impl fmt::Display for CustomizationError {
                 version,
             } => write!(
                 f,
-                "{location} names crate `{crate_name}` (version `{version}`), which is not among \
-                 the crates the output may use"
+                "{} names crate `{crate_name}` (version `{version}`), which is not among \
+                 the crates the output may use",
+                escaped(location)
             ),
             CustomizationError::InvalidRustTypeParameters { location } => {
-                write!(f, "{location}: `parameters` is not an array")
+                write!(f, "{}: `parameters` is not an array", escaped(location))
             }
             CustomizationError::InvalidRustTypeParameter { location, index } => write!(
                 f,
-                "{location}: parameter {index} is not a schema object or `true`"
+                "{}: parameter {index} is not a schema object or `true`",
+                escaped(location)
             ),
         }
     }

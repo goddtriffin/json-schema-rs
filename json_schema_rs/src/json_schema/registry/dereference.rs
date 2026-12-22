@@ -4,6 +4,7 @@
 use super::{Registry, Resolved, Scope};
 use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::SchemaRef;
+use crate::shown::escaped;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt;
@@ -34,13 +35,18 @@ impl fmt::Display for DereferenceError {
         match self {
             DereferenceError::MixedDialects { location } => write!(
                 f,
-                "{location}: this schema's dialect differs from the root's, so it cannot be \
-                 inlined (bundle the schema instead)"
+                "{}: this schema's dialect differs from the root's, so it cannot be inlined \
+                 (bundle the schema instead)",
+                escaped(location)
             ),
             DereferenceError::UnknownRef {
                 reference,
                 location,
-            } => write!(f, "{location}: reference \"{reference}\" is not resolved"),
+            } => write!(
+                f,
+                "{}: reference \"{reference}\" is not resolved",
+                escaped(location)
+            ),
             DereferenceError::Serialize(error) => write!(f, "{error}"),
         }
     }

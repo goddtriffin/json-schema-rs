@@ -7,7 +7,7 @@ use super::retrieval::{CliRetriever, RefRetrieval};
 use super::stderr::{Problem, write_diagnostic};
 use super::stdout::write_stdout;
 use super::utils::{
-    display_schema_path, is_yaml, parse_json, read_payload_from_path, read_payload_from_reader,
+    display_schema_path, is_yaml, json_problem, read_payload_from_path, read_payload_from_reader,
 };
 use super::yaml;
 use clap::ArgMatches;
@@ -17,7 +17,7 @@ use json_schema_rs::diagnostics::{self, HasDiagnostic, Severity};
 use json_schema_rs::{
     CoerceTypes, CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat,
     InstanceSettings, JsonSchemaSettings, Output, OutputFormat, Registry, RemoveAdditional, Schema,
-    ValidationError, ValidationResult, best_match, file_uri,
+    ValidationError, ValidationResult, best_match, file_uri, schema_value_from_slice,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -156,7 +156,7 @@ pub(crate) fn error_messages(matches: &ArgMatches) -> Result<Option<ErrorMessage
     )))
 }
 
-/// Reads the `--messages` file.
+/// Reads the `--messages` file. A repeated key is an error, as in a schema.
 fn read_messages(path: &Path) -> Result<Value, Problem> {
     let bytes: Vec<u8> = std::fs::read(path).map_err(|e| {
         Problem::new(
@@ -172,7 +172,7 @@ fn read_messages(path: &Path) -> Result<Value, Problem> {
             )
         })
     } else {
-        parse_json(&bytes, "messages")
+        schema_value_from_slice(&bytes).map_err(|e| json_problem("messages", &e))
     }
 }
 

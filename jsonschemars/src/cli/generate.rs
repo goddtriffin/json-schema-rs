@@ -13,7 +13,7 @@ use json_schema_rs::{
     CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, Discriminators,
     FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, ReadWriteOnly, Schema, TypePatch,
     UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, file_uri, generate_rust,
-    schema_value_from_str,
+    schema_value_from_str, shown_key,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -158,12 +158,20 @@ fn read_patches(path: &Path) -> Result<BTreeMap<String, TypePatch>, String> {
                         .map(|item| item.as_str().map(str::to_string))
                         .collect::<Option<Vec<String>>>()
                 })
-                .ok_or_else(|| fail(format!("`{name}.{field}` must be an array of strings")))
+                .ok_or_else(|| {
+                    fail(format!(
+                        "`{}.{field}` must be an array of strings",
+                        shown_key(name)
+                    ))
+                })
         };
     let mut patches: BTreeMap<String, TypePatch> = BTreeMap::new();
     for (name, fields) in entries {
         let serde_json::Value::Object(fields) = fields else {
-            return Err(fail(format!("the patch for `{name}` must be an object")));
+            return Err(fail(format!(
+                "the patch for `{}` must be an object",
+                shown_key(&name)
+            )));
         };
         let mut type_patch: TypePatch = TypePatch::default();
         for (field, value) in &fields {
@@ -172,7 +180,9 @@ fn read_patches(path: &Path) -> Result<BTreeMap<String, TypePatch>, String> {
                     type_patch.rename = Some(
                         value
                             .as_str()
-                            .ok_or_else(|| fail(format!("`{name}.rename` must be a string")))?
+                            .ok_or_else(|| {
+                                fail(format!("`{}.rename` must be a string", shown_key(&name)))
+                            })?
                             .to_string(),
                     );
                 }
@@ -180,7 +190,9 @@ fn read_patches(path: &Path) -> Result<BTreeMap<String, TypePatch>, String> {
                 "attrs" => type_patch.attrs = strings(&name, field, value)?,
                 _ => {
                     return Err(fail(format!(
-                        "unknown field `{name}.{field}`; expected `rename`, `derives` or `attrs`"
+                        "unknown field `{}.{}`; expected `rename`, `derives` or `attrs`",
+                        shown_key(&name),
+                        shown_key(field)
                     )));
                 }
             }

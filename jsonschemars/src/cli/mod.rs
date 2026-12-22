@@ -829,9 +829,9 @@ pub fn run() {
                     &validate::Inputs {
                         schema: schema.as_deref(),
                         payloads: &payloads,
-                        payload_settings: &InstanceSettings {
-                            reject_duplicate_keys: val_m.get_flag("reject-duplicate-keys"),
-                        },
+                        payload_settings: &InstanceSettings::builder()
+                            .reject_duplicate_keys(val_m.get_flag("reject-duplicate-keys"))
+                            .build(),
                         resources: &resources,
                     },
                     &schema_settings,

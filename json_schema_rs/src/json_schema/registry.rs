@@ -707,19 +707,27 @@ impl fmt::Display for RegistryError {
             RegistryError::InvalidUri { value, reason } => {
                 write!(f, "\"{value}\" is not a valid URI: {reason}")
             }
-            RegistryError::DuplicateId { uri, first, second } => write!(
-                f,
-                "duplicate schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
-            ),
+            RegistryError::DuplicateId { uri, first, second } => {
+                let (first, second): (Cow<'_, str>, Cow<'_, str>) =
+                    (escaped(first), escaped(second));
+                write!(
+                    f,
+                    "duplicate schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
+                )
+            }
             RegistryError::DuplicateAnchor {
                 uri,
                 anchor,
                 first,
                 second,
-            } => write!(
-                f,
-                "duplicate anchor \"{anchor}\" in schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
-            ),
+            } => {
+                let (first, second): (Cow<'_, str>, Cow<'_, str>) =
+                    (escaped(first), escaped(second));
+                write!(
+                    f,
+                    "duplicate anchor \"{anchor}\" in schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
+                )
+            }
             RegistryError::UnresolvableRef {
                 ref_str,
                 location,
@@ -773,7 +781,8 @@ impl fmt::Display for RegistryError {
                 vocabulary,
             } => write!(
                 f,
-                "metaschema \"{metaschema}\" requires the unsupported vocabulary \"{vocabulary}\""
+                "metaschema \"{metaschema}\" requires the unsupported vocabulary \"{}\"",
+                escaped(vocabulary)
             ),
         }
     }

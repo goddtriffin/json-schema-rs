@@ -882,12 +882,12 @@ fn keyword_findings(
                 message,
             });
         } else if let Some(near) = nearest_keyword(key, node.dialect) {
+            let shown: Cow<'_, str> = shown_key(key);
             findings.push(LintFinding {
                 rule: LintRule::UnknownKeyword,
                 location: node.at.push(key),
                 message: format!(
-                    "\"{}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?",
-shown_key(key)
+                    "\"{shown}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?"
                 ),
             });
         }
@@ -1069,12 +1069,12 @@ fn required_undeclared<'a>(
 ) {
     for (index, name) in names_in(node.map.get("required")) {
         if is_forbidden(node, name, patterns) {
+            let shown: Cow<'_, str> = shown_key(name);
             findings.push(LintFinding {
                 rule: LintRule::RequiredUndeclared,
                 location: node.at.push("required").push(&index.to_string()),
                 message: format!(
-                    "\"{}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid",
-shown_key(name)
+                    "\"{shown}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid"
                 ),
             });
         }
@@ -1102,26 +1102,25 @@ fn dependent_required_undeclared<'a>(
                 continue;
             }
             let at: JsonPointer = node.at.push(key).push(property);
+            let shown: Cow<'_, str> = shown_key(property);
             if is_forbidden(node, property, patterns) {
                 findings.push(LintFinding {
                     rule: LintRule::DependentRequiredUndeclared,
                     location: at,
                     message: format!(
-                        "\"additionalProperties\": false forbids \"{}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies",
-shown_key(property)
+                        "\"additionalProperties\": false forbids \"{shown}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies"
                     ),
                 });
                 continue;
             }
             for (index, name) in required {
                 if is_forbidden(node, name, patterns) {
+                    let required: Cow<'_, str> = shown_key(name);
                     findings.push(LintFinding {
                         rule: LintRule::DependentRequiredUndeclared,
                         location: at.push(&index.to_string()),
                         message: format!(
-                            "\"{0}\" requires \"{1}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{0}\" is valid",
-shown_key(property),
-shown_key(name)
+                            "\"{shown}\" requires \"{required}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{shown}\" is valid"
                         ),
                     });
                 }
@@ -1177,12 +1176,12 @@ fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut 
     }
     for (node, names) in open {
         for (index, name) in names {
+            let shown: Cow<'_, str> = shown_key(name);
             findings.push(LintFinding {
                 rule: LintRule::RequiredUnevaluated,
                 location: node.at.push("required").push(&index.to_string()),
                 message: format!(
-                    "\"{}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid",
-shown_key(name)
+                    "\"{shown}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid"
                 ),
             });
         }

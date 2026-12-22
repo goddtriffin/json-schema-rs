@@ -114,8 +114,10 @@ impl fmt::Display for CompileError {
                 reason,
             } => write!(
                 f,
-                "{}: invalid regular expression \"{pattern}\": {reason}",
-                at(location)
+                "{}: invalid regular expression \"{}\": {}",
+                at(location),
+                escaped(pattern),
+                escaped(reason)
             ),
             CompileError::InvalidKeywordValue {
                 location,

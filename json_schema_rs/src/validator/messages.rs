@@ -4,6 +4,7 @@ use super::{ValidationError, ValidationErrorKind};
 use crate::error_list::ErrorList;
 use crate::shown::shown_key;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -163,10 +164,10 @@ impl fmt::Display for ErrorMessagesError {
                 f.write_str("error messages must be a JSON object of templates keyed by error kind")
             }
             ErrorMessagesError::NotAString { kind } => {
-                write!(f, "the template for {kind} is not a string")
+                write!(f, "the template for {} is not a string", shown_key(kind))
             }
             ErrorMessagesError::UnknownKind { kind, suggestion } => {
-                write!(f, "unknown error kind \"{kind}\"")?;
+                write!(f, "unknown error kind \"{}\"", shown_key(kind))?;
                 if let Some(suggestion) = suggestion {
                     return write!(f, " (did you mean {suggestion}?)");
                 }
@@ -186,7 +187,9 @@ impl fmt::Display for ErrorMessagesError {
             } => {
                 write!(
                     f,
-                    "the template for {kind} has an unknown placeholder {{{placeholder}}}"
+                    "the template for {} has an unknown placeholder {{{}}}",
+                    shown_key(kind),
+                    shown_key(placeholder)
                 )?;
                 if known.is_empty() {
                     f.write_str(" (it has none)")
@@ -194,10 +197,13 @@ impl fmt::Display for ErrorMessagesError {
                     write!(f, " (it has {{{}}})", known.join("}, {"))
                 }
             }
-            ErrorMessagesError::UnmatchedBrace { kind, offset } => write!(
-                f,
-                "the template for {kind} has an unmatched brace at byte {offset} (write {{{{ or }}}} for a literal brace)"
-            ),
+            ErrorMessagesError::UnmatchedBrace { kind, offset } => {
+                let kind: Cow<'_, str> = shown_key(kind);
+                write!(
+                    f,
+                    "the template for {kind} has an unmatched brace at byte {offset} (write {{{{ or }}}} for a literal brace)"
+                )
+            }
         }
     }
 }

@@ -697,13 +697,21 @@ fn parse_schema(document: &Document) -> Result<Value, Problem> {
 /// An instance's text as JSON, as [`parse_schema`] reads a schema's, but a repeated key keeps its
 /// last value unless [`Settings::reject_duplicate_keys`] is on, as in the CLI.
 fn parse_instance(document: &Document, settings: Settings) -> Result<Value, Problem> {
-    let settings: InstanceSettings = InstanceSettings {
-        reject_duplicate_keys: settings.reject_duplicate_keys,
-    };
+    let settings: InstanceSettings = InstanceSettings::builder()
+        .reject_duplicate_keys(settings.reject_duplicate_keys)
+        .build();
     instance_value_from_str(&document.text, &settings).map_err(|error: InstanceParseError| {
-        let (InstanceParseError::InvalidJson(cause) | InstanceParseError::DuplicateKey(cause)) =
-            &error;
-        json_problem(document, error.diagnostic(), cause)
+        match &error {
+            InstanceParseError::InvalidJson(cause) | InstanceParseError::DuplicateKey(cause) => {
+                json_problem(document, error.diagnostic(), cause)
+            }
+            _ => Problem::new(
+                error.diagnostic(),
+                Some(document.name.clone()),
+                &error.to_string(),
+                None,
+            ),
+        }
     })
 }
 

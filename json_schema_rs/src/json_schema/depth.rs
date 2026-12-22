@@ -220,7 +220,8 @@ impl Visitor<'_> for FirstKey {
 
 /// The error for a key an object holds twice, worded as serde's `duplicate_field`, the key as
 /// [`shown_key`] shows it. Raised before the second value is read, so the position `serde_json`
-/// adds is the second key's.
+/// adds is the second key's end, or after the whitespace that follows it, which the reader of a
+/// whole text corrects.
 #[cold]
 pub(super) fn repeated_key<E: de::Error>(key: &str) -> E {
     E::custom(format_args!("{REPEATED_KEY}{}`", shown_key(key)))

@@ -1281,12 +1281,12 @@ mod tests {
         let expected: Vec<String> = Vec::new();
         let mut actual: Vec<String> = Vec::new();
         for diagnostic in ALL {
-            let settings: InstanceSettings = InstanceSettings {
-                reject_duplicate_keys: matches!(
+            let settings: InstanceSettings = InstanceSettings::builder()
+                .reject_duplicate_keys(matches!(
                     diagnostic.example,
                     Some(Example::InstanceText { .. })
-                ),
-            };
+                ))
+                .build();
             let (failing, fixed): (Vec<&Diagnostic>, Vec<&Diagnostic>) = match diagnostic.example {
                 None => continue,
                 Some(Example::Schema { failing, fixed }) => {

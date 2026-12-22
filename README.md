@@ -415,7 +415,7 @@ JSON data that repeats a key in one object (`{"age": "x", "age": 5}`) is validat
 JSON readers keep it. To refuse it instead, use `validate --reject-duplicate-keys`, the toggle in the validator
 playground's Settings, or in the library read the text with
 [`instance_value_from_str`](https://docs.rs/json-schema-rs/latest/json_schema_rs/fn.instance_value_from_str.html)
-and `InstanceSettings { reject_duplicate_keys: true }`. A `serde_json::Value` you already parsed cannot be
+and `InstanceSettings::builder().reject_duplicate_keys(true).build()`. A `serde_json::Value` you already parsed cannot be
 checked: it holds only the last value. A YAML payload that repeats a key is always refused.
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a

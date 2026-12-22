@@ -1,10 +1,12 @@
 //! Reads `.yaml` / `.yml` files into a [`Value`] by the YAML 1.2 core schema
 //! (DESIGN.md, *CLI*, YAML).
 
+use json_schema_rs::shown_key;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use serde_saphyr::options::MergeKeyPolicy;
 use serde_saphyr::{Options, Spanned};
+use std::collections::HashSet;
 use std::fmt;
 
 /// Parses a YAML document into a [`Value`], resolving plain scalars by the
@@ -94,10 +96,19 @@ impl<'de> Visitor<'de> for NodeVisitor {
         Ok(Node::Seq(items))
     }
 
+    /// Refuses keys that are equal as strings: `serde-saphyr` refuses equal YAML keys, but `1` and
+    /// `"1"` are two of those and one JSON key.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
         let mut entries: Vec<(String, Spanned<Node>)> = Vec::new();
-        while let Some((key, value)) = map.next_entry::<String, Spanned<Node>>()? {
-            entries.push((key, value));
+        let mut keys: HashSet<String> = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key.clone()) {
+                return Err(de::Error::custom(format_args!(
+                    "duplicate mapping key: {}",
+                    shown_key(&key)
+                )));
+            }
+            entries.push((key, map.next_value()?));
         }
         Ok(Node::Map(entries))
     }
@@ -415,6 +426,36 @@ mod tests {
         let actual: Result<Value, String> =
             from_slice(b"base: &b\n  x: 1\nderived:\n  <<: *b\n  y: 2\n");
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keys_equal_as_strings_are_refused() {
+        for yaml in [
+            "1: x\n\"1\": y\n",
+            "\"1\": x\n1: y\n",
+            "true: x\n'true': y\n",
+            "a: [{1: x, \"1\": y}]\n",
+            "\"a\": x\na: y\n",
+        ] {
+            let expected: bool = true;
+            let actual: Result<Value, String> = from_slice(yaml.as_bytes());
+            let refused: bool = actual
+                .as_ref()
+                .is_err_and(|e: &String| e.contains("duplicate mapping key"));
+            assert_eq!(expected, refused, "{yaml:?}: {actual:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_key_is_shown_escaped() {
+        let expected: (bool, bool) = (true, false);
+        let message: String =
+            from_slice(b"\"\\e[2J\": 1\n\"\\e[2J\": 2\n").expect_err("a repeated key");
+        let actual: (bool, bool) = (
+            message.contains("duplicate mapping key"),
+            message.contains('\u{1b}'),
+        );
+        assert_eq!(expected, actual, "{message:?}");
     }
 
     /// Spans count from the start of the bytes, byte order mark included.

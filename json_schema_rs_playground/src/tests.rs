@@ -1173,6 +1173,34 @@ fn reject_duplicate_keys_toggle_places_the_problem_at_the_second_key() {
 }
 
 #[test]
+fn whitespace_after_a_repeated_key_does_not_move_the_problem() {
+    let expected: [Option<Position>; 4] = [
+        Some(Position { line: 2, column: 4 }),
+        Some(Position {
+            line: 1,
+            column: 12,
+        }),
+        Some(Position { line: 2, column: 4 }),
+        Some(Position {
+            line: 1,
+            column: 22,
+        }),
+    ];
+    let instance = |text: &str| -> Option<Position> { refused(&[text]).1?.2 };
+    let schema = |text: &str| -> Option<Position> {
+        let report: Report = validate(&request(&[("s.json", text)], &["1"], Settings::default()));
+        problems(&report).first()?.at
+    };
+    let actual: [Option<Position>; 4] = [
+        instance("{\"a\": 1,\n \"a\"\n: 2}"),
+        instance(r#"{"a": 1, "a"   : 2}"#),
+        schema("{\"a\": 1,\n \"a\"\n: 2}"),
+        schema(r#"{"$defs": {"a": 1, "a"  : 2}}"#),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn text_that_is_not_json_keeps_its_code_with_reject_duplicate_keys_on() {
     let expected: Option<String> = Some("JSRS01001".to_string());
     let actual: Option<String> = refused(&["[1,"]).1.map(|(code, _, _)| code);

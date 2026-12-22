@@ -4499,6 +4499,24 @@ fn cli_validate_messages_refuses_invalid_json() {
 }
 
 #[test]
+fn cli_validate_messages_file_with_a_key_given_twice_is_an_error() {
+    let messages = messages_file(
+        "{\"AboveMaximum\":\"a\",\n\"AboveMaximum\" :\"b\"}",
+        ".json",
+    );
+    let path: &str = messages.path().to_str().unwrap();
+    let (_schema, actual): (String, (i32, String)) =
+        run_cli_validate(AGE, r#"{"age":15}"#, &["--messages", path]);
+    let expected: (i32, String) = (
+        2,
+        format!(
+            "error[JSRS01001] invalid-json: {path}: invalid JSON messages: duplicate field `AboveMaximum` at line 2 column 14\nerror[JSRS04037] invalid-error-messages: --messages failed with 1 error(s)\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\nFor more information about JSRS04037, see https://jsonschemars.com/diagnostics/jsrs04037-invalid-error-messages\n"
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_validate_messages_refuses_missing_file() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path: String = dir
@@ -11740,6 +11758,22 @@ fn cli_validate_yaml_payload_with_a_key_given_twice_is_refused_without_the_setti
 }
 
 #[test]
+fn cli_validate_yaml_payload_with_keys_equal_as_strings_is_refused() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", "{}"), ("a.yaml", "1: x\n\"1\": y\n")]);
+    let expected: [(i32, bool); 2] = [(2, true); 2];
+    let actual: [(i32, bool); 2] = [
+        vec!["-s", "s.json", "-p", "a.yaml"],
+        vec!["--reject-duplicate-keys", "-s", "s.json", "-p", "a.yaml"],
+    ]
+    .map(|args: Vec<&str>| {
+        let (code, _, stderr): (i32, String, String) = cli_validate_args(&path, &args);
+        (code, stderr.contains("duplicate mapping key: 1"))
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_generate_rust_patch_file_with_a_key_given_twice_is_an_error() {
     let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
         ("s.json", "{}"),
@@ -11778,6 +11812,117 @@ fn cli_errors_escape_control_characters_in_a_payloads_keys() {
         cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
     let actual: bool = format!("{stdout}{stderr}").contains('\u{1b}');
     assert_eq!(expected, actual, "{stderr}");
+}
+
+#[test]
+fn cli_errors_escape_control_characters_in_the_keys_of_schemas_and_option_files() {
+    let validate: &[&str] = &["validate", "-s", "s.json", "-p", "p.json"];
+    let messages: &[&str] = &[
+        "validate",
+        "-s",
+        "s.json",
+        "-p",
+        "p.json",
+        "--messages",
+        "o.json",
+    ];
+    let crates: &[&str] = &[
+        "generate",
+        "rust",
+        "s.json",
+        "-o",
+        "out",
+        "--cgs-crate",
+        "c@1.0.0",
+    ];
+    let patch: &[&str] = &[
+        "generate",
+        "rust",
+        "s.json",
+        "-o",
+        "out",
+        "--cgs-patch",
+        "o.json",
+    ];
+    let cases: [(&str, &str, &str, &[&str]); 15] = [
+        (
+            "JSRS06011",
+            r#"{"properties":{"\u001b[31mK":{"$id":"http://x/a"},"q":{"$id":"http://x/a"}}}"#,
+            "{}",
+            validate,
+        ),
+        (
+            "JSRS06012",
+            r#"{"properties":{"\u001b[31mK":{"$anchor":"a"},"q":{"$anchor":"a"}}}"#,
+            "{}",
+            validate,
+        ),
+        (
+            "JSRS04034",
+            r#"{"patternProperties":{"\u001b[31mK(":{}}}"#,
+            "{}",
+            validate,
+        ),
+        ("JSRS04037", "{}", r#"{"\u001b[31mK":"x"}"#, messages),
+        ("JSRS04037", "{}", r#"{"\u001b[31mK":1}"#, messages),
+        (
+            "JSRS04037",
+            "{}",
+            r#"{"AboveMaximum":"{\u001b[31mK}"}"#,
+            messages,
+        ),
+        (
+            "JSRS03024",
+            "{}",
+            r#"{"\u001b[31mK":{"derives":["Hash"]}}"#,
+            patch,
+        ),
+        (
+            "JSRS03025",
+            "{}",
+            r#"{"\u001b[31mK":{"rename":"9"}}"#,
+            patch,
+        ),
+        ("JSRS08002", "{}", r#"{"\u001b[31mK":1}"#, patch),
+        ("JSRS08002", "{}", r#"{"\u001b[31mK":{"rename":1}}"#, patch),
+        ("JSRS08002", "{}", r#"{"\u001b[31mK":{"derives":1}}"#, patch),
+        ("JSRS08002", "{}", r#"{"T":{"\u001b[31mK":1}}"#, patch),
+        (
+            "x-rust-type",
+            r#"{"properties":{"\u001b[31mK":{"x-rust-type":1}}}"#,
+            "{}",
+            crates,
+        ),
+        (
+            "x-rust-type",
+            r#"{"properties":{"\u001b[31mK":{"x-rust-type":{"crate":"c","version":"?","path":"c::T"}}}}"#,
+            "{}",
+            crates,
+        ),
+        (
+            "x-rust-type",
+            r#"{"properties":{"\u001b[31mK":{"x-rust-type":{"crate":"c","version":"1","path":"c::T","parameters":1}}}}"#,
+            "{}",
+            crates,
+        ),
+    ];
+    for (code, schema, option, args) in cases {
+        let (_dir, path): (tempfile::TempDir, PathBuf) =
+            cross_file_dir(&[("s.json", schema), ("p.json", "{}"), ("o.json", option)]);
+        let output: std::process::Output = Command::new(jsonschemars_bin())
+            .current_dir(&path)
+            .args(args)
+            .output()
+            .expect("run jsonschemars");
+        let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
+        let expected: (bool, bool, bool) = (true, true, false);
+        let actual: (bool, bool, bool) = (
+            stderr.contains(code),
+            stderr.contains(r"\u001b[31mK"),
+            stderr.contains('\u{1b}'),
+        );
+        assert_eq!(expected, actual, "{schema} {option}: {stderr}");
+    }
 }
 
 #[test]

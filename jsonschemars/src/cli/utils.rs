@@ -2,7 +2,6 @@ use super::stderr::{Problem, write_diagnostic};
 use super::yaml;
 use json_schema_rs::diagnostics::{self, HasDiagnostic, Severity};
 use json_schema_rs::sanitizers::unique_module_names;
-use json_schema_rs::skip_bom_bytes;
 use json_schema_rs::{
     Dialect, DialectWarning, InputFormat, InstanceParseError, InstanceSettings, JsonSchemaSettings,
     Schema, file_path, file_uri, instance_value_from_slice, resolve_dialect,
@@ -225,13 +224,8 @@ fn parse_payload(bytes: &[u8], settings: &InstanceSettings) -> Result<serde_json
             error.diagnostic(),
             format!("the payload repeats a key: {error}"),
         ),
+        _ => Problem::of(&error),
     })
-}
-
-/// Parses JSON text that is neither a schema nor a payload (after a byte order mark), naming what
-/// it is in the problem. A repeated key keeps its last value.
-pub(crate) fn parse_json(bytes: &[u8], what: &str) -> Result<serde_json::Value, Problem> {
-    serde_json::from_slice(skip_bom_bytes(bytes)).map_err(|e| json_problem(what, &e))
 }
 
 /// JSON text, named by `what` it is (`payload`, `schema`), that could not be read.
