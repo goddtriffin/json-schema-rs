@@ -103,6 +103,7 @@
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/IntegerPropertyTest/IntegerPropertyMultipleOf.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/Issues/72/AllOfWithUnresolvableReference.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/Issues/77/dynamicProperty.json": "the competitor resolves a $ref against the file path or document root, ignoring an enclosing $id (non-standard)",
+    "php/wol-soft-php-json-schema-model-generator/tests/Schema/LiteralValueValidationTest/DefinitionReferencedTwiceTemplate.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/LiteralValueValidationTest/PropertyTemplate.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/LiteralValueValidationTest/ReferenceTemplate.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/LiteralValueValidationTest/RequiredPropertyTemplate.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
