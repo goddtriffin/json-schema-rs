@@ -16,9 +16,8 @@ use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of};
-use super::upgrade::{holds_inert_keywords, inert_original, is_inert_keyword};
+use super::upgrade::{inert_original, is_inert_keyword, is_model_schema_content};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
     SubschemaPosition, embedded_spec_version,
@@ -364,7 +363,7 @@ enum Region {
     /// are classified as the registry reads them (see [`super::unknown_keywords`]).
     Entered,
     /// A value inside an entered unknown keyword, not yet known to be a schema: it is one when
-    /// its content says so ([`is_schema_content`]) or a ref names it, else its values are
+    /// its content says so ([`is_model_schema_content`]) or a ref names it, else its values are
     /// classified the same way.
     Unclassified,
 }
@@ -570,7 +569,9 @@ impl<'a> Converter<'a> {
             let in_unknown: bool = region != Region::Document;
             if region == Region::Unclassified {
                 let schema: bool = match &*node {
-                    Value::Object(map) => is_schema_content(map, source.dialect) || self.named(at),
+                    Value::Object(map) => {
+                        is_model_schema_content(self.target, map, source.dialect) || self.named(at)
+                    }
                     Value::Bool(_) => self.named(at),
                     _ => false,
                 };
@@ -748,11 +749,11 @@ impl<'a> Converter<'a> {
         // Empty, and so no allocation, for the schemas that hold none.
         let keys: Vec<String> = map
             .keys()
-            .filter(|key: &&String| inert_original(key).is_some())
+            .filter(|key: &&String| inert_original(self.target, key).is_some())
             .cloned()
             .collect();
         for key in keys {
-            let Some(keyword) = inert_original(&key).map(str::to_string) else {
+            let Some(keyword) = inert_original(self.target, &key).map(str::to_string) else {
                 continue;
             };
             if map.contains_key(&keyword) {
@@ -1067,12 +1068,6 @@ impl<'a> Converter<'a> {
                 }
             }
         }
-        // A keyword the target's draft does not define, of a standalone read in that draft, is
-        // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
-        // written back as written.
-        if source.model && holds_inert_keywords(target) {
-            self.restore_inert_keywords(map, at, &mut reported);
-        }
         if is_openapi_30 && matches!(map.get("items"), Some(Value::Array(_))) {
             self.report("items", at);
             reported.insert("items".to_string());
@@ -1094,6 +1089,12 @@ impl<'a> Converter<'a> {
 
         if written_as("dependentRequired", dialect, target.spec_version()) == "dependencies" {
             self.convert_dependent(map, at, &mut reported);
+        }
+        // A keyword the target's draft does not define, of a standalone read in that draft, is
+        // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
+        // written back as written, once no conversion above can take it for the model's.
+        if source.model {
+            self.restore_inert_keywords(map, at, &mut reported);
         }
 
         if written_as("examples", dialect, target.spec_version()) == "example"
@@ -1611,10 +1612,7 @@ fn push_subschemas<'a>(
         // What is left of a model keyword a target that holds inert keywords lacks is the
         // unknown keyword written back from its inert key (`super::upgrade`): the model's own
         // was converted (`prefixItems` became `items`), or reported.
-        let inert: bool = source.model
-            && holds_inert_keywords(target)
-            && is_inert_keyword(key)
-            && target_table.is_some_and(|table: Dialect| table.keyword(key).is_none());
+        let inert: bool = source.model && is_inert_keyword(target, key);
         let Some(position) = (!inert)
             .then(|| subschema_position(key, table, target_table))
             .flatten()
@@ -1737,7 +1735,11 @@ fn entered_refs(
     let mut stack: Vec<(&Value, Source, bool)> = vec![(value, source, false)];
     while let Some((value, source, schema)) = stack.pop() {
         let map: &Map<String, Value> = match value {
-            Value::Object(map) if schema || is_schema_content(map, source.dialect) => map,
+            Value::Object(map)
+                if schema || is_model_schema_content(target, map, source.dialect) =>
+            {
+                map
+            }
             Value::Object(map) if !schema => {
                 stack.extend(map.values().map(|child: &Value| (child, source, false)));
                 continue;

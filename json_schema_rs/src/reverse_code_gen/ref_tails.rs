@@ -31,9 +31,8 @@ use super::dialect::{
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of, value_in};
-use super::upgrade::{holds_inert_keywords, inert_original};
+use super::upgrade::{inert_original, is_model_schema_content};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, SubschemaPosition};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -78,7 +77,7 @@ enum Role {
     /// An array of schemas (`allOf`, `prefixItems`): the token is an index.
     List,
     /// A value inside a keyword the schema's dialect does not define: a schema when its
-    /// content says so ([`is_schema_content`]), else a container whose token is an entry name
+    /// content says so ([`is_model_schema_content`]), else a container whose token is an entry name
     /// or an index (see [`super::unknown_keywords`]).
     Unknown,
     /// Any other value: the rest of the pointer is kept as written.
@@ -369,7 +368,7 @@ impl<'d> Document<'d> {
             if classify
                 && !value
                     .as_object()
-                    .is_some_and(|map| is_schema_content(map, source.dialect))
+                    .is_some_and(|map| is_model_schema_content(self.target, map, source.dialect))
             {
                 for (step, child) in container_children(value) {
                     steps.push((at, step));
@@ -693,7 +692,7 @@ impl<'d> Document<'d> {
             };
             let token: &String = &tokens[at];
             if let (Role::Unknown, Value::Object(map)) = (role, current)
-                && is_schema_content(map, source.dialect)
+                && is_model_schema_content(self.target, map, source.dialect)
             {
                 role = Role::Schema;
             }
@@ -803,12 +802,8 @@ impl<'d> Document<'d> {
                 }
             }
             // A keyword the model holds inert is written back as the unknown keyword it was.
-            _ if converts
-                && source.is_model()
-                && holds_inert_keywords(self.target)
-                && inert_original(token).is_some() =>
-            {
-                let keyword: &str = inert_original(token).unwrap_or(token);
+            _ if converts && source.is_model() && inert_original(self.target, token).is_some() => {
+                let keyword: &str = inert_original(self.target, token).unwrap_or(token);
                 Mapped::one(keyword, map.get(token), Role::Unknown)
             }
             "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
@@ -947,9 +942,9 @@ fn may_move(target: TargetDialect, fragment: &str) -> bool {
     fragment_to_pointer(fragment).is_some_and(|pointer| {
         pointer.starts_with('/')
             && (target == TargetDialect::OpenApi30
-                || pointer
-                    .split('/')
-                    .any(|token: &str| MOVED.contains(&token) || inert_original(token).is_some()))
+                || pointer.split('/').any(|token: &str| {
+                    MOVED.contains(&token) || inert_original(target, token).is_some()
+                }))
     })
 }
 

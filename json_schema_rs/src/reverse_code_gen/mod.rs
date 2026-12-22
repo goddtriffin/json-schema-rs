@@ -2028,13 +2028,14 @@ impl SchemaGenerator {
     /// draft. There, on a draft 4-7 or 2019-09 target, an array `items` (at any
     /// depth, nested resources included, outside one with its own `$schema`) becomes
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
-    /// the model reads the tuple as the target does. No draft below 2020-12 defines
-    /// `prefixItems`, so there one is an unknown keyword: the model holds it inert, under a key
-    /// with the reserved prefix `json-schema-rs:inert:` (see [`GeneratedSchema::schema`]), and
-    /// the document writes it back as written. On such a target a standalone that holds a key
-    /// with that prefix anywhere is a [`ReverseCodeGenError::InvalidSchema`]. On a draft-04 target a schema without
-    /// `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources and
-    /// anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on draft 4, fragment
+    /// the model reads the tuple as the target does. A `prefixItems` there, a
+    /// `dependentRequired` or `dependentSchemas` before 2019-09 and a `const` in draft 4 are
+    /// unknown keywords: the model holds each inert, under the key
+    /// `json-schema-rs:inert:<keyword>` (see [`GeneratedSchema::schema`]), and the document
+    /// writes it back as written. On such a target a standalone that holds such a key itself,
+    /// anywhere, is a [`ReverseCodeGenError::InvalidSchema`]. On a draft-04 target a schema
+    /// without `$schema` reads draft 4's `id` as its identifier, at any depth, naming its
+    /// resources and anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on draft 4, fragment
     /// `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy is reported as
     /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
     /// [`drop_inert_anchors`]).
@@ -18107,6 +18108,7 @@ mod tests {
         generated_with_inlined(
             settings,
             serde_json::json!({
+                "$schema": SCHEMA_2020_12,
                 "properties": {
                     "t": {
                         "dependentRequired": {"p": ["q"]},
@@ -25911,7 +25913,7 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_anchor_in_dependent_schemas_is_reported_at_dependencies_on_draft_04() {
+    fn a_duplicate_anchor_in_dependencies_is_reported_at_dependencies_on_draft_04() {
         let expected: GeneratedSchemaResult = Err(vec![ReverseCodeGenError::DuplicateAnchor {
             first: "#/definitions/Inlined0/dependencies/d".to_string(),
             second: "#/definitions/Inlined1/dependencies/d".to_string(),
@@ -25920,8 +25922,8 @@ mod tests {
         let actual: GeneratedSchemaResult = generated_with_each_inlined(
             settings_for(TargetDialect::Draft04),
             &[
-                serde_json::json!({"dependentSchemas": {"d": {"id": "#a", "type": "string"}}}),
-                serde_json::json!({"dependentSchemas": {"d": {"id": "#a", "type": "integer"}}}),
+                serde_json::json!({"dependencies": {"d": {"id": "#a", "type": "string"}}}),
+                serde_json::json!({"dependencies": {"d": {"id": "#a", "type": "integer"}}}),
             ],
             serde_json::json!({}),
         );
@@ -27565,18 +27567,20 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// A tuple of one string and nothing more, under `x-defs` at `at` (`R`, or nested in a
+    /// A 2020-12 tuple of one string and nothing more, under `x-defs` at `at` (`R`, or nested in a
     /// container and a further unknown keyword), which `a` refs.
     fn tuple_under_unknown_keyword(nested: bool) -> serde_json::Value {
         let tuple: serde_json::Value =
             serde_json::json!({"prefixItems": [{"type": "string"}], "items": false});
         if nested {
             serde_json::json!({
+                "$schema": SCHEMA_2020_12,
                 "x-defs": {"list": [{"x-more": {"S": tuple}}]},
                 "properties": {"a": {"$ref": "#/x-defs/list/0/x-more/S"}}
             })
         } else {
             serde_json::json!({
+                "$schema": SCHEMA_2020_12,
                 "x-defs": {"R": tuple},
                 "properties": {"a": {"$ref": "#/x-defs/R"}}
             })
@@ -27614,10 +27618,14 @@ mod tests {
         keyword: &str,
         value: &serde_json::Value,
     ) -> serde_json::Value {
-        serde_json::json!({
+        let mut standalone: serde_json::Value = serde_json::json!({
             "x-defs": {"R": {"type": "string", keyword: value}, "T": {"type": "string"}},
             "properties": {"a": {"$ref": "#/x-defs/R"}}
-        })
+        });
+        if keyword == "prefixItems" {
+            standalone["$schema"] = SCHEMA_2020_12.into();
+        }
+        standalone
     }
 
     /// For each of [`UNKNOWN_KEYWORD_TARGETS`]: the refs that dangle in the model and in the
@@ -27705,6 +27713,7 @@ mod tests {
         let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, true, false]);
         let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
             &serde_json::json!({
+                "$schema": SCHEMA_2020_12,
                 "x-defs": {
                     "R": {"type": "array", "prefixItems": [{"$ref": "#/x-defs/T"}]},
                     "T": {"type": "string"}
@@ -27833,6 +27842,7 @@ mod tests {
     #[test]
     fn a_dependent_required_under_an_unknown_keyword_is_a_dependencies_of_subschemas() {
         let root: serde_json::Value = serde_json::json!({
+            "$schema": SCHEMA_2020_12,
             "$defs": {"T": {"type": "string"}},
             "x-defs": {"R": {"dependentRequired": {"a": {"$ref": "#/$defs/T"}}}},
             "properties": {"a": {"$ref": "#/x-defs/R"}}
@@ -29300,20 +29310,17 @@ mod tests {
     /// A keyword 2020-12 defines that an older target does not (`examples`, `readOnly` and
     /// `writeOnly` on draft 4, `readOnly` on draft 6) is unknown to the target's registry inside
     /// an entered keyword, so a `{"$ref": ...}` in it is a schema whose ref moves with the
-    /// standalone, and enters another unknown keyword. `const` holds data for both readers on
-    /// every target (as the `enum` it becomes on draft 4), so neither instance equals its list
-    /// (see [`a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target`]).
+    /// standalone, and enters another unknown keyword. So is `const` on draft 4, which the model
+    /// holds inert there; from draft 6 it holds data, and neither instance equals its list (see
+    /// [`a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target`]).
     /// `readOnly` and `writeOnly` hold booleans where they are defined, so the list there is an
     /// invalid schema that passes nothing: in the 2020-12 model on every target, and in the
     /// document on draft 7 and later.
     #[test]
     fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_resolves_on_every_target() {
-        let keywords: [(&str, [bool; 2]); 4] = [
-            ("examples", [true, false]),
-            ("readOnly", [true, false]),
-            ("writeOnly", [true, false]),
-            ("const", [false, false]),
-        ];
+        let keywords: [&str; 4] = ["examples", "readOnly", "writeOnly", "const"];
+        let mut const_outcomes: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[false, false]);
+        const_outcomes[5] = agreeing_outcomes(&[true, false])[5].clone();
         let boolean_outcomes: Vec<UnknownKeywordOutcome> = UNKNOWN_KEYWORD_TARGETS
             .iter()
             .map(|dialect: &TargetDialect| {
@@ -29327,19 +29334,18 @@ mod tests {
             .collect();
         let expected: Vec<Vec<UnknownKeywordOutcome>> = keywords
             .iter()
-            .flat_map(|(keyword, verdicts)| {
-                let outcomes: Vec<UnknownKeywordOutcome> =
-                    if matches!(*keyword, "readOnly" | "writeOnly") {
-                        boolean_outcomes.clone()
-                    } else {
-                        agreeing_outcomes(verdicts)
-                    };
+            .flat_map(|keyword: &&str| {
+                let outcomes: Vec<UnknownKeywordOutcome> = match *keyword {
+                    "readOnly" | "writeOnly" => boolean_outcomes.clone(),
+                    "const" => const_outcomes.clone(),
+                    _ => agreeing_outcomes(&[true, false]),
+                };
                 [outcomes.clone(), outcomes]
             })
             .collect();
         let actual: Vec<Vec<UnknownKeywordOutcome>> = keywords
             .iter()
-            .flat_map(|(keyword, _)| {
+            .flat_map(|keyword: &&str| {
                 [false, true].map(|elsewhere| {
                     unknown_keyword_outcomes(
                         &ref_under_keyword_in_an_entered_keyword(
@@ -29406,6 +29412,7 @@ mod tests {
             .iter()
             .flat_map(|literal: &serde_json::Value| {
                 let standalone: serde_json::Value = serde_json::json!({
+                    "$schema": SCHEMA_2020_12,
                     "$defs": {"T": {"type": "string"}},
                     "x-defs": {"R": {"const": literal}, "T": {"type": "string"}},
                     "properties": {"a": {"$ref": "#/x-defs/R"}}
@@ -32950,7 +32957,7 @@ mod tests {
     fn inlined_any_of_an_object_const(generator: &mut SchemaGenerator) -> JsonSchema {
         inline_json(
             generator,
-            serde_json::json!({"anyOf": [{"const": {"a": 1}}]}),
+            serde_json::json!({"$schema": SCHEMA_2020_12, "anyOf": [{"const": {"a": 1}}]}),
         )
     }
 
