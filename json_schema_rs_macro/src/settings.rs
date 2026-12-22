@@ -1409,7 +1409,7 @@ mod tests {
     #[cfg(not(feature = "indexmap"))]
     fn index_map_without_feature_is_an_error_naming_the_feature() {
         let expected: Vec<Located> = vec![(
-            "`map_type = IndexMap` needs the `indexmap` feature of `json-schema-rs-macro`"
+            "[JSRS03042] missing-macro-feature: `map_type = IndexMap` needs the `indexmap` feature of `json-schema-rs-macro`"
                 .to_string(),
             1,
             11,
@@ -1484,7 +1484,7 @@ mod tests {
     #[cfg(not(feature = "indexmap"))]
     fn index_set_without_feature_is_an_error_naming_the_feature() {
         let expected: Vec<Located> = vec![(
-            "`unique_items = IndexSet` needs the `indexmap` feature of `json-schema-rs-macro`"
+            "[JSRS03042] missing-macro-feature: `unique_items = IndexSet` needs the `indexmap` feature of `json-schema-rs-macro`"
                 .to_string(),
             1,
             15,
