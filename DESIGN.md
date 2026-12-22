@@ -256,7 +256,8 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   `externalDocs` in 3.0; the base vocabulary in 3.1 and 3.2) as keywords, so `example` is not a typo of
   `examples`. The inline schemas are found by the walk that hoists them under `openapi_operation_schemas =
   Included`, whatever that setting says, but each shared part of the document is read once, so a schema
-  that several operations share is linted once. A schema that is only a `$ref`, which hoisting skips, is
+  that several operations share is linted once (only a path item is read again, for each path that adds
+  `parameters` or methods beside its `$ref`). A schema that is only a `$ref`, which hoisting skips, is
   read too, as it may point into a keyword. A document parsing refuses (`openapi` missing or not 3.x, a
   malformed `paths`) is an `OpenApiError`. Every component is an entry point, so `unreachable-definition`
   does not run. Lint does not guess the format from the document, as parsing does not: a standalone Schema
@@ -265,11 +266,13 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   [Strict parsing](#strict-parsing). Data (`enum`, `const`, `default`) and values of unknown keywords
   are not schemas and are not linted.
 - **Reachability** counts a reference as reaching a definition when its fragment is a JSON Pointer
-  through it, whatever the URI before `#`, and follows references inside reached definitions. A
-  definition with an id or an anchor in it counts as reached, since another document may name it. A
-  schema with no assertion of its own (only `$schema`, `$id`, annotations and definitions) is a library
-  of definitions for other documents, and none of its definitions is reported. Of nested unreachable
-  definitions only the outermost is reported.
+  through it, whatever the URI before `#`, and follows references inside reached definitions. A bare
+  fragment is read from the document's root and from its own resource, so one in an embedded resource
+  that validation cannot resolve may still count, and hide a finding. A definition with an id or an
+  anchor in it counts as reached, since another document may name it. A schema with no assertion of its
+  own (only `$schema`, `$id`, annotations and definitions) is a library of definitions for other
+  documents, and none of its definitions is reported. Of nested unreachable definitions only the
+  outermost is reported.
 - **CLI** `jsonschemars lint SCHEMA...` reads JSON, or YAML by extension, and `-` for stdin. It
   prints `<severity>: <finding>` per line on stderr (prefixed by the file with several schemas), or
   `--output json` on stdout, where a schema that could not be read is `{"schema", "error"}` among

@@ -250,14 +250,14 @@ impl fmt::Display for LintFinding {
 /// those siblings mean do not run on them: `ignored-ref-sibling` reports them.
 ///
 /// Under [`InputFormat::OpenApi`], `document` is an `OpenAPI` 3.x document. Its
-/// `components/schemas` entries and the inline schemas of its operations (under `paths`,
-/// callbacks included, and `webhooks`; the ones
-/// [`OperationSchemas::Included`](crate::OperationSchemas::Included) reads, whatever
-/// [`JsonSchemaSettings::openapi_operation_schemas`] says) are linted, each once, at its location
-/// in that document, in the draft its `OpenAPI` version reads it in (draft 4 for 3.0, Draft
-/// 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI` Schema Object's
-/// own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each is an entry
-/// point, so `unreachable-definition` does not run. Other settings do not apply.
+/// `components/schemas` entries and the schemas of its operations (under `paths`, callbacks
+/// included, and `webhooks`; the ones
+/// [`OperationSchemas::Included`](crate::OperationSchemas::Included) reads and those that are only
+/// a `$ref`, whatever [`JsonSchemaSettings::openapi_operation_schemas`] says) are linted, each
+/// once, at its location in that document, in the draft its `OpenAPI` version reads it in (draft
+/// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
+/// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
+/// is an entry point, so `unreachable-definition` does not run. Other settings do not apply.
 ///
 /// # Errors
 ///
@@ -418,14 +418,7 @@ impl<'a> Surroundings<'a> {
         if reference.starts_with('#')
             && let Some(pointer) = fragment_pointer(reference)
         {
-            // From the document's root too: `OpenAPI` 3.0 schemas have no ids, so there an `id`
-            // opens no resource.
-            return found(
-                resource
-                    .start
-                    .pointer(pointer.as_str())
-                    .or_else(|| self.schemas.document.pointer(pointer.as_str())),
-            );
+            return found(resource.start.pointer(pointer.as_str()));
         }
         let Some(base) = &resource.uri else {
             return RefEnd::Unsure;
@@ -486,14 +479,16 @@ impl<'a> Surroundings<'a> {
     }
 }
 
-/// [`Surroundings::named`] of `schemas`: the resources by URI, and the anchors (`$anchor`, or an
-/// id with a fragment in drafts 4 to 7) in them.
+/// [`Surroundings::named`] of `schemas`: the resources by URI, and the anchors (`$anchor` and
+/// `$dynamicAnchor`, or an id with a fragment in drafts 4 to 7) in them.
 fn named_schemas<'a>(schemas: &'a Schemas<'a>) -> HashMap<String, Option<&'a Value>> {
     let mut named: HashMap<String, Option<&'a Value>> = HashMap::new();
     let mut name = |uri: &str, value: &'a Value| {
         named
             .entry(uri.to_string())
-            .and_modify(|claimed: &mut Option<&'a Value>| *claimed = None)
+            .and_modify(|claimed: &mut Option<&'a Value>| {
+                *claimed = claimed.filter(|first: &&'a Value| std::ptr::eq(*first, value));
+            })
             .or_insert(Some(value));
     };
     let mut document_is_named: bool = false;
@@ -512,18 +507,21 @@ fn named_schemas<'a>(schemas: &'a Schemas<'a>) -> HashMap<String, Option<&'a Val
             continue;
         }
         let text = |key: &str| node.map.get(key).and_then(Value::as_str);
-        let anchor: Option<&str> = if node.dialect.keyword("$anchor").is_some() {
-            text("$anchor")
+        let anchors: [Option<&str>; 2] = if node.dialect.keyword("$anchor").is_some() {
+            let dynamic: Option<&str> =
+                text("$dynamicAnchor").filter(|_| node.dialect.keyword("$dynamicAnchor").is_some());
+            [text("$anchor"), dynamic]
         } else {
-            text(node.dialect.id_keyword())
+            let fragment: Option<&str> = text(node.dialect.id_keyword())
                 .and_then(|id: &str| id.split_once('#'))
                 .map(|(_, fragment)| fragment)
-                .filter(|fragment: &&str| !fragment.is_empty() && !fragment.starts_with('/'))
+                .filter(|fragment: &&str| !fragment.is_empty() && !fragment.starts_with('/'));
+            [fragment, None]
         };
-        if let Some(anchor) = anchor
-            && let Ok(uri) = resolve_uri(uri, &format!("#{anchor}"))
-        {
-            name(uri.as_str(), node.value);
+        for anchor in anchors.into_iter().flatten() {
+            if let Ok(uri) = resolve_uri(uri, &format!("#{anchor}")) {
+                name(uri.as_str(), node.value);
+            }
         }
     }
     named
@@ -1124,20 +1122,13 @@ fn dependent_required_undeclared<'a>(
 /// `unevaluatedProperties: false` that no keyword of it, or of a schema it applies to the same
 /// object, can evaluate, whatever the object ([`in_place`]).
 ///
-/// What a `$ref` names is read once for all the schemas that refer to it, with every name they
-/// are left with, so a base that many schemas extend costs its size once.
+/// What the `$ref`s name is read in a second pass, in the sets [`asked_together`] makes.
 fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut Vec<LintFinding>) {
-    /// A `$ref`'s target, and what the schemas that refer to it ask of it.
-    struct Asked<'a> {
-        target: &'a Map<String, Value>,
-        names: HashSet<&'a str>,
-        /// Indexes in `open`.
-        askers: Vec<usize>,
-    }
     let schemas: &'a Schemas<'a> = surroundings.schemas;
     // Each schema object with the names not evaluated so far.
     let mut open: Vec<(&'a SchemaNode<'a>, Vec<(usize, &'a str)>)> = Vec::new();
-    let mut asked: HashMap<*const Map<String, Value>, Asked<'a>> = HashMap::new();
+    // What the `$ref`s of each of `open` name.
+    let mut references: Vec<Vec<&'a Map<String, Value>>> = Vec::new();
     for node in &schemas.nodes {
         if !node.known
             || node.ignores_ref_siblings()
@@ -1148,27 +1139,23 @@ fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut 
         }
         let mut names: Vec<(usize, &'a str)> = names_in(node.map.get("required"));
         let asks: HashSet<&'a str> = names.iter().map(|(_, name)| *name).collect();
-        let Some(own) = in_place(node.map, asks, false, surroundings) else {
+        let Some(own) = in_place(vec![node.map], asks, false, surroundings) else {
             continue;
         };
         own.retain_unevaluated(node, &mut names);
         if names.is_empty() {
             continue;
         }
-        for target in own.references {
-            let asked: &mut Asked<'a> = asked.entry(target).or_insert_with(|| Asked {
-                target,
-                names: HashSet::new(),
-                askers: Vec::new(),
-            });
-            asked.names.extend(names.iter().map(|(_, name)| *name));
-            asked.askers.push(open.len());
-        }
+        references.push(own.references);
         open.push((node, names));
     }
-    for asked in asked.into_values() {
-        let read: Option<InPlace<'a>> = in_place(asked.target, asked.names, true, surroundings);
-        for asker in asked.askers {
+    for Asked { targets, askers } in asked_together(references) {
+        let names: HashSet<&'a str> = askers
+            .iter()
+            .flat_map(|asker: &usize| open[*asker].1.iter().map(|(_, name)| *name))
+            .collect();
+        let read: Option<InPlace<'a>> = in_place(targets, names, true, surroundings);
+        for asker in askers {
             let (node, names) = &mut open[asker];
             match &read {
                 Some(read) => read.retain_unevaluated(node, names),
@@ -1187,6 +1174,53 @@ fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut 
             });
         }
     }
+}
+
+/// Targets of `$ref`s that [`required_unevaluated`] reads together.
+struct Asked<'a> {
+    targets: Vec<&'a Map<String, Value>>,
+    /// The schemas that refer to all of them, by index.
+    askers: Vec<usize>,
+}
+
+/// The targets in `references`, which holds those of each schema, in sets to read together: the
+/// ones only that schema refers to, and the ones it shares with others, which are read once for
+/// all the schemas that share the same ones. So a base that many schemas extend costs its size
+/// once, each schema is in at most two sets (memory is linear in the document), and none costs
+/// more than twice what following its `$ref`s on its own does.
+fn asked_together<'a>(mut references: Vec<Vec<&'a Map<String, Value>>>) -> Vec<Asked<'a>> {
+    let mut counts: HashMap<*const Map<String, Value>, usize> = HashMap::new();
+    for targets in &mut references {
+        targets.sort_unstable_by_key(|target| std::ptr::from_ref(*target));
+        targets.dedup_by_key(|target| std::ptr::from_ref(*target));
+        for target in targets {
+            *counts.entry(*target).or_default() += 1;
+        }
+    }
+    let mut asked: HashMap<Vec<*const Map<String, Value>>, Asked<'a>> = HashMap::new();
+    for (asker, targets) in references.into_iter().enumerate() {
+        let (alone, shared): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|target| counts[&std::ptr::from_ref(*target)] == 1);
+        for targets in [alone, shared] {
+            if targets.is_empty() {
+                continue;
+            }
+            let key: Vec<*const Map<String, Value>> = targets
+                .iter()
+                .map(|target| std::ptr::from_ref(*target))
+                .collect();
+            asked
+                .entry(key)
+                .or_insert_with(|| Asked {
+                    targets,
+                    askers: Vec::new(),
+                })
+                .askers
+                .push(asker);
+        }
+    }
+    asked.into_values().collect()
 }
 
 /// What [`in_place`] read.
@@ -1213,14 +1247,14 @@ impl<'a> InPlace<'a> {
     }
 }
 
-/// Which of `names` no keyword of `start`, or of a schema it applies to the same object, can
-/// evaluate, going through `$ref`s when `follow` is set. Any branch (`anyOf`, `if`,
+/// Which of `names` no keyword of the `start` schemas, or of a schema they apply to the same
+/// object, can evaluate, going through `$ref`s when `follow` is set. Any branch (`anyOf`, `if`,
 /// `dependentSchemas`...) counts as taken. `not` passes on no evaluated properties, so it is not
 /// read. `None` when in doubt: a dynamic reference, one that is not a JSON Pointer into this
 /// document, one that names nothing, or any reference in a document that embeds resources; and
 /// when every name is evaluated for any schema. Iterative; each schema is read once.
 fn in_place<'a>(
-    start: &'a Map<String, Value>,
+    start: Vec<&'a Map<String, Value>>,
     names: HashSet<&'a str>,
     follow: bool,
     surroundings: &mut Surroundings<'a>,
@@ -1231,7 +1265,7 @@ fn in_place<'a>(
         evaluates_rest: None,
     };
     let mut read: HashSet<*const Map<String, Value>> = HashSet::new();
-    let mut stack: Vec<&'a Map<String, Value>> = vec![start];
+    let mut stack: Vec<&'a Map<String, Value>> = start;
     while let Some(map) = stack.pop() {
         if !read.insert(map) {
             continue;
@@ -1793,9 +1827,9 @@ fn join_and(items: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
-    use super::{LintFinding, LintRule, UnknownLintRule, lint};
+    use super::{Asked, LintFinding, LintRule, UnknownLintRule, asked_together, lint};
     use crate::diagnostics::Severity;
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{
@@ -2870,6 +2904,66 @@ mod tests {
     }
 
     #[test]
+    fn a_restating_sibling_is_recognised_through_a_dynamic_anchor() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "same": {"$ref": "http://e/c#dyn", "type": "string"},
+                "both": {"$ref": "http://e/c#one", "type": "string"},
+                "different": {"$ref": "http://e/c#dyn", "type": "number"}
+            },
+            "definitions": {"c": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "http://e/c",
+                "$defs": {
+                    "a": {"$dynamicAnchor": "dyn", "type": "string"},
+                    "b": {"$anchor": "one", "$dynamicAnchor": "one", "type": "string"}
+                }
+            }}
+        });
+        let expected: Found = pairs(&[("/properties/different/type", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_anchor_is_no_anchor_in_2019_09() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"a": {"$ref": "http://e/c#dyn", "type": "string"}},
+            "definitions": {"c": {
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$id": "http://e/c",
+                "$defs": {"a": {"$dynamicAnchor": "dyn", "type": "string"}}
+            }}
+        });
+        let expected: Found = pairs(&[
+            (
+                "/definitions/c/$defs/a/$dynamicAnchor",
+                "other-draft-keyword",
+            ),
+            ("/properties/a/type", "ignored-ref-sibling"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_pointer_in_an_embedded_resource_does_not_name_a_schema_of_the_document() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"c": {
+                "$id": "http://e/c",
+                "properties": {"x": {"$ref": "#/definitions/a", "type": "string"}}
+            }},
+            "definitions": {"a": {"type": "string"}}
+        });
+        let expected: Found = pairs(&[("/properties/c/properties/x/type", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn a_sibling_of_a_ref_to_an_id_two_schemas_claim_is_not_reported() {
         let schema = json!({
             "$schema": DRAFT7,
@@ -3168,6 +3262,80 @@ mod tests {
             ("/properties/b/required/1", "required-unevaluated"),
         ]);
         let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_schema_is_left_with_what_neither_its_own_nor_its_shared_targets_evaluate() {
+        let schema = json!({
+            "properties": {
+                "a": {
+                    "allOf": [{"$ref": "#/$defs/base"}, {"$ref": "#/$defs/onlyA"}],
+                    "required": ["id", "a", "b", "z"],
+                    "unevaluatedProperties": false
+                },
+                "b": {
+                    "allOf": [{"$ref": "#/$defs/onlyB"}, {"$ref": "#/$defs/base"}],
+                    "required": ["id", "a", "b", "z"],
+                    "unevaluatedProperties": false
+                },
+                "unsure": {
+                    "allOf": [{"$ref": "#/$defs/base"}, {"$ref": "other.json"}],
+                    "required": ["z"],
+                    "unevaluatedProperties": false
+                },
+                "unsureBehindARef": {
+                    "allOf": [{"$ref": "#/$defs/base"}, {"$ref": "#/$defs/unsure"}],
+                    "required": ["z"],
+                    "unevaluatedProperties": false
+                }
+            },
+            "$defs": {
+                "base": {"properties": {"id": {}}},
+                "onlyA": {"properties": {"a": {}}},
+                "onlyB": {"properties": {"b": {}}},
+                "unsure": {"$ref": "other.json"}
+            }
+        });
+        let expected: Found = pairs(&[
+            ("/properties/a/required/2", "required-unevaluated"),
+            ("/properties/a/required/3", "required-unevaluated"),
+            ("/properties/b/required/1", "required-unevaluated"),
+            ("/properties/b/required/3", "required-unevaluated"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn targets_schemas_share_are_read_once_and_the_others_with_one_another() {
+        let targets: Vec<Map<String, Value>> = vec![Map::new(); 4];
+        let [base, a, a2, b] = targets.as_slice() else {
+            panic!("four targets");
+        };
+        let index_of = |target: &Map<String, Value>| {
+            targets.iter().position(|other| std::ptr::eq(other, target))
+        };
+        let expected: Vec<(Vec<Option<usize>>, Vec<usize>)> = vec![
+            (vec![Some(0)], vec![0, 1, 2]),
+            (vec![Some(1), Some(2)], vec![0]),
+            (vec![Some(3)], vec![1]),
+        ];
+        let mut actual: Vec<(Vec<Option<usize>>, Vec<usize>)> = asked_together(vec![
+            vec![a2, base, a, a],
+            vec![b, base],
+            vec![base],
+            vec![],
+        ])
+        .into_iter()
+        .map(|asked: Asked<'_>| {
+            (
+                asked.targets.into_iter().map(index_of).collect(),
+                asked.askers,
+            )
+        })
+        .collect();
+        actual.sort();
         assert_eq!(expected, actual);
     }
 

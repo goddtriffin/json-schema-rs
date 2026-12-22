@@ -678,7 +678,8 @@ struct Found<'a> {
 /// The parts of the document already read, by address.
 #[derive(Default)]
 struct Once {
-    /// Path items, each as its fields' values: many paths may lead to the same ones.
+    /// Path items, each as the fields that hold schemas: many paths may lead to the same ones,
+    /// each with a `summary` or `servers` of its own.
     path_items: HashSet<Vec<*const Value>>,
     /// Schemas, and the `content` and `headers` that hold them.
     values: HashSet<*const Value>,
@@ -690,8 +691,12 @@ impl Found<'_> {
         self.once.as_mut().is_none_or(|once: &mut Once| {
             once.path_items.insert(
                 fields
-                    .values()
-                    .map(|(value, _)| std::ptr::from_ref::<Value>(value))
+                    .iter()
+                    .filter(|(field, _)| {
+                        METHODS.contains(field)
+                            || ["additionalOperations", "parameters"].contains(field)
+                    })
+                    .map(|(_, (value, _))| std::ptr::from_ref::<Value>(value))
                     .collect(),
             )
         })
@@ -1899,9 +1904,9 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Converted, LoadedOpenApi, Locations, Names, OpenApiKeywords, OpenApiSource, convert_loaded,
-        is_openapi_dialect, is_openapi_document, is_openapi_object_field, pascal_case,
-        schema_objects, to_json_schema,
+        Converted, Found, LoadedOpenApi, Located, Locations, Names, Once, OpenApiKeywords,
+        OpenApiSource, convert_loaded, is_openapi_dialect, is_openapi_document,
+        is_openapi_object_field, pascal_case, schema_objects, to_json_schema,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
@@ -1991,6 +1996,32 @@ mod tests {
             .iter()
             .map(|at: &JsonPointer| at.as_str().to_string())
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_path_item_is_read_again_only_for_fields_that_hold_schemas() {
+        let documents: [Value; 3] = [
+            json!({"get": {}, "summary": "a", "servers": []}),
+            json!({"summary": "b"}),
+            json!({"parameters": []}),
+        ];
+        let get: &Value = &documents[0]["get"];
+        let mut found: Found<'_> = Found {
+            schemas: Vec::new(),
+            once: Some(Once::default()),
+        };
+        let expected: [bool; 3] = [true, false, true];
+        let actual: [bool; 3] = documents.each_ref().map(|item: &Value| {
+            let mut fields: BTreeMap<&str, Located<'_>> = item
+                .as_object()
+                .expect("an object")
+                .iter()
+                .map(|(field, value)| (field.as_str(), (value, Vec::new())))
+                .collect();
+            fields.insert("get", (get, Vec::new()));
+            found.enters_path_item(&fields)
+        });
         assert_eq!(expected, actual);
     }
 
