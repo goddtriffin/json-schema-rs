@@ -2,8 +2,8 @@
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
 use super::{
-    Node, Registry, Resource, Scope, Uri, encoded_spelling, is_schema_content, raw_entries_mut,
-    resolve_ref, resolve_uri, without_fragment,
+    Entered, Node, Registry, Resource, Scope, Segment, Uri, encoded_spelling, is_schema_content,
+    raw_entries_mut, raw_get, resolve_ref, resolve_uri, without_fragment,
 };
 use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
@@ -442,26 +442,46 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
 /// dialect defines are rewritten (`$ref` everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in
 /// 2020-12); any other is an unknown keyword, kept as written (2020-12 core §9.3.1).
 ///
-/// A `$ref` may enter an unknown keyword, whose schemas are then found by their content as
-/// discovery finds them ([`is_schema_content`]); a reference there is rewritten only when the
-/// registry resolved it, so a value no `$ref` enters stays as written. The value of a data keyword
-/// (`enum`, `default`) is never rewritten: it is an instance too. Iterative.
+/// Outside the schema positions, only what a `$ref` entered is a schema ([`Entered`]): under an
+/// unknown keyword it entered, each object whose content says so ([`is_schema_content`]), as
+/// discovery found them; in the value of any other keyword, the object it names. A value no
+/// `$ref` entered stays as written, even where it is spelled like a reference elsewhere, and so
+/// does every value of a keyword that holds instances ([`INSTANCE_KEYWORDS`]). Iterative.
 pub(super) fn rewrite_refs(
     registry: &Registry<'_>,
     value: &mut Value,
     scope: Scope,
     renamed: &HashMap<Uri, Uri>,
 ) {
-    // (value, scope of its parent, whether it is at a schema position, whether it is inside an
-    // unknown keyword).
-    let mut stack: Vec<(&mut Value, Scope, bool, bool)> = vec![(value, scope, true, false)];
-    while let Some((node, parent, schema_position, in_unknown)) = stack.pop() {
-        let schema: bool = schema_position
-            || node
-                .as_object()
-                .is_some_and(|object| is_schema_content(object, registry.dialect(parent)));
+    let document: usize = registry.resources[scope.0].document;
+    let entered: EnteredValues = EnteredValues::new(&registry.documents[document].entered, value);
+    let mut stack: Vec<Visit<'_>> = vec![Visit {
+        node: value,
+        parent: scope,
+        schema_position: true,
+        typed: true,
+        entry: entered.root(),
+    }];
+    while let Some(visit) = stack.pop() {
+        let Visit {
+            node,
+            parent,
+            schema_position,
+            typed,
+            entry,
+        } = visit;
+        // An array among the schemas of a list or map is a container, as discovery reads it.
+        let schema: bool = !node.is_array()
+            && (schema_position
+                || entered.is_schema(entry)
+                || (entry.in_unknown
+                    && node.as_object().is_some_and(|object| {
+                        is_schema_content(object, registry.dialect(parent))
+                    })));
         if !schema {
-            stack.extend(raw_entries_mut(node).map(|child| (child, parent, false, true)));
+            for (segment, child) in raw_entries_mut(node) {
+                push_entered(&mut stack, child, parent, entered.below(entry, segment));
+            }
             continue;
         }
         let Value::Object(object) = node else {
@@ -481,9 +501,6 @@ pub(super) fn rewrite_refs(
             let Some(Value::String(reference)) = object.get_mut(keyword) else {
                 continue;
             };
-            if in_unknown && !resource.refs.contains_key(reference.as_str()) {
-                continue;
-            }
             let Ok(resolved) = resolve_ref(&resource.uri, reference, lenient) else {
                 continue;
             };
@@ -499,14 +516,168 @@ pub(super) fn rewrite_refs(
             }
         }
         for (key, child) in object.iter_mut() {
-            match dialect.keyword(key).map(|keyword| keyword.subschemas) {
-                None => stack.push((child, scope, false, true)),
-                Some(None) => {}
-                Some(Some(position)) => push_position(position, child, |child| {
-                    stack.push((child, scope, true, in_unknown));
-                }),
+            let entry: Entry = entered.below(entry, Segment::Key(key));
+            let typed: bool = typed && is_typed_field(key, child);
+            let position: SubschemaPosition = match dialect.keyword(key) {
+                Some(keyword) => {
+                    let Some(position) = keyword.subschemas else {
+                        if !INSTANCE_KEYWORDS.contains(&key.as_str()) {
+                            let entry: Entry = Entry {
+                                in_unknown: false,
+                                ..entry
+                            };
+                            push_entered(&mut stack, child, scope, entry);
+                        }
+                        continue;
+                    };
+                    position
+                }
+                // The model reads `$defs` as schemas in every draft, so discovery does too.
+                None if typed => SubschemaPosition::Map,
+                None => {
+                    push_entered(&mut stack, child, scope, entry);
+                    continue;
+                }
+            };
+            push_position(position, child, |segment, child| {
+                // An array where one schema goes holds none.
+                if segment.is_none() && child.is_array() {
+                    return;
+                }
+                stack.push(Visit {
+                    node: child,
+                    parent: scope,
+                    schema_position: true,
+                    typed,
+                    entry: segment.map_or(entry, |segment| entered.below(entry, segment)),
+                });
+            });
+        }
+    }
+}
+
+/// A value [`rewrite_refs`] has yet to walk.
+struct Visit<'v> {
+    node: &'v mut Value,
+    /// The scope of the schema the value is in.
+    parent: Scope,
+    /// Whether the value is at a schema position.
+    schema_position: bool,
+    /// Whether the value is a schema the model holds typed (see [`is_typed_field`]).
+    typed: bool,
+    entry: Entry,
+}
+
+/// The keywords whose values are instances, or hold them. A `$ref` may name one as a schema, but
+/// rewriting it would change the instance.
+const INSTANCE_KEYWORDS: [&str; 4] = ["enum", "const", "default", "examples"];
+
+/// Where a value lies relative to what the `$ref`s entered.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// Whether it is in the value of an unknown keyword a `$ref` entered.
+    in_unknown: bool,
+    /// Its node in [`EnteredValues`], when it is or holds an entered value listed there.
+    node: Option<usize>,
+}
+
+/// The [`Entered`] values of one document as a tree of JSON Pointer segments, so a walk from the
+/// root finds them without building the pointer of each value. The nodes are indexes into one
+/// list, the root first.
+struct EnteredValues(Vec<EnteredNode>);
+
+#[derive(Default)]
+struct EnteredNode {
+    /// Whether an [`Entered::Unknown`] value is here.
+    unknown: bool,
+    /// Whether an [`Entered::Data`] value is here.
+    schema: bool,
+    below: HashMap<String, usize>,
+}
+
+impl EnteredValues {
+    /// The tree of `entered`, values of `document`. An array index is kept as its number is
+    /// written, since a `$ref` may spell it with leading zeros (`allOf/01`).
+    fn new(entered: &[Entered], document: &Value) -> Self {
+        let mut nodes: Vec<EnteredNode> = vec![EnteredNode::default()];
+        for entered in entered {
+            let (Entered::Unknown(pointer) | Entered::Data(pointer)) = entered;
+            let mut at: usize = 0;
+            let mut value: Option<&Value> = Some(document);
+            for segment in pointer {
+                let key: String = match (value, segment.parse::<usize>()) {
+                    (Some(Value::Array(_)), Ok(index)) => index.to_string(),
+                    _ => segment.clone(),
+                };
+                value = value.and_then(|value| raw_get(value, segment));
+                let new: usize = nodes.len();
+                at = *nodes[at].below.entry(key).or_insert(new);
+                if at == new {
+                    nodes.push(EnteredNode::default());
+                }
+            }
+            match entered {
+                Entered::Unknown(_) => nodes[at].unknown = true,
+                Entered::Data(_) => nodes[at].schema = true,
             }
         }
+        EnteredValues(nodes)
+    }
+
+    /// The entry of the document's root.
+    fn root(&self) -> Entry {
+        Entry {
+            in_unknown: false,
+            node: (!self.0[0].below.is_empty()).then_some(0),
+        }
+    }
+
+    /// The entry of the value at `segment` of a value at `entry`.
+    fn below(&self, entry: Entry, segment: Segment<'_>) -> Entry {
+        let node: Option<usize> = entry.node.and_then(|at| {
+            let below: &HashMap<String, usize> = &self.0[at].below;
+            match segment {
+                Segment::Key(key) => below.get(key),
+                Segment::Index(index) => below.get(&index.to_string()),
+            }
+            .copied()
+        });
+        Entry {
+            in_unknown: entry.in_unknown || node.is_some_and(|at| self.0[at].unknown),
+            node,
+        }
+    }
+
+    /// Whether the value at `entry` is one a `$ref` names as a schema ([`Entered::Data`]).
+    fn is_schema(&self, entry: Entry) -> bool {
+        entry.node.is_some_and(|at| self.0[at].schema)
+    }
+}
+
+/// Pushes `node`, a value outside the schema positions, unless no `$ref` entered it or anything
+/// in it.
+fn push_entered<'v>(stack: &mut Vec<Visit<'v>>, node: &'v mut Value, parent: Scope, entry: Entry) {
+    if entry.in_unknown || entry.node.is_some() {
+        stack.push(Visit {
+            node,
+            parent,
+            schema_position: false,
+            typed: false,
+            entry,
+        });
+    }
+}
+
+/// Whether the model holds `value`, the value of `keyword` in a schema it holds typed, as typed
+/// subschemas: it does for these keywords whatever the draft, unless a value among them is not a
+/// schema.
+fn is_typed_field(keyword: &str, value: &Value) -> bool {
+    let schema = |value: &Value| matches!(value, Value::Object(_) | Value::Bool(_));
+    match (keyword, value) {
+        ("$defs" | "definitions" | "properties", Value::Object(map)) => map.values().all(schema),
+        ("allOf" | "anyOf" | "oneOf", Value::Array(items)) => items.iter().all(schema),
+        ("items" | "additionalProperties", value) => schema(value),
+        _ => false,
     }
 }
 
@@ -520,23 +691,25 @@ fn push_subschemas<'v>(
         let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
             continue;
         };
-        push_position(position, child, &mut push);
+        push_position(position, child, |_, child| push(child));
     }
 }
 
 /// Calls `push` with every subschema in `value`, the value of a keyword whose subschemas sit at
-/// `position`.
+/// `position`, and its segment under it (`None` for `value` itself).
 fn push_position<'v>(
     position: SubschemaPosition,
     value: &'v mut Value,
-    mut push: impl FnMut(&'v mut Value),
+    mut push: impl FnMut(Option<Segment<'v>>, &'v mut Value),
 ) {
     match (position, value) {
-        (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
-            items.iter_mut().for_each(push);
+        (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, value @ Value::Array(_))
+        | (SubschemaPosition::Map, value @ Value::Object(_)) => {
+            for (segment, child) in raw_entries_mut(value) {
+                push(Some(segment), child);
+            }
         }
-        (SubschemaPosition::Map, Value::Object(map)) => map.values_mut().for_each(push),
-        (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, value) => push(value),
+        (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, value) => push(None, value),
         (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
     }
 }
@@ -2800,6 +2973,480 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- References under unknown keywords ---
+
+    /// A bundle of a root and `other.json` (without the embedded `other.json`), and the verdicts
+    /// of the original documents and of the bundle.
+    type Rewritten = (Value, (Verdicts, Verdicts));
+
+    /// The [`Rewritten`] of `root`, with `other.json` a string schema whose root id renames it to
+    /// `ids/other`: a reference to `other.json` reads `ids/other` in the bundle, data that only
+    /// looks like one does not.
+    fn rewritten(root: &Value, instances: &[Value]) -> Rewritten {
+        const RENAMED: &str = "https://example.com/schemas/ids/other";
+        let documents: [(&str, Value); 1] = [(
+            "https://example.com/schemas/other.json",
+            json!({"id": RENAMED, "$id": RENAMED, "$anchor": "s", "type": "string"}),
+        )];
+        let mut bundle: Value = bundle(root, &documents);
+        if let Value::Object(root) = &mut bundle {
+            for container in ["$defs", "definitions"] {
+                if let Some(Value::Object(embedded)) = root.get_mut(container) {
+                    embedded.remove("ids/other");
+                    if embedded.is_empty() {
+                        root.remove(container);
+                    }
+                }
+            }
+        }
+        (bundle, verdicts(root, &documents, ROOT_URI, instances))
+    }
+
+    /// `bundle` with `verdicts` from both the original documents and the bundle.
+    fn same_verdicts(bundle: Value, verdicts: &[bool]) -> Rewritten {
+        (bundle, (Ok(verdicts.to_vec()), Ok(verdicts.to_vec())))
+    }
+
+    #[test]
+    fn data_under_an_unknown_keyword_spelled_like_a_renamed_reference_is_kept() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {"a": {"$ref": "ids/other"}},
+                "x-example": {"$ref": "other.json"},
+                "x-list": [{"properties": {"b": {"$ref": "other.json"}}}]
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "properties": {"a": {"$ref": "other.json"}},
+                "x-example": {"$ref": "other.json"},
+                "x-list": [{"properties": {"b": {"$ref": "other.json"}}}]
+            }),
+            &[json!({"a": "s"}), json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_under_an_entered_unknown_keyword_are_rewritten_and_data_beside_it_is_kept() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {
+                    "a": {"$ref": "#/x-defs/A"},
+                    "again": {"$ref": "#/x-defs/A"},
+                    "direct": {"$ref": "ids/other"}
+                },
+                "x-defs": {
+                    "A": {"$ref": "ids/other", "x-nested": {"deep": [{"not": {"$ref": "ids/other"}}]}},
+                    "unreferenced": {"$ref": "ids/other"}
+                },
+                "x-data": {"A": {"$ref": "other.json"}}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "properties": {
+                    "a": {"$ref": "#/x-defs/A"},
+                    "again": {"$ref": "#/x-defs/A"},
+                    "direct": {"$ref": "other.json"}
+                },
+                "x-defs": {
+                    "A": {"$ref": "other.json", "x-nested": {"deep": [{"not": {"$ref": "other.json"}}]}},
+                    "unreferenced": {"$ref": "other.json"}
+                },
+                "x-data": {"A": {"$ref": "other.json"}}
+            }),
+            &[json!({"a": "s"}), json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unknown_keyword_is_told_from_a_property_of_the_same_name() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {
+                    "x-defs": {"$ref": "#/properties/x-defs/x-defs/A", "x-defs": {"A": {"$ref": "ids/other"}}},
+                    "b": {"$ref": "ids/other", "x-defs": {"A": {"$ref": "other.json"}}}
+                },
+                "x-defs": {"A": {"$ref": "other.json"}}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "properties": {
+                    "x-defs": {"$ref": "#/properties/x-defs/x-defs/A", "x-defs": {"A": {"$ref": "other.json"}}},
+                    "b": {"$ref": "other.json", "x-defs": {"A": {"$ref": "other.json"}}}
+                },
+                "x-defs": {"A": {"$ref": "other.json"}}
+            }),
+            &[json!({"x-defs": "s"}), json!({"x-defs": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_unknown_keyword_is_entered_with_the_outer_one() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$ref": "#/x-outer/x-inner/A",
+                "x-outer": {"x-inner": {"A": {"$ref": "ids/other"}}, "B": {"$ref": "ids/other"}},
+                "x-inner": {"A": {"$ref": "other.json"}}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$ref": "#/x-outer/x-inner/A",
+                "x-outer": {"x-inner": {"A": {"$ref": "other.json"}}, "B": {"$ref": "other.json"}},
+                "x-inner": {"A": {"$ref": "other.json"}}
+            }),
+            &[json!("s"), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_of_a_resource_embedded_under_an_unknown_keyword_are_rewritten() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {"a": {"$ref": "embedded.json"}, "b": {"$ref": "#/x-defs/E"}},
+                "x-defs": {"E": {
+                    "$id": "embedded.json",
+                    "allOf": [{"$ref": "ids/other"}],
+                    "x-own": {"$ref": "ids/other"}
+                }},
+                "x-data": {"$id": "data.json", "allOf": [{"$ref": "other.json"}]}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "properties": {"a": {"$ref": "embedded.json"}, "b": {"$ref": "#/x-defs/E"}},
+                "x-defs": {"E": {
+                    "$id": "embedded.json",
+                    "allOf": [{"$ref": "other.json"}],
+                    "x-own": {"$ref": "other.json"}
+                }},
+                "x-data": {"$id": "data.json", "allOf": [{"$ref": "other.json"}]}
+            }),
+            &[json!({"a": "s"}), json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_keyword_entered_by_an_escaped_and_percent_encoded_pointer_is_rewritten() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$ref": "#/x%20a~1b~0c/%C3%BC",
+                "x a/b~c": {"ü": {"$ref": "ids/other"}},
+                "x a": {"b~c": {"$ref": "other.json"}},
+                "x%20a~1b~0c": {"ü": {"$ref": "other.json"}}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$ref": "#/x%20a~1b~0c/%C3%BC",
+                "x a/b~c": {"ü": {"$ref": "other.json"}},
+                "x a": {"b~c": {"$ref": "other.json"}},
+                "x%20a~1b~0c": {"ü": {"$ref": "other.json"}}
+            }),
+            &[json!("s"), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_keyword_entered_through_an_array_index_with_a_leading_zero_is_rewritten() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {"a": {"$ref": "#/allOf/01/x-defs/A"}},
+                "allOf": [
+                    {"x-defs": {"A": {"$ref": "other.json"}}},
+                    {"x-defs": {"A": {"$ref": "ids/other"}}}
+                ]
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "properties": {"a": {"$ref": "#/allOf/01/x-defs/A"}},
+                "allOf": [
+                    {"x-defs": {"A": {"$ref": "other.json"}}},
+                    {"x-defs": {"A": {"$ref": "other.json"}}}
+                ]
+            }),
+            &[json!({"a": "s"}), json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dynamic_reference_under_an_unknown_keyword_is_rewritten_only_where_entered() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {"A": {"$dynamicRef": "ids/other#s"}},
+                "x-data": {"$dynamicRef": "other.json#s"}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {"A": {"$dynamicRef": "other.json#s"}},
+                "x-data": {"$dynamicRef": "other.json#s"}
+            }),
+            &[json!("s"), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn recursive_reference_under_an_unknown_keyword_is_kept_where_not_entered() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "properties": {
+                    "a": {"$ref": "#/x-defs/A"},
+                    "b": {"$ref": "ids/other"}
+                },
+                "x-defs": {"A": {"items": {"$recursiveRef": "#"}, "$ref": "ids/other"}},
+                "x-data": {"$recursiveRef": "#", "$ref": "other.json"}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "properties": {
+                    "a": {"$ref": "#/x-defs/A"},
+                    "b": {"$ref": "other.json"}
+                },
+                "x-defs": {"A": {"items": {"$recursiveRef": "#"}, "$ref": "other.json"}},
+                "x-data": {"$recursiveRef": "#", "$ref": "other.json"}
+            }),
+            &[json!({"a": "s"}), json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn data_keywords_are_kept_under_an_entered_unknown_keyword_too() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {"A": {
+                    "properties": {"a": {"$ref": "ids/other"}},
+                    "default": {"$ref": "other.json"},
+                    "examples": [{"$ref": "other.json"}],
+                    "not": {"enum": [{"$ref": "other.json"}]}
+                }},
+                "not": {"const": {"$ref": "other.json"}},
+                "default": {"$ref": "other.json"},
+                "examples": [{"$ref": "other.json"}]
+            }),
+            &[true, false, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {"A": {
+                    "properties": {"a": {"$ref": "other.json"}},
+                    "default": {"$ref": "other.json"},
+                    "examples": [{"$ref": "other.json"}],
+                    "not": {"enum": [{"$ref": "other.json"}]}
+                }},
+                "not": {"const": {"$ref": "other.json"}},
+                "default": {"$ref": "other.json"},
+                "examples": [{"$ref": "other.json"}]
+            }),
+            &[
+                json!({"a": "s"}),
+                json!({"a": 1}),
+                json!({"$ref": "other.json"}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft_7_defs_are_schemas_the_model_holds_and_an_unknown_keyword_below_a_raw_schema() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "properties": {"a": {"$ref": "#/$defs/items"}},
+                "$defs": {
+                    "items": {"$ref": "ids/other"},
+                    "type": {"allOf": [{"$ref": "ids/other"}], "x-data": {"$ref": "other.json"}}
+                },
+                "not": {"required": ["never"], "$defs": {"A": {"$ref": "other.json"}}}
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "properties": {"a": {"$ref": "#/$defs/items"}},
+                "$defs": {
+                    "items": {"$ref": "other.json"},
+                    "type": {"allOf": [{"$ref": "other.json"}], "x-data": {"$ref": "other.json"}}
+                },
+                "not": {"required": ["never"], "$defs": {"A": {"$ref": "other.json"}}}
+            }),
+            &[json!({"a": "s"}), json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft_4_const_and_examples_are_unknown_keywords_rewritten_only_where_entered() {
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {"a": {"$ref": "#/const/A"}, "b": {"$ref": "#/examples/1"}},
+                "const": {"A": {"$ref": "ids/other"}},
+                "examples": [{"$ref": "other.json"}, {"$ref": "ids/other"}],
+                "definitions": {"D": {"const": {"A": {"$ref": "other.json"}}}}
+            }),
+            &[true, false, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {"a": {"$ref": "#/const/A"}, "b": {"$ref": "#/examples/1"}},
+                "const": {"A": {"$ref": "other.json"}},
+                "examples": [{"$ref": "other.json"}, {"$ref": "other.json"}],
+                "definitions": {"D": {"const": {"A": {"$ref": "other.json"}}}}
+            }),
+            &[
+                json!({"a": "s", "b": "s"}),
+                json!({"a": 1}),
+                json!({"b": 1}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schema_a_reference_names_under_a_data_keyword_name_is_rewritten() {
+        // `type` and `title` make the map read as a schema, whose keywords they then are.
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {"a": {"$ref": "#/x-defs/type"}, "b": {"$ref": "#/x-defs/B"}},
+                "x-defs": {
+                    "type": {"allOf": [{"$ref": "ids/other"}], "x-data": {"$ref": "other.json"}},
+                    "title": {"$ref": "other.json"},
+                    "B": {"$ref": "ids/other"}
+                }
+            }),
+            &[true, false, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "properties": {"a": {"$ref": "#/x-defs/type"}, "b": {"$ref": "#/x-defs/B"}},
+                "x-defs": {
+                    "type": {"allOf": [{"$ref": "other.json"}], "x-data": {"$ref": "other.json"}},
+                    "title": {"$ref": "other.json"},
+                    "B": {"$ref": "other.json"}
+                }
+            }),
+            &[
+                json!({"a": "s", "b": "s"}),
+                json!({"a": 1}),
+                json!({"b": 1}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_in_an_array_among_the_schemas_of_an_entered_map_are_rewritten() {
+        // `properties` makes the map read as a schema, and its `list` is no schema but holds one.
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {
+                    "A": {"$ref": "ids/other"},
+                    "properties": {"list": [{"$ref": "ids/other"}]},
+                    "not": [{"$ref": "other.json"}]
+                }
+            }),
+            &[true, false],
+        );
+        let actual: Rewritten = rewritten(
+            &json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {
+                    "A": {"$ref": "other.json"},
+                    "properties": {"list": [{"$ref": "other.json"}]},
+                    "not": [{"$ref": "other.json"}]
+                }
+            }),
+            &[json!("s"), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unknown_keyword_is_entered_in_its_own_document_only() {
+        let documents: [(&str, Value); 2] = [
+            (
+                "https://example.com/schemas/other.json",
+                json!({"$id": "https://example.com/schemas/ids/other", "type": "string"}),
+            ),
+            (
+                "https://example.com/schemas/loaded.json",
+                json!({
+                    "allOf": [{"$ref": "other.json"}],
+                    "x-defs": {"A": {"$ref": "other.json"}},
+                    "x-data": {"$ref": "other.json"}
+                }),
+            ),
+        ];
+        let root: Value = json!({
+            "properties": {"a": {"$ref": "loaded.json#/x-defs/A"}, "b": {"$ref": "#/x-data/B"}},
+            "x-defs": {"A": {"$ref": "other.json"}},
+            "x-data": {"B": {"$ref": "other.json"}}
+        });
+        let expected: Rewritten = same_verdicts(
+            json!({
+                "properties": {"a": {"$ref": "loaded.json#/x-defs/A"}, "b": {"$ref": "#/x-data/B"}},
+                "x-defs": {"A": {"$ref": "other.json"}},
+                "x-data": {"B": {"$ref": "ids/other"}},
+                "$defs": {
+                    "ids/other": {"$id": "ids/other", "type": "string"},
+                    "loaded.json": {
+                        "$id": "loaded.json",
+                        "allOf": [{"$ref": "ids/other"}],
+                        "x-defs": {"A": {"$ref": "ids/other"}},
+                        "x-data": {"$ref": "other.json"}
+                    }
+                }
+            }),
+            &[true, false, false],
+        );
+        let actual: Rewritten = (
+            bundle(&root, &documents),
+            verdicts(
+                &root,
+                &documents,
+                ROOT_URI,
+                &[
+                    json!({"a": "s", "b": "s"}),
+                    json!({"a": 1}),
+                    json!({"b": 1}),
+                ],
+            ),
+        );
+        assert_eq!(expected, actual);
+    }
+
     // --- `lenient_refs` ---
 
     /// The bundle of `root` read with `lenient_refs` from [`ROOT_URI`], with `documents`.
@@ -2883,6 +3530,28 @@ mod tests {
                 "$ref": "#/x-defs/A",
                 "x-defs": {"A": {"$ref": "#/x-defs/B C"}, "B C": {"type": "string"}},
                 "x-note": {"$ref": "not read <here>"}
+            }),
+            &[],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn data_spelled_like_a_lenient_reference_elsewhere_is_kept() {
+        let expected: Value = json!({
+            "$ref": "#/$defs/A%3CB%3E",
+            "$defs": {"A<B>": {"$ref": "#/x-defs/C%20D"}, "E<F>": true},
+            "x-defs": {"C D": {"$ref": "#/$defs/E%3CF%3E"}},
+            "$defs-data": {"$ref": "#/$defs/A<B>"},
+            "x-data": [{"$ref": "#/x-defs/C D"}]
+        });
+        let actual: Value = lenient_bundle(
+            &json!({
+                "$ref": "#/$defs/A<B>",
+                "$defs": {"A<B>": {"$ref": "#/x-defs/C D"}, "E<F>": true},
+                "x-defs": {"C D": {"$ref": "#/$defs/E<F>"}},
+                "$defs-data": {"$ref": "#/$defs/A<B>"},
+                "x-data": [{"$ref": "#/x-defs/C D"}]
             }),
             &[],
         );
