@@ -513,8 +513,8 @@ validation and codegen then see only JSON Schema.
   accepts null for a typed schema; with `type` both agree). `enum` is kept as written, as 3.0.3 says. A
   boolean `nullable` is removed after use.
 - **3.0 integers.** 3.0 sets `integer_semantics = Numeric` unless the caller set it, so `1.0` is an
-  integer as in draft 6+, in 3.0.4 and in most OpenAPI tools, although 3.0.0 to 3.0.3 define it lexically. Schema generation
-  keeps `integer` on this target too ([Conversions](#conversions)).
+  integer as in draft 6+, in 3.0.4 and in most OpenAPI tools, although 3.0.0 to 3.0.3 define it lexically.
+  Schema generation keeps `integer` on this target too ([Conversions](#conversions)).
 - **Loaded OpenAPI documents.** Under a root read from OpenAPI, a document a `$ref` loads whose root has a
   string `openapi` field (`common.yaml#/components/schemas/Error`) is read as OpenAPI too, in place: its
   `components/schemas` get the root's rewrite (3.0 `nullable`, `openapi_nullable_ref`, references to its own
@@ -4367,10 +4367,10 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   exact. 3.0.0 to 3.0.3 define it lexically ("a JSON number without a fraction or exponent part",
   [Data Types](https://spec.openapis.org/oas/v3.0.3#data-types)), so a validator that follows them rejects
   `1.0` where the model accepts it, and under `not` the verdicts flip: `{"not": {"type": "integer"}}` accepts
-  `1.0` there and the model rejects it. The draft-4 rewrite would be exact for every 3.0 version, but OpenAPI documents mostly feed client
-  generators, which emit `int` for `integer` and `double` for `number` with `multipleOf: 1`: every integer
-  field would become a float. Rejected: that rewrite always, for this reason; an opt-in setting for it, which
-  makes the caller choose between exact verdicts and integer client types.
+  `1.0` there and the model rejects it. The draft-4 rewrite would be exact for every 3.0 version, but OpenAPI
+  documents mostly feed client generators, which emit `int` for `integer` and `double` for `number` with
+  `multipleOf: 1`: every integer field would become a float. Rejected: that rewrite always, for this reason;
+  an opt-in setting for it, which makes the caller choose between exact verdicts and integer client types.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
   resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms rewritten) is converted
   from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
