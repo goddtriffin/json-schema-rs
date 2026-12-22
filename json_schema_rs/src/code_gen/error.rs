@@ -253,6 +253,7 @@ pub enum CustomizationError {
 }
 
 impl fmt::Display for CustomizationError {
+    #[expect(clippy::too_many_lines, reason = "one arm per error")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CustomizationError::InvalidConversionType { rust_type } => {

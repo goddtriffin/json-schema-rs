@@ -11816,35 +11816,11 @@ fn cli_errors_escape_control_characters_in_a_payloads_keys() {
 
 #[test]
 fn cli_errors_escape_control_characters_in_the_keys_of_schemas_and_option_files() {
-    let validate: &[&str] = &["validate", "-s", "s.json", "-p", "p.json"];
-    let messages: &[&str] = &[
-        "validate",
-        "-s",
-        "s.json",
-        "-p",
-        "p.json",
-        "--messages",
-        "o.json",
-    ];
-    let crates: &[&str] = &[
-        "generate",
-        "rust",
-        "s.json",
-        "-o",
-        "out",
-        "--cgs-crate",
-        "c@1.0.0",
-    ];
-    let patch: &[&str] = &[
-        "generate",
-        "rust",
-        "s.json",
-        "-o",
-        "out",
-        "--cgs-patch",
-        "o.json",
-    ];
-    let cases: [(&str, &str, &str, &[&str]); 15] = [
+    let validate: &str = "validate -s s.json -p p.json";
+    let messages: &str = "validate -s s.json -p p.json --messages o.json";
+    let crates: &str = "generate rust s.json -o out --cgs-crate c@1.0.0";
+    let patch: &str = "generate rust s.json -o out --cgs-patch o.json";
+    let cases: [(&str, &str, &str, &str); 15] = [
         (
             "JSRS06011",
             r#"{"properties":{"\u001b[31mK":{"$id":"http://x/a"},"q":{"$id":"http://x/a"}}}"#,
@@ -11907,11 +11883,11 @@ fn cli_errors_escape_control_characters_in_the_keys_of_schemas_and_option_files(
         ),
     ];
     for (code, schema, option, args) in cases {
-        let (_dir, path): (tempfile::TempDir, PathBuf) =
+        let (_dir, work_dir): (tempfile::TempDir, PathBuf) =
             cross_file_dir(&[("s.json", schema), ("p.json", "{}"), ("o.json", option)]);
         let output: std::process::Output = Command::new(jsonschemars_bin())
-            .current_dir(&path)
-            .args(args)
+            .current_dir(&work_dir)
+            .args(args.split(' '))
             .output()
             .expect("run jsonschemars");
         let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
