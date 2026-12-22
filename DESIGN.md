@@ -212,10 +212,14 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   `empty-combinator`.
 - **`ignored-ref-sibling`** reports each keyword beside a `$ref` that the draft (4 to 7) ignores, unless
   `ref_siblings` evaluates them. Not reported, as nothing is lost: annotations, `$schema`, ids, definitions
-  containers, unknown keywords, a keyword a reference points into, and a keyword whose value is the same in
-  the `$ref`'s target (`"type": "object"` beside a `$ref` to an object, over half the hits in
-  SchemaStore). The rules that judge a keyword's value skip the ignored ones; the typo and other-draft
-  rules still read them.
+  containers, unknown keywords, a keyword a reference points into, and a keyword that only restates what
+  the `$ref`'s target says (`"type": "object"` beside a `$ref` to an object, over half the hits in
+  SchemaStore). The target is the schema the chain of `$ref`s ends at, as a keyword beside a `$ref` on the
+  way is ignored too. It is resolved against ids and anchors in the document, and the values are compared
+  as JSON Schema does (`1` equals `1.0`). A target in another document, or that does not resolve, restates
+  nothing. When the target is not sure (two schemas claim its URI, or the chain reaches a draft that
+  evaluates the siblings), no sibling is reported. The rules that judge a keyword's value skip the ignored
+  ones; the typo and other-draft rules still read them.
 - **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
   evaluate. It looks through every keyword that applies in place (`allOf`, `anyOf`, `oneOf`, `if` / `then` /
   `else`, `dependentSchemas`) and through `$ref`s to a JSON Pointer in the document, counting a branch as
@@ -233,7 +237,8 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   the edit limit are not compared, so a huge key costs only its length. `other-draft-keyword` skips
   annotation-only keywords (`examples`, `readOnly`, `$comment`), which change no verdict in any
   draft, and a keyword a reference points into: `#/$defs/a` in draft 7 resolves as a plain JSON
-  Pointer, so that `$defs` works.
+  Pointer, so that `$defs` works. References are found by the walk of *Reachability* below, from every
+  schema, so one under an unknown keyword counts when another reference leads there.
 - **Severity**: `error` where the metaschema rejects the schema or no object of the type is valid
   (`required-undeclared`, `required-unevaluated`, `items-array`, `empty-combinator`); `warning` where part
   of the schema has no effect. The CLI exits 1 on either, so lint fails a CI step by default.
@@ -244,14 +249,16 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   `unreachable-definition` do not run, so a custom vocabulary never reads as typos. Drafts 0 to 3
   have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
   either.
-- **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as parsing
-  reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry and each inline schema under
-  `paths` and `webhooks`, at its location in the document, in the draft of its `OpenAPI` version, with the
-  Schema Object's own fields (`nullable`, `example`, `discriminator`, `xml`, `externalDocs` in 3.0; the base
-  vocabulary in 3.1 and 3.2) as keywords, so `example` is not a typo of `examples`. The inline schemas are
-  found by the walk that hoists them under `openapi_operation_schemas = Included`, whatever that setting says;
-  one that several operations share is linted once. A document parsing refuses (`openapi` missing or not 3.x,
-  a malformed `paths`) is an `OpenApiError`. Every component is an entry point, so `unreachable-definition`
+- **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as
+  parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry and each inline
+  schema under `paths` and `webhooks`, at its location in the document, in the draft of its `OpenAPI`
+  version, with the Schema Object's own fields (`nullable`, `example`, `discriminator`, `xml`,
+  `externalDocs` in 3.0; the base vocabulary in 3.1 and 3.2) as keywords, so `example` is not a typo of
+  `examples`. The inline schemas are found by the walk that hoists them under `openapi_operation_schemas =
+  Included`, whatever that setting says, but each shared part of the document is read once, so a schema
+  that several operations share is linted once. A schema that is only a `$ref`, which hoisting skips, is
+  read too, as it may point into a keyword. A document parsing refuses (`openapi` missing or not 3.x, a
+  malformed `paths`) is an `OpenApiError`. Every component is an entry point, so `unreachable-definition`
   does not run. Lint does not guess the format from the document, as parsing does not: a standalone Schema
   Object file is JSON Schema.
 - **Walk**: iterative, over the positions the keyword table gives subschemas, as in
