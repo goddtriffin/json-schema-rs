@@ -75,24 +75,31 @@ pub(crate) fn read_schema_from_reader<R: Read>(
     Schema::new_from_slice(&buf, schema_settings).map_err(|e| Problem::each(&e))
 }
 
+/// `settings` for the document at `path`: an `OpenAPI` document's own file URI is set, so a `$ref`
+/// that spells out its file name is local.
+pub(crate) fn with_openapi_document_uri<'a>(
+    path: &Path,
+    settings: &'a JsonSchemaSettings,
+) -> Cow<'a, JsonSchemaSettings> {
+    if settings.input_format == InputFormat::OpenApi
+        && path.as_os_str() != "-"
+        && let Some(uri) = path.canonicalize().ok().as_deref().and_then(file_uri)
+    {
+        let mut settings: JsonSchemaSettings = settings.clone();
+        settings.openapi_document_uri = Some(uri);
+        Cow::Owned(settings)
+    } else {
+        Cow::Borrowed(settings)
+    }
+}
+
 /// Reads and parses a schema document (`-` is stdin). Its dialect warnings wait for
 /// [`print_dialect_warnings`], once every document is read.
 pub(crate) fn read_schema_from_path(
     path: &Path,
     schema_settings: &JsonSchemaSettings,
 ) -> Result<Schema, Vec<Problem>> {
-    // An OpenAPI document's own file URI, so a `$ref` that spells out its file name is local.
-    let settings: Cow<'_, JsonSchemaSettings> = if schema_settings.input_format
-        == InputFormat::OpenApi
-        && path.as_os_str() != "-"
-        && let Some(uri) = path.canonicalize().ok().as_deref().and_then(file_uri)
-    {
-        let mut settings: JsonSchemaSettings = schema_settings.clone();
-        settings.openapi_document_uri = Some(uri);
-        Cow::Owned(settings)
-    } else {
-        Cow::Borrowed(schema_settings)
-    };
+    let settings: Cow<'_, JsonSchemaSettings> = with_openapi_document_uri(path, schema_settings);
     let schema_settings: &JsonSchemaSettings = &settings;
     let schema: Schema = if path.as_os_str() == "-" {
         read_schema_from_reader(io::stdin(), schema_settings)?

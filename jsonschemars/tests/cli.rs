@@ -11216,6 +11216,202 @@ fn cli_lint_openapi_30_reads_schema_object_fields_as_keywords() {
 }
 
 #[test]
+fn cli_lint_allow_leaves_out_a_rule_by_name_or_code() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let one_left: &str = "error[JSRS02004] required-undeclared: /required/1: \"age\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid\nerror[JSRS08009] lint-findings: lint found 1 finding\nFor more information about JSRS02004, see https://jsonschemars.com/diagnostics/jsrs02004-required-undeclared\nFor more information about JSRS08009, see https://jsonschemars.com/diagnostics/jsrs08009-lint-findings\n";
+    let expected: [(i32, String, String); 3] = [
+        (1, String::new(), one_left.to_string()),
+        (1, String::new(), one_left.to_string()),
+        (0, String::new(), String::new()),
+    ];
+    let actual: [(i32, String, String); 3] = [
+        ["--allow", "unknown-keyword", "-"].as_slice(),
+        ["--allow", "JSRS02001", "-"].as_slice(),
+        [
+            "--allow",
+            "unknown-keyword",
+            "--allow",
+            "required-undeclared",
+            "-",
+        ]
+        .as_slice(),
+    ]
+    .map(|args: &[&str]| cli_lint_from(dir.path(), args, LINT_FINDINGS));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_allow_applies_to_json_output() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let expected: (i32, String, String) = (0, "[]\n".to_string(), String::new());
+    let actual: (i32, String, String) = cli_lint_from(
+        dir.path(),
+        &["--output", "json", "--allow", "empty-combinator", "-"],
+        r#"{"anyOf": []}"#,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_allow_of_an_unknown_rule_exits_2_and_lists_the_rules() {
+    // A diagnostic that is no lint rule, and a code joined to its name, are unknown too.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let given: [&str; 3] = ["nope", "min-length", "JSRS02001-unknown-keyword"];
+    let expected: [(i32, String, bool, bool); 3] =
+        given.map(|_: &str| (2, String::new(), true, true));
+    let actual: [(i32, String, bool, bool); 3] = given.map(|rule: &str| {
+        let (code, stdout, stderr): (i32, String, String) =
+            cli_lint_from(dir.path(), &["--allow", rule, "-"], "{}");
+        (
+            code,
+            stdout,
+            stderr.starts_with(&format!(
+                "error[JSRS08001] usage: invalid value '{rule}' for '--allow <RULE>': no lint rule is named \"{rule}\""
+            )),
+            stderr.contains("unknown-keyword, ") && stderr.contains("inapplicable-format"),
+        )
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_ref_siblings_flag_decides_whether_they_are_ignored() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schema: &str = r##"{"$schema":"http://json-schema.org/draft-07/schema#","properties":{"a":{"$ref":"#/definitions/a","minLength":1}},"definitions":{"a":{"type":"string"}}}"##;
+    let expected: [(i32, bool); 3] = [(1, true), (0, false), (1, true)];
+    let actual: [(i32, bool); 3] = [
+        ["-"].as_slice(),
+        ["--jss-ref-siblings", "evaluated", "-"].as_slice(),
+        ["--jss-ref-siblings", "ignored", "-"].as_slice(),
+    ]
+    .map(|args: &[&str]| {
+        let (code, _, stderr): (i32, String, String) = cli_lint_from(dir.path(), args, schema);
+        (
+            code,
+            stderr.starts_with("warning[JSRS02009] ignored-ref-sibling: /properties/a/minLength: "),
+        )
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_document_that_is_not_openapi_3_exits_2_as_validate_does() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("swagger.json"), r#"{"swagger":"2.0"}"#).expect("write swagger");
+    fs::write(dir.path().join("schema.json"), r#"{"type":"object"}"#).expect("write schema");
+    fs::write(dir.path().join("four.yaml"), "openapi: 4.0.0\n").expect("write four");
+    fs::write(dir.path().join("payload.json"), "{}").expect("write payload");
+    let files: [&str; 3] = ["swagger.json", "schema.json", "four.yaml"];
+    let first_line = |stderr: &str| -> String {
+        stderr
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split(' ')
+            .take(2)
+            .collect::<Vec<&str>>()
+            .join(" ")
+    };
+    let expected: [(i32, String, String); 3] = files.map(|file: &str| {
+        let output = Command::new(jsonschemars_bin())
+            .current_dir(dir.path())
+            .args(["validate", "--jss-input-format", "openapi", "--schema"])
+            .args([file, "--payload", "payload.json"])
+            .output()
+            .expect("run jsonschemars");
+        (
+            output.status.code().expect("exit code"),
+            String::new(),
+            first_line(&String::from_utf8_lossy(&output.stderr)),
+        )
+    });
+    let actual: [(i32, String, String); 3] = files.map(|file: &str| {
+        let (code, stdout, stderr): (i32, String, String) =
+            cli_lint_from(dir.path(), &["--jss-input-format", "openapi", file], "");
+        (code, stdout, first_line(&stderr))
+    });
+    assert_eq!(expected, actual);
+    assert_eq!([2, 2, 2], actual.map(|(code, _, _)| code));
+}
+
+#[test]
+fn cli_lint_json_output_records_a_document_that_is_not_openapi_3() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("swagger.json"), r#"{"swagger":"2.0"}"#).expect("write swagger");
+    fs::write(
+        dir.path().join("ok.json"),
+        r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{}}"#,
+    )
+    .expect("write ok");
+    let (code, stdout, _): (i32, String, String) = cli_lint_from(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "--jss-input-format",
+            "openapi",
+            "swagger.json",
+            "ok.json",
+        ],
+        "",
+    );
+    let records: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
+    let expected: (i32, bool, serde_json::Value) = (
+        2,
+        true,
+        serde_json::json!({"schema": "ok.json", "findings": []}),
+    );
+    let actual: (i32, bool, serde_json::Value) =
+        (code, records[0]["error"].is_string(), records[1].clone());
+    assert_eq!(expected, actual, "{stdout}");
+}
+
+#[test]
+fn cli_lint_openapi_reads_the_inline_schemas_of_paths_and_webhooks() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let expected: (i32, Vec<String>) = (
+        1,
+        vec![
+            "/paths/~1pets/get/parameters/0/schema/minLength".to_string(),
+            "/paths/~1pets/get/responses/200/content/application~1json/schema/items/minLenght"
+                .to_string(),
+            "/webhooks/new/post/requestBody/content/application~1json/schema/required/0"
+                .to_string(),
+        ],
+    );
+    let (code, stdout, stderr): (i32, String, String) = cli_lint_from(
+        dir.path(),
+        &["--output", "json", "--jss-input-format", "openapi", "-"],
+        r#"{
+            "openapi": "3.1.0",
+            "info": {"title": "t", "version": "1"},
+            "paths": {"/pets": {"get": {
+                "parameters": [{"name": "n", "in": "query", "schema": {"type": "integer", "minLength": 1}}],
+                "responses": {"200": {"description": "d", "content": {"application/json": {
+                    "schema": {"type": "array", "items": {"type": "string", "minLenght": 1}}
+                }}}}
+            }}},
+            "webhooks": {"new": {"post": {"requestBody": {"content": {"application/json": {
+                "schema": {"type": "object", "required": ["id"], "additionalProperties": false}
+            }}}}}}
+        }"#,
+    );
+    let findings: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
+    let actual: (i32, Vec<String>) = (
+        code,
+        findings
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|finding: &serde_json::Value| {
+                finding["location"].as_str().unwrap_or_default().to_string()
+            })
+            .collect(),
+    );
+    assert_eq!(expected, actual, "{stderr}");
+}
+
+#[test]
 fn cli_validate_ref_with_angle_brackets_names_the_lenient_refs_flag() {
     let (_, actual): (String, (i32, String)) = run_cli_validate(
         r##"{"$defs":{"A<B>":{"type":"string"}},"$ref":"#/$defs/A<B>"}"##,
@@ -11272,8 +11468,8 @@ fn cli_validate_lenient_booleans_flag_reads_false_as_a_schema() {
 
 #[test]
 fn cli_lint_findings_are_the_same_with_each_lenient_flag() {
-    // Lint reads a document without resolving its `$ref`s or refusing its values, so it accepts
-    // both flags and finds the same with either.
+    // Lint reads references leniently and refuses no value, so it accepts both flags and finds the
+    // same with either.
     let dir = tempfile::tempdir().expect("temp dir");
     fs::write(
         dir.path().join("schema.json"),

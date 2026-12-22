@@ -37,6 +37,10 @@ JSRS02005 unreachable-definition active
 JSRS02006 items-array active
 JSRS02007 enum-with-const active
 JSRS02008 empty-combinator active
+JSRS02009 ignored-ref-sibling active
+JSRS02010 dependent-required-undeclared active
+JSRS02011 required-unevaluated active
+JSRS02012 inapplicable-format active
 JSRS03001 codegen-write-failed active
 JSRS03002 unsupported-subschema active
 JSRS03003 invalid-conversion-type active

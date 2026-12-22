@@ -5,11 +5,11 @@ use super::CliFailure;
 use super::documents::no_verdict;
 use super::stderr::{Problem, write_diagnostic};
 use super::stdout::write_stdout;
-use super::utils::{display_schema_path, is_yaml, parse_json};
+use super::utils::{display_schema_path, is_yaml, parse_json, with_openapi_document_uri};
 use super::yaml;
 use json_schema_rs::JsonSchemaSettings;
 use json_schema_rs::diagnostics;
-use json_schema_rs::lint::{LintFinding, lint};
+use json_schema_rs::lint::{LintFinding, LintRule, lint};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
@@ -25,13 +25,15 @@ pub(crate) enum LintOutput {
     Json,
 }
 
-/// Lints each schema in `schemas` (`-` for stdin) and prints the findings.
+/// Lints each schema in `schemas` (`-` for stdin) and prints the findings, leaving out those of
+/// the rules in `allow`.
 ///
-/// Exit code: 2 when a schema could not be read (the others are still linted), else 1 when there
-/// is any finding, else 0.
+/// Exit code: 2 when a schema could not be read (an `OpenAPI` document parsing refuses included;
+/// the others are still linted), else 1 when there is any finding, else 0.
 pub(crate) fn run_lint(
     schemas: &[PathBuf],
     settings: &JsonSchemaSettings,
+    allow: &[LintRule],
     output: LintOutput,
 ) -> Result<(), CliFailure> {
     let several: bool = schemas.len() > 1;
@@ -41,8 +43,8 @@ pub(crate) fn run_lint(
     let mut records: Vec<Value> = Vec::new();
     for path in schemas {
         let name: String = display_schema_path(path);
-        let document: Value = match read_schema(path) {
-            Ok(document) => document,
+        let findings: Vec<LintFinding> = match lint_schema(path, settings, allow) {
+            Ok(findings) => findings,
             Err(problem) => {
                 unreadable += 1;
                 problem.write_error(&format!("{name}: "));
@@ -57,7 +59,6 @@ pub(crate) fn run_lint(
                 continue;
             }
         };
-        let findings: Vec<LintFinding> = lint(&document, settings);
         total += findings.len();
         with_findings += usize::from(!findings.is_empty());
         match output {
@@ -149,6 +150,16 @@ fn finding_json(finding: &LintFinding) -> Value {
         "location": finding.location.as_str(),
         "message": finding.message,
     })
+}
+
+/// Reads and lints one schema document.
+fn lint_schema(
+    path: &Path,
+    settings: &JsonSchemaSettings,
+    allow: &[LintRule],
+) -> Result<Vec<LintFinding>, Problem> {
+    let document: Value = read_schema(path)?;
+    lint(&document, &with_openapi_document_uri(path, settings), allow).map_err(|e| Problem::of(&e))
 }
 
 /// Reads a schema document: JSON, or YAML 1.2 when the file ends in `.yaml` or `.yml`; `-` is

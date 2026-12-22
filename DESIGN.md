@@ -192,9 +192,9 @@ One keyword table and one model serve both modes; there is no second strict stru
 
 #### Schema lint
 
-`lint::lint(&Value, &JsonSchemaSettings)` reports likely mistakes that every draft silently accepts.
-It is a separate read of the document as written: parsing, compiling and validating never run it, so
-their behaviour and speed do not change, and a finding never changes a verdict.
+`lint::lint(&Value, &JsonSchemaSettings, allow: &[LintRule])` reports likely mistakes that every draft
+silently accepts. It is a separate read of the document as written: parsing, compiling and validating
+never run it, so their behaviour and speed do not change, and a finding never changes a verdict.
 - **Findings** are typed: a `LintRule` with a stable kebab-case id (`unknown-keyword`), a fixed
   `Severity`, the JSON Pointer of the keyword at fault and a one-sentence message. They are sorted by
   location, then rule, so a document always reports the same findings in the same order.
@@ -205,45 +205,82 @@ their behaviour and speed do not change, and a finding never changes a verdict.
   `inapplicable-keyword` (`minLength` beside a `type` without `string`; `integer` counts as a
   number), `required-undeclared` (a `required` name no `properties` or `patternProperties` entry
   allows beside `additionalProperties: false`; a pattern that does not compile counts as allowing it),
-  `unreachable-definition` (a root `$defs` or `definitions` entry no reference from the root schema
-  reaches), `items-array` (an array `items` in 2020-12), `enum-with-const` and `empty-combinator`.
+  `dependent-required-undeclared` (the same for a name in `dependentRequired` or an array in
+  `dependencies`), `required-unevaluated`, `ignored-ref-sibling`, `inapplicable-format`,
+  `unreachable-definition` (a `$defs` or `definitions` entry, at any depth, that no reference reachable
+  from the root schema reaches), `items-array` (an array `items` in 2020-12), `enum-with-const` and
+  `empty-combinator`.
+- **`ignored-ref-sibling`** reports each keyword beside a `$ref` that the draft (4 to 7) ignores, unless
+  `ref_siblings` evaluates them. Not reported, as nothing is lost: annotations, `$schema`, ids, definitions
+  containers, unknown keywords, a keyword a reference points into, and a keyword that only restates what
+  the `$ref`'s target says (`"type": "object"` beside a `$ref` to an object, over half the hits in
+  SchemaStore). The target is the schema the chain of `$ref`s ends at, as a keyword beside a `$ref` on the
+  way is ignored too. It is resolved against ids and anchors in the document, and the values are compared
+  as JSON Schema does (`1` equals `1.0`). A target in another document, or that does not resolve, restates
+  nothing. When the target is not sure (two schemas claim its URI, or the chain reaches a draft that
+  evaluates the siblings), no sibling is reported. The rules that judge a keyword's value skip the ignored
+  ones; the typo and other-draft rules still read them.
+- **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
+  evaluate. It looks through every keyword that applies in place (`allOf`, `anyOf`, `oneOf`, `if` / `then` /
+  `else`, `dependentSchemas`) and through `$ref`s to a JSON Pointer in the document, counting a branch as
+  evaluating what it might. It stays silent when it cannot be sure: a dynamic or recursive reference, a
+  reference to an anchor or another document, one that does not resolve, or any reference in a document
+  that embeds resources.
+- **`inapplicable-format`** knows the formats of the drafts, the `OpenAPI` registry and the common numeric
+  ones (`int32`, `uint8`, `float`), each with the types it can describe. An unknown format is never
+  reported, and `byte` counts for both (base64 in `OpenAPI`, an unsigned 8-bit number elsewhere).
+- **Leaving a rule out**: `allow` drops the findings of the rules it lists. `LintRule` parses from a
+  name or a code; docs and examples use the name, the form a reader understands.
 - **Extensions are not mistakes.** Every draft allows unknown keywords, and real schemas carry many
   (`nullable`, `discriminator`, `errorMessage`, `markdownDescription`, `x-*`), so `unknown-keyword`
   reports only a likely typo of a keyword of the schema's draft. Keys too long or short to be within
   the edit limit are not compared, so a huge key costs only its length. `other-draft-keyword` skips
   annotation-only keywords (`examples`, `readOnly`, `$comment`), which change no verdict in any
   draft, and a keyword a reference points into: `#/$defs/a` in draft 7 resolves as a plain JSON
-  Pointer, so that `$defs` works.
+  Pointer, so that `$defs` works. References are found by the walk of *Reachability* below, from every
+  schema, so one under an unknown keyword counts when another reference leads there.
 - **Severity**: `error` where the metaschema rejects the schema or no object of the type is valid
-  (`required-undeclared`, `items-array`, `empty-combinator`); `warning` where part of the schema has no
-  effect. The CLI exits 1 on either, so lint fails a CI step by default.
+  (`required-undeclared`, `required-unevaluated`, `items-array`, `empty-combinator`); `warning` where part
+  of the schema has no effect. The CLI exits 1 on either, so lint fails a CI step by default.
 - **Draft** follows [Choosing the draft](#choosing-the-draft) and switches at an embedded resource
   with its own `$schema`, as parsing does. Where the draft is not known (an unrecognised `$schema`, a
   custom metaschema's own keywords, drafts 0 to 3), the keyword rules (`unknown-keyword`,
-  `other-draft-keyword`, `items-array`) and `unreachable-definition` do not run, so a custom
-  vocabulary never reads as typos. Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, so
-  `empty-combinator` and `enum-with-const` do not run there either.
+  `other-draft-keyword`, `items-array`), `ignored-ref-sibling`, `required-unevaluated` and
+  `unreachable-definition` do not run, so a custom vocabulary never reads as typos. Drafts 0 to 3
+  have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
+  either.
 - **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as
-  parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry, at its
-  location in the document, in the draft of its `OpenAPI` version, with the Schema Object's own
-  fields (`nullable`, `example`, `discriminator`, `xml`, `externalDocs` in 3.0; the base vocabulary
-  in 3.1 and 3.2) as keywords, so `example` is not a typo of `examples`. Every component is an entry
-  point, so `unreachable-definition` does not run. Lint does not guess the format from the
-  document, as parsing does not: a standalone Schema Object file is JSON Schema.
+  parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry and each inline
+  schema under `paths` and `webhooks`, at its location in the document, in the draft of its `OpenAPI`
+  version, with the Schema Object's own fields (`nullable`, `example`, `discriminator`, `xml`,
+  `externalDocs` in 3.0; the base vocabulary in 3.1 and 3.2) as keywords, so `example` is not a typo of
+  `examples`. The inline schemas are found by the walk that hoists them under `openapi_operation_schemas =
+  Included`, whatever that setting says, but each shared part of the document is read once, so a schema
+  that several operations share is linted once (only a path item is read again, for each path that adds
+  `parameters` or methods beside its `$ref`). A schema that is only a `$ref`, which hoisting skips, is
+  read too, as it may point into a keyword. A document parsing refuses (`openapi` missing or not 3.x, a
+  malformed `paths`) is an `OpenApiError`. Every component is an entry point, so `unreachable-definition`
+  does not run. Lint does not guess the format from the document, as parsing does not: a standalone Schema
+  Object file is JSON Schema.
 - **Walk**: iterative, over the positions the keyword table gives subschemas, as in
   [Strict parsing](#strict-parsing). Data (`enum`, `const`, `default`) and values of unknown keywords
   are not schemas and are not linted.
 - **Reachability** counts a reference as reaching a definition when its fragment is a JSON Pointer
-  through it, whatever the URI before `#`, and follows references inside reached definitions. A
-  definition with an id or an anchor in it counts as reached, since another document may name it. A
-  root with no assertion of its own (only `$schema`, `$id`, annotations and definitions) is a library
-  of definitions for other documents, and none of its definitions is reported.
+  through it, whatever the URI before `#`, and follows references inside reached definitions. A bare
+  fragment is read from the document's root and from its own resource, so one in an embedded resource
+  that validation cannot resolve may still count, and hide a finding. A definition with an id or an
+  anchor in it counts as reached, since another document may name it. A schema with no assertion of its
+  own (only `$schema`, `$id`, annotations and definitions) is a library of definitions for other
+  documents, and none of its definitions is reported. Of nested unreachable definitions only the
+  outermost is reported.
 - **CLI** `jsonschemars lint SCHEMA...` reads JSON, or YAML by extension, and `-` for stdin. It
   prints `<severity>: <finding>` per line on stderr (prefixed by the file with several schemas), or
   `--output json` on stdout, where a schema that could not be read is `{"schema", "error"}` among
   several, and one alone prints nothing (never `[]`, which reads as no findings). Exit codes match
   `validate`: 0 no findings, 1 findings, 2 a schema could
-  not be read (the others are still linted). Only the `--jss-` flags that pick the draft apply.
+  not be read (the others are still linted). `--allow <rule>`, repeatable, leaves a rule out, so its
+  findings do not affect the exit code; an unknown rule is a usage error that lists the rules. Only the
+  `--jss-` flags that change what lint reads apply: the draft, the input format and `--jss-ref-siblings`.
 
 #### Keyword values
 
@@ -739,7 +776,7 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
   toggle in the playgrounds (`diagnostics::spell_fixes`); likewise for `lenient_booleans`. The home page's demo
   has no Settings panel, so its message sends the reader to the full playground.
 - **`lint` takes both flags** so a schema's flags work on every command that reads it, but they change no
-  finding: lint resolves no `$ref` and refuses no value.
+  finding: lint reads a `$ref` leniently as it is and refuses no value.
 
 **Siblings.** The registry follows the draft: in drafts 4–7 a sibling `$id` does not move the base URI. The
 validator follows the dialect's `ref_siblings`, which `JsonSchemaSettings::ref_siblings` overrides; evaluating

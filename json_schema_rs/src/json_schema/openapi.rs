@@ -8,7 +8,7 @@ use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSch
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// `$schema` of a document converted from `OpenAPI` 3.0.
@@ -321,16 +321,7 @@ pub(crate) fn to_json_schema(
     }
     let (keywords, schema_uri): (OpenApiKeywords, String) =
         schema_dialect(schema_object, &document);
-    let document_uri: Option<Uri> = settings
-        .openapi_document_uri
-        .as_deref()
-        .map(|uri| {
-            parse_uri(uri).map_err(|reason| OpenApiError::InvalidDocumentUri {
-                uri: uri.to_string(),
-                reason,
-            })
-        })
-        .transpose()?;
+    let document_uri: Option<Uri> = document_uri(settings)?;
     // Reference Objects in `paths` resolve against the document as written.
     let written: Option<Value> = (settings.openapi_operation_schemas == OperationSchemas::Included)
         .then(|| Value::Object(document.clone()));
@@ -355,7 +346,7 @@ pub(crate) fn to_json_schema(
             document: written,
             rewrite: &rewrite,
         };
-        hoist_operation_schemas(&mut document, &references, &mut schemas, &mut locations)?;
+        hoist_operation_schemas(&references, &mut schemas, &mut locations)?;
     }
     rewrite.schemas(&mut schemas)?;
     let mut root: Map<String, Value> = Map::new();
@@ -420,15 +411,78 @@ fn schema_dialect(
     }
 }
 
-/// The `OpenAPI` keywords `document`'s Schema Objects may hold and the `$schema` of the draft
-/// they are read in ([`schema_dialect`]), or `None` when its `openapi` version is not 3.0, 3.1
-/// or 3.2.
-pub(crate) fn schema_object_dialect(
-    document: &Map<String, Value>,
-) -> Option<(OpenApiKeywords, String)> {
-    SchemaObject::of(document)
-        .ok()
-        .map(|schema_object: SchemaObject| schema_dialect(schema_object, document))
+/// The Schema Objects of an `OpenAPI` document as written ([`schema_objects`]).
+pub(crate) struct SchemaObjects {
+    /// The `OpenAPI` keywords they may hold ([`schema_dialect`]).
+    pub(crate) keywords: OpenApiKeywords,
+    /// The `$schema` of the draft they are read in ([`schema_dialect`]).
+    pub(crate) schema_uri: String,
+    /// Where each one is in the document, each once: the `components/schemas` entries, then the
+    /// schemas of its operations, those that are only a `$ref` included.
+    pub(crate) locations: Vec<JsonPointer>,
+}
+
+/// Where the schemas are that [`to_json_schema`] reads from `document` under
+/// [`OperationSchemas::Included`], whatever [`JsonSchemaSettings::openapi_operation_schemas`]
+/// says, with the same errors for a document it cannot read.
+pub(crate) fn schema_objects(
+    document: &Value,
+    settings: &JsonSchemaSettings,
+) -> Result<SchemaObjects, OpenApiError> {
+    let Value::Object(map) = document else {
+        return Err(OpenApiError::MissingVersion);
+    };
+    let schema_object: SchemaObject = SchemaObject::of(map)?;
+    let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, map);
+    let rewrite: Rewrite = Rewrite {
+        schema_object,
+        container: schema_object.container(),
+        names: BTreeSet::new(),
+        document_uri: document_uri(settings)?,
+        root: None,
+        nullable_ref: NullableRef::Ignored,
+        lenient_refs: settings.lenient_refs,
+        null_components: BTreeSet::new(),
+    };
+    let references: References<'_> = References {
+        document,
+        rewrite: &rewrite,
+    };
+    let components: JsonPointer = JsonPointer::root().push("components").push("schemas");
+    let mut locations: Vec<JsonPointer> = take_schemas(&mut map.clone())?
+        .keys()
+        .map(|name: &String| components.push(name))
+        .collect();
+    let mut found: Found<'_> = Found {
+        schemas: Vec::new(),
+        once: Some(Once::default()),
+    };
+    document_operation_schemas(&references, &mut found)?;
+    locations.extend(
+        found
+            .schemas
+            .into_iter()
+            .map(|schema: OperationSchema<'_>| JsonPointer::from(schema.origin)),
+    );
+    Ok(SchemaObjects {
+        keywords,
+        schema_uri,
+        locations,
+    })
+}
+
+/// [`JsonSchemaSettings::openapi_document_uri`], parsed.
+fn document_uri(settings: &JsonSchemaSettings) -> Result<Option<Uri>, OpenApiError> {
+    settings
+        .openapi_document_uri
+        .as_deref()
+        .map(|uri| {
+            parse_uri(uri).map_err(|reason| OpenApiError::InvalidDocumentUri {
+                uri: uri.to_string(),
+                reason,
+            })
+        })
+        .transpose()
 }
 
 /// Whether `document` (a document a `$ref` loaded) is an `OpenAPI` document: an object whose
@@ -544,69 +598,133 @@ fn take_schemas(document: &mut Map<String, Value>) -> Result<Map<String, Value>,
     }
 }
 
-/// Moves every inline schema of an operation (under `document`'s `paths` and, `OpenAPI` 3.1 and
-/// 3.2, `webhooks`) into `schemas` under a unique name, recording where each came from;
-/// components keep their names. A `paths` or `webhooks` that is not an object is an error.
+/// Copies every inline schema of an operation (under the document's `paths` and, `OpenAPI` 3.1
+/// and 3.2, `webhooks`) into `schemas` under a unique name, recording where each came from;
+/// components keep their names. A schema that is only a `$ref` already has a type, so it is
+/// skipped.
 fn hoist_operation_schemas(
-    document: &mut Map<String, Value>,
     references: &References<'_>,
     schemas: &mut Map<String, Value>,
     locations: &mut Locations,
 ) -> Result<(), OpenApiError> {
-    // OAS 3.1 §4.8.1 added `webhooks`; 3.0 has none.
-    let webhooks: Option<Value> = match references.rewrite.schema_object {
-        SchemaObject::Draft04 => None,
-        SchemaObject::Draft202012 => document.remove("webhooks"),
+    let mut found: Found<'_> = Found {
+        schemas: Vec::new(),
+        once: None,
     };
-    let paths: Map<String, Value> = match document.remove("paths") {
-        None => Map::new(),
-        Some(Value::Object(paths)) => paths,
-        Some(_) => return Err(OpenApiError::InvalidPaths),
-    };
-    let webhooks: Map<String, Value> = match webhooks {
-        None => Map::new(),
-        Some(Value::Object(webhooks)) => webhooks,
-        Some(_) => return Err(OpenApiError::InvalidWebhooks),
-    };
+    document_operation_schemas(references, &mut found)?;
     let mut names: Names = Names::new(
         schemas
             .keys()
             .flat_map(|name| [name.clone(), pascal_case(name)])
             .collect(),
     );
-    for found in operation_schemas(paths, webhooks, references)? {
+    for found in found.schemas {
+        if let Value::Object(map) = found.schema
+            && map.len() == 1
+            && map.contains_key("$ref")
+        {
+            continue;
+        }
         let name: String = names.unique(&found.words);
         locations.insert(name.clone(), found.origin);
-        schemas.insert(name, found.schema);
+        schemas.insert(name, found.schema.clone());
     }
     Ok(())
 }
 
-/// An inline schema of an operation ([`operation_schemas`]).
+/// Adds the schemas of the operations under the document's `paths` and, `OpenAPI` 3.1 and 3.2,
+/// `webhooks` to `found` ([`operation_schemas`]). A `paths` or `webhooks` that is not an object
+/// is an error.
+fn document_operation_schemas<'a>(
+    references: &References<'a>,
+    found: &mut Found<'a>,
+) -> Result<(), OpenApiError> {
+    let paths: Option<&'a Map<String, Value>> = match references.document.get("paths") {
+        None => None,
+        Some(Value::Object(paths)) => Some(paths),
+        Some(_) => return Err(OpenApiError::InvalidPaths),
+    };
+    // OAS 3.1 §4.8.1 added `webhooks`; 3.0 has none.
+    let webhooks: Option<&'a Value> = match references.rewrite.schema_object {
+        SchemaObject::Draft04 => None,
+        SchemaObject::Draft202012 => references.document.get("webhooks"),
+    };
+    let webhooks: Option<&'a Map<String, Value>> = match webhooks {
+        None => None,
+        Some(Value::Object(webhooks)) => Some(webhooks),
+        Some(_) => return Err(OpenApiError::InvalidWebhooks),
+    };
+    operation_schemas(paths, webhooks, references, found)
+}
+
+/// A schema of an operation ([`operation_schemas`]).
 #[derive(Debug, PartialEq)]
-struct OperationSchema {
+struct OperationSchema<'a> {
     /// The words its definition's name is made of (`createPet Response 200`).
     words: String,
     /// The segments of its pointer in the `OpenAPI` document.
     origin: Vec<String>,
-    schema: Value,
+    schema: &'a Value,
+}
+
+/// What [`operation_schemas`] found.
+struct Found<'a> {
+    schemas: Vec<OperationSchema<'a>>,
+    /// Set to find each schema once, however many operations share it. Unset, each use of a
+    /// shared component adds its schemas again, under that use's words.
+    once: Option<Once>,
+}
+
+/// The parts of the document already read, by address.
+#[derive(Default)]
+struct Once {
+    /// Path items, each as the fields that hold schemas: many paths may lead to the same ones,
+    /// each with a `summary` or `servers` of its own.
+    path_items: HashSet<Vec<*const Value>>,
+    /// Schemas, and the `content` and `headers` that hold them.
+    values: HashSet<*const Value>,
+}
+
+impl Found<'_> {
+    /// Whether to read the path item of `fields`.
+    fn enters_path_item(&mut self, fields: &BTreeMap<&str, Located<'_>>) -> bool {
+        self.once.as_mut().is_none_or(|once: &mut Once| {
+            once.path_items.insert(
+                fields
+                    .iter()
+                    .filter(|(field, _)| {
+                        METHODS.contains(field)
+                            || ["additionalOperations", "parameters"].contains(field)
+                    })
+                    .map(|(_, (value, _))| std::ptr::from_ref::<Value>(value))
+                    .collect(),
+            )
+        })
+    }
+
+    /// Whether to read `value`, a schema or a `content` or `headers` object.
+    fn enters(&mut self, value: &Value) -> bool {
+        self.once
+            .as_mut()
+            .is_none_or(|once: &mut Once| once.values.insert(std::ptr::from_ref(value)))
+    }
 }
 
 /// A Path Item Object to read ([`operation_schemas`]), its `$ref` followed.
-struct PathItem {
+struct PathItem<'a> {
     /// The words its operations' names start with when they have no `operationId`: the path,
     /// the webhook's name, or a callback's `<operation> <callback> <expression>`.
     words: String,
     /// Each field, with the pointer segments of the Path Item Object it was read from: the item's
     /// own fields, then those of the item its `$ref` names that it lacks.
-    fields: BTreeMap<String, (Value, Vec<String>)>,
+    fields: BTreeMap<&'a str, Located<'a>>,
     /// The local references (path items and callbacks) followed to reach it, so a callback that
     /// leads back to one of them adds nothing.
     ancestors: Vec<String>,
 }
 
-/// The inline schemas of every operation in `paths` (a Paths Object) and then `webhooks` (OAS
-/// 3.1+), each callback's operations right after the path item that holds them. Object keys are
+/// Adds the schemas of every operation in `paths` (a Paths Object) and then `webhooks` (OAS 3.1+)
+/// to `found`, each callback's operations right after the path item that holds them. Object keys are
 /// read in sorted order (paths, webhooks, `additionalOperations` methods, response statuses,
 /// media types, headers, callbacks and their expressions), so the names are the same whether or
 /// not `serde_json`'s `preserve_order` feature is on; arrays (`parameters`) in their own order.
@@ -621,60 +739,62 @@ struct PathItem {
 /// `Content-Type` response header (OAS 3.0.3 §4.7.17). When a request body, response, parameter
 /// or header has a schema under more than one media type, each one's words end with its media
 /// type. A Reference Object (a path item, parameter, request body, response, header, callback or
-/// media type that is a `$ref`) reads as the object it names ([`References`]); a schema that is
-/// only a `$ref` (which already has a type) is skipped.
+/// media type that is a `$ref`) reads as the object it names ([`References`]).
 ///
 /// Each callback is read at most once, by where it is written in the document: a callback inside
 /// a path item, callback or operation that is reached again through another reference adds
 /// nothing the second time. So a document whose callbacks lead to the same component from two
 /// places is read in time polynomial in its size, not exponential in its depth.
-fn operation_schemas(
-    paths: Map<String, Value>,
-    webhooks: Map<String, Value>,
-    references: &References<'_>,
-) -> Result<Vec<OperationSchema>, OpenApiError> {
-    let mut found: Vec<OperationSchema> = Vec::new();
+fn operation_schemas<'a>(
+    paths: Option<&'a Map<String, Value>>,
+    webhooks: Option<&'a Map<String, Value>>,
+    references: &References<'a>,
+    found: &mut Found<'a>,
+) -> Result<(), OpenApiError> {
     // Read last first: webhooks go under the paths, each callback's items above its path item's.
-    let mut stack: Vec<PathItem> = Vec::new();
+    let mut stack: Vec<PathItem<'a>> = Vec::new();
     let mut read_callbacks: BTreeSet<Vec<String>> = BTreeSet::new();
     for (container, items) in [("webhooks", webhooks), ("paths", paths)] {
-        let mut read: Vec<PathItem> = Vec::new();
-        for (key, item) in sorted(items) {
+        let mut read: Vec<PathItem<'a>> = Vec::new();
+        for (key, item) in items.map_or_default(sorted) {
             let origin: Vec<String> = vec![container.to_string(), key.clone()];
-            read.push(references.path_item(key, item, origin, &[])?);
+            read.push(references.path_item(key.clone(), item, origin, &[])?);
         }
         stack.extend(read.into_iter().rev());
     }
     while let Some(item) = stack.pop() {
-        let callbacks: Vec<PathItem> =
-            path_item_schemas(item, references, &mut read_callbacks, &mut found)?;
+        let callbacks: Vec<PathItem<'a>> =
+            path_item_schemas(item, references, &mut read_callbacks, found)?;
         stack.extend(callbacks.into_iter().rev());
     }
-    Ok(found)
+    Ok(())
 }
 
-/// Adds the inline schemas of `item`'s operations to `found` ([`operation_schemas`]) and returns
+/// Adds the schemas of `item`'s operations to `found` ([`operation_schemas`]) and returns
 /// the path items of their callbacks not yet in `read_callbacks` (the pointer segments of each
 /// callback read so far, which it adds to).
-fn path_item_schemas(
-    item: PathItem,
-    references: &References<'_>,
+fn path_item_schemas<'a>(
+    item: PathItem<'a>,
+    references: &References<'a>,
     read_callbacks: &mut BTreeSet<Vec<String>>,
-    found: &mut Vec<OperationSchema>,
-) -> Result<Vec<PathItem>, OpenApiError> {
+    found: &mut Found<'a>,
+) -> Result<Vec<PathItem<'a>>, OpenApiError> {
     let PathItem {
         words: path,
-        mut fields,
+        fields,
         ancestors,
     } = item;
-    let mut operations: Vec<(String, Map<String, Value>, Vec<String>)> = Vec::new();
+    if !found.enters_path_item(&fields) {
+        return Ok(Vec::new());
+    }
+    let mut operations: Vec<(&str, &'a Map<String, Value>, Vec<String>)> = Vec::new();
     for method in METHODS {
-        if let Some((Value::Object(operation), at)) = fields.remove(method) {
+        if let Some((Value::Object(operation), at)) = fields.get(method) {
             let origin: Vec<String> = [at.as_slice(), &[method.to_string()]].concat();
-            operations.push((method.to_string(), operation, origin));
+            operations.push((method, operation, origin));
         }
     }
-    if let Some((Value::Object(additional), at)) = fields.remove("additionalOperations") {
+    if let Some((Value::Object(additional), at)) = fields.get("additionalOperations") {
         for (method, operation) in sorted(additional) {
             let Value::Object(operation) = operation else {
                 continue;
@@ -687,40 +807,42 @@ fn path_item_schemas(
             operations.push((method, operation, origin));
         }
     }
-    if let Some((Value::Array(parameters), at)) = fields.remove("parameters") {
+    if let Some((Value::Array(parameters), at)) = fields.get("parameters") {
         let overridden: Vec<BTreeSet<(String, String)>> = operations
             .iter()
             .map(|(_, operation, _)| references.parameter_keys(operation.get("parameters")))
             .collect();
-        let parameters: Vec<Value> = parameters
-            .into_iter()
-            .map(|parameter| {
-                let used: bool = references.parameter_key(&parameter).is_none_or(|key| {
-                    overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
-                });
-                // A skipped parameter keeps its index, so the others' origins stay right.
-                if used { parameter } else { Value::Null }
+        // Each with its index, so the others' origins stay right when one is skipped.
+        let used = parameters.iter().enumerate().filter(|(_, parameter)| {
+            references.parameter_key(parameter).is_none_or(|key| {
+                overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
             })
-            .collect();
-        parameter_schemas(&path, parameters, &at, references, found)?;
+        });
+        parameter_schemas(&path, used, at, references, found)?;
     }
-    let mut callbacks: Vec<PathItem> = Vec::new();
-    for (method, mut operation, origin) in operations {
+    let mut callbacks: Vec<PathItem<'a>> = Vec::new();
+    for (method, operation, origin) in operations {
         let name: String = match operation.get("operationId") {
             Some(Value::String(id)) if !id.is_empty() => id.clone(),
             _ => format!("{path} {method}"),
         };
-        if let Some(Value::Array(parameters)) = operation.remove("parameters") {
-            parameter_schemas(&name, parameters, &origin, references, found)?;
+        if let Some(Value::Array(parameters)) = operation.get("parameters") {
+            parameter_schemas(
+                &name,
+                parameters.iter().enumerate(),
+                &origin,
+                references,
+                found,
+            )?;
         }
-        if let Some(body) = operation.remove("requestBody") {
+        if let Some(body) = operation.get("requestBody") {
             let at: Vec<String> = [origin.as_slice(), &["requestBody".to_string()]].concat();
-            if let Some((Value::Object(mut body), at)) = references.resolve(body, at)? {
+            if let Some((Value::Object(body), at)) = references.resolve(body, at)? {
                 let words: String = format!("{name} Request");
-                content_schemas(&words, body.remove("content"), &at, references, found)?;
+                content_schemas(&words, body.get("content"), &at, references, found)?;
             }
         }
-        if let Some(Value::Object(responses)) = operation.remove("responses") {
+        if let Some(Value::Object(responses)) = operation.get("responses") {
             for (status, response) in sorted(responses) {
                 let at: Vec<String> = [
                     origin.as_slice(),
@@ -733,7 +855,7 @@ fn path_item_schemas(
                 }
             }
         }
-        if let Some(Value::Object(operation_callbacks)) = operation.remove("callbacks") {
+        if let Some(Value::Object(operation_callbacks)) = operation.get("callbacks") {
             for (callback, value) in sorted(operation_callbacks) {
                 let at: Vec<String> = [
                     origin.as_slice(),
@@ -749,7 +871,8 @@ fn path_item_schemas(
                 };
                 for (expression, item) in sorted(expressions) {
                     let words: String = format!("{name} {callback} {expression}");
-                    let origin: Vec<String> = [at.as_slice(), &[expression]].concat();
+                    let origin: Vec<String> =
+                        [at.as_slice(), std::slice::from_ref(expression)].concat();
                     callbacks.push(references.path_item(words, item, origin, &chain)?);
                 }
             }
@@ -759,8 +882,8 @@ fn path_item_schemas(
 }
 
 /// `map`'s entries in sorted key order, whatever order `map` keeps them in.
-fn sorted(map: Map<String, Value>) -> BTreeMap<String, Value> {
-    map.into_iter().collect()
+fn sorted(map: &Map<String, Value>) -> BTreeMap<&String, &Value> {
+    map.iter().collect()
 }
 
 /// The `(name, in)` pair that identifies a Parameter Object, if it has both.
@@ -773,16 +896,16 @@ fn parameter_key(parameter: &Value) -> Option<(String, String)> {
     }
 }
 
-/// The schema of each Parameter Object in `parameters` ([`schema_or_content`]), named `<owner>
-/// <in> <name>`. `origin` is the pointer of the object holding `parameters`.
-fn parameter_schemas(
+/// The schema of each Parameter Object in `parameters`, given with its index
+/// ([`schema_or_content`]), named `<owner> <in> <name>`. `origin` is the pointer of the object holding `parameters`.
+fn parameter_schemas<'a>(
     owner: &str,
-    parameters: Vec<Value>,
+    parameters: impl Iterator<Item = (usize, &'a Value)>,
     origin: &[String],
-    references: &References<'_>,
-    found: &mut Vec<OperationSchema>,
+    references: &References<'a>,
+    found: &mut Found<'a>,
 ) -> Result<(), OpenApiError> {
-    for (index, parameter) in parameters.into_iter().enumerate() {
+    for (index, parameter) in parameters {
         let at: Vec<String> = [origin, &["parameters".to_string(), index.to_string()]].concat();
         let Some((Value::Object(parameter), at)) = references.resolve(parameter, at)? else {
             continue;
@@ -801,17 +924,20 @@ fn parameter_schemas(
 /// The schemas of a Response Object at `origin`: its `content`'s, then each header's (named
 /// `<words> header <name>`, [`schema_or_content`]) but `Content-Type`'s, which OAS 3.0.3
 /// §4.7.17 says is ignored.
-fn response_schemas(
+fn response_schemas<'a>(
     words: &str,
-    mut response: Map<String, Value>,
+    response: &'a Map<String, Value>,
     origin: &[String],
-    references: &References<'_>,
-    found: &mut Vec<OperationSchema>,
+    references: &References<'a>,
+    found: &mut Found<'a>,
 ) -> Result<(), OpenApiError> {
-    content_schemas(words, response.remove("content"), origin, references, found)?;
-    let Some(Value::Object(headers)) = response.remove("headers") else {
+    content_schemas(words, response.get("content"), origin, references, found)?;
+    let Some(value @ Value::Object(headers)) = response.get("headers") else {
         return Ok(());
     };
+    if !found.enters(value) {
+        return Ok(());
+    }
     for (header, value) in sorted(headers) {
         if header.eq_ignore_ascii_case("content-type") {
             continue;
@@ -827,14 +953,14 @@ fn response_schemas(
 
 /// The schema of a Parameter or Header Object at `origin`: its `schema`, or the one in its
 /// `content` ([`content_schemas`]).
-fn schema_or_content(
+fn schema_or_content<'a>(
     words: String,
-    mut object: Map<String, Value>,
+    object: &'a Map<String, Value>,
     origin: &[String],
-    references: &References<'_>,
-    found: &mut Vec<OperationSchema>,
+    references: &References<'a>,
+    found: &mut Found<'a>,
 ) -> Result<(), OpenApiError> {
-    if let Some(schema) = object.remove("schema") {
+    if let Some(schema) = object.get("schema") {
         push_schema(
             words,
             [origin, &["schema".to_string()]].concat(),
@@ -843,27 +969,30 @@ fn schema_or_content(
         );
         return Ok(());
     }
-    content_schemas(&words, object.remove("content"), origin, references, found)
+    content_schemas(&words, object.get("content"), origin, references, found)
 }
 
 /// The schema of each media type in `content` (of the Request Body, Response, Parameter or
 /// Header Object at `origin`), named `words`, followed by the media type when more than one has
 /// a schema. A media type may be a Reference Object (OAS 3.2's `components/mediaTypes`).
-fn content_schemas(
+fn content_schemas<'a>(
     words: &str,
-    content: Option<Value>,
+    content: Option<&'a Value>,
     origin: &[String],
-    references: &References<'_>,
-    found: &mut Vec<OperationSchema>,
+    references: &References<'a>,
+    found: &mut Found<'a>,
 ) -> Result<(), OpenApiError> {
-    let Some(Value::Object(content)) = content else {
+    let Some(value @ Value::Object(content)) = content else {
         return Ok(());
     };
-    let mut with_schema: Vec<(String, Value, Vec<String>)> = Vec::new();
+    if !found.enters(value) {
+        return Ok(());
+    }
+    let mut with_schema: Vec<(&String, &'a Value, Vec<String>)> = Vec::new();
     for (media_type, media) in sorted(content) {
         let at: Vec<String> = [origin, &["content".to_string(), media_type.clone()]].concat();
-        if let Some((Value::Object(mut media), at)) = references.resolve(media, at)?
-            && let Some(schema) = media.remove("schema")
+        if let Some((Value::Object(media), at)) = references.resolve(media, at)?
+            && let Some(schema) = media.get("schema")
         {
             let at: Vec<String> = [at.as_slice(), &["schema".to_string()]].concat();
             with_schema.push((media_type, schema, at));
@@ -881,28 +1010,19 @@ fn content_schemas(
     Ok(())
 }
 
-/// Adds `schema` to `found` unless it is only a `$ref`.
-fn push_schema(
-    words: String,
-    origin: Vec<String>,
-    schema: Value,
-    found: &mut Vec<OperationSchema>,
-) {
-    if let Value::Object(map) = &schema
-        && map.len() == 1
-        && map.contains_key("$ref")
-    {
-        return;
+/// Adds `schema` to `found`.
+fn push_schema<'a>(words: String, origin: Vec<String>, schema: &'a Value, found: &mut Found<'a>) {
+    if found.enters(schema) {
+        found.schemas.push(OperationSchema {
+            words,
+            origin,
+            schema,
+        });
     }
-    found.push(OperationSchema {
-        words,
-        origin,
-        schema,
-    });
 }
 
 /// A value and the segments of its pointer in the `OpenAPI` document.
-type Located<T> = (T, Vec<String>);
+type Located<'a, T = Value> = (&'a T, Vec<String>);
 
 /// Follows the Reference Objects of an `OpenAPI` document (a parameter, request body, response,
 /// header, path item, callback or media type that is a `{"$ref": ...}`), so one reads as the
@@ -915,14 +1035,11 @@ struct References<'a> {
     rewrite: &'a Rewrite,
 }
 
-impl References<'_> {
+impl<'a> References<'a> {
     /// What `reference` (a `$ref` value) names: `None` for another document, else its local form
     /// (`#/components/parameters/Limit`) and the value and pointer segments it names. A pointer
     /// that names nothing in the document is an [`OpenApiError::UnresolvedReference`].
-    fn target(
-        &self,
-        reference: &str,
-    ) -> Result<Option<(String, Value, Vec<String>)>, OpenApiError> {
+    fn target(&self, reference: &str) -> Result<Option<(String, Located<'a>)>, OpenApiError> {
         let local: String = self
             .rewrite
             .local_reference(reference, self.rewrite.document_uri.as_ref());
@@ -943,7 +1060,7 @@ impl References<'_> {
                 .map(|token| decode_token(token).map_err(|_| unresolved()))
                 .collect::<Result<Vec<String>, OpenApiError>>()?
         };
-        let mut node: &Value = self.document;
+        let mut node: &'a Value = self.document;
         for segment in &segments {
             node = match node {
                 Value::Object(map) => map.get(segment),
@@ -952,7 +1069,7 @@ impl References<'_> {
             }
             .ok_or_else(unresolved)?;
         }
-        Ok(Some((local, node.clone(), segments)))
+        Ok(Some((local, (node, segments))))
     }
 
     /// `value` (at `origin`) with its Reference Objects followed, and the pointer segments of what
@@ -960,14 +1077,14 @@ impl References<'_> {
     /// it already followed is an [`OpenApiError::ReferenceCycle`].
     fn resolve(
         &self,
-        value: Value,
+        value: &'a Value,
         origin: Vec<String>,
-    ) -> Result<Option<Located<Value>>, OpenApiError> {
-        let (mut value, mut origin): (Value, Vec<String>) = (value, origin);
+    ) -> Result<Option<Located<'a>>, OpenApiError> {
+        let (mut value, mut origin): Located<'a> = (value, origin);
         let mut followed: BTreeSet<String> = BTreeSet::new();
         while let Some(reference) = value.get("$ref").and_then(Value::as_str) {
             let reference: String = reference.to_string();
-            let Some((local, target, at)) = self.target(&reference)? else {
+            let Some((local, (target, at))) = self.target(&reference)? else {
                 return Ok(None);
             };
             if !followed.insert(local) {
@@ -983,15 +1100,15 @@ impl References<'_> {
     /// callback reached again through its own operations), or it is not an object.
     fn callback(
         &self,
-        value: Value,
+        value: &'a Value,
         origin: Vec<String>,
         ancestors: &mut Vec<String>,
-    ) -> Result<Option<Located<Map<String, Value>>>, OpenApiError> {
-        let (mut value, mut origin): (Value, Vec<String>) = (value, origin);
+    ) -> Result<Option<Located<'a, Map<String, Value>>>, OpenApiError> {
+        let (mut value, mut origin): Located<'a> = (value, origin);
         let mut followed: BTreeSet<String> = BTreeSet::new();
         while let Some(reference) = value.get("$ref").and_then(Value::as_str) {
             let reference: String = reference.to_string();
-            let Some((local, target, at)) = self.target(&reference)? else {
+            let Some((local, (target, at))) = self.target(&reference)? else {
                 return Ok(None);
             };
             if !followed.insert(local.clone()) {
@@ -1015,14 +1132,14 @@ impl References<'_> {
     fn path_item(
         &self,
         words: String,
-        item: Value,
+        item: &'a Value,
         origin: Vec<String>,
         ancestors: &[String],
-    ) -> Result<PathItem, OpenApiError> {
-        let mut fields: BTreeMap<String, (Value, Vec<String>)> = BTreeMap::new();
+    ) -> Result<PathItem<'a>, OpenApiError> {
+        let mut fields: BTreeMap<&'a str, Located<'a>> = BTreeMap::new();
         let mut ancestors: Vec<String> = ancestors.to_vec();
         let mut followed: BTreeSet<String> = BTreeSet::new();
-        let (mut item, mut origin): (Value, Vec<String>) = (item, origin);
+        let (mut item, mut origin): Located<'a> = (item, origin);
         while let Value::Object(map) = item {
             let reference: Option<String> =
                 map.get("$ref").and_then(Value::as_str).map(str::to_string);
@@ -1034,7 +1151,7 @@ impl References<'_> {
             let Some(reference) = reference else {
                 break;
             };
-            let Some((local, target, at)) = self.target(&reference)? else {
+            let Some((local, (target, at))) = self.target(&reference)? else {
                 break;
             };
             if !followed.insert(local.clone()) {
@@ -1055,15 +1172,15 @@ impl References<'_> {
 
     /// The `(name, in)` pair of a Parameter Object or a Reference Object to one
     /// ([`parameter_key`]).
-    fn parameter_key(&self, parameter: &Value) -> Option<(String, String)> {
-        match self.resolve(parameter.clone(), Vec::new()) {
-            Ok(Some((parameter, _))) => parameter_key(&parameter),
+    fn parameter_key(&self, parameter: &'a Value) -> Option<(String, String)> {
+        match self.resolve(parameter, Vec::new()) {
+            Ok(Some((parameter, _))) => parameter_key(parameter),
             _ => None,
         }
     }
 
     /// The `(name, in)` pairs of an operation's `parameters`.
-    fn parameter_keys(&self, parameters: Option<&Value>) -> BTreeSet<(String, String)> {
+    fn parameter_keys(&self, parameters: Option<&'a Value>) -> BTreeSet<(String, String)> {
         match parameters {
             Some(Value::Array(parameters)) => parameters
                 .iter()
@@ -1787,9 +1904,9 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Converted, LoadedOpenApi, Locations, Names, OpenApiKeywords, OpenApiSource, convert_loaded,
-        is_openapi_dialect, is_openapi_document, is_openapi_object_field, pascal_case,
-        to_json_schema,
+        Converted, Found, LoadedOpenApi, Located, Locations, Names, Once, OpenApiKeywords,
+        OpenApiSource, convert_loaded, is_openapi_dialect, is_openapi_document,
+        is_openapi_object_field, pascal_case, schema_objects, to_json_schema,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
@@ -1845,6 +1962,67 @@ mod tests {
 
     fn convert_error(document: Value, settings: &JsonSchemaSettings) -> OpenApiError {
         to_json_schema(document, settings).expect_err("not convertible")
+    }
+
+    #[test]
+    fn schema_objects_shared_by_operations_are_listed_once() {
+        let operation = json!({"responses": {"200": {"$ref": "#/components/responses/R"}}});
+        let document = json!({
+            "openapi": "3.0.3",
+            "paths": {
+                "/a": {"$ref": "#/components/x-paths/p"},
+                "/b": {"$ref": "#/components/x-paths/p"},
+                "/c": {"get": operation, "put": operation}
+            },
+            "components": {
+                "x-paths": {"p": {"get": operation}},
+                "responses": {"R": {
+                    "content": {"a/b": {"schema": {"$ref": "#/components/schemas/S"}}},
+                    "headers": {"H": {"schema": {"type": "string"}}}
+                }},
+                "schemas": {"S": {}}
+            }
+        });
+        let expected: Vec<String> = [
+            "/components/schemas/S",
+            "/components/responses/R/content/a~1b/schema",
+            "/components/responses/R/headers/H/schema",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let actual: Vec<String> = schema_objects(&document, &openapi())
+            .expect("a document it can read")
+            .locations
+            .iter()
+            .map(|at: &JsonPointer| at.as_str().to_string())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_path_item_is_read_again_only_for_fields_that_hold_schemas() {
+        let documents: [Value; 3] = [
+            json!({"get": {}, "summary": "a", "servers": []}),
+            json!({"summary": "b"}),
+            json!({"parameters": []}),
+        ];
+        let get: &Value = &documents[0]["get"];
+        let mut found: Found<'_> = Found {
+            schemas: Vec::new(),
+            once: Some(Once::default()),
+        };
+        let expected: [bool; 3] = [true, false, true];
+        let actual: [bool; 3] = documents.each_ref().map(|item: &Value| {
+            let mut fields: BTreeMap<&str, Located<'_>> = item
+                .as_object()
+                .expect("an object")
+                .iter()
+                .map(|(field, value)| (field.as_str(), (value, Vec::new())))
+                .collect();
+            fields.insert("get", (get, Vec::new()));
+            found.enters_path_item(&fields)
+        });
+        assert_eq!(expected, actual);
     }
 
     #[test]

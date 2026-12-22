@@ -11,10 +11,17 @@
 //! | `JSRS02002` | `other-draft-keyword` | warning | `{"$schema": ".../draft-07/schema#", "$defs": {}}` | Another draft defines it; this one ignores it. |
 //! | `JSRS02003` | `inapplicable-keyword` | warning | `{"type": "integer", "minLength": 1}` | It constrains a type that `type` excludes, so it never applies. |
 //! | `JSRS02004` | `required-undeclared` | error | `{"required": ["b"], "additionalProperties": false}` | The property is required and forbidden: no object is valid. |
-//! | `JSRS02005` | `unreachable-definition` | warning | `{"type": "object", "$defs": {"a": {}}}` | No `$ref` from the root reaches it. |
+//! | `JSRS02005` | `unreachable-definition` | warning | `{"type": "object", "$defs": {"a": {}}}` | No `$ref` the schema uses reaches it. |
 //! | `JSRS02006` | `items-array` | error | `{"items": [{}, {}]}` (2020-12) | 2020-12 writes a tuple as `prefixItems`. |
 //! | `JSRS02007` | `enum-with-const` | warning | `{"enum": [1, 2], "const": 1}` | `const` alone decides; `enum` is redundant or contradicts it. |
 //! | `JSRS02008` | `empty-combinator` | error | `{"anyOf": []}` | No draft allows an empty `allOf`, `anyOf` or `oneOf`. |
+//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 4 to 7 ignore the keywords beside a `$ref`. |
+//! | `JSRS02010` | `dependent-required-undeclared` | warning | `{"dependentRequired": {"a": ["b"]}, "properties": {"a": {}}, "additionalProperties": false}` | An object with `a` needs `b`, which is forbidden. |
+//! | `JSRS02011` | `required-unevaluated` | error | `{"required": ["b"], "unevaluatedProperties": false}` | The property is required, and nothing evaluates it, so it is forbidden: no object is valid. |
+//! | `JSRS02012` | `inapplicable-format` | warning | `{"type": "integer", "format": "email"}` | The format describes a type that `type` excludes, so it never applies. |
+//!
+//! A rule that does not suit a schema is left out by naming it in [`lint`]'s `allow` list; a
+//! [`LintRule`] parses from its name (`"unknown-keyword".parse()`).
 //!
 //! # Example
 //!
@@ -24,27 +31,38 @@
 //! use serde_json::json;
 //!
 //! let schema = json!({"type": "string", "minLenght": 1});
-//! let findings: Vec<LintFinding> = lint(&schema, &JsonSchemaSettings::default());
+//! let findings: Vec<LintFinding> = lint(&schema, &JsonSchemaSettings::default(), &[])?;
 //! assert_eq!(LintRule::UnknownKeyword, findings[0].rule);
 //! assert_eq!(
 //!     "/minLenght: \"minLenght\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"minLength\"? [unknown-keyword]",
 //!     findings[0].to_string()
 //! );
+//!
+//! let allowed: Vec<LintFinding> =
+//!     lint(&schema, &JsonSchemaSettings::default(), &[LintRule::UnknownKeyword])?;
+//! assert!(allowed.is_empty());
+//! # Ok::<(), json_schema_rs::OpenApiError>(())
 //! ```
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
+use std::str::FromStr;
 
 use serde_json::{Map, Value};
 
 use crate::diagnostics::{self, Diagnostic, HasDiagnostic};
 use crate::json_pointer::{JsonPointer, fragment_to_pointer};
-use crate::json_schema::dialect::{Dialect, SubschemaPosition};
+use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::opens_embedded_resource;
+use crate::json_schema::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use crate::json_schema::{
-    InputFormat, JsonSchemaSettings, OpenApiKeywords, SpecVersion, schema_object_dialect,
+    DEFAULT_BASE_URI, InputFormat, JsonSchemaSettings, OpenApiError, OpenApiKeywords,
+    SchemaObjects, SpecVersion, schema_objects,
 };
-use crate::validator::ecma_regex;
+use crate::number::json_equal;
+use crate::validator::ecma_regex::{self, EcmaRegex};
 
 /// A lint rule. Each has a stable id and a fixed [`Severity`](diagnostics::Severity), both in its [`LintRule::diagnostic`];
 /// the module docs list them with an example each.
@@ -65,8 +83,8 @@ pub enum LintRule {
     /// A `required` property that `additionalProperties: false` forbids: neither `properties`
     /// nor a `patternProperties` pattern allows it.
     RequiredUndeclared,
-    /// A root `$defs` or `definitions` entry that no `$ref` reachable from the root schema
-    /// reaches.
+    /// A `$defs` or `definitions` entry, at any depth, that no `$ref` reachable from the root
+    /// schema reaches.
     UnreachableDefinition,
     /// An array `items` in a draft where `items` is one schema (2020-12).
     ItemsArray,
@@ -74,11 +92,24 @@ pub enum LintRule {
     EnumWithConst,
     /// An empty `allOf`, `anyOf` or `oneOf`.
     EmptyCombinator,
+    /// A keyword beside a `$ref` whose siblings are ignored: drafts 4 to 7, unless
+    /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
+    /// a keyword a reference points into and one that only restates the target's are not reported.
+    IgnoredRefSibling,
+    /// A property `dependentRequired` (or an array in `dependencies`) names that
+    /// `additionalProperties: false` forbids, as in [`LintRule::RequiredUndeclared`].
+    DependentRequiredUndeclared,
+    /// A `required` property that `unevaluatedProperties: false` forbids: no keyword beside it, in
+    /// a subschema applied in place or behind a `$ref` can evaluate it.
+    RequiredUnevaluated,
+    /// A `format` that describes only strings, or only numbers, beside a `type` that excludes
+    /// them.
+    InapplicableFormat,
 }
 
 impl LintRule {
     /// Every rule.
-    pub const ALL: [LintRule; 8] = [
+    pub const ALL: [LintRule; 12] = [
         LintRule::UnknownKeyword,
         LintRule::OtherDraftKeyword,
         LintRule::InapplicableKeyword,
@@ -87,6 +118,10 @@ impl LintRule {
         LintRule::ItemsArray,
         LintRule::EnumWithConst,
         LintRule::EmptyCombinator,
+        LintRule::IgnoredRefSibling,
+        LintRule::DependentRequiredUndeclared,
+        LintRule::RequiredUnevaluated,
+        LintRule::InapplicableFormat,
     ];
 
     /// The rule's registry entry: its permanent code (`JSRS02001`), its name and its severity.
@@ -101,7 +136,58 @@ impl LintRule {
             LintRule::ItemsArray => diagnostics::ITEMS_ARRAY,
             LintRule::EnumWithConst => diagnostics::ENUM_WITH_CONST,
             LintRule::EmptyCombinator => diagnostics::EMPTY_COMBINATOR,
+            LintRule::IgnoredRefSibling => diagnostics::IGNORED_REF_SIBLING,
+            LintRule::DependentRequiredUndeclared => diagnostics::DEPENDENT_REQUIRED_UNDECLARED,
+            LintRule::RequiredUnevaluated => diagnostics::REQUIRED_UNEVALUATED,
+            LintRule::InapplicableFormat => diagnostics::INAPPLICABLE_FORMAT,
         }
+    }
+}
+
+impl FromStr for LintRule {
+    type Err = UnknownLintRule;
+
+    /// The rule with this name (`unknown-keyword`) or code (`JSRS02001`, in any case).
+    fn from_str(name_or_code: &str) -> Result<LintRule, UnknownLintRule> {
+        diagnostics::find(name_or_code)
+            .and_then(|found: &Diagnostic| {
+                LintRule::ALL
+                    .into_iter()
+                    .find(|rule: &LintRule| rule.diagnostic() == found)
+            })
+            .ok_or_else(|| UnknownLintRule {
+                given: name_or_code.to_string(),
+            })
+    }
+}
+
+/// A string that names no [`LintRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownLintRule {
+    /// The string.
+    pub given: String,
+}
+
+impl fmt::Display for UnknownLintRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = LintRule::ALL
+            .iter()
+            .map(|rule: &LintRule| rule.diagnostic().name)
+            .collect();
+        write!(
+            f,
+            "no lint rule is named \"{}\"; the rules are {}",
+            self.given,
+            join_and(&names)
+        )
+    }
+}
+
+impl std::error::Error for UnknownLintRule {}
+
+impl HasDiagnostic for UnknownLintRule {
+    fn diagnostic(&self) -> &'static Diagnostic {
+        diagnostics::INVALID_OPTION_VALUE
     }
 }
 
@@ -148,30 +234,45 @@ impl fmt::Display for LintFinding {
     }
 }
 
-/// Lints `document`, a JSON Schema document as written, and returns every finding, sorted by
-/// location (a schema before what it holds, keys in order), then by rule.
+/// Lints `document`, a JSON Schema document as written, and returns every finding but those of
+/// the rules in `allow`, sorted by location (a schema before what it holds, keys in order), then
+/// by rule.
 ///
 /// The document is read in the draft `settings` and its `$schema` pick, as parsing picks it
 /// (`forced_spec_version`, then the root's `$schema`, then `default_spec_version`, then
 /// 2020-12); an embedded resource with its own `$schema` is read in that draft. Where the
 /// draft is not known (an unrecognised `$schema`, which may name a custom metaschema with
-/// keywords of its own, or drafts 0 to 3), the keyword rules (`unknown-keyword`,
-/// `other-draft-keyword`, `items-array`) and `unreachable-definition` do not run. Only the schema positions the draft
-/// defines are walked: values of unknown keywords and data (`enum`, `const`, `default`) are not
-/// schemas.
+/// keywords of its own, or drafts 0 to 3), the rules that depend on it (`unknown-keyword`,
+/// `other-draft-keyword`, `items-array`, `ignored-ref-sibling`, `required-unevaluated` and
+/// `unreachable-definition`) do not run. Only the schema positions the draft defines are walked:
+/// values of unknown keywords and data (`enum`, `const`, `default`) are not schemas. Where a
+/// `$ref`'s siblings are ignored ([`JsonSchemaSettings::ref_siblings`]), the rules about what
+/// those siblings mean do not run on them: `ignored-ref-sibling` reports them.
 ///
-/// Under [`InputFormat::OpenApi`], `document` is an `OpenAPI` 3.x document and each
-/// `components/schemas` entry is linted, at its location in that document, in the draft its
-/// `OpenAPI` version reads it in (draft 4 for 3.0, Draft 2020-12 or the document's
-/// `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI` Schema Object's own fields (`nullable`,
-/// `example`, `discriminator`...) are keywords there. Each component is an entry point, so
-/// `unreachable-definition` does not run, and a document whose `openapi` version is not 3.0, 3.1
-/// or 3.2 has no findings. Other settings do not apply.
-#[must_use]
-pub fn lint(document: &Value, settings: &JsonSchemaSettings) -> Vec<LintFinding> {
+/// Under [`InputFormat::OpenApi`], `document` is an `OpenAPI` 3.x document. Its
+/// `components/schemas` entries and the schemas of its operations (under `paths`, callbacks
+/// included, and `webhooks`; the ones
+/// [`OperationSchemas::Included`](crate::OperationSchemas::Included) reads and those that are only
+/// a `$ref`, whatever [`JsonSchemaSettings::openapi_operation_schemas`] says) are linted, each
+/// once, at its location in that document, in the draft its `OpenAPI` version reads it in (draft
+/// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
+/// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
+/// is an entry point, so `unreachable-definition` does not run. Other settings do not apply.
+///
+/// # Errors
+///
+/// Only under [`InputFormat::OpenApi`], the [`OpenApiError`] parsing gives with
+/// [`OperationSchemas::Included`](crate::OperationSchemas::Included): the document is not
+/// `OpenAPI` 3.0, 3.1 or 3.2, its `components`, `paths` or `webhooks` is not an object, or a
+/// Reference Object in its operations names nothing.
+pub fn lint(
+    document: &Value,
+    settings: &JsonSchemaSettings,
+    allow: &[LintRule],
+) -> Result<Vec<LintFinding>, OpenApiError> {
     let mut findings: Vec<LintFinding> = Vec::new();
     if settings.input_format == InputFormat::OpenApi {
-        lint_openapi(document, settings, &mut findings);
+        lint_openapi(document, settings, &mut findings)?;
     } else {
         let schema_uri: Option<&str> = document.get("$schema").and_then(Value::as_str);
         let (dialect, known): (Dialect, bool) = root_dialect(schema_uri, settings);
@@ -181,61 +282,292 @@ pub fn lint(document: &Value, settings: &JsonSchemaSettings) -> Vec<LintFinding>
             dialect,
             known,
             OpenApiKeywords::None,
+            &Resource::document(document, DEFAULT_BASE_URI),
             settings,
-            &[],
         );
-        lint_nodes(&nodes, &mut findings);
-        if let Value::Object(root) = document
-            && known
-        {
-            unreachable_definitions(document, root, dialect, known, settings, &mut findings);
+        let schemas: Schemas<'_> = Schemas::new(document, nodes);
+        lint_nodes(&schemas, &mut findings);
+        if known {
+            unreachable_definitions(&schemas, &mut findings);
         }
     }
+    findings.retain(|finding: &LintFinding| !allow.contains(&finding.rule));
     findings.sort_by(|a: &LintFinding, b: &LintFinding| {
         a.location
             .segments()
             .cmp(b.location.segments())
             .then(a.rule.cmp(&b.rule))
     });
-    findings
+    Ok(findings)
 }
 
-/// The rules that look at one schema object, for each of `nodes`.
-fn lint_nodes(nodes: &[SchemaNode<'_>], findings: &mut Vec<LintFinding>) {
-    let targets: Vec<JsonPointer> = references_of(nodes)
-        .iter()
-        .filter_map(|reference: &String| fragment_pointer(reference))
-        .collect();
-    for node in nodes {
-        lint_node(node, &targets, findings);
+/// A schema resource: the document, or a schema in it that opens an embedded resource.
+struct Resource<'a> {
+    /// The value its JSON Pointers start at.
+    start: &'a Value,
+    /// Its absolute URI; `None` when its id is not a URI reference.
+    uri: Option<Uri>,
+}
+
+impl<'a> Resource<'a> {
+    /// The whole `document`, whose URI is `uri` unless its root's id gives another.
+    fn document(document: &'a Value, uri: &str) -> Rc<Resource<'a>> {
+        Rc::new(Resource {
+            start: document,
+            uri: parse_uri(uri).ok(),
+        })
     }
 }
 
-/// [`lint`] of an `OpenAPI` document: each `components/schemas` entry, in the draft and with the
-/// `OpenAPI` keywords of the document's version. A reference into the document
-/// (`#/components/schemas/Pet`) is a JSON Pointer into it as written, as [`lint`]'s are.
-fn lint_openapi(document: &Value, settings: &JsonSchemaSettings, findings: &mut Vec<LintFinding>) {
-    let Some((keywords, schema_uri)) = document.as_object().and_then(schema_object_dialect) else {
-        return;
+/// The schema objects of a document.
+struct Schemas<'a> {
+    document: &'a Value,
+    nodes: Vec<SchemaNode<'a>>,
+    /// Index in `nodes` by the object's address.
+    by_map: HashMap<*const Map<String, Value>, usize>,
+}
+
+impl<'a> Schemas<'a> {
+    fn new(document: &'a Value, nodes: Vec<SchemaNode<'a>>) -> Schemas<'a> {
+        Schemas {
+            document,
+            by_map: nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (std::ptr::from_ref(node.map), index))
+                .collect(),
+            nodes,
+        }
+    }
+
+    /// The schema object `value` is, if it is one.
+    fn node(&self, value: &Value) -> Option<&SchemaNode<'a>> {
+        let map: &Map<String, Value> = value.as_object()?;
+        let index: usize = *self.by_map.get(&std::ptr::from_ref(map))?;
+        self.nodes.get(index)
+    }
+}
+
+/// What the rules read of the document around a schema object.
+struct Surroundings<'a> {
+    schemas: &'a Schemas<'a>,
+    /// The values a reference points at or into, by address.
+    pointed_into: HashSet<*const Value>,
+    /// Whether a schema below the document's root holds an id, so a reference may resolve
+    /// against another base than the document's.
+    embeds_resources: bool,
+    /// What each absolute URI names in the document: a resource's start, or with a fragment an
+    /// anchor's schema. `None` for a URI that two schemas claim.
+    named: HashMap<String, Option<&'a Value>>,
+    /// [`Surroundings::end_of_ref`] of each schema object it went through, by address.
+    ends: HashMap<*const Map<String, Value>, RefEnd<'a>>,
+    patterns: Patterns<'a>,
+}
+
+/// Where a `$ref` leads.
+#[derive(Clone, Copy)]
+enum RefEnd<'a> {
+    Schema(&'a Value),
+    /// To another document, to nothing, or round in a circle.
+    Nowhere,
+    Unsure,
+}
+
+impl<'a> Surroundings<'a> {
+    fn new(schemas: &'a Schemas<'a>) -> Surroundings<'a> {
+        let mut walk: Walk<'a> = Walk::new(schemas, HashMap::new());
+        walk.to_read.extend(
+            schemas
+                .nodes
+                .iter()
+                .map(|node: &SchemaNode<'a>| (node.map, node)),
+        );
+        walk.run();
+        Surroundings {
+            schemas,
+            pointed_into: walk.passed,
+            embeds_resources: schemas.nodes.iter().any(|node: &SchemaNode<'_>| {
+                !node.at.is_empty() && node.map.contains_key(node.dialect.id_keyword())
+            }),
+            named: named_schemas(schemas),
+            ends: HashMap::new(),
+            patterns: Patterns(HashMap::new()),
+        }
+    }
+
+    /// Whether a reference points at `value` or into it.
+    fn is_pointed_into(&self, value: &Value) -> bool {
+        self.pointed_into.contains(&std::ptr::from_ref(value))
+    }
+
+    /// What the `$ref` of `map` names, when that is sure: a JSON Pointer into the document, which
+    /// embeds no resource it might be relative to.
+    fn ref_target(&self, map: &Map<String, Value>) -> Option<&'a Value> {
+        let reference: &str = map.get("$ref")?.as_str()?;
+        if self.embeds_resources || !reference.starts_with('#') {
+            return None;
+        }
+        self.schemas
+            .document
+            .pointer(fragment_pointer(reference)?.as_str())
+    }
+
+    /// What `reference`, written in `resource`, names.
+    fn resolve(&self, reference: &str, resource: &Resource<'a>) -> RefEnd<'a> {
+        let found = |value: Option<&'a Value>| value.map_or(RefEnd::Nowhere, RefEnd::Schema);
+        if reference.starts_with('#')
+            && let Some(pointer) = fragment_pointer(reference)
+        {
+            return found(resource.start.pointer(pointer.as_str()));
+        }
+        let Some(base) = &resource.uri else {
+            return RefEnd::Unsure;
+        };
+        let Ok(uri) = resolve_ref(base, reference, true) else {
+            return RefEnd::Nowhere;
+        };
+        let pointer: Option<JsonPointer> = fragment_pointer(uri.as_str());
+        let name: &str = if pointer.is_some() {
+            without_fragment(uri.as_str())
+        } else {
+            uri.as_str()
+        };
+        match self.named.get(name) {
+            None => RefEnd::Nowhere,
+            Some(None) => RefEnd::Unsure,
+            Some(Some(value)) => found(match pointer {
+                Some(pointer) => value.pointer(pointer.as_str()),
+                None => Some(value),
+            }),
+        }
+    }
+
+    /// The schema the `$ref` of `node`, which makes its siblings ignored, ends at: while that
+    /// schema is itself such a `$ref`, what it names. Iterative; each `$ref` is followed once.
+    fn end_of_ref(&mut self, node: &'a SchemaNode<'a>) -> RefEnd<'a> {
+        let mut passed: Vec<*const Map<String, Value>> = Vec::new();
+        let mut map: &'a Map<String, Value> = node.map;
+        let mut context: &'a SchemaNode<'a> = node;
+        let end: RefEnd<'a> = loop {
+            if let Some(end) = self.ends.get(&std::ptr::from_ref(map)) {
+                break *end;
+            }
+            let Some(reference) = map.get("$ref").and_then(Value::as_str) else {
+                break RefEnd::Nowhere;
+            };
+            // Until the end is known, so a circle ends here.
+            self.ends.insert(map, RefEnd::Nowhere);
+            passed.push(map);
+            let end: RefEnd<'a> = self.resolve(reference, &context.resource);
+            let RefEnd::Schema(value @ Value::Object(target)) = end else {
+                break end;
+            };
+            context = self.schemas.node(value).unwrap_or(context);
+            if !target.get("$ref").is_some_and(Value::is_string) {
+                break end;
+            }
+            if context.dialect.ref_siblings != RefSiblings::Ignored {
+                // Both its own keywords and those behind its `$ref` apply.
+                break RefEnd::Unsure;
+            }
+            map = target;
+        };
+        for map in passed {
+            self.ends.insert(map, end);
+        }
+        end
+    }
+}
+
+/// [`Surroundings::named`] of `schemas`: the resources by URI, and the anchors (`$anchor` and
+/// `$dynamicAnchor`, or an id with a fragment in drafts 4 to 7) in them.
+fn named_schemas<'a>(schemas: &'a Schemas<'a>) -> HashMap<String, Option<&'a Value>> {
+    let mut named: HashMap<String, Option<&'a Value>> = HashMap::new();
+    let mut name = |uri: &str, value: &'a Value| {
+        named
+            .entry(uri.to_string())
+            .and_modify(|claimed: &mut Option<&'a Value>| {
+                *claimed = claimed.filter(|first: &&'a Value| std::ptr::eq(*first, value));
+            })
+            .or_insert(Some(value));
     };
-    let Some(Value::Object(schemas)) = document.pointer("/components/schemas") else {
-        return;
-    };
+    let mut document_is_named: bool = false;
+    for node in &schemas.nodes {
+        let Some(uri) = &node.resource.uri else {
+            continue;
+        };
+        if std::ptr::eq(node.resource.start, node.value) {
+            name(without_fragment(uri.as_str()), node.value);
+        } else if std::ptr::eq(node.resource.start, schemas.document) && !document_is_named {
+            // An `OpenAPI` document is no schema object itself.
+            document_is_named = true;
+            name(without_fragment(uri.as_str()), schemas.document);
+        }
+        if node.ignores_ref_siblings() {
+            continue;
+        }
+        let text = |key: &str| node.map.get(key).and_then(Value::as_str);
+        let anchors: [Option<&str>; 2] = if node.dialect.keyword("$anchor").is_some() {
+            let dynamic: Option<&str> =
+                text("$dynamicAnchor").filter(|_| node.dialect.keyword("$dynamicAnchor").is_some());
+            [text("$anchor"), dynamic]
+        } else {
+            let fragment: Option<&str> = text(node.dialect.id_keyword())
+                .and_then(|id: &str| id.split_once('#'))
+                .map(|(_, fragment)| fragment)
+                .filter(|fragment: &&str| !fragment.is_empty() && !fragment.starts_with('/'));
+            [fragment, None]
+        };
+        for anchor in anchors.into_iter().flatten() {
+            if let Ok(uri) = resolve_uri(uri, &format!("#{anchor}")) {
+                name(uri.as_str(), node.value);
+            }
+        }
+    }
+    named
+}
+
+/// The rules that look at one schema object and what is around it, for each of `schemas`.
+fn lint_nodes(schemas: &Schemas<'_>, findings: &mut Vec<LintFinding>) {
+    let mut surroundings: Surroundings<'_> = Surroundings::new(schemas);
+    for node in &schemas.nodes {
+        lint_node(node, &mut surroundings, findings);
+    }
+    required_unevaluated(&mut surroundings, findings);
+}
+
+/// [`lint`] of an `OpenAPI` document: each `components/schemas` entry and each schema of an
+/// operation, in the draft and with the `OpenAPI` keywords of the document's version. A reference
+/// into the document (`#/components/schemas/Pet`) is a JSON Pointer into it as written, as
+/// [`lint`]'s are.
+fn lint_openapi(
+    document: &Value,
+    settings: &JsonSchemaSettings,
+    findings: &mut Vec<LintFinding>,
+) -> Result<(), OpenApiError> {
+    let SchemaObjects {
+        keywords,
+        schema_uri,
+        locations,
+    } = schema_objects(document, settings)?;
     let (dialect, known): (Dialect, bool) = root_dialect(Some(&schema_uri), settings);
-    let container: JsonPointer = JsonPointer::root().push("components").push("schemas");
+    let resource: Rc<Resource<'_>> = Resource::document(
+        document,
+        settings
+            .openapi_document_uri
+            .as_deref()
+            .unwrap_or(DEFAULT_BASE_URI),
+    );
     let mut nodes: Vec<SchemaNode<'_>> = Vec::new();
-    for (name, schema) in schemas {
-        nodes.extend(schema_nodes(
-            schema,
-            container.push(name),
-            dialect,
-            known,
-            keywords,
-            settings,
-            &[],
-        ));
+    for at in locations {
+        if let Some(schema) = document.pointer(at.as_str()) {
+            nodes.extend(schema_nodes(
+                schema, at, dialect, known, keywords, &resource, settings,
+            ));
+        }
     }
-    lint_nodes(&nodes, findings);
+    lint_nodes(&Schemas::new(document, nodes), findings);
+    Ok(())
 }
 
 /// The root's dialect, from `settings` and the root's `$schema`, and whether its draft is known
@@ -273,31 +605,44 @@ const fn judges_keywords(version: SpecVersion) -> bool {
 /// One schema object the walk reached.
 struct SchemaNode<'a> {
     at: JsonPointer,
+    value: &'a Value,
+    /// `value`'s entries.
     map: &'a Map<String, Value>,
     dialect: Dialect,
     /// Whether the keyword rules judge this object (its draft is known).
     known: bool,
     /// The `OpenAPI` Schema Object fields that are keywords here.
     openapi: OpenApiKeywords,
+    /// The schema resource it belongs to: the one it or its nearest ancestor opens, else the
+    /// document.
+    resource: Rc<Resource<'a>>,
+}
+
+impl SchemaNode<'_> {
+    /// Whether this object holds a `$ref` that makes its other keywords ignored.
+    fn ignores_ref_siblings(&self) -> bool {
+        self.dialect.ref_siblings == RefSiblings::Ignored
+            && self.map.get("$ref").is_some_and(Value::is_string)
+    }
 }
 
 /// Every schema object in the schema at `at` (`start`, read in `dialect`), the schema first,
-/// then depth first in key order. Only the positions the draft gives subschemas are walked, and
-/// at the start object, not the keys in `skip`. An embedded resource with its own `$schema`
-/// switches the dialect. Iterative.
+/// then depth first in key order. Only the positions the draft gives subschemas are walked. An
+/// embedded resource with its own `$schema` switches the dialect. `resource` is the one `start`
+/// is in. Iterative.
 fn schema_nodes<'a>(
     start: &'a Value,
     at: JsonPointer,
     dialect: Dialect,
     known: bool,
     openapi: OpenApiKeywords,
+    resource: &Rc<Resource<'a>>,
     settings: &JsonSchemaSettings,
-    skip: &[&str],
 ) -> Vec<SchemaNode<'a>> {
     let mut nodes: Vec<SchemaNode<'a>> = Vec::new();
-    let mut stack: Vec<(JsonPointer, &'a Value, Dialect, bool, bool)> =
-        vec![(at, start, dialect, known, true)];
-    while let Some((at, value, parent, parent_known, is_start)) = stack.pop() {
+    let mut stack: Vec<(JsonPointer, &'a Value, Dialect, bool, Rc<Resource<'a>>)> =
+        vec![(at, start, dialect, known, Rc::clone(resource))];
+    while let Some((at, value, parent, parent_known, parent_resource)) = stack.pop() {
         let Value::Object(map) = value else {
             continue;
         };
@@ -306,51 +651,71 @@ fn schema_nodes<'a>(
         } else {
             embedded(map, parent, parent_known, settings)
         };
-        let mut children: Vec<(JsonPointer, &'a Value)> = Vec::new();
-        for (key, child) in map {
-            if is_start && skip.contains(&key.as_str()) {
-                continue;
-            }
-            let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
-                continue;
+        let id_of = |key: &str| map.get(key).and_then(Value::as_str);
+        let resource: Rc<Resource<'a>> =
+            if opens_embedded_resource(parent, map.contains_key("$ref"), id_of) {
+                Rc::new(Resource {
+                    start: value,
+                    uri: parent_resource
+                        .uri
+                        .as_ref()
+                        .zip(id_of(parent.id_keyword()))
+                        .and_then(|(base, id)| resolve_uri(base, id).ok()),
+                })
+            } else {
+                parent_resource
             };
-            let keyword_at: JsonPointer = at.push(key);
-            match (position, child) {
-                (
-                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
-                    Value::Array(items),
-                ) => {
-                    for (index, item) in items.iter().enumerate() {
-                        children.push((keyword_at.push(&index.to_string()), item));
-                    }
-                }
-                (SubschemaPosition::Map, Value::Object(entries)) => {
-                    for (name, entry) in entries {
-                        children.push((keyword_at.push(name), entry));
-                    }
-                }
-                (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
-                    children.push((keyword_at, child));
-                }
-                (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
-            }
-        }
         // Reversed so the stack visits subschemas in key order.
         stack.extend(
-            children
+            subschemas(map, &at, dialect)
                 .into_iter()
                 .rev()
-                .map(|(at, child)| (at, child, dialect, known, false)),
+                .map(|(_, at, child)| (at, child, dialect, known, Rc::clone(&resource))),
         );
         nodes.push(SchemaNode {
             at,
+            value,
             map,
             dialect,
             known,
             openapi,
+            resource,
         });
     }
     nodes
+}
+
+/// The subschemas of `map`, the schema object at `at`, in key order: each one's keyword, location
+/// and value.
+fn subschemas<'a>(
+    map: &'a Map<String, Value>,
+    at: &JsonPointer,
+    dialect: Dialect,
+) -> Vec<(&'a str, JsonPointer, &'a Value)> {
+    let mut children: Vec<(&'a str, JsonPointer, &'a Value)> = Vec::new();
+    for (key, child) in map {
+        let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
+            continue;
+        };
+        let keyword_at: JsonPointer = at.push(key);
+        match (position, child) {
+            (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    children.push((key, keyword_at.push(&index.to_string()), item));
+                }
+            }
+            (SubschemaPosition::Map, Value::Object(entries)) => {
+                for (name, entry) in entries {
+                    children.push((key, keyword_at.push(name), entry));
+                }
+            }
+            (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                children.push((key, keyword_at, child));
+            }
+            (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+        }
+    }
+    children
 }
 
 /// The dialect of `map`, a schema object below the document's root read in `parent`: its own
@@ -384,27 +749,36 @@ fn embedded(
 }
 
 /// The rules that look at one schema object.
-fn lint_node(node: &SchemaNode<'_>, targets: &[JsonPointer], findings: &mut Vec<LintFinding>) {
+fn lint_node<'a>(
+    node: &'a SchemaNode<'a>,
+    surroundings: &mut Surroundings<'a>,
+    findings: &mut Vec<LintFinding>,
+) {
+    if node.known {
+        keyword_findings(node, surroundings, findings);
+    }
+    if node.ignores_ref_siblings() {
+        ignored_ref_siblings(node, surroundings, findings);
+        return;
+    }
     // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though drafts 0 to 2 are read
     // with draft 4's keyword table.
     let defined = |key: &str| {
         judges_keywords(node.dialect.spec_version) && node.dialect.keyword(key).is_some()
     };
-    if node.known {
-        keyword_findings(node, targets, findings);
-        if let Some(Value::Array(_)) = node.map.get("items")
-            && node.dialect.keyword("items").and_then(|k| k.subschemas)
-                == Some(SubschemaPosition::Single)
-        {
-            findings.push(LintFinding {
-                rule: LintRule::ItemsArray,
-                location: node.at.push("items"),
-                message: format!(
-                    "\"items\" holds an array, which draft {} does not allow; write the tuple as \"prefixItems\"",
-                    draft_name(node.dialect.spec_version)
-                ),
-            });
-        }
+    if node.known
+        && let Some(Value::Array(_)) = node.map.get("items")
+        && node.dialect.keyword("items").and_then(|k| k.subschemas)
+            == Some(SubschemaPosition::Single)
+    {
+        findings.push(LintFinding {
+            rule: LintRule::ItemsArray,
+            location: node.at.push("items"),
+            message: format!(
+                "\"items\" holds an array, which draft {} does not allow; write the tuple as \"prefixItems\"",
+                draft_name(node.dialect.spec_version)
+            ),
+        });
     }
     if defined("const") && node.map.contains_key("const") && node.map.contains_key("enum") {
         findings.push(LintFinding {
@@ -427,8 +801,12 @@ fn lint_node(node: &SchemaNode<'_>, targets: &[JsonPointer], findings: &mut Vec<
             });
         }
     }
-    required_undeclared(node, findings);
-    inapplicable_keywords(node, findings);
+    required_undeclared(node, &mut surroundings.patterns, findings);
+    dependent_required_undeclared(node, &mut surroundings.patterns, findings);
+    if let Some(types) = declared_types(node.map) {
+        inapplicable_keywords(node, &types, findings);
+        inapplicable_format(node, &types, findings);
+    }
 }
 
 /// Keywords that only annotate: in a draft that does not define one, it changes no verdict, and
@@ -454,22 +832,17 @@ const ANNOTATIONS: [&str; 11] = [
 /// (`#/$defs/a` in draft 7 resolves as a plain JSON Pointer).
 fn keyword_findings(
     node: &SchemaNode<'_>,
-    targets: &[JsonPointer],
+    surroundings: &Surroundings<'_>,
     findings: &mut Vec<LintFinding>,
 ) {
-    for key in node.map.keys() {
+    for (key, value) in node.map {
         if node.dialect.keyword(key).is_some() || key.starts_with("x-") || node.openapi.allows(key)
         {
             continue;
         }
         let draft: &str = draft_name(node.dialect.spec_version);
         if Dialect::is_standard_keyword(key) {
-            let at: JsonPointer = node.at.push(key);
-            if ANNOTATIONS.contains(&key.as_str())
-                || targets
-                    .iter()
-                    .any(|target: &JsonPointer| target.segments().take(at.len()).eq(at.segments()))
-            {
+            if ANNOTATIONS.contains(&key.as_str()) || surroundings.is_pointed_into(value) {
                 continue;
             }
             let others: Vec<&str> = [
@@ -498,7 +871,7 @@ fn keyword_findings(
             }
             findings.push(LintFinding {
                 rule: LintRule::OtherDraftKeyword,
-                location: at,
+                location: node.at.push(key),
                 message,
             });
         } else if let Some(near) = nearest_keyword(key, node.dialect) {
@@ -510,6 +883,48 @@ fn keyword_findings(
                 ),
             });
         }
+    }
+}
+
+/// `ignored-ref-sibling` for `node`, whose `$ref` makes its siblings ignored: each other keyword
+/// of its draft. Not reported: what only annotates or identifies (tools read a `description`
+/// beside a `$ref`, and a root names itself with `$schema` and `$id`), definitions, and a keyword
+/// a reference points into, which all do their work whatever the validator ignores. Nor is a
+/// keyword that only restates what the schema the `$ref` ends at says (`"type": "object"` beside
+/// a `$ref` to an object), as nothing is lost, or one that might ([`RefEnd::Unsure`]).
+fn ignored_ref_siblings<'a>(
+    node: &'a SchemaNode<'a>,
+    surroundings: &mut Surroundings<'a>,
+    findings: &mut Vec<LintFinding>,
+) {
+    if !node.known {
+        return;
+    }
+    let end: RefEnd<'a> = surroundings.end_of_ref(node);
+    for (key, value) in node.map {
+        let is_restated: bool = match end {
+            RefEnd::Schema(schema) => schema
+                .get(key)
+                .is_some_and(|stated: &Value| json_equal(stated, value)),
+            RefEnd::Nowhere => false,
+            RefEnd::Unsure => true,
+        };
+        if is_restated
+            || key == "$ref"
+            || node.dialect.keyword(key).is_none()
+            || NON_ASSERTING.contains(&key.as_str())
+            || ANNOTATIONS.contains(&key.as_str())
+            || surroundings.is_pointed_into(value)
+        {
+            continue;
+        }
+        findings.push(LintFinding {
+            rule: LintRule::IgnoredRefSibling,
+            location: node.at.push(key),
+            message: format!(
+                "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\""
+            ),
+        });
     }
 }
 
@@ -592,47 +1007,321 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
     previous[b.len()]
 }
 
-/// `required-undeclared` for `node`.
-fn required_undeclared(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>) {
-    let (Some(Value::Array(required)), Some(Value::Bool(false))) = (
-        node.map.get("required"),
-        node.map.get("additionalProperties"),
-    ) else {
-        return;
+/// The patterns the rules matched names with, each compiled once; `None` for one that does not
+/// compile.
+struct Patterns<'a>(HashMap<&'a str, Option<EcmaRegex>>);
+
+impl<'a> Patterns<'a> {
+    /// Whether `pattern` may match `name`. One that does not compile, or that the matcher cannot
+    /// decide, may.
+    fn may_match(&mut self, pattern: &'a str, name: &str) -> bool {
+        self.0
+            .entry(pattern)
+            .or_insert_with(|| ecma_regex::compile(pattern).ok())
+            .as_ref()
+            .and_then(|regex: &EcmaRegex| regex.is_match(name))
+            .unwrap_or(true)
+    }
+}
+
+/// Whether `node` has `additionalProperties: false` and no `properties` or `patternProperties`
+/// entry that may apply to `name`.
+fn is_forbidden<'a>(node: &SchemaNode<'a>, name: &str, patterns: &mut Patterns<'a>) -> bool {
+    let entries = |key: &str| -> Option<&'a Map<String, Value>> {
+        node.map
+            .get(key)
+            .and_then(Value::as_object)
+            .filter(|_| node.dialect.keyword(key).is_some())
     };
-    let properties: Option<&Map<String, Value>> =
-        node.map.get("properties").and_then(Value::as_object);
-    let patterns: Option<&Map<String, Value>> = node
-        .map
-        .get("patternProperties")
-        .and_then(Value::as_object)
-        .filter(|_| node.dialect.keyword("patternProperties").is_some());
-    for (index, name) in required.iter().enumerate() {
-        let Some(name) = name.as_str() else {
+    node.map.get("additionalProperties") == Some(&Value::Bool(false))
+        && !entries("properties").is_some_and(|properties| properties.contains_key(name))
+        && !entries("patternProperties").is_some_and(|entries| {
+            entries
+                .keys()
+                .any(|pattern: &String| patterns.may_match(pattern, name))
+        })
+}
+
+/// The strings in the array `value`, each with its index.
+fn names_in(value: Option<&Value>) -> Vec<(usize, &str)> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, name)| name.as_str().map(|name: &str| (index, name)))
+        .collect()
+}
+
+/// `required-undeclared` for `node`.
+fn required_undeclared<'a>(
+    node: &SchemaNode<'a>,
+    patterns: &mut Patterns<'a>,
+    findings: &mut Vec<LintFinding>,
+) {
+    for (index, name) in names_in(node.map.get("required")) {
+        if is_forbidden(node, name, patterns) {
+            findings.push(LintFinding {
+                rule: LintRule::RequiredUndeclared,
+                location: node.at.push("required").push(&index.to_string()),
+                message: format!(
+                    "\"{name}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid"
+                ),
+            });
+        }
+    }
+}
+
+/// `dependent-required-undeclared` for `node`: in `dependentRequired` and the arrays of
+/// `dependencies`, an entry whose own property is forbidden (it never applies), else each
+/// forbidden property the entry requires.
+fn dependent_required_undeclared<'a>(
+    node: &SchemaNode<'a>,
+    patterns: &mut Patterns<'a>,
+    findings: &mut Vec<LintFinding>,
+) {
+    for key in ["dependentRequired", "dependencies"] {
+        let Some(Value::Object(entries)) = node.map.get(key) else {
             continue;
         };
-        if properties.is_some_and(|p| p.contains_key(name)) {
+        if node.dialect.keyword(key).is_none() {
             continue;
         }
-        // A pattern that does not compile, or that the matcher cannot decide, may allow it.
-        if patterns.is_some_and(|patterns| {
-            patterns.keys().any(|pattern: &String| {
-                ecma_regex::compile(pattern)
-                    .ok()
-                    .and_then(|regex| regex.is_match(name))
-                    .is_none_or(|matched: bool| matched)
-            })
-        }) {
-            continue;
+        for (property, required) in entries {
+            let required: Vec<(usize, &str)> = names_in(Some(required));
+            if required.is_empty() {
+                continue;
+            }
+            let at: JsonPointer = node.at.push(key).push(property);
+            if is_forbidden(node, property, patterns) {
+                findings.push(LintFinding {
+                    rule: LintRule::DependentRequiredUndeclared,
+                    location: at,
+                    message: format!(
+                        "\"additionalProperties\": false forbids \"{property}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies"
+                    ),
+                });
+                continue;
+            }
+            for (index, name) in required {
+                if is_forbidden(node, name, patterns) {
+                    findings.push(LintFinding {
+                        rule: LintRule::DependentRequiredUndeclared,
+                        location: at.push(&index.to_string()),
+                        message: format!(
+                            "\"{property}\" requires \"{name}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{property}\" is valid"
+                        ),
+                    });
+                }
+            }
         }
-        findings.push(LintFinding {
-            rule: LintRule::RequiredUndeclared,
-            location: node.at.push("required").push(&index.to_string()),
-            message: format!(
-                "\"{name}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid"
-            ),
-        });
     }
+}
+
+/// `required-unevaluated` for each schema object: the `required` names beside
+/// `unevaluatedProperties: false` that no keyword of it, or of a schema it applies to the same
+/// object, can evaluate, whatever the object ([`in_place`]).
+///
+/// What the `$ref`s name is read in a second pass, in the sets [`asked_together`] makes.
+fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut Vec<LintFinding>) {
+    let schemas: &'a Schemas<'a> = surroundings.schemas;
+    // Each schema object with the names not evaluated so far.
+    let mut open: Vec<(&'a SchemaNode<'a>, Vec<(usize, &'a str)>)> = Vec::new();
+    // What the `$ref`s of each of `open` name.
+    let mut references: Vec<Vec<&'a Map<String, Value>>> = Vec::new();
+    for node in &schemas.nodes {
+        if !node.known
+            || node.ignores_ref_siblings()
+            || node.dialect.keyword("unevaluatedProperties").is_none()
+            || node.map.get("unevaluatedProperties") != Some(&Value::Bool(false))
+        {
+            continue;
+        }
+        let mut names: Vec<(usize, &'a str)> = names_in(node.map.get("required"));
+        let asks: HashSet<&'a str> = names.iter().map(|(_, name)| *name).collect();
+        let Some(own) = in_place(vec![node.map], asks, false, surroundings) else {
+            continue;
+        };
+        own.retain_unevaluated(node, &mut names);
+        if names.is_empty() {
+            continue;
+        }
+        references.push(own.references);
+        open.push((node, names));
+    }
+    for Asked { targets, askers } in asked_together(references) {
+        let names: HashSet<&'a str> = askers
+            .iter()
+            .flat_map(|asker: &usize| open[*asker].1.iter().map(|(_, name)| *name))
+            .collect();
+        let read: Option<InPlace<'a>> = in_place(targets, names, true, surroundings);
+        for asker in askers {
+            let (node, names) = &mut open[asker];
+            match &read {
+                Some(read) => read.retain_unevaluated(node, names),
+                None => names.clear(),
+            }
+        }
+    }
+    for (node, names) in open {
+        for (index, name) in names {
+            findings.push(LintFinding {
+                rule: LintRule::RequiredUnevaluated,
+                location: node.at.push("required").push(&index.to_string()),
+                message: format!(
+                    "\"{name}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid"
+                ),
+            });
+        }
+    }
+}
+
+/// Targets of `$ref`s that [`required_unevaluated`] reads together.
+struct Asked<'a> {
+    targets: Vec<&'a Map<String, Value>>,
+    /// The schemas that refer to all of them, by index.
+    askers: Vec<usize>,
+}
+
+/// The targets in `references`, which holds those of each schema, in sets to read together: the
+/// ones only that schema refers to, and the ones it shares with others, which are read once for
+/// all the schemas that share the same ones. So a base that many schemas extend costs its size
+/// once, each schema is in at most two sets (memory is linear in the document), and none costs
+/// more than twice what following its `$ref`s on its own does.
+fn asked_together<'a>(mut references: Vec<Vec<&'a Map<String, Value>>>) -> Vec<Asked<'a>> {
+    let mut counts: HashMap<*const Map<String, Value>, usize> = HashMap::new();
+    for targets in &mut references {
+        targets.sort_unstable_by_key(|target| std::ptr::from_ref(*target));
+        targets.dedup_by_key(|target| std::ptr::from_ref(*target));
+        for target in targets {
+            *counts.entry(*target).or_default() += 1;
+        }
+    }
+    let mut asked: HashMap<Vec<*const Map<String, Value>>, Asked<'a>> = HashMap::new();
+    for (asker, targets) in references.into_iter().enumerate() {
+        let (alone, shared): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|target| counts[&std::ptr::from_ref(*target)] == 1);
+        for targets in [alone, shared] {
+            if targets.is_empty() {
+                continue;
+            }
+            let key: Vec<*const Map<String, Value>> = targets
+                .iter()
+                .map(|target| std::ptr::from_ref(*target))
+                .collect();
+            asked
+                .entry(key)
+                .or_insert_with(|| Asked {
+                    targets,
+                    askers: Vec::new(),
+                })
+                .askers
+                .push(asker);
+        }
+    }
+    asked.into_values().collect()
+}
+
+/// What [`in_place`] read.
+struct InPlace<'a> {
+    /// The names nothing evaluates.
+    unevaluated: HashSet<&'a str>,
+    /// What the `$ref`s it did not follow name.
+    references: Vec<&'a Map<String, Value>>,
+    /// The schema that holds `unevaluatedProperties`, which evaluates every name for any schema
+    /// but itself.
+    evaluates_rest: Option<*const Map<String, Value>>,
+}
+
+impl<'a> InPlace<'a> {
+    /// Leaves in `names` those that nothing read here evaluates for `node`.
+    fn retain_unevaluated(&self, node: &SchemaNode<'a>, names: &mut Vec<(usize, &'a str)>) {
+        if self
+            .evaluates_rest
+            .is_some_and(|map| !std::ptr::eq(map, node.map))
+        {
+            names.clear();
+        }
+        names.retain(|(_, name)| self.unevaluated.contains(name));
+    }
+}
+
+/// Which of `names` no keyword of the `start` schemas, or of a schema they apply to the same
+/// object, can evaluate, going through `$ref`s when `follow` is set. Any branch (`anyOf`, `if`,
+/// `dependentSchemas`...) counts as taken. `not` passes on no evaluated properties, so it is not
+/// read. `None` when in doubt: a dynamic reference, one that is not a JSON Pointer into this
+/// document, one that names nothing, or any reference in a document that embeds resources; and
+/// when every name is evaluated for any schema. Iterative; each schema is read once.
+fn in_place<'a>(
+    start: Vec<&'a Map<String, Value>>,
+    names: HashSet<&'a str>,
+    follow: bool,
+    surroundings: &mut Surroundings<'a>,
+) -> Option<InPlace<'a>> {
+    let mut found: InPlace<'a> = InPlace {
+        unevaluated: names,
+        references: Vec::new(),
+        evaluates_rest: None,
+    };
+    let mut read: HashSet<*const Map<String, Value>> = HashSet::new();
+    let mut stack: Vec<&'a Map<String, Value>> = start;
+    while let Some(map) = stack.pop() {
+        if !read.insert(map) {
+            continue;
+        }
+        if map.contains_key("additionalProperties")
+            || map.contains_key("$dynamicRef")
+            || map.contains_key("$recursiveRef")
+            || (map.contains_key("unevaluatedProperties")
+                && found.evaluates_rest.replace(map).is_some())
+        {
+            return None;
+        }
+        if let Some(Value::Object(properties)) = map.get("properties") {
+            if properties.len() < found.unevaluated.len() {
+                for name in properties.keys() {
+                    found.unevaluated.remove(name.as_str());
+                }
+            } else {
+                found
+                    .unevaluated
+                    .retain(|name: &&str| !properties.contains_key(*name));
+            }
+        }
+        if let Some(Value::Object(entries)) = map.get("patternProperties") {
+            for pattern in entries.keys() {
+                found
+                    .unevaluated
+                    .retain(|name: &&str| !surroundings.patterns.may_match(pattern, name));
+            }
+        }
+        if found.unevaluated.is_empty() {
+            return None;
+        }
+        if map.contains_key("$ref") {
+            match surroundings.ref_target(map) {
+                Some(Value::Object(target)) if follow => stack.push(target),
+                Some(Value::Object(target)) => found.references.push(target),
+                Some(Value::Bool(_)) => {}
+                _ => return None,
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(Value::Array(branches)) = map.get(key) {
+                stack.extend(branches.iter().filter_map(Value::as_object));
+            }
+        }
+        for key in ["if", "then", "else"] {
+            stack.extend(map.get(key).and_then(Value::as_object));
+        }
+        for key in ["dependentSchemas", "dependencies"] {
+            if let Some(Value::Object(entries)) = map.get(key) {
+                stack.extend(entries.values().filter_map(Value::as_object));
+            }
+        }
+    }
+    Some(found)
 }
 
 /// The instance type a keyword constrains, for keywords that constrain only one.
@@ -658,32 +1347,25 @@ fn constrained_type(keyword: &str) -> Option<&'static str> {
     })
 }
 
-/// `inapplicable-keyword` for `node`: only when its `type` is a valid type name or a non-empty
-/// array of them.
-fn inapplicable_keywords(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>) {
+/// The type names in `map`'s `type`: `None` unless it is a type name of drafts 4 and later or a
+/// non-empty array of them.
+fn declared_types(map: &Map<String, Value>) -> Option<Vec<&str>> {
     const TYPES: [&str; 7] = [
         "array", "boolean", "integer", "null", "number", "object", "string",
     ];
-    let Some(type_value) = node.map.get("type") else {
-        return;
-    };
-    let types: Vec<&str> = match type_value {
+    let types: Vec<&str> = match map.get("type")? {
         Value::String(name) => vec![name.as_str()],
-        Value::Array(names) if !names.is_empty() => {
-            let Some(names) = names
-                .iter()
-                .map(Value::as_str)
-                .collect::<Option<Vec<&str>>>()
-            else {
-                return;
-            };
-            names
-        }
-        _ => return,
+        Value::Array(names) => names
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<&str>>>()?,
+        _ => return None,
     };
-    if !types.iter().all(|t| TYPES.contains(t)) {
-        return;
-    }
+    (!types.is_empty() && types.iter().all(|t| TYPES.contains(t))).then_some(types)
+}
+
+/// `inapplicable-keyword` for `node`, whose `type` holds `types`.
+fn inapplicable_keywords(node: &SchemaNode<'_>, types: &[&str], findings: &mut Vec<LintFinding>) {
     for key in node.map.keys() {
         let Some(target) = constrained_type(key) else {
             continue;
@@ -697,15 +1379,93 @@ fn inapplicable_keywords(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>)
             rule: LintRule::InapplicableKeyword,
             location: node.at.push(key),
             message: format!(
-                "\"{key}\" applies only to {target}s, but \"type\": {type_value} excludes them, so it never applies"
+                "\"{key}\" applies only to {target}s, but \"type\": {} excludes them, so it never applies",
+                node.map["type"]
             ),
         });
     }
 }
 
-/// The root keywords that make no assertion of their own: a root holding only these (and
-/// unknown keys) is a container of definitions for other documents, so none of its definitions
-/// is unreachable.
+/// The types `format` describes: the formats of JSON Schema and of the `OpenAPI` Format Registry
+/// (<https://spec.openapis.org/registry/format/>), whose numeric ones are common in plain JSON
+/// Schema too. `None` for any other name, which may mean anything.
+fn format_types(format: &str) -> Option<&'static [&'static str]> {
+    Some(match format {
+        "date-time"
+        | "date"
+        | "time"
+        | "duration"
+        | "email"
+        | "idn-email"
+        | "hostname"
+        | "idn-hostname"
+        | "ipv4"
+        | "ipv6"
+        | "uri"
+        | "uri-reference"
+        | "iri"
+        | "iri-reference"
+        | "uri-template"
+        | "uuid"
+        | "json-pointer"
+        | "relative-json-pointer"
+        | "regex"
+        | "base64url"
+        | "binary"
+        | "char"
+        | "commonmark"
+        | "date-time-local"
+        | "html"
+        | "http-date"
+        | "ipv4-cidr"
+        | "ipv6-cidr"
+        | "language"
+        | "media-range"
+        | "password"
+        | "sf-binary"
+        | "sf-boolean"
+        | "sf-string"
+        | "sf-token"
+        | "time-local" => &["string"],
+        "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "float" | "double"
+        | "double-int" | "sf-decimal" | "sf-integer" => &["number"],
+        // `byte` is base64 text in `OpenAPI`, an unsigned 8-bit number to some other tools.
+        "byte" | "int64" | "uint64" | "decimal" | "decimal128" | "unixtime" => {
+            &["number", "string"]
+        }
+        _ => return None,
+    })
+}
+
+/// `inapplicable-format` for `node`, whose `type` holds `types`.
+fn inapplicable_format(node: &SchemaNode<'_>, types: &[&str], findings: &mut Vec<LintFinding>) {
+    let Some(format) = node.map.get("format").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(described) = format_types(format) else {
+        return;
+    };
+    let applies: bool = types.iter().any(|name: &&str| {
+        described.contains(name) || (*name == "integer" && described.contains(&"number"))
+    });
+    if applies {
+        return;
+    }
+    let plurals: Vec<String> = described.iter().map(|t: &&str| format!("{t}s")).collect();
+    findings.push(LintFinding {
+        rule: LintRule::InapplicableFormat,
+        location: node.at.push("format"),
+        message: format!(
+            "format \"{format}\" describes only {}, but \"type\": {} excludes them, so it never applies",
+            plurals.join(" and "),
+            node.map["type"]
+        ),
+    });
+}
+
+/// The keywords that make no assertion of their own: a schema object holding only these (and
+/// unknown keys) is a container of definitions for others to use, so none of the definitions it
+/// holds is unreachable.
 const NON_ASSERTING: [&str; 17] = [
     "$anchor",
     "$comment",
@@ -729,131 +1489,303 @@ const NON_ASSERTING: [&str; 17] = [
 /// The keys under which an object holds definitions.
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
-/// `unreachable-definition`: each root definition that no reference reachable from the root
-/// schema reaches. A reference reaches a definition when its fragment is a JSON Pointer through
-/// it (`#/$defs/a`, `#/$defs/a/properties/b`, whatever the part before `#`, so a reference to
-/// another document never hides a finding it should not, only the reverse). A definition that
-/// holds an id or an anchor may be reached by name, from this document or another, and counts
-/// as reached.
-fn unreachable_definitions(
-    document: &Value,
-    root: &Map<String, Value>,
-    dialect: Dialect,
-    known: bool,
-    settings: &JsonSchemaSettings,
-    findings: &mut Vec<LintFinding>,
-) {
-    let containers: Vec<(&str, &Map<String, Value>)> = DEFINITION_KEYS
-        .into_iter()
-        .filter(|key| dialect.keyword(key).is_some())
-        .filter_map(|key| root.get(key).and_then(Value::as_object).map(|m| (key, m)))
-        .filter(|(_, definitions)| !definitions.is_empty())
-        .collect();
-    let asserts: bool = root
-        .keys()
-        .any(|key| dialect.keyword(key).is_some() && !NON_ASSERTING.contains(&key.as_str()));
-    if containers.is_empty() || !asserts {
+/// A `$defs` or `definitions` entry `unreachable-definition` may report.
+struct Definition<'a> {
+    at: JsonPointer,
+    value: &'a Value,
+}
+
+/// `unreachable-definition`: each definition of the document that no reference reachable from the root schema reaches; of nested ones, only the outermost.
+///
+/// A reference reaches a definition when its fragment is a JSON Pointer to it or through it
+/// (`#/$defs/a`, `#/$defs/a/properties/b`): from its own resource and from the document's root,
+/// and with a URI before `#` from every resource in the document, so the base URIs need no
+/// resolving and a doubt only ever hides a finding. A definition that holds an id or an anchor
+/// may be reached by name, from this document or another, and counts as reached. So does one held
+/// by a reached object that asserts nothing itself.
+fn unreachable_definitions(schemas: &Schemas<'_>, findings: &mut Vec<LintFinding>) {
+    let mut definitions: BTreeMap<String, Definition<'_>> = BTreeMap::new();
+    let mut holders: HashMap<*const Value, &SchemaNode<'_>> = HashMap::new();
+    for node in schemas.nodes.iter().filter(|node| node.known) {
+        for (key, at, value) in subschemas(node.map, &node.at, node.dialect) {
+            if DEFINITION_KEYS.contains(&key) {
+                holders.insert(value, node);
+                definitions.insert(at.as_str().to_string(), Definition { at, value });
+            }
+        }
+    }
+    if definitions.is_empty() {
         return;
     }
-    let mut reached: BTreeSet<(&str, &str)> = BTreeSet::new();
-    // The root without its definitions, then each definition reached, once.
-    let mut to_walk: Vec<(JsonPointer, &Value)> = Vec::new();
-    let root_nodes: Vec<SchemaNode<'_>> = schema_nodes(
-        document,
-        JsonPointer::root(),
-        dialect,
-        known,
-        OpenApiKeywords::None,
-        settings,
-        &DEFINITION_KEYS,
-    );
-    for (key, definitions) in &containers {
-        for (name, definition) in *definitions {
-            let at: JsonPointer = JsonPointer::root().push(key).push(name);
-            let named: bool = schema_nodes(
-                definition,
-                at.clone(),
-                dialect,
-                known,
-                OpenApiKeywords::None,
-                settings,
-                &[],
-            )
-            .iter()
-            .any(|node: &SchemaNode<'_>| {
-                [
-                    node.dialect.id_keyword(),
-                    "$anchor",
-                    "$dynamicAnchor",
-                    "$recursiveAnchor",
-                ]
-                .iter()
-                .any(|k| node.map.contains_key(*k))
-            });
-            if named && reached.insert((key, name.as_str())) {
-                to_walk.push((at, definition));
-            }
+    let mut walk: Walk<'_> = Walk::new(schemas, holders);
+    for node in &schemas.nodes {
+        let named: bool = [
+            node.dialect.id_keyword(),
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+        ]
+        .iter()
+        .any(|key: &&str| node.map.contains_key(*key));
+        if named {
+            walk.follow_from(schemas.document, &node.at, node);
+        }
+        if node.at.is_empty() {
+            walk.to_read.push((node.map, node));
         }
     }
-    let mut references: Vec<String> = references_of(&root_nodes);
-    loop {
-        for reference in references.drain(..) {
-            let Some(target) = definition_of(&reference) else {
-                continue;
-            };
-            for (key, definitions) in &containers {
-                if *key != target.0 {
-                    continue;
-                }
-                if let Some((name, definition)) = definitions.get_key_value(&target.1)
-                    && reached.insert((key, name.as_str()))
-                {
-                    to_walk.push((JsonPointer::root().push(key).push(name), definition));
-                }
-            }
+    walk.run();
+    let is_reached = |definition: &Definition<'_>| {
+        walk.passed
+            .contains(&std::ptr::from_ref::<Value>(definition.value))
+    };
+    for definition in definitions.values() {
+        if is_reached(definition)
+            || (1..definition.at.len()).any(|len: usize| {
+                definitions
+                    .get(definition.at.truncate(len).as_str())
+                    .is_some_and(|outer: &Definition<'_>| !is_reached(outer))
+            })
+        {
+            continue;
         }
-        let Some((at, definition)) = to_walk.pop() else {
-            break;
-        };
-        references = references_of(&schema_nodes(
-            definition,
-            at,
-            dialect,
-            known,
-            OpenApiKeywords::None,
-            settings,
-            &[],
-        ));
+        findings.push(LintFinding {
+            rule: LintRule::UnreachableDefinition,
+            location: definition.at.clone(),
+            message: "no \"$ref\" from the root schema reaches this definition, so it is unused"
+                .to_string(),
+        });
     }
-    for (key, definitions) in &containers {
-        for name in definitions.keys() {
-            if !reached.contains(&(*key, name.as_str())) {
-                findings.push(LintFinding {
-                    rule: LintRule::UnreachableDefinition,
-                    location: JsonPointer::root().push(key).push(name),
-                    message:
-                        "no \"$ref\" from the root schema reaches this definition, so it is unused"
-                            .to_string(),
-                });
-            }
+}
+
+/// A walk through every reference of the schema objects it is given to read, of their subschemas
+/// and of what the references lead to, a schema object or not (a reference may point under an
+/// unknown keyword).
+struct Walk<'a> {
+    schemas: &'a Schemas<'a>,
+    /// The definitions to enter only once a reference leads to them or into them, by address,
+    /// each with the object that holds it.
+    definitions: HashMap<*const Value, &'a SchemaNode<'a>>,
+    /// The values the references lead to or through, by address, and the definitions of an
+    /// object that offers all of its own.
+    passed: HashSet<*const Value>,
+    /// The references followed, each as the start of the resource it is relative to (`None` for
+    /// any) and its JSON Pointer.
+    followed: HashSet<(Option<*const Value>, String)>,
+    /// Where references relative to any resource lead, the resources themselves first.
+    places: Vec<Place<'a>>,
+    /// The objects still to read, each with the schema object whose draft and resource apply
+    /// there when it is none itself.
+    to_read: Vec<(&'a Map<String, Value>, &'a SchemaNode<'a>)>,
+}
+
+/// The values one JSON Pointer names, relative to each schema resource of the document.
+struct Place<'a> {
+    /// Each with the nearest schema object on the way to it, itself included.
+    values: Vec<(&'a Value, Option<&'a SchemaNode<'a>>)>,
+    /// Whether [`Walk::passed`] holds `values`.
+    passed: bool,
+    /// The places one segment further, as indexes in [`Walk::places`]; `None` until asked for.
+    next: Option<HashMap<Cow<'a, str>, usize>>,
+}
+
+impl<'a> Place<'a> {
+    fn new(values: Vec<(&'a Value, Option<&'a SchemaNode<'a>>)>) -> Place<'a> {
+        Place {
+            values,
+            passed: false,
+            next: None,
         }
     }
 }
 
-/// The references the schema objects in `nodes` make: `$ref`, and `$dynamicRef` and
-/// `$recursiveRef` where their dialect defines them.
-fn references_of(nodes: &[SchemaNode<'_>]) -> Vec<String> {
-    let mut references: Vec<String> = Vec::new();
-    for node in nodes {
-        for key in ["$ref", "$dynamicRef", "$recursiveRef"] {
-            if let Some(reference) = node.map.get(key).and_then(Value::as_str)
-                && (key == "$ref" || node.dialect.keyword(key).is_some())
-            {
-                references.push(reference.to_string());
+impl<'a> Walk<'a> {
+    fn new(
+        schemas: &'a Schemas<'a>,
+        definitions: HashMap<*const Value, &'a SchemaNode<'a>>,
+    ) -> Walk<'a> {
+        let embedded = schemas
+            .nodes
+            .iter()
+            .filter(|node: &&SchemaNode<'a>| {
+                std::ptr::eq(node.resource.start, node.value) && !node.at.is_empty()
+            })
+            .map(|node: &SchemaNode<'a>| (node.value, Some(node)));
+        let resources: Vec<(&'a Value, Option<&'a SchemaNode<'a>>)> =
+            std::iter::once((schemas.document, schemas.node(schemas.document)))
+                .chain(embedded)
+                .collect();
+        Walk {
+            schemas,
+            definitions,
+            passed: HashSet::new(),
+            followed: HashSet::new(),
+            places: vec![Place::new(resources)],
+            to_read: Vec::new(),
+        }
+    }
+
+    /// Reads all there is to read.
+    fn run(&mut self) {
+        let mut read: HashSet<*const Map<String, Value>> = HashSet::new();
+        while let Some((map, context)) = self.to_read.pop() {
+            if !read.insert(map) {
+                continue;
+            }
+            let node: &'a SchemaNode<'a> = self
+                .schemas
+                .by_map
+                .get(&std::ptr::from_ref(map))
+                .map_or(context, |index: &usize| &self.schemas.nodes[*index]);
+            // A holder of definitions that asserts nothing itself offers all of them.
+            let asserts: bool = map.keys().any(|key: &String| {
+                node.dialect.keyword(key).is_some() && !NON_ASSERTING.contains(&key.as_str())
+            });
+            for (_, _, child) in subschemas(map, &JsonPointer::root(), node.dialect) {
+                if !self.definitions.contains_key(&std::ptr::from_ref(child)) {
+                    self.read_later(child, node);
+                } else if !asserts {
+                    self.pass(child);
+                }
+            }
+            for reference in references_in(map, node.dialect) {
+                self.follow(reference, node);
             }
         }
     }
-    references
+
+    /// Follows `reference`, written in `node` or in what `node` is the context of: from its own
+    /// resource and from the document's root, and with a URI before `#` from every resource.
+    fn follow(&mut self, reference: &str, node: &'a SchemaNode<'a>) {
+        let Some(pointer) = fragment_pointer(reference) else {
+            return;
+        };
+        let document: &'a Value = self.schemas.document;
+        let resource: &'a Value = node.resource.start;
+        let base: Option<*const Value> = reference
+            .starts_with('#')
+            .then_some(std::ptr::from_ref(resource));
+        if !self.followed.insert((base, pointer.as_str().to_string())) {
+            return;
+        }
+        if base.is_none() {
+            self.follow_from_every_resource(&pointer, node);
+            return;
+        }
+        self.follow_from(document, &pointer, node);
+        if !std::ptr::eq(document, resource) {
+            self.follow_from(resource, &pointer, node);
+        }
+    }
+
+    /// Passes every value on the way from `base` along `pointer`, and reads what `pointer` ends
+    /// at. `context` applies until a schema object is on the way.
+    fn follow_from(
+        &mut self,
+        base: &'a Value,
+        pointer: &JsonPointer,
+        mut context: &'a SchemaNode<'a>,
+    ) {
+        let mut value: &'a Value = base;
+        for segment in pointer.segments() {
+            context = self.schemas.node(value).unwrap_or(context);
+            let child: Option<&'a Value> = match value {
+                Value::Object(map) => map.get(segment),
+                Value::Array(items) => segment
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index: usize| items.get(index)),
+                _ => None,
+            };
+            let Some(child) = child else {
+                return;
+            };
+            value = child;
+            self.pass(value);
+        }
+        self.read_later(value, context);
+    }
+
+    /// [`Walk::follow_from`] each resource. The values the pointers name are grouped by pointer
+    /// ([`Place`]), so many references cost their own length and what they lead to, not the
+    /// number of resources each.
+    fn follow_from_every_resource(&mut self, pointer: &JsonPointer, context: &'a SchemaNode<'a>) {
+        let mut at: usize = 0;
+        for segment in pointer.segments() {
+            if self.places[at].next.is_none() {
+                self.find_next_places(at);
+            }
+            let next: Option<usize> = self.places[at]
+                .next
+                .as_ref()
+                .and_then(|next| next.get(segment).copied());
+            let Some(next) = next else {
+                return;
+            };
+            at = next;
+            if !std::mem::replace(&mut self.places[at].passed, true) {
+                for (value, _) in self.places[at].values.clone() {
+                    self.pass(value);
+                }
+            }
+        }
+        for (value, node) in self.places[at].values.clone() {
+            self.read_later(value, node.unwrap_or(context));
+        }
+    }
+
+    /// Fills in [`Place::next`] of the place at index `at`.
+    fn find_next_places(&mut self, at: usize) {
+        let mut next: HashMap<Cow<'a, str>, usize> = HashMap::new();
+        for (value, context) in self.places[at].values.clone() {
+            let children: Vec<(Cow<'a, str>, &'a Value)> = match value {
+                Value::Object(map) => map
+                    .iter()
+                    .map(|(key, child)| (Cow::Borrowed(key.as_str()), child))
+                    .collect(),
+                Value::Array(items) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| (Cow::Owned(index.to_string()), child))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for (segment, child) in children {
+                let place: usize = *next.entry(segment).or_insert_with(|| {
+                    self.places.push(Place::new(Vec::new()));
+                    self.places.len() - 1
+                });
+                self.places[place]
+                    .values
+                    .push((child, self.schemas.node(child).or(context)));
+            }
+        }
+        self.places[at].next = Some(next);
+    }
+
+    /// Marks `value` as passed, and a definition as one to read.
+    fn pass(&mut self, value: &'a Value) {
+        if self.passed.insert(value)
+            && let Some(holder) = self.definitions.get(&std::ptr::from_ref(value))
+        {
+            self.read_later(value, holder);
+        }
+    }
+
+    fn read_later(&mut self, value: &'a Value, context: &'a SchemaNode<'a>) {
+        if let Value::Object(map) = value {
+            self.to_read.push((map, context));
+        }
+    }
+}
+
+/// The references the schema object `map`, read in `dialect`, makes: `$ref`, and `$dynamicRef`
+/// and `$recursiveRef` where the dialect defines them.
+fn references_in(map: &Map<String, Value>, dialect: Dialect) -> impl Iterator<Item = &str> {
+    ["$ref", "$dynamicRef", "$recursiveRef"]
+        .into_iter()
+        .filter(move |key: &&str| *key == "$ref" || dialect.keyword(key).is_some())
+        .filter_map(|key: &str| map.get(key).and_then(Value::as_str))
 }
 
 /// The JSON Pointer a reference's fragment holds, whatever the URI before `#`.
@@ -862,13 +1794,9 @@ fn fragment_pointer(reference: &str) -> Option<JsonPointer> {
     JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
 }
 
-/// The definition a reference's fragment points through: its container key and its name.
-fn definition_of(reference: &str) -> Option<(&'static str, String)> {
-    let pointer: JsonPointer = fragment_pointer(reference)?;
-    let mut segments = pointer.segments();
-    let key: &str = segments.next()?;
-    let container: &'static str = DEFINITION_KEYS.into_iter().find(|k| *k == key)?;
-    Some((container, segments.next()?.to_string()))
+/// `uri` up to its `#`.
+fn without_fragment(uri: &str) -> &str {
+    uri.split_once('#').map_or(uri, |(uri, _)| uri)
 }
 
 /// A draft's short name in messages: `4`, `6`, `7`, `2019-09`, `2020-12` (drafts 0 to 3 and 5
@@ -899,12 +1827,14 @@ fn join_and(items: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
-    use super::{LintFinding, LintRule, lint};
+    use super::{Asked, LintFinding, LintRule, UnknownLintRule, asked_together, lint};
     use crate::diagnostics::Severity;
     use crate::json_pointer::JsonPointer;
-    use crate::json_schema::{InputFormat, JsonSchemaSettings, SpecVersion};
+    use crate::json_schema::{
+        InputFormat, JsonSchemaSettings, OpenApiError, RefSiblings, SpecVersion,
+    };
 
     const DRAFT4: &str = "http://json-schema.org/draft-04/schema#";
     const DRAFT6: &str = "http://json-schema.org/draft-06/schema#";
@@ -924,10 +1854,21 @@ mod tests {
         schema: &serde_json::Value,
         settings: &JsonSchemaSettings,
     ) -> Vec<(String, &'static str)> {
-        lint(schema, settings)
+        lint(schema, settings, &[])
+            .expect("a JSON Schema or OpenAPI 3.x document")
             .into_iter()
             .map(|f: LintFinding| (f.location.as_str().to_string(), f.rule.diagnostic().name))
             .collect()
+    }
+
+    /// The findings with default settings.
+    fn found_by_default(schema: &serde_json::Value) -> Vec<LintFinding> {
+        lint(schema, &JsonSchemaSettings::default(), &[]).expect("a JSON Schema document")
+    }
+
+    /// Settings with `siblings` as the `ref_siblings` override.
+    fn ref_siblings(siblings: RefSiblings) -> JsonSchemaSettings {
+        JsonSchemaSettings::builder().ref_siblings(siblings).build()
     }
 
     fn pairs(items: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
@@ -959,7 +1900,7 @@ mod tests {
         let expected: Vec<String> = vec![
             "/minLenght: \"minLenght\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"minLength\"? [unknown-keyword]".to_string(),
         ];
-        let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
+        let actual: Vec<String> = found_by_default(&schema)
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -989,7 +1930,7 @@ mod tests {
             "\"reqiured\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"required\"?".to_string(),
             "\"tpye\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"type\"?".to_string(),
         ];
-        let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
+        let actual: Vec<String> = found_by_default(&schema)
             .into_iter()
             .map(|f: LintFinding| f.message)
             .collect();
@@ -1012,7 +1953,7 @@ mod tests {
         let expected: Vec<String> = vec![
             "\"additionalproperties\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"additionalProperties\"?".to_string(),
         ];
-        let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
+        let actual: Vec<String> = found_by_default(&schema)
             .into_iter()
             .map(|f: LintFinding| f.message)
             .collect();
@@ -1047,7 +1988,7 @@ mod tests {
         let expected: Vec<String> = vec![
             "\"$defs\" is not a draft 7 keyword, so it is ignored (drafts 2019-09 and 2020-12 define it); use \"definitions\"".to_string(),
         ];
-        let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
+        let actual: Vec<String> = found_by_default(&schema)
             .into_iter()
             .map(|f: LintFinding| f.message)
             .collect();
@@ -1068,6 +2009,63 @@ mod tests {
         });
         let expected: Vec<(String, &str)> = pairs(&[("/dependentSchemas", "other-draft-keyword")]);
         let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_keyword_an_operation_schema_points_into_is_not_reported() {
+        let operation = |reference: &str| json!({"get": {"responses": {"200": {"content": {"a/b": {"schema": {"$ref": reference}}}}}}});
+        let schema = json!({
+            "openapi": "3.0.3",
+            "paths": {
+                "/a": operation("#/components/schemas/A/properties/x"),
+                "/d": operation("#/components/schemas/D/$defs/x")
+            },
+            "components": {"schemas": {
+                "A": {"$ref": "#/components/schemas/B", "properties": {"x": {}}},
+                "B": {},
+                "C": {"$ref": "#/components/schemas/B", "properties": {"x": {}}},
+                "D": {"type": "object", "$defs": {"x": {}}}
+            }}
+        });
+        let expected: Found = pairs(&[("/components/schemas/C/properties", "ignored-ref-sibling")]);
+        let actual: Found = found_with(&schema, &openapi());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_keyword_pointed_into_from_under_an_unknown_keyword_is_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "type": "object",
+            "shared": {
+                "used": {"$ref": "#/definitions/a/items"},
+                "unused": {"$ref": "#/definitions/a/contains"}
+            },
+            "properties": {"q": {"$ref": "#/shared/used"}},
+            "definitions": {"a": {"$ref": "#/definitions/b", "items": {}, "contains": {}}, "b": {}}
+        });
+        let expected: Found = pairs(&[("/definitions/a/contains", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_keyword_pointed_into_through_another_resource_is_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "a": {"$ref": "http://e/c#/$defs/x"},
+                "b": {"$ref": "http://unknown/#/$defs/y/anyOf/0"}
+            },
+            "definitions": {
+                "c": {"$id": "http://e/c", "$defs": {"x": {}}},
+                "d": {"$id": "http://e/d", "$defs": {"y": {"anyOf": [{}]}}},
+                "e": {"$id": "http://e/e", "dependentSchemas": {"z": {}}}
+            }
+        });
+        let expected: Found = pairs(&[("/definitions/e/dependentSchemas", "other-draft-keyword")]);
+        let actual: Found = found(&schema);
         assert_eq!(expected, actual);
     }
 
@@ -1123,7 +2121,7 @@ mod tests {
         let actual: Vec<Vec<String>> = schemas
             .iter()
             .map(|schema: &serde_json::Value| {
-                lint(schema, &JsonSchemaSettings::default())
+                found_by_default(schema)
                     .into_iter()
                     .map(|f: LintFinding| f.message)
                     .collect()
@@ -1262,13 +2260,119 @@ mod tests {
     }
 
     #[test]
-    fn an_openapi_document_of_an_unsupported_version_has_no_findings() {
+    fn a_document_that_is_not_openapi_3_is_the_error_parsing_gives() {
+        let documents: Vec<serde_json::Value> = vec![
+            json!({"openapi": "2.0", "components": {"schemas": {"Pet": {"minLenght": 1}}}}),
+            json!({"swagger": "2.0", "definitions": {"Pet": {"minLenght": 1}}}),
+            json!({"type": "string", "minLenght": 1}),
+            json!([1]),
+            json!({"openapi": "3.0.3", "components": {"schemas": []}}),
+            json!({"openapi": "3.0.3", "paths": []}),
+            json!({"openapi": "3.1.0", "webhooks": 1}),
+            json!({"openapi": "3.1.0", "paths": {"/a": {"$ref": "#/components/pathItems/None"}}}),
+        ];
+        let expected: Vec<Result<usize, OpenApiError>> = vec![
+            Err(OpenApiError::UnsupportedVersion {
+                version: "2.0".to_string(),
+            }),
+            Err(OpenApiError::MissingVersion),
+            Err(OpenApiError::MissingVersion),
+            Err(OpenApiError::MissingVersion),
+            Err(OpenApiError::InvalidComponents),
+            Err(OpenApiError::InvalidPaths),
+            Err(OpenApiError::InvalidWebhooks),
+            Err(OpenApiError::UnresolvedReference {
+                reference: "#/components/pathItems/None".to_string(),
+            }),
+        ];
+        let actual: Vec<Result<usize, OpenApiError>> = documents
+            .iter()
+            .map(|document: &serde_json::Value| {
+                lint(document, &openapi(), &[]).map(|findings: Vec<LintFinding>| findings.len())
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_inline_schemas_of_operations_are_linted_once_each() {
         let document = json!({
-            "openapi": "2.0",
-            "components": {"schemas": {"Pet": {"minLenght": 1}}}
+            "openapi": "3.1.0",
+            "paths": {"/pets": {
+                "parameters": [{"name": "q", "in": "query", "schema": {"type": "string", "minimum": 1}}],
+                "get": {
+                    "parameters": [{"$ref": "#/components/parameters/Limit"}],
+                    "responses": {"200": {"content": {"application/json": {
+                        "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Pet"}, "maxLength": 1}
+                    }}}}
+                },
+                "post": {
+                    "parameters": [{"$ref": "#/components/parameters/Limit"}],
+                    "requestBody": {"content": {"application/json": {
+                        "schema": {"properties": {"a": {"minLenght": 1}}}
+                    }}}
+                }
+            }},
+            "webhooks": {"new": {"post": {"requestBody": {"content": {"application/json": {
+                "schema": {"enum": [1], "const": 1}
+            }}}}}},
+            "components": {
+                "parameters": {"Limit": {"name": "limit", "in": "query", "schema": {"type": "integer", "format": "email"}}},
+                "schemas": {"Pet": {"type": "string", "properties": {}}}
+            }
         });
-        let expected: Vec<(String, &str)> = Vec::new();
+        let expected: Vec<(String, &str)> = pairs(&[
+            (
+                "/components/parameters/Limit/schema/format",
+                "inapplicable-format",
+            ),
+            ("/components/schemas/Pet/properties", "inapplicable-keyword"),
+            (
+                "/paths/~1pets/get/responses/200/content/application~1json/schema/maxLength",
+                "inapplicable-keyword",
+            ),
+            (
+                "/paths/~1pets/parameters/0/schema/minimum",
+                "inapplicable-keyword",
+            ),
+            (
+                "/paths/~1pets/post/requestBody/content/application~1json/schema/properties/a/minLenght",
+                "unknown-keyword",
+            ),
+            (
+                "/webhooks/new/post/requestBody/content/application~1json/schema/enum",
+                "enum-with-const",
+            ),
+        ]);
         let actual: Vec<(String, &str)> = found_with(&document, &openapi());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_30_ignores_ref_siblings_and_31_does_not() {
+        let document = |version: &str| {
+            json!({
+                "openapi": version,
+                "paths": {},
+                "components": {"schemas": {
+                    "Name": {"type": "string"},
+                    "Pet": {"properties": {"name": {
+                        "$ref": "#/components/schemas/Name", "minLength": 1, "description": "d", "nullable": true
+                    }}}
+                }}
+            })
+        };
+        let expected: Vec<Found> = vec![
+            pairs(&[(
+                "/components/schemas/Pet/properties/name/minLength",
+                "ignored-ref-sibling",
+            )]),
+            Vec::new(),
+        ];
+        let actual: Vec<Found> = vec![
+            found_with(&document("3.0.3"), &openapi()),
+            found_with(&document("3.1.0"), &openapi()),
+        ];
         assert_eq!(expected, actual);
     }
 
@@ -1359,22 +2463,19 @@ mod tests {
         let actual: Vec<Vec<(String, &str)>> = [DRAFT7, DRAFT2019, DRAFT2020]
             .iter()
             .map(|uri: &&str| {
-                lint(
-                    &json!({"$schema": uri, "items": [{}, {}]}),
-                    &JsonSchemaSettings::default(),
-                )
-                .into_iter()
-                .map(|f: LintFinding| {
-                    (
-                        f.location.as_str().to_string(),
-                        if f.message == message {
-                            message
-                        } else {
-                            "other"
-                        },
-                    )
-                })
-                .collect()
+                found_by_default(&json!({"$schema": uri, "items": [{}, {}]}))
+                    .into_iter()
+                    .map(|f: LintFinding| {
+                        (
+                            f.location.as_str().to_string(),
+                            if f.message == message {
+                                message
+                            } else {
+                                "other"
+                            },
+                        )
+                    })
+                    .collect()
             })
             .collect();
         assert_eq!(expected, actual);
@@ -1424,7 +2525,7 @@ mod tests {
             "/required/1: \"b\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid [required-undeclared]".to_string(),
             "/required/3: \"d\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid [required-undeclared]".to_string(),
         ];
-        let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
+        let actual: Vec<String> = found_by_default(&schema)
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1460,7 +2561,7 @@ mod tests {
         let expected: Vec<String> = vec![
             "\"minLength\" applies only to strings, but \"type\": \"integer\" excludes them, so it never applies".to_string(),
         ];
-        let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
+        let actual: Vec<String> = found_by_default(&schema)
             .into_iter()
             .map(|f: LintFinding| f.message)
             .collect();
@@ -1598,11 +2699,817 @@ mod tests {
             ("items-array", Severity::Error),
             ("enum-with-const", Severity::Warning),
             ("empty-combinator", Severity::Error),
+            ("ignored-ref-sibling", Severity::Warning),
+            ("dependent-required-undeclared", Severity::Warning),
+            ("required-unevaluated", Severity::Error),
+            ("inapplicable-format", Severity::Warning),
         ];
         let actual: Vec<(&str, Severity)> = LintRule::ALL
             .iter()
             .map(|rule: &LintRule| (rule.diagnostic().name, rule.diagnostic().severity))
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_rule_parses_from_its_name_or_code_and_nothing_else() {
+        let unknown = |given: &str| {
+            Err(UnknownLintRule {
+                given: given.to_string(),
+            })
+        };
+        let expected: Vec<Result<LintRule, UnknownLintRule>> = vec![
+            Ok(LintRule::UnknownKeyword),
+            Ok(LintRule::UnknownKeyword),
+            Ok(LintRule::InapplicableFormat),
+            unknown("unknown_keyword"),
+            unknown("JSRS02001-unknown-keyword"),
+            // Another area's diagnostic.
+            unknown("invalid-json"),
+            unknown(""),
+        ];
+        let actual: Vec<Result<LintRule, UnknownLintRule>> = [
+            "unknown-keyword",
+            "JSRS02001",
+            "jsrs02012",
+            "unknown_keyword",
+            "JSRS02001-unknown-keyword",
+            "invalid-json",
+            "",
+        ]
+        .into_iter()
+        .map(str::parse)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unknown_rule_names_the_rules_there_are() {
+        let expected: String = "no lint rule is named \"typo\"; the rules are unknown-keyword, other-draft-keyword, inapplicable-keyword, required-undeclared, unreachable-definition, items-array, enum-with-const, empty-combinator, ignored-ref-sibling, dependent-required-undeclared, required-unevaluated and inapplicable-format".to_string();
+        let actual: String = "typo"
+            .parse::<LintRule>()
+            .expect_err("no such rule")
+            .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn allowed_rules_are_left_out() {
+        let schema = json!({"minLenght": 1, "anyOf": [], "enum": [1], "const": 1});
+        let allow: [&[LintRule]; 3] = [
+            &[LintRule::EmptyCombinator],
+            &[LintRule::UnknownKeyword, LintRule::EnumWithConst],
+            &LintRule::ALL,
+        ];
+        let expected: Vec<Vec<LintRule>> = vec![
+            vec![LintRule::EnumWithConst, LintRule::UnknownKeyword],
+            vec![LintRule::EmptyCombinator],
+            Vec::new(),
+        ];
+        let actual: Vec<Vec<LintRule>> = allow
+            .into_iter()
+            .map(|allow: &[LintRule]| {
+                lint(&schema, &JsonSchemaSettings::default(), allow)
+                    .expect("a JSON Schema document")
+                    .into_iter()
+                    .map(|f: LintFinding| f.rule)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keywords_beside_a_ref_are_ignored_in_drafts_4_to_7_only() {
+        let schema = |draft: &str| json!({"$schema": draft, "properties": {"a": {"$ref": "#", "minLength": 1}}});
+        let finding: Found = pairs(&[("/properties/a/minLength", "ignored-ref-sibling")]);
+        let expected: Vec<Found> = vec![
+            finding.clone(),
+            finding.clone(),
+            finding,
+            Vec::new(),
+            Vec::new(),
+        ];
+        let actual: Vec<Found> = [DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020]
+            .iter()
+            .map(|draft: &&str| found(&schema(draft)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_ref_siblings_setting_decides_whether_siblings_are_ignored() {
+        let schema = |draft: &str| json!({"$schema": draft, "properties": {"a": {"$ref": "#", "minLength": 1}}});
+        let expected: Vec<Found> = vec![
+            Vec::new(),
+            pairs(&[("/properties/a/minLength", "ignored-ref-sibling")]),
+        ];
+        let actual: Vec<Found> = vec![
+            found_with(&schema(DRAFT7), &ref_siblings(RefSiblings::Evaluated)),
+            found_with(&schema(DRAFT2020), &ref_siblings(RefSiblings::Ignored)),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn annotations_definitions_and_pointed_at_keywords_beside_a_ref_are_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "$id": "http://example.com/root",
+            "$comment": "c",
+            "title": "t",
+            "description": "d",
+            "default": {},
+            "examples": [],
+            "$ref": "#/definitions/a",
+            "definitions": {"a": {"properties": {"b": {"$ref": "#/properties/c"}}}},
+            "properties": {"c": {}},
+            "x-extension": 1
+        });
+        let expected: Found = Vec::new();
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_ignored_sibling_is_reported_once_and_not_for_what_it_means() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"a": {
+                "$ref": "#",
+                "type": "string",
+                "minimum": 1,
+                "required": ["b"],
+                "additionalProperties": false,
+                "anyOf": [],
+                "minLenght": 1
+            }}
+        });
+        let expected: Found = pairs(&[
+            ("/properties/a/additionalProperties", "ignored-ref-sibling"),
+            ("/properties/a/anyOf", "ignored-ref-sibling"),
+            ("/properties/a/minLenght", "unknown-keyword"),
+            ("/properties/a/minimum", "ignored-ref-sibling"),
+            ("/properties/a/required", "ignored-ref-sibling"),
+            ("/properties/a/type", "ignored-ref-sibling"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_sibling_that_restates_the_refs_target_is_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "a": {"$ref": "#/definitions/a", "type": "object", "required": ["c"]},
+                "b": {"$ref": "other.json#/definitions/a", "type": "object"}
+            },
+            "definitions": {"a": {"type": "object", "required": ["b"]}}
+        });
+        let expected: Found = pairs(&[
+            ("/properties/a/required", "ignored-ref-sibling"),
+            ("/properties/b/type", "ignored-ref-sibling"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_restating_sibling_is_recognised_in_a_document_with_embedded_resources() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "$id": "http://e/root",
+            "properties": {
+                "pointer": {"$ref": "#/definitions/a", "type": "string"},
+                "uri": {"$ref": "http://e/c", "type": "object"},
+                "relative": {"$ref": "c#/definitions/a", "type": "number"},
+                "anchor": {"$ref": "c#named", "type": "number"},
+                "root": {"$ref": "root#/definitions/a", "type": "string"},
+                "different": {"$ref": "c#/definitions/a", "type": "string"}
+            },
+            "definitions": {
+                "a": {"type": "string"},
+                "c": {
+                    "$id": "http://e/c",
+                    "type": "object",
+                    "properties": {"x": {"$ref": "#/definitions/a", "type": "number"}},
+                    "definitions": {"a": {"$id": "#named", "type": "number"}}
+                }
+            }
+        });
+        let expected: Found = pairs(&[("/properties/different/type", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_restating_sibling_is_recognised_through_a_dynamic_anchor() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "same": {"$ref": "http://e/c#dyn", "type": "string"},
+                "both": {"$ref": "http://e/c#one", "type": "string"},
+                "different": {"$ref": "http://e/c#dyn", "type": "number"}
+            },
+            "definitions": {"c": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "http://e/c",
+                "$defs": {
+                    "a": {"$dynamicAnchor": "dyn", "type": "string"},
+                    "b": {"$anchor": "one", "$dynamicAnchor": "one", "type": "string"}
+                }
+            }}
+        });
+        let expected: Found = pairs(&[("/properties/different/type", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_anchor_is_no_anchor_in_2019_09() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"a": {"$ref": "http://e/c#dyn", "type": "string"}},
+            "definitions": {"c": {
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$id": "http://e/c",
+                "$defs": {"a": {"$dynamicAnchor": "dyn", "type": "string"}}
+            }}
+        });
+        let expected: Found = pairs(&[
+            (
+                "/definitions/c/$defs/a/$dynamicAnchor",
+                "other-draft-keyword",
+            ),
+            ("/properties/a/type", "ignored-ref-sibling"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_pointer_in_an_embedded_resource_does_not_name_a_schema_of_the_document() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"c": {
+                "$id": "http://e/c",
+                "properties": {"x": {"$ref": "#/definitions/a", "type": "string"}}
+            }},
+            "definitions": {"a": {"type": "string"}}
+        });
+        let expected: Found = pairs(&[("/properties/c/properties/x/type", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_sibling_of_a_ref_to_an_id_two_schemas_claim_is_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"x": {"$ref": "http://e/c", "type": "string"}},
+            "definitions": {
+                "a": {"$id": "http://e/c", "type": "string"},
+                "b": {"$id": "http://e/c", "type": "null"}
+            }
+        });
+        let expected: Found = Vec::new();
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_sibling_is_compared_with_the_schema_its_chain_of_refs_ends_at() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "x": {"$ref": "#/definitions/a", "type": "object", "minProperties": 1}
+            },
+            "definitions": {
+                "a": {"$ref": "#/definitions/b", "minProperties": 1},
+                "b": {"$ref": "#/definitions/c"},
+                "c": {"type": "object"}
+            }
+        });
+        let expected: Found = pairs(&[
+            ("/definitions/a/minProperties", "ignored-ref-sibling"),
+            ("/properties/x/minProperties", "ignored-ref-sibling"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_sibling_of_a_circular_ref_is_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "$ref": "#/definitions/a",
+            "definitions": {
+                "a": {"$ref": "#/definitions/b", "type": "string"},
+                "b": {"$ref": "#/definitions/a", "type": "string"}
+            }
+        });
+        let expected: Found = pairs(&[
+            ("/definitions/a/type", "ignored-ref-sibling"),
+            ("/definitions/b/type", "ignored-ref-sibling"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_sibling_of_a_ref_that_leads_to_evaluated_siblings_is_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"x": {"$ref": "http://e/c#/$defs/b", "type": "string"}},
+            "definitions": {
+                "c": {
+                    "$schema": DRAFT2020,
+                    "$id": "http://e/c",
+                    "$defs": {"a": {"type": "string"}, "b": {"$ref": "#/$defs/a"}}
+                }
+            }
+        });
+        let expected: Found = Vec::new();
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_sibling_restates_a_number_written_another_way() {
+        let schema: serde_json::Value = serde_json::from_str(
+            r##"{
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "properties": {
+                    "same": {"$ref": "#/definitions/a", "minimum": 1.0, "enum": [2, {"b": 3.0}]},
+                    "different": {"$ref": "#/definitions/a", "minimum": 1.5}
+                },
+                "definitions": {"a": {"minimum": 1, "enum": [2.0, {"b": 3}]}}
+            }"##,
+        )
+        .expect("JSON");
+        let expected: Found = pairs(&[("/properties/different/minimum", "ignored-ref-sibling")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_property_named_ref_makes_nothing_ignored() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {"$ref": {"type": "string"}, "minLength": {"type": "integer"}}
+        });
+        let expected: Found = Vec::new();
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_ignored_ref_sibling_says_how_to_apply_both() {
+        let schema = json!({"$schema": DRAFT7, "allOf": [{"$ref": "#/x", "type": "object"}]});
+        let expected: Vec<String> = vec![
+            "/allOf/0/type: \"type\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\" [ignored-ref-sibling]".to_string(),
+        ];
+        let actual: Vec<String> = found_by_default(&schema)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_required_names_a_forbidden_property() {
+        let schema = json!({
+            "properties": {"a": {}, "b": {}},
+            "patternProperties": {"^x-": {}},
+            "dependentRequired": {"a": ["b", "x-c", "d"], "e": ["a"], "f": []},
+            "additionalProperties": false
+        });
+        let expected: Vec<String> = vec![
+            "/dependentRequired/a/2: \"a\" requires \"d\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"a\" is valid [dependent-required-undeclared]".to_string(),
+            "/dependentRequired/e: \"additionalProperties\": false forbids \"e\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"dependentRequired\" entry never applies [dependent-required-undeclared]".to_string(),
+        ];
+        let actual: Vec<String> = found_by_default(&schema)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_required_without_a_false_additional_properties_is_no_finding() {
+        let schemas: [serde_json::Value; 3] = [
+            json!({"properties": {"a": {}}, "dependentRequired": {"a": ["b"]}}),
+            json!({"properties": {"a": {}}, "dependentRequired": {"a": ["b"]}, "additionalProperties": {}}),
+            // A pattern that does not compile may allow the name.
+            json!({"properties": {"a": {}}, "patternProperties": {"(": {}}, "dependentRequired": {"a": ["b"]}, "additionalProperties": false}),
+        ];
+        let expected: Vec<Found> = vec![Vec::new(), Vec::new(), Vec::new()];
+        let actual: Vec<Found> = schemas.iter().map(found).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_array_in_dependencies_is_read_in_the_drafts_that_define_it() {
+        let schema = |draft: &str| {
+            json!({
+                "$schema": draft,
+                "properties": {"a": {}, "c": {}},
+                "dependencies": {"a": ["b"], "c": {"required": ["a"]}},
+                "additionalProperties": false
+            })
+        };
+        let finding: Found = pairs(&[("/dependencies/a/0", "dependent-required-undeclared")]);
+        let actual: Vec<Found> = [DRAFT4, DRAFT6, DRAFT7]
+            .iter()
+            .map(|draft: &&str| found(&schema(draft)))
+            .collect();
+        let expected: Vec<Found> = vec![finding.clone(), finding.clone(), finding];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_required_is_no_keyword_before_2019() {
+        let schema = |draft: &str| {
+            json!({
+                "$schema": draft,
+                "properties": {"a": {}},
+                "dependentRequired": {"a": ["b"]},
+                "additionalProperties": false
+            })
+        };
+        let expected: Vec<Found> = vec![
+            pairs(&[("/dependentRequired", "other-draft-keyword")]),
+            pairs(&[("/dependentRequired/a/0", "dependent-required-undeclared")]),
+        ];
+        let actual: Vec<Found> = vec![found(&schema(DRAFT7)), found(&schema(DRAFT2019))];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_required_property_nothing_evaluates_is_an_error() {
+        let schema = json!({
+            "properties": {"a": {}},
+            "patternProperties": {"^x-": {}},
+            "allOf": [{"$ref": "#/$defs/b"}, {"not": {"properties": {"d": {}}}}],
+            "required": ["a", "x-1", "b", "c", "d"],
+            "unevaluatedProperties": false,
+            "$defs": {"b": {"properties": {"b": {}}}}
+        });
+        let expected: Vec<String> = vec![
+            "/required/3: \"c\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid [required-unevaluated]".to_string(),
+            "/required/4: \"d\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid [required-unevaluated]".to_string(),
+        ];
+        let actual: Vec<String> = found_by_default(&schema)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_applicator_in_place_can_evaluate_a_required_property() {
+        let a = json!({"properties": {"a": {}}});
+        let applicators: Vec<serde_json::Value> = vec![
+            json!({"allOf": [a]}),
+            json!({"anyOf": [{}, a]}),
+            json!({"oneOf": [{}, a]}),
+            json!({"if": a}),
+            json!({"if": {}, "then": a}),
+            json!({"if": {}, "else": a}),
+            json!({"dependentSchemas": {"b": a}}),
+            json!({"allOf": [{"anyOf": [{"$ref": "#/$defs/a"}]}], "$defs": {"a": a}}),
+            json!({"allOf": [{"additionalProperties": {}}]}),
+            json!({"allOf": [{"unevaluatedProperties": true}]}),
+            json!({"additionalProperties": {"type": "string"}}),
+            json!({"patternProperties": {"(": {}}}),
+        ];
+        let expected: Vec<Found> = vec![Vec::new(); applicators.len()];
+        let actual: Vec<Found> = applicators
+            .into_iter()
+            .map(|mut schema: serde_json::Value| {
+                schema["required"] = json!(["a"]);
+                schema["unevaluatedProperties"] = json!(false);
+                found(&schema)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_reference_that_cannot_be_followed_for_sure_hides_the_required_property() {
+        let references: Vec<serde_json::Value> = vec![
+            json!({"$ref": "other.json"}),
+            json!({"$ref": "other.json#/$defs/a"}),
+            json!({"$ref": "#anchor"}),
+            json!({"$ref": "#/$defs/none"}),
+            json!({"$dynamicRef": "#node"}),
+            // The nested id may be what the pointer is relative to.
+            json!({"$ref": "#/$defs/b", "$defs": {"b": {"$id": "http://example.com/b"}}}),
+        ];
+        let expected: Vec<Found> = vec![Vec::new(); references.len()];
+        let actual: Vec<Found> = references
+            .into_iter()
+            .map(|mut schema: serde_json::Value| {
+                schema["required"] = json!(["a"]);
+                schema["unevaluatedProperties"] = json!(false);
+                found(&schema)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_recursive_reference_is_followed_once() {
+        let schema = json!({
+            "$ref": "#/$defs/a",
+            "required": ["x"],
+            "unevaluatedProperties": false,
+            "$defs": {"a": {"properties": {"b": {}}, "allOf": [{"$ref": "#/$defs/a"}]}}
+        });
+        let expected: Found = pairs(&[("/required/0", "required-unevaluated")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schemas_that_extend_one_base_are_each_left_with_their_own_names() {
+        let schema = json!({
+            "properties": {
+                "a": {
+                    "$ref": "#/$defs/base",
+                    "required": ["id", "x", "y"],
+                    "unevaluatedProperties": false
+                },
+                "b": {
+                    "$ref": "#/$defs/base",
+                    "properties": {"x": {}},
+                    "required": ["x", "z", "p-1"],
+                    "unevaluatedProperties": false
+                }
+            },
+            "$defs": {
+                "base": {
+                    "allOf": [{"$ref": "#/$defs/id"}],
+                    "properties": {"y": {}},
+                    "patternProperties": {"^p-": {}}
+                },
+                "id": {"properties": {"id": {}}, "anyOf": [{"$ref": "#/$defs/base"}]}
+            }
+        });
+        let expected: Found = pairs(&[
+            ("/properties/a/required/1", "required-unevaluated"),
+            ("/properties/b/required/1", "required-unevaluated"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_schema_is_left_with_what_neither_its_own_nor_its_shared_targets_evaluate() {
+        let schema = json!({
+            "properties": {
+                "a": {
+                    "allOf": [{"$ref": "#/$defs/base"}, {"$ref": "#/$defs/onlyA"}],
+                    "required": ["id", "a", "b", "z"],
+                    "unevaluatedProperties": false
+                },
+                "b": {
+                    "allOf": [{"$ref": "#/$defs/onlyB"}, {"$ref": "#/$defs/base"}],
+                    "required": ["id", "a", "b", "z"],
+                    "unevaluatedProperties": false
+                },
+                "unsure": {
+                    "allOf": [{"$ref": "#/$defs/base"}, {"$ref": "other.json"}],
+                    "required": ["z"],
+                    "unevaluatedProperties": false
+                },
+                "unsureBehindARef": {
+                    "allOf": [{"$ref": "#/$defs/base"}, {"$ref": "#/$defs/unsure"}],
+                    "required": ["z"],
+                    "unevaluatedProperties": false
+                }
+            },
+            "$defs": {
+                "base": {"properties": {"id": {}}},
+                "onlyA": {"properties": {"a": {}}},
+                "onlyB": {"properties": {"b": {}}},
+                "unsure": {"$ref": "other.json"}
+            }
+        });
+        let expected: Found = pairs(&[
+            ("/properties/a/required/2", "required-unevaluated"),
+            ("/properties/a/required/3", "required-unevaluated"),
+            ("/properties/b/required/1", "required-unevaluated"),
+            ("/properties/b/required/3", "required-unevaluated"),
+        ]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn targets_schemas_share_are_read_once_and_the_others_with_one_another() {
+        let targets: Vec<Map<String, Value>> = vec![Map::new(); 4];
+        let [base, a, a2, b] = targets.as_slice() else {
+            panic!("four targets");
+        };
+        let index_of = |target: &Map<String, Value>| {
+            targets.iter().position(|other| std::ptr::eq(other, target))
+        };
+        let expected: Vec<(Vec<Option<usize>>, Vec<usize>)> = vec![
+            (vec![Some(0)], vec![0, 1, 2]),
+            (vec![Some(1), Some(2)], vec![0]),
+            (vec![Some(3)], vec![1]),
+        ];
+        let mut actual: Vec<(Vec<Option<usize>>, Vec<usize>)> = asked_together(vec![
+            vec![a2, base, a, a],
+            vec![b, base],
+            vec![base],
+            vec![],
+        ])
+        .into_iter()
+        .map(|asked: Asked<'_>| {
+            (
+                asked.targets.into_iter().map(index_of).collect(),
+                asked.askers,
+            )
+        })
+        .collect();
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_base_that_evaluates_the_rest_hides_the_required_property_except_from_itself() {
+        let schema = json!({
+            "allOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}],
+            "$defs": {
+                "a": {
+                    "anyOf": [{"$ref": "#/$defs/a"}, {}],
+                    "required": ["x"],
+                    "unevaluatedProperties": false
+                },
+                "b": {
+                    "$ref": "#/$defs/a",
+                    "required": ["y"],
+                    "unevaluatedProperties": false
+                }
+            }
+        });
+        let expected: Found = pairs(&[("/$defs/a/required/0", "required-unevaluated")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unevaluated_properties_is_no_keyword_before_2019() {
+        let schema = |draft: &str| json!({"$schema": draft, "required": ["a"], "unevaluatedProperties": false});
+        let expected: Vec<Found> = vec![
+            pairs(&[("/unevaluatedProperties", "other-draft-keyword")]),
+            pairs(&[("/required/0", "required-unevaluated")]),
+            pairs(&[("/required/0", "required-unevaluated")]),
+        ];
+        let actual: Vec<Found> = [DRAFT7, DRAFT2019, DRAFT2020]
+            .iter()
+            .map(|draft: &&str| found(&schema(draft)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_format_the_type_excludes_never_applies() {
+        let schema = json!({"properties": {
+            "a": {"type": "integer", "format": "email"},
+            "b": {"type": "string", "format": "int32"},
+            "c": {"type": ["boolean", "null"], "format": "int64"}
+        }});
+        let expected: Vec<String> = vec![
+            "/properties/a/format: format \"email\" describes only strings, but \"type\": \"integer\" excludes them, so it never applies [inapplicable-format]".to_string(),
+            "/properties/b/format: format \"int32\" describes only numbers, but \"type\": \"string\" excludes them, so it never applies [inapplicable-format]".to_string(),
+            "/properties/c/format: format \"int64\" describes only numbers and strings, but \"type\": [\"boolean\",\"null\"] excludes them, so it never applies [inapplicable-format]".to_string(),
+        ];
+        let actual: Vec<String> = found_by_default(&schema)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_format_one_of_the_types_takes_applies() {
+        let schema = json!({"properties": {
+            "a": {"type": ["integer", "string"], "format": "email"},
+            "b": {"type": "integer", "format": "int32"},
+            "c": {"type": "number", "format": "double"},
+            "d": {"type": "string", "format": "int64"},
+            "e": {"type": "integer", "format": "int64"},
+            "f": {"format": "email"},
+            "g": {"type": "integer", "format": "made-up"},
+            "h": {"type": "integer", "format": 1},
+            "i": {"type": "strin", "format": "int32"},
+            "j": {"type": [], "format": "int32"},
+            "k": {"type": "string", "format": "binary"},
+            "l": {"type": "string", "format": "byte"},
+            "m": {"type": "integer", "format": "byte"}
+        }});
+        let expected: Found = Vec::new();
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unused_nested_definition_is_reported() {
+        let schema = |draft: &str, key: &str| {
+            json!({
+                "$schema": draft,
+                "type": "object",
+                "properties": {"a": {
+                    "type": "object",
+                    "properties": {"b": {"$ref": format!("#/properties/a/{key}/used")}},
+                    key: {"used": {}, "unused": {}}
+                }}
+            })
+        };
+        let expected: Vec<Found> = vec![
+            pairs(&[("/properties/a/definitions/unused", "unreachable-definition")]),
+            pairs(&[("/properties/a/$defs/unused", "unreachable-definition")]),
+        ];
+        let actual: Vec<Found> = vec![
+            found(&schema(DRAFT4, "definitions")),
+            found(&schema(DRAFT2020, "$defs")),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn of_nested_unused_definitions_only_the_outermost_is_reported() {
+        let schema = json!({
+            "type": "object",
+            "$defs": {"a": {"type": "object", "$defs": {"b": {"type": "object", "$defs": {"c": {}}}}}}
+        });
+        let expected: Found = pairs(&[("/$defs/a", "unreachable-definition")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_definition_unused_inside_a_used_one_is_reported() {
+        let schema = json!({
+            "$ref": "#/$defs/a",
+            "$defs": {"a": {"type": "object", "$defs": {"b": {}}}}
+        });
+        let expected: Found = pairs(&[("/$defs/a/$defs/b", "unreachable-definition")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_definition_reached_from_its_own_resource_is_used() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {
+                "$id": "http://example.com/a",
+                "type": "object",
+                "properties": {"b": {"$ref": "#/$defs/used"}},
+                "$defs": {"used": {}, "unused": {}}
+            }}
+        });
+        let expected: Found = pairs(&[("/properties/a/$defs/unused", "unreachable-definition")]);
+        let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_definition_that_may_be_named_another_way_is_not_reported() {
+        let schemas: Vec<serde_json::Value> = vec![
+            // By an anchor, a dynamic anchor or an id in it.
+            json!({"type": "object", "not": {"type": "object", "$defs": {"a": {"$anchor": "a"}}}}),
+            json!({"type": "object", "not": {"type": "object", "$defs": {"a": {"$dynamicAnchor": "a"}}}}),
+            json!({"type": "object", "not": {"type": "object", "$defs": {"a": {"items": {"$id": "http://example.com/a"}}}}}),
+            // Through another resource's URI.
+            json!({
+                "$ref": "http://example.com/b#/$defs/a",
+                "not": {"$id": "http://example.com/b", "type": "object", "$defs": {"a": {}}}
+            }),
+            // By a dynamic reference that is a JSON Pointer.
+            json!({"$dynamicRef": "#/not/$defs/a", "not": {"type": "object", "$defs": {"a": {}}}}),
+            // The object that holds them asserts nothing, so it is a library.
+            json!({"type": "object", "not": {"$defs": {"a": {}}}}),
+        ];
+        let expected: Vec<Found> = vec![Vec::new(); schemas.len()];
+        let actual: Vec<Found> = schemas.iter().map(found).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_reference_through_an_unknown_keyword_reaches_definitions() {
+        let schema = json!({
+            "properties": {"a": {"$ref": "#/shared/a"}, "b": {"$ref": "#/$defs/group/b"}},
+            "shared": {"a": {"$ref": "#/$defs/c"}},
+            "$defs": {"group": {"b": {"$ref": "#/$defs/d"}}, "c": {}, "d": {}, "e": {}}
+        });
+        let expected: Found = pairs(&[("/$defs/e", "unreachable-definition")]);
+        let actual: Found = found(&schema);
         assert_eq!(expected, actual);
     }
 

@@ -403,10 +403,10 @@ registry! {
         "Operation schemas are included while the input is read as JSON Schema.",
         fix: "Read the input as OpenAPI, or leave operation schemas out.";
     OPENAPI_INVALID_PATHS: "JSRS01022", "openapi-invalid-paths", Error, Active,
-        "Operation schemas are included and an OpenAPI document's `paths` is not an object.",
+        "An OpenAPI document's operation schemas are read and its `paths` is not an object.",
         fix: "Make `paths` an object, or leave operation schemas out.";
     OPENAPI_INVALID_WEBHOOKS: "JSRS01023", "openapi-invalid-webhooks", Error, Active,
-        "Operation schemas are included and an OpenAPI document's `webhooks` is not an object.",
+        "An OpenAPI document's operation schemas are read and its `webhooks` is not an object.",
         fix: "Make `webhooks` an object, or leave operation schemas out.";
     OPENAPI_UNRESOLVED_REFERENCE: "JSRS01024", "openapi-unresolved-reference", Error, Active,
         "An OpenAPI `$ref` to a parameter, response, request body or path item resolves to nothing.",
@@ -452,7 +452,7 @@ registry! {
             fixed: r#"{"properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false}"#,
         };
     UNREACHABLE_DEFINITION: "JSRS02005", "unreachable-definition", Warning, Active,
-        "A root `$defs` or `definitions` entry no `$ref` from the root reaches.",
+        "A `$defs` or `definitions` entry that no `$ref` the schema uses reaches.",
         fix: "Refer to the definition with `$ref`, or remove it.",
         example: Example::Schema {
             failing: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}, "unused": {"type": "integer"}}}"##,
@@ -478,6 +478,34 @@ registry! {
         example: Example::Schema {
             failing: r#"{"type": "string", "anyOf": []}"#,
             fixed: r#"{"type": "string"}"#,
+        };
+    IGNORED_REF_SIBLING: "JSRS02009", "ignored-ref-sibling", Warning, Active,
+        "A keyword beside a `$ref` in drafts 4 to 7, which ignore everything beside a `$ref`.",
+        fix: "Put the `$ref` in an `allOf` to apply both, or remove the keyword. From draft 2019-09 on, the keywords beside a `$ref` apply.",
+        example: Example::Schema {
+            failing: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"$ref": "#/definitions/text", "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,
+            fixed: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"allOf": [{"$ref": "#/definitions/text"}], "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,
+        };
+    DEPENDENT_REQUIRED_UNDECLARED: "JSRS02010", "dependent-required-undeclared", Warning, Active,
+        "`dependentRequired` (or an array in `dependencies`) names a property that `additionalProperties: false` forbids.",
+        fix: "Declare the property in `properties`, or remove it from `dependentRequired`.",
+        example: Example::Schema {
+            failing: r#"{"properties": {"card": {"type": "string"}}, "dependentRequired": {"card": ["billing"]}, "additionalProperties": false}"#,
+            fixed: r#"{"properties": {"card": {"type": "string"}, "billing": {"type": "string"}}, "dependentRequired": {"card": ["billing"]}, "additionalProperties": false}"#,
+        };
+    REQUIRED_UNEVALUATED: "JSRS02011", "required-unevaluated", Error, Active,
+        "A `required` property that `unevaluatedProperties: false` forbids, as nothing evaluates it: no object is valid.",
+        fix: "Declare the property in `properties`, there or in a schema applied with `allOf` or `$ref`, or remove it from `required`.",
+        example: Example::Schema {
+            failing: r##"{"$ref": "#/$defs/named", "required": ["name", "age"], "unevaluatedProperties": false, "$defs": {"named": {"properties": {"name": {"type": "string"}}}}}"##,
+            fixed: r##"{"$ref": "#/$defs/named", "properties": {"age": {"type": "integer"}}, "required": ["name", "age"], "unevaluatedProperties": false, "$defs": {"named": {"properties": {"name": {"type": "string"}}}}}"##,
+        };
+    INAPPLICABLE_FORMAT: "JSRS02012", "inapplicable-format", Warning, Active,
+        "A `format` that describes a type that `type` excludes, so it never applies.",
+        fix: "Use the type the format describes (`email` strings, `int32` numbers), or remove the `format`.",
+        example: Example::Schema {
+            failing: r#"{"type": "integer", "format": "email"}"#,
+            fixed: r#"{"type": "string", "format": "email"}"#,
         };
 
     // 03 codegen
@@ -1092,7 +1120,8 @@ mod tests {
         let mut reported: Vec<&'static Diagnostic> = Vec::new();
         if let Ok(document) = serde_json::from_str::<serde_json::Value>(text) {
             reported.extend(
-                lint(&document, &settings)
+                lint(&document, &settings, &[])
+                    .expect("JSON Schema input")
                     .iter()
                     .map(HasDiagnostic::diagnostic),
             );
