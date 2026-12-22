@@ -15,8 +15,8 @@ use json_schema_rs::diagnostics::{self, Diagnostic};
 use json_schema_rs::lint::LintRule;
 use json_schema_rs::{
     CompiledSchemaBuilder, ContentMode, ErrorMessages, ExclusiveBounds, FormatMode, InputFormat,
-    IntegerSemantics, JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas,
-    RefSiblings, SpecVersion, UnknownFormats, UnknownSchemaUri,
+    InstanceSettings, IntegerSemantics, JsonSchemaSettings, MetaschemaCheck, NullableRef,
+    OperationSchemas, RefSiblings, SpecVersion, UnknownFormats, UnknownSchemaUri,
 };
 use retrieval::RefRetrieval;
 use std::path::PathBuf;
@@ -588,6 +588,12 @@ fn validate_args(command: Command) -> Command {
                 .help("Path to a JSON payload to validate (YAML 1.2 when it ends in .yaml or .yml). Repeatable; each payload gets its own verdict. If omitted, one payload is read from stdin."),
         )
         .arg(
+            Arg::new("reject-duplicate-keys")
+                .long("reject-duplicate-keys")
+                .action(clap::ArgAction::SetTrue)
+                .help("Refuse a JSON payload that repeats a key in one object, such as {\"age\": \"x\", \"age\": 5}. Without it the last value is validated and the others are ignored. A YAML payload that repeats a key is always refused."),
+        )
+        .arg(
             Arg::new("resource")
                 .short('r')
                 .long("resource")
@@ -728,7 +734,7 @@ pub fn run() {
         )
         .subcommand(
             Command::new("lint")
-                .about("Report likely mistakes in JSON Schema documents (unknown keywords, keywords from another draft, `required` properties that `additionalProperties: false` forbids, unused definitions...) without validating anything. Exit code: 0 no findings, 1 findings, 2 a schema could not be read")
+                .about("Report likely mistakes in JSON Schema documents (unknown keywords, keywords from another draft, `required` properties that `additionalProperties: false` forbids, unused definitions...) without validating anything. Only the documents given are linted: one that a `$ref` names is not loaded. Exit code: 0 no findings, 1 findings, 2 a schema could not be read")
                 .defer(lint_args),
         );
     let matches: ArgMatches = cmd.try_get_matches().unwrap_or_else(|error: clap::Error| {
@@ -823,6 +829,9 @@ pub fn run() {
                     &validate::Inputs {
                         schema: schema.as_deref(),
                         payloads: &payloads,
+                        payload_settings: &InstanceSettings::builder()
+                            .reject_duplicate_keys(val_m.get_flag("reject-duplicate-keys"))
+                            .build(),
                         resources: &resources,
                     },
                     &schema_settings,

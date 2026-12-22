@@ -349,6 +349,7 @@ jsonschemars validate --schema schema.json --payload data.json
 jsonschemars validate --schema schema.json --payload data.json --output basic
 jsonschemars validate --schema schema.json --payload data.json --best-match
 jsonschemars validate --schema schema.json --payload data.json --messages messages.de.json
+jsonschemars validate --schema schema.json --payload data.json --reject-duplicate-keys
 jsonschemars validate --schema schema.json --payload query.json --coerce-types scalars --remove-additional disallowed --apply-defaults
 jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
@@ -409,6 +410,13 @@ playgrounds):
 Without them such a schema is an error that names the setting. A `$ref` spelled another non-standard way
 (`#definitions/x`, `a.json#/`, `#/a//b`) is always an error, with "did you mean …?" and the standard
 spelling.
+
+JSON data that repeats a key in one object (`{"age": "x", "age": 5}`) is validated with the last value, as
+JSON readers keep it. To refuse it instead, use `validate --reject-duplicate-keys`, the toggle in the validator
+playground's Settings, or in the library read the text with
+[`instance_value_from_str`](https://docs.rs/json-schema-rs/latest/json_schema_rs/fn.instance_value_from_str.html)
+and `InstanceSettings::builder().reject_duplicate_keys(true).build()`. A `serde_json::Value` you already parsed cannot be
+checked: it holds only the last value. A YAML payload that repeats a key is always refused.
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).

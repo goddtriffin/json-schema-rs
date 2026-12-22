@@ -24,6 +24,7 @@ const dialect: HTMLSelectElement = root.querySelector("#dialect")!;
 const force: HTMLInputElement = root.querySelector("#force-dialect")!;
 const lenientRefs: HTMLInputElement = root.querySelector("#lenient-refs")!;
 const lenientBooleans: HTMLInputElement = root.querySelector("#lenient-booleans")!;
+const rejectDuplicateKeys: HTMLInputElement = root.querySelector("#reject-duplicate-keys")!;
 const rootField: HTMLElement = root.querySelector("#root-field")!;
 const rootSelect: HTMLSelectElement = root.querySelector("#root")!;
 const shareButton: HTMLButtonElement = root.querySelector("#share")!;
@@ -67,6 +68,7 @@ let state: Request = {
     formats: formats(),
     lenient_refs: lenientRefs.checked,
     lenient_booleans: lenientBooleans.checked,
+    reject_duplicate_keys: rejectDuplicateKeys.checked,
   },
 };
 
@@ -215,6 +217,7 @@ function settingsChanged(): void {
     formats: formats(),
     lenient_refs: lenientRefs.checked,
     lenient_booleans: lenientBooleans.checked,
+    reject_duplicate_keys: rejectDuplicateKeys.checked,
   };
   send({ type: "set_settings", settings: state.settings });
 }
@@ -222,6 +225,7 @@ dialect.addEventListener("change", settingsChanged);
 force.addEventListener("change", settingsChanged);
 lenientRefs.addEventListener("change", settingsChanged);
 lenientBooleans.addEventListener("change", settingsChanged);
+rejectDuplicateKeys.addEventListener("change", settingsChanged);
 for (const radio of root.querySelectorAll("input[name=formats]")) radio.addEventListener("change", settingsChanged);
 force.disabled = dialect.value === "auto";
 
@@ -255,6 +259,7 @@ function load(request: Request): void {
   force.checked = request.settings.force_dialect;
   lenientRefs.checked = request.settings.lenient_refs;
   lenientBooleans.checked = request.settings.lenient_booleans;
+  rejectDuplicateKeys.checked = request.settings.reject_duplicate_keys;
   force.disabled = dialect.value === "auto";
   for (const radio of formatRadios) radio.checked = radio.value === request.settings.formats;
   for (const pane of PANES) show(pane, 0);

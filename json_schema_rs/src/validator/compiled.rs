@@ -26,6 +26,7 @@ use crate::json_schema::{
     TypeSet, UnknownFormats, ValueShape, VocabularyKind,
 };
 use crate::number;
+use crate::shown::escaped;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 use std::collections::hash_map::DefaultHasher;
@@ -103,7 +104,7 @@ impl fmt::Display for CompileError {
             if location.is_empty() {
                 "root".to_string()
             } else {
-                location.to_string()
+                escaped(location).into_owned()
             }
         };
         match self {
@@ -113,8 +114,10 @@ impl fmt::Display for CompileError {
                 reason,
             } => write!(
                 f,
-                "{}: invalid regular expression \"{pattern}\": {reason}",
-                at(location)
+                "{}: invalid regular expression \"{}\": {}",
+                at(location),
+                escaped(pattern),
+                escaped(reason)
             ),
             CompileError::InvalidKeywordValue {
                 location,

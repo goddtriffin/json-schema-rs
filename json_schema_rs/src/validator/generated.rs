@@ -62,6 +62,7 @@ use crate::json_schema::{
     DialectSettings, JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaSettings, Registry,
     RegistryBuilder, Schema,
 };
+use crate::shown::escaped;
 use serde::de::{DeserializeOwned, Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -461,7 +462,7 @@ impl fmt::Display for TypeValidationError {
                     if location.is_empty() {
                         write!(f, "{}", error.kind)?;
                     } else {
-                        write!(f, "{location}: {}", error.kind)?;
+                        write!(f, "{}: {}", escaped(location), error.kind)?;
                     }
                 }
                 Ok(())

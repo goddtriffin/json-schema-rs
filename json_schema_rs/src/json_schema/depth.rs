@@ -4,6 +4,7 @@
 use super::error::JsonSchemaParseError;
 use super::json_schema::{JsonSchema, Schema, SchemaRef};
 use crate::json_pointer::JsonPointer;
+use crate::shown::shown_key;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::map::Entry;
 use serde_json::{Map, Number, Value};
@@ -217,11 +218,22 @@ impl Visitor<'_> for FirstKey {
     }
 }
 
-/// The error for a key an object holds twice, worded as serde's `duplicate_field`. Raised before
-/// the second value is read, so the position `serde_json` adds is the second key's.
+/// The error for a key an object holds twice, worded as serde's `duplicate_field`, the key as
+/// [`shown_key`] shows it. Raised before the second value is read, so the position `serde_json`
+/// adds is the second key's end, or after the whitespace that follows it, which the reader of a
+/// whole text corrects.
 #[cold]
 pub(super) fn repeated_key<E: de::Error>(key: &str) -> E {
-    E::custom(format_args!("duplicate field `{key}`"))
+    E::custom(format_args!("{REPEATED_KEY}{}`", shown_key(key)))
+}
+
+/// How [`repeated_key`]'s message starts.
+const REPEATED_KEY: &str = "duplicate field `";
+
+/// Whether `error`, from reading a [`DataValue`], is [`repeated_key`]'s: `serde_json` keeps no more
+/// of a custom error than its message.
+pub(crate) fn is_repeated_key(error: &serde_json::Error) -> bool {
+    error.is_data() && error.to_string().starts_with(REPEATED_KEY)
 }
 
 /// How the walk reached a container, for the pointer of the error.

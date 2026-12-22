@@ -326,14 +326,14 @@ keywords.
     with it: `DataValue` reads every data position of the model and every document that is needed as a
     `Value` (strict parsing, the metaschema check, OpenAPI, some draft-4 documents), and the public
     `schema_value_from_str` / `schema_value_from_slice` give it to `FileRetriever`, `HttpRetriever`, the
-    CLI's `lint` and `--cgs-convert`, the macro's `convert` and the playground. It finds a repeated key
-    as it inserts it, with one lookup per key. Rejected: a check of its own over the text, which reads
-    every document twice.
+    CLI's `lint`, `--cgs-convert`, `--cgs-patch` and `--messages`, the macro's `convert` and the playground.
+    It finds a repeated key as it inserts it, with one lookup per key. Rejected: a check of its own over the
+    text, which reads every document twice.
   - *What arrives as a `Value` cannot be checked*: `Schema::new_from_serde_value` (and
     `TryFrom<&Value>`), `RegistryBuilder::document`, a user's own `Retrieve` or `AsyncRetrieve`,
     `lint::lint` and `CodeGenSettings::convert`. Their callers read the text with `schema_value_from_str`.
-  - *Instances are not schemas*: a JSON payload keeps the last value, as `serde_json` reads it (a YAML
-    payload is refused by `serde-saphyr`).
+  - *Instances are not schemas*: a JSON instance keeps the last value unless the caller asks otherwise
+    ([A key given twice in an instance](#a-key-given-twice-in-an-instance)).
 - **A draft-4 bound that is not a number** keeps its `exclusiveMinimum` / `exclusiveMaximum` flag as
   written, so the error names `minimum` / `maximum`, the keyword actually wrong.
 - **An unknown `$schema`** is resolved only by the registry, so at parse time the vocabularies are not
@@ -3040,6 +3040,42 @@ to say what is wrong, for a CLI line or an API response that shows a single erro
   - `--best-match` with `--max-errors`: a cut list ranks only its prefix, so the CLI refuses the pair;
     the library documents it.
 
+### A key given twice in an instance
+
+`{"age":"x","age":5}` against `{"properties":{"age":{"type":"integer"}}}` is valid: JSON readers keep the
+last value, so only 5 is validated. A program that keeps the first reads `"x"`, which nothing checked. An
+opt-in setting refuses such an instance (Todd, 2026-12-22, #814):
+
+| | Off (default) | `reject_duplicate_keys` |
+|---|---|---|
+| `{"age":"x","age":5}` | valid (reads 5) | `duplicate-key`: ``duplicate field `age` at line 1 column 16`` |
+| `{"a":{"k":1},"b":{"k":1}}` | valid | valid: two objects |
+
+- **Where.** `InstanceSettings::reject_duplicate_keys`, given to `instance_value_from_str` /
+  `instance_value_from_slice`; `validate --reject-duplicate-keys`; the validator playground's toggle, kept in
+  its share links (a link without it reads as off).
+- **Its own settings type.** `JsonSchemaSettings` says how a *schema* is read, and also reaches the macros and
+  codegen, where no instance is read. `CompiledSchemaBuilder` configures a validator, which takes a `Value`,
+  where a repeated key can no longer be seen. So the setting belongs to the step that reads the text. The CLI
+  flag has no `--jss-` prefix for the same reason.
+- **One read.** Off is `serde_json::from_str` and nothing else. On reads the text once with `DataValue`, the
+  reader schemas use, so a repeated key is found at any depth, compared unescaped, at the second key.
+- **The position is where the second key ends.** `serde_json` skips the whitespace after a key before it notes
+  the position (`"a"   : 2` would be off by three columns), and its errors' position cannot be set. So the
+  error, and only the error, reads the text again up to the end of the key. Schemas do the same.
+- **Its own code**, `duplicate-key` (JSRS04045), not `invalid-json`: the text repeats a key, which only the
+  setting refuses. Reading stops at the second key, so what follows it may not be JSON
+  (`{"a":1,"a":nope}` is a `duplicate-key` too). It is no `ValidationErrorKind`, because no schema keyword
+  failed.
+- **Room to grow.** `InstanceSettings` has a builder, as `JsonSchemaSettings` has, and `InstanceParseError` is
+  `#[non_exhaustive]`, as `RegistryError` is, so a new setting or reason does not break a caller.
+- **Not covered.** A `Value` the caller parsed; a generated type read straight from text with
+  `serde_json::from_str` (read a `Value` with `instance_value_from_str`, then `serde_json::from_value`); JSON
+  inside a string (`contentMediaType`), which is data of its own.
+- **YAML** payloads that repeat a key are refused with or without the setting: YAML 1.2 requires a mapping's
+  keys to be unique, and JSON (RFC 8259) only recommends it. `serde-saphyr` refuses equal YAML keys; `1` and
+  `"1"` are two YAML keys but one JSON key, so the CLI refuses those itself.
+
 ### Custom and localised messages
 
 `ErrorMessages` (CLI `--messages FILE`) replaces the messages of chosen error kinds with templates, for
@@ -5663,6 +5699,11 @@ Every error and warning the library, the CLI and the playground report has an en
   `(diagnostic, message)` pairs: a list (and a wrapper of one, such as `CodeGenError::Batch` or
   `SelfValidation`) gives one pair per entry, its message after the wrapper's prefix. The CLI and the
   playground print one line per pair, so two registry errors in one schema show two codes.
+- **Messages show keys escaped and cut.** A schema or an instance may come from anyone, so a key in a message
+  has its control characters, line separators and text-direction marks written as JSON escapes (`\u001b`), and
+  is cut after 128 characters (`...`), the limit quoted values have. A location (a JSON Pointer) in a message
+  is escaped but never cut, since a cut one leads nowhere. The errors' fields and the JSON output's locations
+  hold the text as it is.
 - **Display stays the plain message.** The library's `Display` text is unchanged; output layers add the
   label. `Diagnostic::label` gives the rustc form, `error[JSRS04015] min-length: <message>`, and
   `Diagnostic::url` the page that explains it,
@@ -5687,7 +5728,8 @@ Every error and warning the library, the CLI and the playground report has an en
   report JSON carries `code` and `name`.
 - **Entries can carry a fix and an example.** `Diagnostic::fix` is a sentence or two on how to fix it;
   `Diagnostic::example` is an input that reports it and the same input fixed (`Example::Schema`, or
-  `Example::Instance` with its schema). Both are optional: an entry gets them when a short, true one
+  `Example::Instance` with its schema, or `Example::InstanceText` for an instance refused while its text is
+  read, with `reject_duplicate_keys` on). Both are optional: an entry gets them when a short, true one
   exists. A test runs every example through the library and checks that the failing input reports the
   entry and the fixed one reports neither it nor any error, so the website never shows an example that
   stopped working.

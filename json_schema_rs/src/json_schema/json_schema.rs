@@ -1,6 +1,8 @@
 //! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
-use super::depth::{DataValue, Level, check_nesting, drop_iteratively, repeated_key};
+use super::depth::{
+    DataValue, Level, check_nesting, drop_iteratively, is_repeated_key, repeated_key,
+};
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
@@ -1679,14 +1681,75 @@ enum RawSchema<'a> {
 
 impl RawSchema<'_> {
     fn parse_model(self) -> serde_json::Result<Schema> {
+        self.read_model()
+            .map_err(|error| self.at_repeated_key(error, RawSchema::read_model))
+    }
+
+    /// The document as a [`Value`], a repeated key an error as in the model.
+    fn parse_value(self) -> serde_json::Result<Value> {
+        self.read_value()
+            .map_err(|error| self.at_repeated_key(error, RawSchema::read_value))
+    }
+
+    /// `error`, from giving this text to `read`, placed where the key ends when it is
+    /// [`repeated_key`](super::depth::repeated_key)'s: `serde_json` skips the whitespace after a
+    /// key before it notes the position. An error's position cannot be set, so the text is read
+    /// again up to the end of the key.
+    #[cold]
+    fn at_repeated_key<T>(
+        self,
+        error: serde_json::Error,
+        read: fn(Self) -> serde_json::Result<T>,
+    ) -> serde_json::Error {
+        if !is_repeated_key(&error) {
+            return error;
+        }
+        self.up_to_key_before(error.line(), error.column())
+            .and_then(|text: Self| read(text).err())
+            .filter(is_repeated_key)
+            .unwrap_or(error)
+    }
+
+    /// The text without what follows the last thing before the position (as `serde_json` counts
+    /// it) that is not whitespace; `None` when that is the position itself.
+    fn up_to_key_before(self, line: usize, column: usize) -> Option<Self> {
+        let bytes: &[u8] = match self {
+            RawSchema::Str(s) => s.as_bytes(),
+            RawSchema::Slice(b) => b,
+        };
+        let line_start: usize = match line.checked_sub(2) {
+            None => 0,
+            Some(newline) => {
+                let (at, _): (usize, &u8) = bytes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, byte)| **byte == b'\n')
+                    .nth(newline)?;
+                at + 1
+            }
+        };
+        let before: &[u8] = bytes.get(..line_start + column)?;
+        let end: usize = before
+            .iter()
+            .rposition(|byte: &u8| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))?
+            + 1;
+        if end == before.len() {
+            return None;
+        }
+        match self {
+            RawSchema::Str(s) => s.get(..end).map(RawSchema::Str),
+            RawSchema::Slice(b) => b.get(..end).map(RawSchema::Slice),
+        }
+    }
+
+    fn read_model(self) -> serde_json::Result<Schema> {
         match self {
             RawSchema::Str(s) => serde_json::from_str(s),
             RawSchema::Slice(b) => serde_json::from_slice(b),
         }
     }
 
-    /// The document as a [`Value`], a repeated key an error as in the model.
-    fn parse_value(self) -> serde_json::Result<Value> {
+    fn read_value(self) -> serde_json::Result<Value> {
         match self {
             RawSchema::Str(s) => read_value(serde_json::Deserializer::from_str(s)),
             RawSchema::Slice(b) => read_value(serde_json::Deserializer::from_slice(b)),
@@ -3264,6 +3327,9 @@ impl TryFrom<&[u8]> for Schema {
 
 /// Parses a JSON Schema document from an already-parsed [`serde_json::Value`] using default
 /// settings. For custom settings, use [`Schema::new_from_serde_value`].
+///
+/// A `Value` cannot show a key its text repeated in one object: parsing the text kept the last one.
+/// Read text with `Schema::try_from(&str)` or [`schema_value_from_str`], which refuse one.
 impl TryFrom<&serde_json::Value> for Schema {
     type Error = JsonSchemaParseErrors;
 
@@ -8110,6 +8176,26 @@ mod repeated_key_tests {
         let actual: Vec<Option<String>> =
             refusals("{\n  \"properties\": {\n    \"a\": {},\n    \"a\": {}\n  }\n}");
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn whitespace_after_the_key_does_not_move_the_position() {
+        for (json, line, column) in [
+            (r#"{"x-a":1,"x-a"   : 2}"#, 1, 14),
+            ("{\"x-a\": 1,\n \"x-a\"\n: 2}", 2, 6),
+            ("{\"x-a\": 1,\r\n\"x-a\"\t\r\n\r\n : 2}", 2, 5),
+            ("{\"$defs\":{\"é\":{},\"é\" \n :{}}}", 1, 22),
+            ("{\"default\":[{\"k\":1,\n\n\"k\"\n\n:1}]}", 3, 3),
+        ] {
+            let actual: Vec<Option<String>> = refusals(json);
+            let suffix: String = format!(" at line {line} column {column}");
+            let expected: Vec<bool> = vec![true; 8];
+            let actual: Vec<bool> = actual
+                .iter()
+                .map(|refusal| refusal.as_ref().is_some_and(|text| text.ends_with(&suffix)))
+                .collect();
+            assert_eq!(expected, actual, "{json:?}");
+        }
     }
 
     #[test]

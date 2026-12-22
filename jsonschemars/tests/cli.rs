@@ -4499,6 +4499,24 @@ fn cli_validate_messages_refuses_invalid_json() {
 }
 
 #[test]
+fn cli_validate_messages_file_with_a_key_given_twice_is_an_error() {
+    let messages = messages_file(
+        "{\"AboveMaximum\":\"a\",\n\"AboveMaximum\" :\"b\"}",
+        ".json",
+    );
+    let path: &str = messages.path().to_str().unwrap();
+    let (_schema, actual): (String, (i32, String)) =
+        run_cli_validate(AGE, r#"{"age":15}"#, &["--messages", path]);
+    let expected: (i32, String) = (
+        2,
+        format!(
+            "error[JSRS01001] invalid-json: {path}: invalid JSON messages: duplicate field `AboveMaximum` at line 2 column 14\nerror[JSRS04037] invalid-error-messages: --messages failed with 1 error(s)\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\nFor more information about JSRS04037, see https://jsonschemars.com/diagnostics/jsrs04037-invalid-error-messages\n"
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_validate_messages_refuses_missing_file() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path: String = dir
@@ -11668,5 +11686,230 @@ fn cli_validate_json_payload_with_a_key_given_twice_keeps_the_last_value() {
     ]);
     let expected: (i32, String, String) = (0, String::new(), String::new());
     let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    assert_eq!(expected, actual);
+}
+
+/// A schema that both values of a repeated `a` could fail or pass.
+const INTEGER_A: (&str, &str) = ("s.json", r#"{"properties":{"a":{"type":"integer"}}}"#);
+
+#[test]
+fn cli_validate_reject_duplicate_keys_refuses_a_payload_that_repeats_a_key() {
+    let cases: [(&str, &str, usize); 5] = [
+        (r#"{"a":"x","a":5}"#, "a", 12),
+        (r#"{"o":{"k":1,"k":2}}"#, "k", 15),
+        (r#"[{"k":1},{"k":1,"k":2}]"#, "k", 19),
+        (r#"{"a":1,"\u0061":2}"#, "a", 15),
+        (r#"{"\u001b[2J":1,"\u001b[2J":2}"#, r"\u001b[2J", 26),
+    ];
+    for (payload, key, column) in cases {
+        let (_dir, path): (tempfile::TempDir, PathBuf) =
+            cross_file_dir(&[INTEGER_A, ("a.json", payload)]);
+        let problem = || -> (i32, String, String) {
+            (
+                2,
+                String::new(),
+                format!(
+                    "error[JSRS04045] duplicate-key: the payload repeats a key: duplicate field `{key}` at line 1 column {column}\nFor more information about JSRS04045, see https://jsonschemars.com/diagnostics/jsrs04045-duplicate-key\n"
+                ),
+            )
+        };
+        let expected: [(i32, String, String); 2] = [problem(), problem()];
+        let mut from_stdin: Command = Command::new(jsonschemars_bin());
+        from_stdin
+            .current_dir(&path)
+            .args(["validate", "--reject-duplicate-keys", "-s", "s.json"]);
+        let output: std::process::Output = output_with_stdin(&mut from_stdin, payload);
+        let actual: [(i32, String, String); 2] = [
+            cli_validate_args(
+                &path,
+                &["--reject-duplicate-keys", "-s", "s.json", "-p", "a.json"],
+            ),
+            (
+                output.status.code().expect("exit code"),
+                String::from_utf8(output.stdout).expect("utf8 stdout"),
+                String::from_utf8(output.stderr).expect("utf8 stderr"),
+            ),
+        ];
+        assert_eq!(expected, actual, "{payload}");
+    }
+}
+
+#[test]
+fn cli_validate_reject_duplicate_keys_reads_one_key_in_sibling_objects() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        INTEGER_A,
+        ("a.json", r#"{"a":1,"b":{"a":1},"c":[{"a":1},{"a":2}]}"#),
+    ]);
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    let actual: (i32, String, String) = cli_validate_args(
+        &path,
+        &["--reject-duplicate-keys", "-s", "s.json", "-p", "a.json"],
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_yaml_payload_with_a_key_given_twice_is_refused_without_the_setting() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[INTEGER_A, ("a.yaml", "a: x\na: 5\n")]);
+    let expected: i32 = 2;
+    let actual: i32 = cli_validate_args(&path, &["-s", "s.json", "-p", "a.yaml"]).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_yaml_payload_with_keys_equal_as_strings_is_refused() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", "{}"), ("a.yaml", "1: x\n\"1\": y\n")]);
+    let expected: [(i32, bool); 2] = [(2, true); 2];
+    let actual: [(i32, bool); 2] = [
+        vec!["-s", "s.json", "-p", "a.yaml"],
+        vec!["--reject-duplicate-keys", "-s", "s.json", "-p", "a.yaml"],
+    ]
+    .map(|args: Vec<&str>| {
+        let (code, _, stderr): (i32, String, String) = cli_validate_args(&path, &args);
+        (code, stderr.contains("duplicate mapping key: 1"))
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_patch_file_with_a_key_given_twice_is_an_error() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", "{}"),
+        ("patch.json", r#"{"Veg":{"rename":"A","rename":"B"}}"#),
+    ]);
+    let expected: (i32, String) = (
+        1,
+        "error[JSRS08002] invalid-option-value: --cgs-patch patch.json: duplicate field `rename` at line 1 column 29".to_string(),
+    );
+    let actual: (i32, String) = exit_and_first_error(
+        &path,
+        &[
+            "generate",
+            "rust",
+            "s.json",
+            "-o",
+            "out",
+            "--cgs-patch",
+            "patch.json",
+        ],
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_errors_escape_control_characters_in_a_payloads_keys() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"additionalProperties":{"type":"integer"},"propertyNames":{"maxLength":2}}"#,
+        ),
+        ("a.json", r#"{"\u001b[2J":"x"}"#),
+    ]);
+    let expected: bool = false;
+    let (_, stdout, stderr): (i32, String, String) =
+        cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let actual: bool = format!("{stdout}{stderr}").contains('\u{1b}');
+    assert_eq!(expected, actual, "{stderr}");
+}
+
+#[test]
+fn cli_errors_escape_control_characters_in_the_keys_of_schemas_and_option_files() {
+    let validate: &str = "validate -s s.json -p p.json";
+    let messages: &str = "validate -s s.json -p p.json --messages o.json";
+    let crates: &str = "generate rust s.json -o out --cgs-crate c@1.0.0";
+    let patch: &str = "generate rust s.json -o out --cgs-patch o.json";
+    let cases: [(&str, &str, &str, &str); 15] = [
+        (
+            "JSRS06011",
+            r#"{"properties":{"\u001b[31mK":{"$id":"http://x/a"},"q":{"$id":"http://x/a"}}}"#,
+            "{}",
+            validate,
+        ),
+        (
+            "JSRS06012",
+            r#"{"properties":{"\u001b[31mK":{"$anchor":"a"},"q":{"$anchor":"a"}}}"#,
+            "{}",
+            validate,
+        ),
+        (
+            "JSRS04034",
+            r#"{"patternProperties":{"\u001b[31mK(":{}}}"#,
+            "{}",
+            validate,
+        ),
+        ("JSRS04037", "{}", r#"{"\u001b[31mK":"x"}"#, messages),
+        ("JSRS04037", "{}", r#"{"\u001b[31mK":1}"#, messages),
+        (
+            "JSRS04037",
+            "{}",
+            r#"{"AboveMaximum":"{\u001b[31mK}"}"#,
+            messages,
+        ),
+        (
+            "JSRS03024",
+            "{}",
+            r#"{"\u001b[31mK":{"derives":["Hash"]}}"#,
+            patch,
+        ),
+        (
+            "JSRS03025",
+            "{}",
+            r#"{"\u001b[31mK":{"rename":"9"}}"#,
+            patch,
+        ),
+        ("JSRS08002", "{}", r#"{"\u001b[31mK":1}"#, patch),
+        ("JSRS08002", "{}", r#"{"\u001b[31mK":{"rename":1}}"#, patch),
+        ("JSRS08002", "{}", r#"{"\u001b[31mK":{"derives":1}}"#, patch),
+        ("JSRS08002", "{}", r#"{"T":{"\u001b[31mK":1}}"#, patch),
+        (
+            "x-rust-type",
+            r#"{"properties":{"\u001b[31mK":{"x-rust-type":1}}}"#,
+            "{}",
+            crates,
+        ),
+        (
+            "x-rust-type",
+            r#"{"properties":{"\u001b[31mK":{"x-rust-type":{"crate":"c","version":"?","path":"c::T"}}}}"#,
+            "{}",
+            crates,
+        ),
+        (
+            "x-rust-type",
+            r#"{"properties":{"\u001b[31mK":{"x-rust-type":{"crate":"c","version":"1","path":"c::T","parameters":1}}}}"#,
+            "{}",
+            crates,
+        ),
+    ];
+    for (code, schema, option, args) in cases {
+        let (_dir, work_dir): (tempfile::TempDir, PathBuf) =
+            cross_file_dir(&[("s.json", schema), ("p.json", "{}"), ("o.json", option)]);
+        let output: std::process::Output = Command::new(jsonschemars_bin())
+            .current_dir(&work_dir)
+            .args(args.split(' '))
+            .output()
+            .expect("run jsonschemars");
+        let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
+        let expected: (bool, bool, bool) = (true, true, false);
+        let actual: (bool, bool, bool) = (
+            stderr.contains(code),
+            stderr.contains(r"\u001b[31mK"),
+            stderr.contains('\u{1b}'),
+        );
+        assert_eq!(expected, actual, "{schema} {option}: {stderr}");
+    }
+}
+
+#[test]
+fn cli_lint_help_says_that_referenced_documents_are_not_loaded() {
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .args(["lint", "--help"])
+        .output()
+        .expect("run jsonschemars");
+    let expected: bool = true;
+    let actual: bool = String::from_utf8(output.stdout)
+        .expect("utf8 stdout")
+        .contains("one that a `$ref` names is not loaded");
     assert_eq!(expected, actual);
 }

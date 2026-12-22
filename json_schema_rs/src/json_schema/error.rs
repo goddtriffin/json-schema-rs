@@ -2,6 +2,7 @@
 
 use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
+use crate::shown::shown_key;
 use crate::validator::ValidationError;
 use std::fmt;
 
@@ -225,7 +226,8 @@ impl fmt::Display for JsonSchemaParseError {
             JsonSchemaParseError::UnknownField { key, path } => {
                 write!(
                     f,
-                    "unknown keyword \"{key}\" at {}",
+                    "unknown keyword \"{}\" at {}",
+                    shown_key(key),
                     path.display_root_or_path()
                 )
             }

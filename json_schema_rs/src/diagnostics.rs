@@ -168,6 +168,17 @@ pub enum Example {
         /// An instance it accepts.
         fixed: &'static str,
     },
+    /// A schema, and an instance refused before validation because of how its text is written,
+    /// with [`reject_duplicate_keys`](crate::InstanceSettings::reject_duplicate_keys) on.
+    #[non_exhaustive]
+    InstanceText {
+        /// The schema.
+        schema: &'static str,
+        /// The text of an instance that is refused with this diagnostic.
+        failing: &'static str,
+        /// The text of an instance that is read and that the schema accepts.
+        fixed: &'static str,
+    },
 }
 
 impl Diagnostic {
@@ -952,6 +963,14 @@ registry! {
             failing: r#"{"legacy": 1}"#,
             fixed: r"{}",
         };
+    DUPLICATE_KEY: "JSRS04045", "duplicate-key", Error, Active,
+        "An object in the instance repeats a key, and the setting that rejects duplicate keys is on (`--reject-duplicate-keys`, `reject_duplicate_keys`).",
+        fix: "Keep one value for the key. With the setting off, the last one is validated and the others are ignored.",
+        example: Example::InstanceText {
+            schema: r#"{"properties": {"age": {"type": "integer"}}}"#,
+            failing: r#"{"age": "x", "age": 5}"#,
+            fixed: r#"{"age": 5}"#,
+        };
 
     // 05 reverse codegen
     DUPLICATE_SCHEMA_ID: "JSRS05001", "duplicate-schema-id", Error, Active,
@@ -1200,7 +1219,10 @@ registry! {
 mod tests {
     use super::{ALL, Area, Diagnostic, Example, HasDiagnostic, Lifecycle, Severity, find};
     use crate::lint::lint;
-    use crate::{JsonSchemaSettings, Schema, ValidateError, resolve_dialect, validate};
+    use crate::{
+        InstanceSettings, JsonSchemaSettings, Schema, ValidateError, instance_value_from_str,
+        resolve_dialect, validate,
+    };
     use std::collections::BTreeSet;
 
     /// Every diagnostic the schema `text` reports: its parse errors, the warnings from choosing
@@ -1234,11 +1256,18 @@ mod tests {
         reported
     }
 
-    /// The diagnostics validating the instance `instance` against the schema `schema` reports.
-    fn instance_reports(schema: &str, instance: &str) -> Vec<&'static Diagnostic> {
+    /// The diagnostics reading the instance `instance` with `settings` and validating it against
+    /// the schema `schema` report.
+    fn instance_reports(
+        schema: &str,
+        instance: &str,
+        settings: &InstanceSettings,
+    ) -> Vec<&'static Diagnostic> {
         let schema: Schema = Schema::try_from(schema).expect("an example's schema parses");
-        let instance: serde_json::Value =
-            serde_json::from_str(instance).expect("an example's instance is JSON");
+        let instance: serde_json::Value = match instance_value_from_str(instance, settings) {
+            Ok(instance) => instance,
+            Err(error) => return vec![error.diagnostic()],
+        };
         match validate(&schema, &instance) {
             Ok(()) => Vec::new(),
             Err(error) => error.problems().into_iter().map(|(d, _)| d).collect(),
@@ -1252,16 +1281,29 @@ mod tests {
         let expected: Vec<String> = Vec::new();
         let mut actual: Vec<String> = Vec::new();
         for diagnostic in ALL {
+            let settings: InstanceSettings = InstanceSettings::builder()
+                .reject_duplicate_keys(matches!(
+                    diagnostic.example,
+                    Some(Example::InstanceText { .. })
+                ))
+                .build();
             let (failing, fixed): (Vec<&Diagnostic>, Vec<&Diagnostic>) = match diagnostic.example {
                 None => continue,
                 Some(Example::Schema { failing, fixed }) => {
                     (schema_reports(failing), schema_reports(fixed))
                 }
-                Some(Example::Instance {
-                    schema,
-                    failing,
-                    fixed,
-                }) => {
+                Some(
+                    Example::Instance {
+                        schema,
+                        failing,
+                        fixed,
+                    }
+                    | Example::InstanceText {
+                        schema,
+                        failing,
+                        fixed,
+                    },
+                ) => {
                     let errors: Vec<&Diagnostic> = schema_reports(schema)
                         .into_iter()
                         .filter(|d: &&Diagnostic| d.severity == Severity::Error)
@@ -1273,8 +1315,8 @@ mod tests {
                         ));
                     }
                     (
-                        instance_reports(schema, failing),
-                        instance_reports(schema, fixed),
+                        instance_reports(schema, failing, &settings),
+                        instance_reports(schema, fixed, &settings),
                     )
                 }
             };

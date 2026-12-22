@@ -76,6 +76,9 @@ pub fn summary(report: &Report) -> String {
                 plural(errors.len(), "error", "errors"),
                 if *limited { " (first ones)" } else { "" }
             ),
+            Outcome::Malformed { problem } if repeats_a_key(problem) => {
+                "Instance repeats a key".to_string()
+            }
             Outcome::Malformed { .. } => "Instance is not valid JSON".to_string(),
             Outcome::Skipped => "Not validated".to_string(),
         },
@@ -83,12 +86,26 @@ pub fn summary(report: &Report) -> String {
             let (valid, invalid, other): (usize, usize, usize) = report.counts();
             let mut line: String =
                 format!("{} instances: {valid} valid, {invalid} invalid", all.len());
-            if other > 0 {
-                let _ = write!(line, ", {other} not JSON");
+            let repeated: usize = all
+                .iter()
+                .filter(|instance: &&InstanceReport| {
+                    matches!(&instance.outcome, Outcome::Malformed { problem } if repeats_a_key(problem))
+                })
+                .count();
+            if other > repeated {
+                let _ = write!(line, ", {} not JSON", other - repeated);
+            }
+            if repeated > 0 {
+                let _ = write!(line, ", {repeated} with a repeated key");
             }
             line
         }
     }
+}
+
+/// Whether an instance that could not be read is JSON, refused for a repeated key.
+fn repeats_a_key(problem: &Problem) -> bool {
+    problem.name == diagnostics::DUPLICATE_KEY.name
 }
 
 /// How long it took: `Compiled in 0.4 ms, validated in 0.1 ms`.
@@ -263,10 +280,15 @@ fn render_instance(out: &mut String, instance: &InstanceReport, budget: &mut usi
 }
 
 fn render_malformed(out: &mut String, instance: &InstanceReport, problem: &Problem) {
+    let badge: &str = if repeats_a_key(problem) {
+        "Repeated key"
+    } else {
+        "Not JSON"
+    };
     let _ = write!(
         out,
         "<section class=\"result result--problem\"><h2 class=\"result__head\">\
-         <span class=\"badge badge--problem\">Not JSON</span>\
+         <span class=\"badge badge--problem\">{badge}</span>\
          <span class=\"result__name\">{}</span></h2><ol class=\"errors\">",
         escape(&instance.name)
     );

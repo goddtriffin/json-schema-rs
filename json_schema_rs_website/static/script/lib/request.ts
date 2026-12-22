@@ -13,6 +13,7 @@ export interface Settings {
   formats: string;
   lenient_refs: boolean;
   lenient_booleans: boolean;
+  reject_duplicate_keys: boolean;
 }
 
 export interface Request {
@@ -65,6 +66,7 @@ export function readRequest(value: unknown, choices: Choices): Request | null {
       formats: oneOf(settings.formats, choices.formats, DEFAULT_FORMATS),
       lenient_refs: settings.lenient_refs === true,
       lenient_booleans: settings.lenient_booleans === true,
+      reject_duplicate_keys: settings.reject_duplicate_keys === true,
     },
   };
 }

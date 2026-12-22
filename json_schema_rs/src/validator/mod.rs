@@ -15,6 +15,7 @@ mod eval;
 pub(crate) mod format;
 mod generated;
 mod instance;
+mod instance_text;
 #[cfg(feature = "linear-regex")]
 mod linear_regex;
 mod messages;
@@ -49,7 +50,12 @@ pub use generated::{
     EmbeddedDocument, EmbeddedDocumentError, EmbeddedDocumentKind, EmbeddedSchemaError,
     NewtypeValue, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,
 };
+pub(crate) use instance::DISPLAY_LIMIT;
 pub use instance::{Instance, InstanceObject, InstanceRef};
+pub use instance_text::{
+    InstanceParseError, InstanceSettings, InstanceSettingsBuilder, instance_value_from_slice,
+    instance_value_from_str,
+};
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
 pub use mutate::{CoerceTypes, RemoveAdditional};
 pub use output::{Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit};

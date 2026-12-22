@@ -62,6 +62,7 @@ use crate::json_schema::{
     SchemaObjects, SpecVersion, schema_objects,
 };
 use crate::number::json_equal;
+use crate::shown::shown_key;
 use crate::validator::ecma_regex::{self, EcmaRegex};
 
 /// A lint rule. Each has a stable id and a fixed [`Severity`](diagnostics::Severity), both in its [`LintRule::diagnostic`];
@@ -258,6 +259,9 @@ impl fmt::Display for LintFinding {
 /// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
 /// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
 /// is an entry point, so `unreachable-definition` does not run. Other settings do not apply.
+///
+/// Only `document` is read: the documents its `$ref`s name are neither loaded nor linted, so
+/// lint each of them, too.
 ///
 /// A [`Value`] cannot show a key its text repeated in one object: read text with
 /// [`schema_value_from_str`](crate::schema_value_from_str), which refuses one.
@@ -878,11 +882,12 @@ fn keyword_findings(
                 message,
             });
         } else if let Some(near) = nearest_keyword(key, node.dialect) {
+            let shown: Cow<'_, str> = shown_key(key);
             findings.push(LintFinding {
                 rule: LintRule::UnknownKeyword,
                 location: node.at.push(key),
                 message: format!(
-                    "\"{key}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?"
+                    "\"{shown}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?"
                 ),
             });
         }
@@ -1064,11 +1069,12 @@ fn required_undeclared<'a>(
 ) {
     for (index, name) in names_in(node.map.get("required")) {
         if is_forbidden(node, name, patterns) {
+            let shown: Cow<'_, str> = shown_key(name);
             findings.push(LintFinding {
                 rule: LintRule::RequiredUndeclared,
                 location: node.at.push("required").push(&index.to_string()),
                 message: format!(
-                    "\"{name}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid"
+                    "\"{shown}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid"
                 ),
             });
         }
@@ -1096,23 +1102,25 @@ fn dependent_required_undeclared<'a>(
                 continue;
             }
             let at: JsonPointer = node.at.push(key).push(property);
+            let shown: Cow<'_, str> = shown_key(property);
             if is_forbidden(node, property, patterns) {
                 findings.push(LintFinding {
                     rule: LintRule::DependentRequiredUndeclared,
                     location: at,
                     message: format!(
-                        "\"additionalProperties\": false forbids \"{property}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies"
+                        "\"additionalProperties\": false forbids \"{shown}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies"
                     ),
                 });
                 continue;
             }
             for (index, name) in required {
                 if is_forbidden(node, name, patterns) {
+                    let required: Cow<'_, str> = shown_key(name);
                     findings.push(LintFinding {
                         rule: LintRule::DependentRequiredUndeclared,
                         location: at.push(&index.to_string()),
                         message: format!(
-                            "\"{property}\" requires \"{name}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{property}\" is valid"
+                            "\"{shown}\" requires \"{required}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{shown}\" is valid"
                         ),
                     });
                 }
@@ -1168,11 +1176,12 @@ fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut 
     }
     for (node, names) in open {
         for (index, name) in names {
+            let shown: Cow<'_, str> = shown_key(name);
             findings.push(LintFinding {
                 rule: LintRule::RequiredUnevaluated,
                 location: node.at.push("required").push(&index.to_string()),
                 message: format!(
-                    "\"{name}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid"
+                    "\"{shown}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid"
                 ),
             });
         }

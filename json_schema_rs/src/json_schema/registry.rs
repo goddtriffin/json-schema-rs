@@ -52,6 +52,7 @@ use crate::error_list::ErrorList;
 use crate::json_pointer::{
     JsonPointer, decode_token, fragment_to_pointer, push_percent_encoded, push_uri_fragment,
 };
+use crate::shown::escaped;
 use fluent_uri::{Iri, IriRef};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -706,19 +707,27 @@ impl fmt::Display for RegistryError {
             RegistryError::InvalidUri { value, reason } => {
                 write!(f, "\"{value}\" is not a valid URI: {reason}")
             }
-            RegistryError::DuplicateId { uri, first, second } => write!(
-                f,
-                "duplicate schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
-            ),
+            RegistryError::DuplicateId { uri, first, second } => {
+                let (first, second): (Cow<'_, str>, Cow<'_, str>) =
+                    (escaped(first), escaped(second));
+                write!(
+                    f,
+                    "duplicate schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
+                )
+            }
             RegistryError::DuplicateAnchor {
                 uri,
                 anchor,
                 first,
                 second,
-            } => write!(
-                f,
-                "duplicate anchor \"{anchor}\" in schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
-            ),
+            } => {
+                let (first, second): (Cow<'_, str>, Cow<'_, str>) =
+                    (escaped(first), escaped(second));
+                write!(
+                    f,
+                    "duplicate anchor \"{anchor}\" in schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
+                )
+            }
             RegistryError::UnresolvableRef {
                 ref_str,
                 location,
@@ -772,7 +781,8 @@ impl fmt::Display for RegistryError {
                 vocabulary,
             } => write!(
                 f,
-                "metaschema \"{metaschema}\" requires the unsupported vocabulary \"{vocabulary}\""
+                "metaschema \"{metaschema}\" requires the unsupported vocabulary \"{}\"",
+                escaped(vocabulary)
             ),
         }
     }
@@ -781,8 +791,12 @@ impl fmt::Display for RegistryError {
 impl std::error::Error for RegistryError {}
 
 /// A JSON Pointer as shown in messages: `root` for the empty pointer.
-fn display_location(pointer: &str) -> &str {
-    if pointer.is_empty() { "root" } else { pointer }
+fn display_location(pointer: &str) -> Cow<'_, str> {
+    if pointer.is_empty() {
+        Cow::Borrowed("root")
+    } else {
+        escaped(pointer)
+    }
 }
 
 /// A schema resource a consumer is evaluating in: the base URI for relative `$ref`s and the

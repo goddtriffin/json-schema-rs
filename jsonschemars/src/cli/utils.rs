@@ -2,10 +2,9 @@ use super::stderr::{Problem, write_diagnostic};
 use super::yaml;
 use json_schema_rs::diagnostics::{self, HasDiagnostic, Severity};
 use json_schema_rs::sanitizers::unique_module_names;
-use json_schema_rs::skip_bom_bytes;
 use json_schema_rs::{
-    Dialect, DialectWarning, InputFormat, JsonSchemaSettings, Schema, file_path, file_uri,
-    resolve_dialect,
+    Dialect, DialectWarning, InputFormat, InstanceParseError, InstanceSettings, JsonSchemaSettings,
+    Schema, file_path, file_uri, instance_value_from_slice, resolve_dialect,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,7 +179,10 @@ fn open_failed(e: &io::Error) -> Problem {
     )
 }
 
-pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::Value, Problem> {
+pub(crate) fn read_payload_from_reader<R: Read>(
+    mut r: R,
+    settings: &InstanceSettings,
+) -> Result<serde_json::Value, Problem> {
     let mut buf: Vec<u8> = Vec::new();
     r.read_to_end(&mut buf).map_err(|e| {
         Problem::new(
@@ -188,10 +190,13 @@ pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::
             format!("failed to read payload: {e}"),
         )
     })?;
-    parse_json(&buf, "payload")
+    parse_payload(&buf, settings)
 }
 
-pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, Problem> {
+pub(crate) fn read_payload_from_path(
+    path: &Path,
+    settings: &InstanceSettings,
+) -> Result<serde_json::Value, Problem> {
     let bytes: Vec<u8> = fs::read(path).map_err(|e| {
         Problem::new(
             diagnostics::READ_FAILED,
@@ -206,15 +211,21 @@ pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, P
             )
         })
     } else {
-        parse_json(&bytes, "payload")
+        parse_payload(&bytes, settings)
     }
 }
 
-/// Parses JSON text that is not a schema (after a byte order mark), naming what it is (`payload`)
-/// in the problem. A repeated key keeps its last value; schemas are read with
-/// `schema_value_from_slice`, which rejects one.
-pub(crate) fn parse_json(bytes: &[u8], what: &str) -> Result<serde_json::Value, Problem> {
-    serde_json::from_slice(skip_bom_bytes(bytes)).map_err(|e| json_problem(what, &e))
+/// Parses a payload's JSON text: a repeated key keeps its last value, or with
+/// `--reject-duplicate-keys` is a problem.
+fn parse_payload(bytes: &[u8], settings: &InstanceSettings) -> Result<serde_json::Value, Problem> {
+    instance_value_from_slice(bytes, settings).map_err(|error| match error {
+        InstanceParseError::InvalidJson(e) => json_problem("payload", &e),
+        InstanceParseError::DuplicateKey(_) => Problem::new(
+            error.diagnostic(),
+            format!("the payload repeats a key: {error}"),
+        ),
+        _ => Problem::of(&error),
+    })
 }
 
 /// JSON text, named by `what` it is (`payload`, `schema`), that could not be read.
