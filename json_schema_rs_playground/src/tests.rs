@@ -703,7 +703,7 @@ fn unreadable_boot_says_so_instead_of_showing_the_example() {
         view["html"]
             .as_str()
             .unwrap_or_default()
-            .contains("could not be read"),
+            .contains(">[JSRS09005] playground-request-unreadable</a>: "),
         view["html"]
             .as_str()
             .unwrap_or_default()

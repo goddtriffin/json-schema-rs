@@ -71,6 +71,7 @@ fn area_names(area: Area) -> (&'static str, &'static str, &'static str) {
         Area::Ref => ("$ref, $id and anchors", "ref", "06"),
         Area::Formats => ("Formats", "formats", "07"),
         Area::Cli => ("Command line", "cli", "08"),
+        Area::Playground => ("Playground", "playground", "09"),
     }
 }
 
@@ -332,7 +333,9 @@ pub fn pages(pages: Pages) -> Pages {
 #[cfg(test)]
 mod tests {
     use super::{DiagnosticPage, IndexPage, find, inline_html, path, shorten};
-    use json_schema_rs::diagnostics::{ALL, Diagnostic, Lifecycle};
+    use json_schema_rs::diagnostics::{
+        ALL, Area, Diagnostic, Lifecycle, PLAYGROUND_REQUEST_UNREADABLE,
+    };
     use serde::Serialize;
     use webserver_base::handlebars::Handlebars;
 
@@ -368,6 +371,36 @@ mod tests {
                 diagnostic
             },
         )
+    }
+
+    /// The pages' own problems (`static/script/lib/problems.ts`) are the registry's area 09, but for
+    /// the one the core reports itself.
+    #[test]
+    fn the_scripts_problems_are_the_registry_s() {
+        let script: String = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/static/script/lib/problems.ts"
+        ))
+        .expect("the script");
+        let expected: Vec<String> = ALL
+            .iter()
+            .filter(|diagnostic: &&&Diagnostic| diagnostic.area == Area::Playground)
+            .filter(|diagnostic: &&&Diagnostic| {
+                diagnostic.code != PLAYGROUND_REQUEST_UNREADABLE.code
+            })
+            .map(|diagnostic: &&Diagnostic| {
+                format!(
+                    "{{ code: \"{}\", name: \"{}\" }};",
+                    diagnostic.code, diagnostic.name
+                )
+            })
+            .collect();
+        let actual: Vec<String> = script
+            .lines()
+            .filter_map(|line: &str| line.split_once(": Problem = "))
+            .map(|(_, entry): (&str, &str)| entry.to_string())
+            .collect();
+        assert_eq!(expected, actual);
     }
 
     #[test]

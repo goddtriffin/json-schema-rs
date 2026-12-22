@@ -388,7 +388,7 @@ code. An OpenAPI document (`--jss-input-format openapi`) has its component schem
 of its `paths` and `webhooks` linted.
 
 Every error and warning has a permanent code and name: `JSRS`, a two-digit area (01 parsing, 02 lint,
-03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats, 08 CLI), then a three-digit
+03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats, 08 CLI, 09 playground), then a three-digit
 number. A code is never reused. The CLI puts them before each message, rustc style, and ends with a link
 for each code it showed (`For more information about JSRS02001, see https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword`).
 `lint --output json` findings and `validate --output` error units carry `code` and `name` fields. In

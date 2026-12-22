@@ -51,6 +51,8 @@ pub enum Area {
     Formats,
     /// `08`: the `jsonschemars` command line.
     Cli,
+    /// `09`: the playground's page on jsonschemars.com.
+    Playground,
 }
 
 impl Area {
@@ -70,7 +72,8 @@ impl Area {
             (b'0', b'6') => Area::Ref,
             (b'0', b'7') => Area::Formats,
             (b'0', b'8') => Area::Cli,
-            _ => panic!("a diagnostic code's area is 01 to 08"),
+            (b'0', b'9') => Area::Playground,
+            _ => panic!("a diagnostic code's area is 01 to 09"),
         }
     }
 }
@@ -594,6 +597,39 @@ registry! {
         "An `x-rust-type` extension's parameter is neither a schema object nor `true`.";
     EMBED_SERIALIZE_FAILED: "JSRS03033", "embed-serialize-failed", Error, Active,
         "A schema document could not be serialized to embed in self-validating generated code.";
+    UNSUPPORTED_SERDE_ATTRIBUTE: "JSRS03034", "unsupported-serde-attribute", Error, Active,
+        "This library's `Deserialize` derive does not read this serde attribute.",
+        fix: "Remove the attribute, or derive `serde::Deserialize` instead.";
+    INVALID_FLATTEN: "JSRS03035", "invalid-flatten", Error, Active,
+        "`flatten` is on a second field, or beside an attribute it excludes, under this library's `Deserialize` derive.",
+        fix: "Keep one `flatten` field, with no `rename` or `default`, in a type without `deny_unknown_fields`.";
+    DUPLICATE_SERDE_NAME: "JSRS03036", "duplicate-serde-name", Error, Active,
+        "Two fields or two variants have the same name in JSON.",
+        fix: "Rename one of them with `#[serde(rename = \"...\")]`.";
+    UNDESERIALIZABLE_TYPE: "JSRS03037", "undeserializable-type", Error, Active,
+        "This library's `Deserialize` derive cannot read this kind of type.",
+        fix: "Derive `serde::Deserialize` instead: this derive reads structs with named fields and enums of unit variants, neither generic.";
+    INVALID_MACRO_INPUT: "JSRS03038", "invalid-macro-input", Error, Active,
+        "The arguments of `json_schema_to_rust!` do not parse.",
+        fix: "Give one or more string literals (paths or inline JSON), then any settings as `name = value`, separated by commas.";
+    UNKNOWN_MACRO_SETTING: "JSRS03039", "unknown-macro-setting", Error, Active,
+        "`json_schema_to_rust!` has no setting, or `patch` no field, of this name.",
+        fix: "Use one of the names the message lists.";
+    DUPLICATE_MACRO_SETTING: "JSRS03040", "duplicate-macro-setting", Error, Active,
+        "A setting of `json_schema_to_rust!`, or a name inside one, is given more than once.",
+        fix: "Keep one of them.";
+    INVALID_MACRO_SETTING: "JSRS03041", "invalid-macro-setting", Error, Active,
+        "A setting of `json_schema_to_rust!` has a value it does not take.",
+        fix: "Give a value of the kind the message names.";
+    MISSING_MACRO_FEATURE: "JSRS03042", "missing-macro-feature", Error, Active,
+        "A setting of `json_schema_to_rust!` needs a feature `json-schema-rs-macro` is built without.",
+        fix: "Turn on the feature the message names for `json-schema-rs-macro` in `Cargo.toml`.";
+    MISSING_MANIFEST_DIR: "JSRS03043", "missing-manifest-dir", Error, Active,
+        "`json_schema_to_rust!` ran without `CARGO_MANIFEST_DIR`, which its paths are relative to.",
+        fix: "Build with Cargo, or set `CARGO_MANIFEST_DIR` to the crate's directory.";
+    UNPARSABLE_GENERATED_CODE: "JSRS03044", "unparsable-generated-code", Error, Active,
+        "The code `json_schema_to_rust!` generated is not valid Rust: a bug in json-schema-rs.",
+        fix: "Report it at https://github.com/goddtriffin/json-schema-rs/issues with the schema.";
 
     // 04 validation
     TYPE: "JSRS04001", "type", Error, Active,
@@ -983,9 +1019,40 @@ registry! {
     RUST_RECURSION_LIMIT: "JSRS05028", "rust-recursion-limit", Error, Active,
         "Text, types or generic instantiation nest too deep to read.";
     INVALID_ATTRIBUTE: "JSRS05029", "invalid-attribute", Error, Active,
-        "A `serde` or `json_schema` attribute is not one the derive accepts.";
+        "A `serde` or `json_schema` attribute does not parse: a missing value, comma or parenthesis, or a value of another kind than the key takes.",
+        fix: "Write the attribute as `#[serde(key = \"value\")]` or `#[json_schema(key = value)]`, at the place the message points at.";
     INACTIVE_CFG_ATTR: "JSRS05030", "inactive-cfg-attr", Warning, Active,
         "A `cfg_attr`'s condition does not hold with nothing set, so what it holds is not read.";
+    UNKNOWN_ATTRIBUTE_KEY: "JSRS05031", "unknown-attribute-key", Error, Active,
+        "A `json_schema` attribute has a key that does not exist.",
+        fix: "Use one of the keys the message lists, or remove the key.";
+    MISPLACED_ATTRIBUTE_KEY: "JSRS05032", "misplaced-attribute-key", Error, Active,
+        "A `json_schema` key is on an item it does not apply to.",
+        fix: "Move the key to a container, field or variant the message says it applies to.";
+    DUPLICATE_ATTRIBUTE_KEY: "JSRS05033", "duplicate-attribute-key", Error, Active,
+        "A `json_schema` key is given twice on one item.",
+        fix: "Remove one of the two.";
+    INVALID_ATTRIBUTE_VALUE: "JSRS05034", "invalid-attribute-value", Error, Active,
+        "An attribute key's value has the wrong type or is out of range.",
+        fix: "Give a value of the kind the message names, such as a string literal or a non-negative integer.";
+    UNKNOWN_RENAME_RULE: "JSRS05035", "unknown-rename-rule", Error, Active,
+        "A `rename_all` or `rename_all_fields` rule is not one serde has.",
+        fix: "Use one of serde's rules, such as `camelCase`, `snake_case` or `kebab-case`.";
+    MALFORMED_ATTRIBUTE_STRING: "JSRS05036", "malformed-attribute-string", Error, Active,
+        "A string in an attribute is not the Rust type, path or bound its key takes.",
+        fix: "Correct the Rust inside the string: `with` takes a type, `crate` and `schema_with` a path, `bound` where predicates.";
+    UNDERIVABLE_TYPE: "JSRS05037", "underivable-type", Error, Active,
+        "`ToJsonSchema` cannot be derived for this kind of type.",
+        fix: "Derive it on a struct or an enum, or implement `ToJsonSchema` by hand.";
+    INVALID_TRANSPARENT: "JSRS05038", "invalid-transparent", Error, Active,
+        "`#[serde(transparent)]` is on an enum, or on a struct with no field to read.",
+        fix: "Remove `transparent`, or leave one field that is not skipped.";
+    INTERNALLY_TAGGED_TUPLE: "JSRS05039", "internally-tagged-tuple", Error, Active,
+        "An internally tagged enum has a tuple variant, which serde cannot deserialize.",
+        fix: "Give the variant named fields, or add `content` to tag the enum adjacently.";
+    MACRO_VERSION_MISMATCH: "JSRS05040", "macro-version-mismatch", Error, Active,
+        "`json-schema-rs-macro` and `json-schema-rs` are different releases.",
+        fix: "Pin both crates to the same exact version with `=` in `Cargo.toml`.";
 
     // 06 $ref
     RETRIEVAL_DISABLED: "JSRS06001", "retrieval-disabled", Error, Active,
@@ -1104,6 +1171,29 @@ registry! {
     PAYLOAD_WITHOUT_SCHEMA: "JSRS08011", "payload-without-schema", Error, Active,
         "A payload validated without `--schema` has no `$schema` property naming its schema.",
         fix: "Pass `--schema`, or add a `$schema` property that names the payload's schema.";
+
+    // 09 playground
+    PLAYGROUND_TIMEOUT: "JSRS09001", "playground-timeout", Error, Active,
+        "The playground stopped a run that took too long.",
+        fix: "Try a smaller input, or run the `jsonschemars` command line, which has no time limit.";
+    PLAYGROUND_WORKER_FAILED: "JSRS09002", "playground-worker-failed", Error, Active,
+        "The playground's engine stopped in the middle of a run.",
+        fix: "Change the input to run it again; if it stops again, report the input as a bug.";
+    PLAYGROUND_CHANGE_REFUSED: "JSRS09003", "playground-change-refused", Error, Active,
+        "The playground could not apply an edit, so the page still shows the result before it.",
+        fix: "Undo the edit, or reload the page.";
+    PLAYGROUND_START_FAILED: "JSRS09004", "playground-start-failed", Error, Active,
+        "The playground's engine did not load.",
+        fix: "Check the connection and reload the page, in a browser that supports WebAssembly.";
+    PLAYGROUND_REQUEST_UNREADABLE: "JSRS09005", "playground-request-unreadable", Error, Active,
+        "The playground's engine could not read what the page sent it.",
+        fix: "Reload the page, so the page and its engine are the same version.";
+    SHARE_LINK_TOO_LARGE: "JSRS09006", "share-link-too-large", Error, Active,
+        "The input is too large for a share link.",
+        fix: "Share a smaller input, or send the files themselves.";
+    SHARE_LINK_DAMAGED: "JSRS09007", "share-link-damaged", Error, Active,
+        "A share link's data cannot be read.",
+        fix: "Copy the whole link again.";
 }
 
 #[cfg(test)]

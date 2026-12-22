@@ -1228,7 +1228,9 @@ mod tests {
 
     #[test]
     fn crate_that_is_not_a_path_is_an_error() {
-        let expected: Option<String> = Some("`not a path` is not a Rust path".to_string());
+        let expected: Option<String> = Some(
+            "[JSRS05036] malformed-attribute-string: `not a path` is not a Rust path".to_string(),
+        );
         let actual: Option<String> =
             expansion_error(r#"#[json_schema(crate = "not a path")] struct S { a: i32 }"#);
         assert_eq!(expected, actual);
@@ -1246,7 +1248,7 @@ mod tests {
     #[test]
     fn internally_tagged_tuple_variant_is_an_error() {
         let expected: Option<String> = Some(
-            "serde cannot deserialize a tuple variant of an internally tagged enum".to_string(),
+            "[JSRS05039] internally-tagged-tuple: serde cannot deserialize a tuple variant of an internally tagged enum".to_string(),
         );
         let actual: Option<String> =
             expansion_error(r#"#[serde(tag = "t")] enum E { A(i32, i32) }"#);
@@ -1265,7 +1267,7 @@ mod tests {
     #[test]
     fn value_on_a_variant_of_a_non_unit_enum_is_an_error() {
         let expected: Option<String> = Some(
-            "json_schema(value = ...) applies to the variants of an enum of unit variants only"
+            "[JSRS05032] misplaced-attribute-key: json_schema(value = ...) applies to the variants of an enum of unit variants only"
                 .to_string(),
         );
         let actual: Option<String> =
@@ -1276,7 +1278,7 @@ mod tests {
     #[test]
     fn transparent_without_a_field_that_is_not_skipped_is_an_error() {
         let no_field: String =
-            "#[serde(transparent)] needs one field that is not skipped".to_string();
+            "[JSRS05038] invalid-transparent: #[serde(transparent)] needs one field that is not skipped".to_string();
         let expected: Vec<Option<String>> = vec![Some(no_field); 5];
         let actual: Vec<Option<String>> = [
             "#[serde(transparent)] struct S { #[serde(skip)] a: i32 }",
@@ -1293,8 +1295,10 @@ mod tests {
 
     #[test]
     fn transparent_enum_is_an_error() {
-        let expected: Option<String> =
-            Some("#[serde(transparent)] applies to structs only".to_string());
+        let expected: Option<String> = Some(
+            "[JSRS05038] invalid-transparent: #[serde(transparent)] applies to structs only"
+                .to_string(),
+        );
         let actual: Option<String> = expansion_error("#[serde(transparent)] enum E { A }");
         assert_eq!(expected, actual);
     }
@@ -1359,7 +1363,7 @@ mod tests {
             .iter()
             .map(|flag: &&str| {
                 Some(format!(
-                    "json_schema({flag} = ...) requires a boolean literal (true or false)"
+                    "[JSRS05034] invalid-attribute-value: json_schema({flag} = ...) requires a boolean literal (true or false)"
                 ))
             })
             .collect();
@@ -1380,7 +1384,7 @@ mod tests {
             .iter()
             .map(|flag: &&str| {
                 Some(format!(
-                    "json_schema({flag}) takes no arguments; write `{flag}` or `{flag} = true`"
+                    "[JSRS05034] invalid-attribute-value: json_schema({flag}) takes no arguments; write `{flag}` or `{flag} = true`"
                 ))
             })
             .collect();
@@ -1401,10 +1405,10 @@ mod tests {
             None,
             None,
             Some(
-                "json_schema(one_of = ...) requires a boolean literal (true or false)".to_string(),
+                "[JSRS05034] invalid-attribute-value: json_schema(one_of = ...) requires a boolean literal (true or false)".to_string(),
             ),
             Some(
-                "json_schema(flatten_single_entry) takes no arguments; write \
+                "[JSRS05034] invalid-attribute-value: json_schema(flatten_single_entry) takes no arguments; write \
                  `flatten_single_entry` or `flatten_single_entry = true`"
                     .to_string(),
             ),
@@ -1429,7 +1433,11 @@ mod tests {
     fn unparsable_from_type_is_an_error() {
         let expected: bool = true;
         let actual: bool = expansion_error(r#"#[serde(from = "not a type")] struct S;"#)
-            .is_some_and(|message: String| message.starts_with("serde(from = \"not a type\"): "));
+            .is_some_and(|message: String| {
+                message.starts_with(
+                    "[JSRS05036] malformed-attribute-string: serde(from = \"not a type\"): ",
+                )
+            });
         assert_eq!(expected, actual);
     }
 
@@ -1445,7 +1453,7 @@ mod tests {
             .zip(&sources)
             .map(|(key, source): (&&str, &String)| {
                 vec![(
-                    format!("serde({key} = ...) requires a string literal"),
+                    format!("[JSRS05034] invalid-attribute-value: serde({key} = ...) requires a string literal"),
                     column(source, "1)"),
                 )]
             })
@@ -1461,7 +1469,8 @@ mod tests {
     fn serde_rename_list_value_that_is_not_a_string_is_an_error_at_the_value() {
         let source: &str = "struct S { #[serde(rename(deserialize = 1))] a: i32 }";
         let expected: Vec<Located> = vec![(
-            "serde(rename = ...) requires a string literal".to_string(),
+            "[JSRS05034] invalid-attribute-value: serde(rename = ...) requires a string literal"
+                .to_string(),
             column(source, "1)"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -1470,14 +1479,16 @@ mod tests {
 
     #[test]
     fn serde_string_argument_without_a_value_is_an_error() {
-        let expected: Option<String> = Some("expected `=`".to_string());
+        let expected: Option<String> =
+            Some("[JSRS05029] invalid-attribute: expected `=`".to_string());
         let actual: Option<String> = expansion_error("#[serde(tag)] enum E { A { v: u8 } }");
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn serde_tag_in_the_list_form_is_an_error() {
-        let expected: Option<String> = Some("expected `=`".to_string());
+        let expected: Option<String> =
+            Some("[JSRS05029] invalid-attribute: expected `=`".to_string());
         let actual: Option<String> =
             expansion_error(r#"#[serde(tag(deserialize = "t"))] enum E { A { v: u8 } }"#);
         assert_eq!(expected, actual);
@@ -1485,7 +1496,8 @@ mod tests {
 
     #[test]
     fn serde_flag_with_a_value_is_an_error() {
-        let expected: Option<String> = Some("expected `,`".to_string());
+        let expected: Option<String> =
+            Some("[JSRS05029] invalid-attribute: expected `,`".to_string());
         let actual: Option<String> =
             expansion_error("#[serde(untagged = true)] enum E { A { v: u8 } }");
         assert_eq!(expected, actual);
@@ -1495,7 +1507,9 @@ mod tests {
     fn unknown_struct_key_is_an_error_at_the_key() {
         let source: &str = r#"#[json_schema(colour = "red")] struct S { a: i32 }"#;
         let expected: Vec<Located> = vec![(
-            format!("unknown json_schema key `colour` on a struct; expected {STRUCT_KEYS}"),
+            format!(
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `colour` on a struct; expected {STRUCT_KEYS}"
+            ),
             column(source, "colour"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -1507,7 +1521,7 @@ mod tests {
         let source: &str = r#"#[json_schema(titel = "x")] struct S { a: i32 }"#;
         let expected: Vec<Located> = vec![(
             format!(
-                "unknown json_schema key `titel` on a struct (did you mean `title`?); expected \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `titel` on a struct (did you mean `title`?); expected \
                  {STRUCT_KEYS}"
             ),
             column(source, "titel"),
@@ -1528,7 +1542,7 @@ mod tests {
             .zip(&sources)
             .map(|(key, source): (&&str, &String)| {
                 vec![(
-                    format!("json_schema({key} = ...) requires a string literal"),
+                    format!("[JSRS05034] invalid-attribute-value: json_schema({key} = ...) requires a string literal"),
                     column(source, "1)"),
                 )]
             })
@@ -1544,7 +1558,7 @@ mod tests {
     fn string_key_without_a_value_is_an_error() {
         let source: &str = "#[json_schema(title)] struct S { a: i32 }";
         let expected: Vec<Located> = vec![(
-            "json_schema(title = ...) requires a string literal".to_string(),
+            "[JSRS05034] invalid-attribute-value: json_schema(title = ...) requires a string literal".to_string(),
             column(source, "title"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -1556,7 +1570,7 @@ mod tests {
         let source: &str = "#[json_schema(one_of)] struct S { a: i32 }";
         let expected: Vec<Located> = vec![(
             format!(
-                "json_schema key `one_of` does not apply to a struct; it applies to untagged \
+                "[JSRS05032] misplaced-attribute-key: json_schema key `one_of` does not apply to a struct; it applies to untagged \
                  enums; expected {STRUCT_KEYS}"
             ),
             column(source, "one_of"),
@@ -1570,7 +1584,7 @@ mod tests {
         let source: &str = "#[json_schema(min_length = 1)] struct S { a: String }";
         let expected: Vec<Located> = vec![(
             format!(
-                "json_schema key `min_length` does not apply to a struct; it applies to newtype \
+                "[JSRS05032] misplaced-attribute-key: json_schema key `min_length` does not apply to a struct; it applies to newtype \
                  structs and named fields; expected {STRUCT_KEYS}"
             ),
             column(source, "min_length"),
@@ -1583,7 +1597,7 @@ mod tests {
     fn misspelled_newtype_key_suggests_the_closest() {
         let source: &str = "#[json_schema(min_lenght = 1)] struct N(String);";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `min_lenght` on a newtype struct (did you mean \
+            "[JSRS05031] unknown-attribute-key: unknown json_schema key `min_lenght` on a newtype struct (did you mean \
              `min_length`?); expected `crate`, `bound`, `id`, `title`, `description`, \
              `comment`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
              `min_length`, `max_length`, `pattern` or `transform`"
@@ -1600,15 +1614,15 @@ mod tests {
             r#"#[json_schema(pattern = 1, min_length = "1", minimum = "0")] struct N(String);"#;
         let expected: Vec<Located> = vec![
             (
-                "json_schema(pattern = ...) requires a string literal".to_string(),
+                "[JSRS05034] invalid-attribute-value: json_schema(pattern = ...) requires a string literal".to_string(),
                 column(source, "1,"),
             ),
             (
-                "json_schema(min_length = ...) requires a non-negative integer literal".to_string(),
+                "[JSRS05034] invalid-attribute-value: json_schema(min_length = ...) requires a non-negative integer literal".to_string(),
                 column(source, r#""1""#),
             ),
             (
-                "json_schema(minimum = ...) requires an integer or float literal".to_string(),
+                "[JSRS05034] invalid-attribute-value: json_schema(minimum = ...) requires an integer or float literal".to_string(),
                 column(source, r#""0""#),
             ),
         ];
@@ -1645,7 +1659,7 @@ mod tests {
     fn transform_as_a_string_is_an_error_naming_the_expression() {
         let source: &str = r#"#[json_schema(transform = "add_x")] struct S { a: i32 }"#;
         let expected: Vec<Located> = vec![(
-            "json_schema(transform = ...) takes an expression, not a string: did you mean \
+            "[JSRS05034] invalid-attribute-value: json_schema(transform = ...) takes an expression, not a string: did you mean \
              `transform = add_x`?"
                 .to_string(),
             column(source, r#""add_x""#),
@@ -1658,7 +1672,7 @@ mod tests {
     fn bare_transform_is_an_error() {
         let source: &str = "struct S { #[json_schema(transform)] a: i32 }";
         let expected: Vec<Located> = vec![(
-            "json_schema(transform = ...) requires an expression, such as a function path"
+            "[JSRS05034] invalid-attribute-value: json_schema(transform = ...) requires an expression, such as a function path"
                 .to_string(),
             column(source, "transform)"),
         )];
@@ -1671,7 +1685,7 @@ mod tests {
         let source: &str =
             "struct S { #[serde(flatten)] #[json_schema(transform = f)] inner: Inner }";
         let expected: Vec<Located> = vec![(
-            "json_schema key `transform` does not apply to a `#[serde(flatten)]` field: its keys \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `transform` does not apply to a `#[serde(flatten)]` field: its keys \
              merge into the enclosing object, which has no schema of the field's own; put \
              `transform` on the flattened type or on this struct"
                 .to_string(),
@@ -1687,13 +1701,13 @@ mod tests {
             "enum E { #[json_schema(transform = f)] A(#[json_schema(transform = f)] i32) }";
         let expected: Vec<Located> = vec![
             (
-                "json_schema key `transform` does not apply to an enum variant; it applies to \
+                "[JSRS05032] misplaced-attribute-key: json_schema key `transform` does not apply to an enum variant; it applies to \
                  structs, enums and named fields; expected `value`"
                     .to_string(),
                 column(source, "transform = f)] A"),
             ),
             (
-                "json_schema key `transform` does not apply to a tuple variant's field; it \
+                "[JSRS05032] misplaced-attribute-key: json_schema key `transform` does not apply to a tuple variant's field; it \
                  applies to structs, enums and named fields; expected `with`"
                     .to_string(),
                 column(source, "transform = f)] i32"),
@@ -1707,7 +1721,7 @@ mod tests {
     fn misspelled_enum_key_suggests_the_closest() {
         let source: &str = "#[serde(untagged)] #[json_schema(oneof)] enum E { A(i32), B(String) }";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `oneof` on an untagged enum (did you mean `one_of`?); expected \
+            "[JSRS05031] unknown-attribute-key: unknown json_schema key `oneof` on an untagged enum (did you mean `one_of`?); expected \
              `crate`, `bound`, `id`, `title`, `description`, `comment`, `one_of`, \
              `flatten_single_entry` or `transform`"
                 .to_string(),
@@ -1721,7 +1735,7 @@ mod tests {
     fn ill_typed_enum_string_key_is_an_error_at_the_value() {
         let source: &str = "#[json_schema(title = 1)] enum E { A, B }";
         let expected: Vec<Located> = vec![(
-            "json_schema(title = ...) requires a string literal".to_string(),
+            "[JSRS05034] invalid-attribute-value: json_schema(title = ...) requires a string literal".to_string(),
             column(source, "1)"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -1733,7 +1747,7 @@ mod tests {
         let source: &str =
             r#"#[serde(from = "u8")] #[json_schema(crate = "jsr", title = "T")] struct S(u8);"#;
         let expected: Vec<Located> = vec![(
-            "json_schema key `title` does not apply to a type with `#[serde(from)]` or \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `title` does not apply to a type with `#[serde(from)]` or \
              `#[serde(try_from)]`; it applies to structs and enums; expected `crate` or `bound`"
                 .to_string(),
             column(source, "title"),
@@ -1746,7 +1760,9 @@ mod tests {
     fn unknown_field_key_is_an_error_at_the_key() {
         let source: &str = "struct S { #[json_schema(format = 1)] a: String }";
         let expected: Vec<Located> = vec![(
-            format!("unknown json_schema key `format` on a field; expected {FIELD_KEYS}"),
+            format!(
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `format` on a field; expected {FIELD_KEYS}"
+            ),
             column(source, "format"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -1758,7 +1774,7 @@ mod tests {
         let source: &str = "struct S { #[json_schema(minLength = 1)] a: String }";
         let expected: Vec<Located> = vec![(
             format!(
-                "unknown json_schema key `minLength` on a field (did you mean `min_length`?); \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `minLength` on a field (did you mean `min_length`?); \
                  expected {FIELD_KEYS}"
             ),
             column(source, "minLength"),
@@ -1779,7 +1795,7 @@ mod tests {
             .zip(&sources)
             .map(|(key, source): (&&str, &String)| {
                 vec![(
-                    format!("json_schema({key} = ...) requires a string literal"),
+                    format!("[JSRS05034] invalid-attribute-value: json_schema({key} = ...) requires a string literal"),
                     column(source, "1)"),
                 )]
             })
@@ -1796,7 +1812,7 @@ mod tests {
         let source: &str = "struct S { #[serde(skip)] #[json_schema(maximun = 1)] a: i32 }";
         let expected: Vec<Located> = vec![(
             format!(
-                "unknown json_schema key `maximun` on a field (did you mean `maximum`?); \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `maximun` on a field (did you mean `maximum`?); \
                  expected {FIELD_KEYS}"
             ),
             column(source, "maximun"),
@@ -1810,7 +1826,7 @@ mod tests {
         let source: &str = "enum E { A { #[json_schema(requird)] a: Option<i32> } }";
         let expected: Vec<Located> = vec![(
             format!(
-                "unknown json_schema key `requird` on a field (did you mean `required`?); \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `requird` on a field (did you mean `required`?); \
                  expected {FIELD_KEYS}"
             ),
             column(source, "requird"),
@@ -1824,13 +1840,13 @@ mod tests {
         let source: &str = r#"enum E { A(#[json_schema(wiht = "u8")] i32), B(#[json_schema(with = 1)] i32, i32) }"#;
         let expected: Vec<Located> = vec![
             (
-                "unknown json_schema key `wiht` on a tuple variant's field (did you mean \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `wiht` on a tuple variant's field (did you mean \
                  `with`?); expected `with`"
                     .to_string(),
                 column(source, "wiht"),
             ),
             (
-                "json_schema(with = ...) requires a string literal".to_string(),
+                "[JSRS05034] invalid-attribute-value: json_schema(with = ...) requires a string literal".to_string(),
                 column(source, "1)"),
             ),
         ];
@@ -1842,7 +1858,7 @@ mod tests {
     fn newtype_struct_field_takes_no_keys() {
         let source: &str = "struct N(#[json_schema(min_length = 1)] String);";
         let expected: Vec<Located> = vec![(
-            "json_schema key `min_length` does not apply to the field of a newtype or \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `min_length` does not apply to the field of a newtype or \
              transparent struct, which takes no keys; it applies to newtype structs and named \
              fields"
                 .to_string(),
@@ -1857,7 +1873,7 @@ mod tests {
         let source: &str =
             "#[serde(transparent)] struct T { #[json_schema(min_length = 1)] a: String }";
         let expected: Vec<Located> = vec![(
-            "json_schema key `min_length` does not apply to the field of a newtype or \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `min_length` does not apply to the field of a newtype or \
              transparent struct, which takes no keys; it applies to newtype structs and named \
              fields"
                 .to_string(),
@@ -1871,7 +1887,7 @@ mod tests {
     fn tuple_struct_field_takes_no_keys() {
         let source: &str = "struct P(#[json_schema(minimum = 0)] i32, i32);";
         let expected: Vec<Located> = vec![(
-            "json_schema key `minimum` does not apply to a tuple struct field, which takes no \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `minimum` does not apply to a tuple struct field, which takes no \
              keys; it applies to newtype structs and named fields"
                 .to_string(),
             column(source, "minimum"),
@@ -1884,7 +1900,7 @@ mod tests {
     fn unknown_variant_key_is_an_error_at_the_key() {
         let source: &str = "enum E { #[json_schema(title = 1)] A }";
         let expected: Vec<Located> = vec![(
-            "json_schema key `title` does not apply to an enum variant; it applies to structs \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `title` does not apply to an enum variant; it applies to structs \
              and enums; expected `value`"
                 .to_string(),
             column(source, "title"),
@@ -1897,7 +1913,7 @@ mod tests {
     fn misspelled_variant_key_suggests_the_closest() {
         let source: &str = "enum E { #[json_schema(valeu = 1)] A }";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `valeu` on an enum variant (did you mean `value`?); \
+            "[JSRS05031] unknown-attribute-key: unknown json_schema key `valeu` on an enum variant (did you mean `value`?); \
              expected `value`"
                 .to_string(),
             column(source, "valeu"),
@@ -1911,11 +1927,13 @@ mod tests {
         let source: &str = r#"#[json_schema(title = "a")] #[json_schema(title = "b")] enum E { #[json_schema(value = 1, value = 2)] A }"#;
         let expected: Vec<Located> = vec![
             (
-                "json_schema key `title` given twice".to_string(),
+                "[JSRS05033] duplicate-attribute-key: json_schema key `title` given twice"
+                    .to_string(),
                 column(source, r#"title = "b""#),
             ),
             (
-                "json_schema key `value` given twice".to_string(),
+                "[JSRS05033] duplicate-attribute-key: json_schema key `value` given twice"
+                    .to_string(),
                 column(source, "value = 2"),
             ),
         ];
@@ -1927,7 +1945,7 @@ mod tests {
     fn path_key_is_an_error() {
         let source: &str = r#"#[json_schema(a::title = "x")] struct S { a: i32 }"#;
         let expected: Vec<Located> = vec![(
-            "expected a json_schema key, not a path".to_string(),
+            "[JSRS05031] unknown-attribute-key: expected a json_schema key, not a path".to_string(),
             column(source, "a::title"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -1939,14 +1957,14 @@ mod tests {
         let source: &str = r#"#[json_schema(titel = "x")] struct S { #[json_schema(min_lenght = 1)] a: String, #[json_schema(pattern = 1)] b: String }"#;
         let expected: Vec<String> = vec![
             format!(
-                "unknown json_schema key `titel` on a struct (did you mean `title`?); expected \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `titel` on a struct (did you mean `title`?); expected \
                  {STRUCT_KEYS}"
             ),
             format!(
-                "unknown json_schema key `min_lenght` on a field (did you mean `min_length`?); \
+                "[JSRS05031] unknown-attribute-key: unknown json_schema key `min_lenght` on a field (did you mean `min_length`?); \
                  expected {FIELD_KEYS}"
             ),
-            "json_schema(pattern = ...) requires a string literal".to_string(),
+            "[JSRS05034] invalid-attribute-value: json_schema(pattern = ...) requires a string literal".to_string(),
         ];
         let actual: Vec<String> = expansion_errors(source)
             .into_iter()
@@ -2010,7 +2028,7 @@ mod tests {
             .map(|(key, source): &(&str, String)| {
                 vec![(
                     format!(
-                        "json_schema key `{key}` does not apply to a tagged enum; it applies to \
+                        "[JSRS05032] misplaced-attribute-key: json_schema key `{key}` does not apply to a tagged enum; it applies to \
                          untagged enums; expected {STRUCT_KEYS}"
                     ),
                     column(source, key),
@@ -2037,7 +2055,7 @@ mod tests {
     fn forwarded_newtype_field_takes_no_keys() {
         let source: &str = r#"#[serde(from = "u8")] struct S(#[json_schema(minimum = 0)] u8);"#;
         let expected: Vec<Located> = vec![(
-            "json_schema key `minimum` does not apply to the field of a type with \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `minimum` does not apply to the field of a type with \
              `#[serde(from)]` or `#[serde(try_from)]`, which takes no keys (its schema is the \
              source type's); it applies to newtype structs and named fields"
                 .to_string(),
@@ -2057,17 +2075,17 @@ mod tests {
         ];
         let expected: Vec<String> = vec![
             format!(
-                "json_schema key `title` does not apply to a field; it applies to structs and \
+                "[JSRS05032] misplaced-attribute-key: json_schema key `title` does not apply to a field; it applies to structs and \
                  enums; expected {FIELD_KEYS}"
             ),
-            "json_schema key `value` does not apply to a tuple variant's field; it applies to \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `value` does not apply to a tuple variant's field; it applies to \
              enum variants; expected `with`"
                 .to_string(),
             format!(
-                "json_schema key `one_of` does not apply to a field; it applies to untagged \
+                "[JSRS05032] misplaced-attribute-key: json_schema key `one_of` does not apply to a field; it applies to untagged \
                  enums; expected {FIELD_KEYS}"
             ),
-            "json_schema key `description` does not apply to a tuple variant's field; it \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `description` does not apply to a tuple variant's field; it \
              applies to structs, enums and named fields; expected `with`"
                 .to_string(),
         ];
@@ -2084,7 +2102,8 @@ mod tests {
         let source: &str =
             "struct S { #[json_schema(required)] #[json_schema(required = true)] a: Option<i32> }";
         let expected: Vec<Located> = vec![(
-            "json_schema key `required` given twice".to_string(),
+            "[JSRS05033] duplicate-attribute-key: json_schema key `required` given twice"
+                .to_string(),
             column(source, "required = true"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -2240,7 +2259,7 @@ mod tests {
     fn a_bound_that_is_not_where_predicates_is_an_error_at_the_value() {
         let source: &str = r#"#[json_schema(bound = "T Clone")] struct S<T> { a: T }"#;
         let expected: Vec<Located> = vec![(
-            "json_schema(bound = \"T Clone\"): expected `:`".to_string(),
+            "[JSRS05036] malformed-attribute-string: json_schema(bound = \"T Clone\"): expected `:`".to_string(),
             column(source, r#""T Clone""#),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -2250,7 +2269,7 @@ mod tests {
     #[test]
     fn a_bound_on_a_field_is_an_error() {
         let expected: Option<String> = Some(
-            "json_schema key `bound` does not apply to a field; it applies to structs and enums; \
+            "[JSRS05032] misplaced-attribute-key: json_schema key `bound` does not apply to a field; it applies to structs and enums; \
              expected "
                 .to_string()
                 + FIELD_KEYS,

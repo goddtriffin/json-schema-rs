@@ -133,6 +133,10 @@ name = "annotation_suite"
 harness = false
 
 [[test]]
+name = "compile_error_codes"
+required-features = ["from-rust"]
+
+[[test]]
 name = "from_rust"
 required-features = ["from-rust"]
 

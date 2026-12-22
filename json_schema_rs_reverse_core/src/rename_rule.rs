@@ -5,6 +5,7 @@
 //! for it would make every derive wait for the whole library to compile (DESIGN.md, *Crates*). A test in
 //! `json-schema-rs-macro` checks that the two agree on every rule.
 
+use crate::codes;
 use syn::{Attribute, Error, LitStr, Result as SynResult, Token};
 
 /// A case rule of serde's container `#[serde(rename_all = "...")]`: how serde names the members that have no
@@ -207,10 +208,10 @@ pub fn rename_rule_from_lit(lit: &LitStr) -> SynResult<RenameRule> {
             .collect();
         Error::new(
             lit.span(),
-            format!(
+            codes::UNKNOWN_RENAME_RULE.label(format!(
                 "unknown rename rule `rename_all = \"{value}\"`, expected one of {}",
                 names.join(", ")
-            ),
+            )),
         )
     })
 }
@@ -268,7 +269,7 @@ mod tests {
     #[test]
     fn unknown_rule_is_an_error_at_its_literal() {
         let expected: Option<(String, usize)> = Some((
-            "unknown rename rule `rename_all = \"Title Case\"`, expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", \"SCREAMING-KEBAB-CASE\"".to_string(),
+            "[JSRS05035] unknown-rename-rule: unknown rename rule `rename_all = \"Title Case\"`, expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", \"SCREAMING-KEBAB-CASE\"".to_string(),
             21,
         ));
         let actual: Option<(String, usize)> =

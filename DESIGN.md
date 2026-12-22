@@ -3273,8 +3273,9 @@ behind it.
   macro places the `shared` module itself) and `header` (comments are not tokens).
 - **Macro errors are collected and placed.** Every problem (an unknown or repeated setting, an ill-typed value, a
   feature-gated value without its feature, each schema parse error, an unreadable file) is its own compile error
-  at its span, so one build shows them all. A parse error keeps the library's message with no prefix: the span
-  already names the schema, as the CLI's `<file>: ` prefix does.
+  at its span, so one build shows them all. Each starts with its code and name
+  ([Diagnostics](#diagnostics)). A parse error adds no other prefix: the span already names the schema, as the
+  CLI's `<file>: ` prefix does.
 - **Macro rebuild tracking.** Cargo reruns a proc macro only when the invoking crate changes, so the expansion
   emits an unused `const _: &[u8] = include_bytes!(..)` for every file it read (each path input and each file a
   `$ref` retrieved); the compiler lists them in dep-info and Cargo rebuilds when one changes. The path is
@@ -5638,8 +5639,8 @@ Every error and warning the library, the CLI and the playground report has an en
 `json_schema_rs::diagnostics` (decided in goddtriffin/json-schema-rs#788).
 
 - **Code and name.** A code is `JSRS`, a two-digit area, then a three-digit number: `JSRS02001`. The
-  areas are 01 parsing, 02 lint, 03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats
-  and 08 CLI. Severity is not part of the code. Names are kebab case; a validation diagnostic is named
+  areas are 01 parsing, 02 lint, 03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats,
+  08 CLI and 09 playground (what the page reports itself). Severity is not part of the code. Names are kebab case; a validation diagnostic is named
   after its keyword (`min-length`), and a lint rule keeps its rule name. Codes and names are
   `&'static str`.
 - **One source of truth.** The `registry!` table makes each entry a `&'static Diagnostic` constant and
@@ -5690,8 +5691,24 @@ Every error and warning the library, the CLI and the playground report has an en
   exists. A test runs every example through the library and checks that the failing input reports the
   entry and the fixed one reports neither it nor any error, so the website never shows an example that
   stopped working.
-- **Not yet covered:** the proc-macro's compile errors and the reverse reader's `syn` errors are
-  `syn::Error`s, which the macro crate cannot map without a dependency on the registry.
+- **Compile errors carry the label in their message** (goddtriffin/json-schema-rs#792): rustc prints
+  `error: [JSRS05031] unknown-attribute-key: <message>`, so the severity is not repeated, and there is no
+  link, which would add a line to every error. `json_schema_to_rust!` depends on the library and labels from
+  the registry. The derives and `json_schema_rs_reverse_core` cannot (without the macro's `codegen` feature
+  there is no library to depend on, and the library depends on the reader), so the codes they use are
+  written again in `json_schema_rs_reverse_core/src/codes.rs`. `json_schema_rs/tests/compile_error_codes.rs`
+  checks that table against the registry. Rejected: `include_str!` of the ledger (a file outside the crate
+  directory is not in the published package, and parsing it would cost every derive), a crate of codes shared
+  by all three (one more crate to publish for a short table), and one code for every compile error.
+- **What syn raises gets the entry point's code.** Malformed Rust is `rust-syntax`, an attribute that does not
+  parse `invalid-attribute`, and malformed `json_schema_to_rust!` input `invalid-macro-input`. `codes::coded`
+  adds it to each error without a code and keeps the tokens it covers.
+- **A compile error without a code fails a test.** `compile_error_codes.rs` reads the sources of the macro and
+  the reader: every `syn::Error` they make takes its message from `label`, and only the one function that
+  applies the fallback turns errors into tokens. The message is the only thing a `syn::Error` carries, so
+  `from_rust` reads the code back out of it (`codes::split`) for its `DiagnosticKind::Attribute { code }`.
+- **The playground page has codes for what the core cannot report**: a timeout, a failed worker, a share link.
+  They are written in `static/script/lib/problems.ts`, which a test of the site checks against the registry.
 
 ### Website
 

@@ -9,7 +9,8 @@
 import { createEditor, type Editor } from "./lib/editor.ts";
 import { DEFAULT_DIALECT, DEFAULT_FORMATS, type Request } from "./lib/request.ts";
 import { encodeFragment } from "./lib/share.ts";
-import { problemSection, type ReportView, startValidator, type Validator } from "./lib/validator.ts";
+import { type Problem, problemSection } from "./lib/problems.ts";
+import { type ReportView, startValidator, type Validator } from "./lib/validator.ts";
 
 type Pane = "schema" | "instance";
 
@@ -69,13 +70,10 @@ const validator: Validator = startValidator({
     setSummary(view.summary, view.status);
     drawDiagnostics();
   },
-  problem(line: string, title: string, detail: string): void {
-    results.replaceChildren(problemSection(title, detail));
+  problem(problem: Problem, line: string, title: string, detail: string): void {
+    results.replaceChildren(problemSection(problem, title, detail));
     setSummary(line, "problem");
     drawDiagnostics();
-  },
-  startFailed(): void {
-    setSummary("The validator could not start in this browser", "problem");
   },
 });
 
