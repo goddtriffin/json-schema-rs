@@ -500,7 +500,9 @@ impl std::error::Error for RetrieveError {}
 /// while it is being built. Embedded standard metaschemas and documents given to
 /// [`RegistryBuilder::document`] are never retrieved.
 pub trait Retrieve {
-    /// Returns the JSON document identified by `uri`.
+    /// Returns the JSON document identified by `uri`. Read its text with
+    /// [`schema_value_from_str`](crate::schema_value_from_str), which refuses a key repeated in
+    /// one object: a [`Value`] cannot show one.
     ///
     /// # Errors
     ///
@@ -1179,7 +1181,9 @@ impl<'b> RegistryBuilder<'b> {
 
     /// Adds a document the root may reference, identified by `uri` (absolute; normalised, and a
     /// fragment ignored). It is parsed and discovered only if a `$ref` or `$schema` reaches it.
-    /// A `uri` that is not an absolute URI makes [`RegistryBuilder::build`] fail.
+    /// A `uri` that is not an absolute URI makes [`RegistryBuilder::build`] fail. Read its text
+    /// with [`schema_value_from_str`](crate::schema_value_from_str), which refuses a key repeated
+    /// in one object: a [`Value`] cannot show one.
     #[must_use]
     pub fn document(mut self, uri: impl Into<String>, document: Value) -> Self {
         self.documents.insert(uri.into(), document);

@@ -329,8 +329,8 @@ macro_rules! registry {
 registry! {
     // 01 parsing
     INVALID_JSON: "JSRS01001", "invalid-json", Error, Active,
-        "The text is not valid JSON, or does not have the shape expected.",
-        fix: "Fix the JSON syntax: a trailing comma, a missing quote or bracket, or a comment are the usual causes.",
+        "The text is not valid JSON, gives a key twice in one object, or does not have the shape expected.",
+        fix: "Fix the JSON syntax: a trailing comma, a missing quote or bracket, or a comment are the usual causes. Keep one of two equal keys.",
         example: Example::Schema {
             failing: r#"{"type": "string",}"#,
             fixed: r#"{"type": "string"}"#,
@@ -1006,7 +1006,7 @@ registry! {
     HTTP_RETRIEVAL_FAILED: "JSRS06007", "http-retrieval-failed", Error, Active,
         "A referenced document could not be fetched over HTTP.";
     RETRIEVED_NOT_JSON: "JSRS06008", "retrieved-not-json", Error, Active,
-        "A retrieved document is not JSON.";
+        "A retrieved document is not JSON, or gives a key twice in one object.";
     RETRIEVAL_FAILED: "JSRS06009", "retrieval-failed", Error, Active,
         "A custom retriever could not load a referenced document.";
     INVALID_URI: "JSRS06010", "invalid-uri", Error, Active,

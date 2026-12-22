@@ -149,6 +149,10 @@ A schema document may nest arrays and objects at most 127 levels deep (`SCHEMA_N
 depth `serde_json` reads from text. A deeper `serde_json::Value`, or deeper input from any serde
 Deserializer, is a parse error, never a stack overflow.
 
+A schema that gives a key twice in one object, at any depth, is an error. A `serde_json::Value` cannot
+show that, so read schema text you pass as a `Value` (a retriever of your own, `RegistryBuilder::document`)
+with `schema_value_from_str`.
+
 ### Generate self-validating types
 
 ```rust

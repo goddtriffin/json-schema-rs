@@ -11535,3 +11535,138 @@ fn cli_generate_self_validating_lenient_refs_embeds_no_absolute_path() {
     let actual: (Option<i32>, Vec<&str>) = (output.status.code(), uris);
     assert_eq!(expected, actual);
 }
+
+/// Schemas that repeat a key in one object, each with the key and the column its second
+/// occurrence ends at: a keyword, a name in a map of schemas, a key inside an unknown keyword's
+/// value and inside data, and two spellings of one key.
+const REPEATED_KEYS: [(&str, &str, usize); 7] = [
+    (r#"{"type":"string","type":"number"}"#, "type", 23),
+    (r#"{"properties":{"a":{},"a":{}}}"#, "a", 25),
+    (r#"{"definitions":{"a":{},"a":{}}}"#, "a", 26),
+    (r#"{"x-a":{"k":1,"k":2}}"#, "k", 17),
+    (r#"{"enum":[{"k":1,"k":2}]}"#, "k", 19),
+    (r#"{"default":{"a":{"k":1,"k":2}}}"#, "k", 26),
+    (r#"{"properties":{"a":{},"\u0061":{}}}"#, "a", 30),
+];
+
+/// Runs `jsonschemars` with `args` in `cwd`: its exit code and the first line of its stderr.
+fn exit_and_first_error(cwd: &Path, args: &[&str]) -> (i32, String) {
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsonschemars");
+    (
+        output.status.code().expect("exit code"),
+        String::from_utf8(output.stderr)
+            .expect("utf8 stderr")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+#[test]
+fn cli_schema_with_a_key_given_twice_is_refused_by_every_command() {
+    for (schema, key, column) in REPEATED_KEYS {
+        let (_dir, path): (tempfile::TempDir, PathBuf) =
+            cross_file_dir(&[("s.json", schema), ("a.json", "1")]);
+        let problem: String = format!("duplicate field `{key}` at line 1 column {column}");
+        let refused = |code: i32, file: &str, what: &str| -> (i32, String) {
+            (
+                code,
+                format!("error[JSRS01001] invalid-json: {file}: invalid JSON {what}: {problem}"),
+            )
+        };
+        let full_path: String = path.join("s.json").display().to_string();
+        let expected: [(i32, String); 7] = [
+            refused(2, "s.json", "Schema"),
+            refused(2, "s.json", "Schema"),
+            refused(1, &full_path, "Schema"),
+            refused(2, "s.json", "Schema"),
+            refused(2, "s.json", "Schema"),
+            refused(2, "s.json", "Schema"),
+            refused(2, "s.json", "schema"),
+        ];
+        let actual: [(i32, String); 7] = [
+            exit_and_first_error(&path, &["validate", "-s", "s.json", "-p", "a.json"]),
+            exit_and_first_error(
+                &path,
+                &[
+                    "validate",
+                    "--jss-disallow-unknown-fields",
+                    "-s",
+                    "s.json",
+                    "-p",
+                    "a.json",
+                ],
+            ),
+            exit_and_first_error(&path, &["generate", "rust", "s.json", "-o", "out"]),
+            exit_and_first_error(&path, &["bundle", "s.json"]),
+            exit_and_first_error(&path, &["dereference", "s.json"]),
+            exit_and_first_error(&path, &["canonicalize", "s.json"]),
+            exit_and_first_error(&path, &["lint", "s.json"]),
+        ];
+        assert_eq!(expected, actual, "{schema}");
+    }
+}
+
+#[test]
+fn cli_referenced_document_with_a_key_given_twice_is_refused() {
+    for (schema, key, column) in REPEATED_KEYS {
+        let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+            ("root.json", r#"{"$ref":"s.json"}"#),
+            ("s.json", schema),
+            ("a.json", "1"),
+        ]);
+        let uri: String = json_schema_rs::file_uri(&path.join("s.json")).expect("file uri");
+        let file: String = path.join("s.json").display().to_string();
+        let expected: (i32, String) = (
+            2,
+            format!(
+                "error[JSRS06013] unresolvable-ref: schema: $ref \"s.json\" at root (\"{uri}\") does not resolve: could not retrieve \"{uri}\": {file} is not JSON: duplicate field `{key}` at line 1 column {column}"
+            ),
+        );
+        let actual: (i32, String) =
+            exit_and_first_error(&path, &["validate", "-s", "root.json", "-p", "a.json"]);
+        assert_eq!(expected, actual, "{schema}");
+    }
+}
+
+#[test]
+fn cli_generate_rust_convert_schema_with_a_key_given_twice_is_refused() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[("s.json", "{}")]);
+    let convert: &str = r#"my::T={"const":{"k":1,"k":2}}"#;
+    let expected: (i32, String) = (
+        1,
+        format!(
+            "error[JSRS08002] invalid-option-value: --cgs-convert {convert}: the schema is not JSON: duplicate field `k` at line 1 column 19"
+        ),
+    );
+    let actual: (i32, String) = exit_and_first_error(
+        &path,
+        &[
+            "generate",
+            "rust",
+            "s.json",
+            "-o",
+            "out",
+            "--cgs-convert",
+            convert,
+        ],
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_json_payload_with_a_key_given_twice_keeps_the_last_value() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", r#"{"properties":{"a":{"type":"string"}}}"#),
+        ("a.json", r#"{"a":1,"a":"x"}"#),
+    ]);
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    assert_eq!(expected, actual);
+}

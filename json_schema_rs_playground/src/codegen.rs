@@ -17,7 +17,7 @@ use json_schema_rs::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Dialect, Document, Problem, Settings, clock, encode_segment, parse_json};
+use crate::{Dialect, Document, Problem, Settings, clock, encode_segment, parse_schema};
 use json_schema_rs::diagnostics::{Diagnostic, HasDiagnostic};
 
 /// The first line of every generated buffer, said once at the top of a combined file.
@@ -179,7 +179,7 @@ fn outcome(request: &CodegenRequest) -> CodegenOutcome {
     let mut problems: Vec<Problem> = Vec::new();
     let mut schemas: Vec<Schema> = Vec::with_capacity(request.schemas.len());
     for document in &request.schemas {
-        let value: Value = match parse_json(document) {
+        let value: Value = match parse_schema(document) {
             Ok(value) => value,
             Err(problem) => {
                 problems.push(problem);

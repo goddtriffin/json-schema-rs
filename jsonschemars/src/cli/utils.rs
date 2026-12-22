@@ -210,14 +210,19 @@ pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, P
     }
 }
 
-/// Parses JSON text (after a byte order mark), naming what it is (`payload`) in the problem.
+/// Parses JSON text that is not a schema (after a byte order mark), naming what it is (`payload`)
+/// in the problem. A repeated key keeps its last value; schemas are read with
+/// `schema_value_from_slice`, which rejects one.
 pub(crate) fn parse_json(bytes: &[u8], what: &str) -> Result<serde_json::Value, Problem> {
-    serde_json::from_slice(skip_bom_bytes(bytes)).map_err(|e| {
-        Problem::new(
-            diagnostics::INVALID_JSON,
-            format!("invalid JSON {what}: {e}"),
-        )
-    })
+    serde_json::from_slice(skip_bom_bytes(bytes)).map_err(|e| json_problem(what, &e))
+}
+
+/// JSON text, named by `what` it is (`payload`, `schema`), that could not be read.
+pub(crate) fn json_problem(what: &str, error: &serde_json::Error) -> Problem {
+    Problem::new(
+        diagnostics::INVALID_JSON,
+        format!("invalid JSON {what}: {error}"),
+    )
 }
 
 /// Whether a file (given on the command line, or a `file:` document a `$ref` names) is read as

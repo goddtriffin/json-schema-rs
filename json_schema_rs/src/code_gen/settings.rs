@@ -687,7 +687,9 @@ impl CodeGenSettingsBuilder {
     }
 
     /// Generate subschemas equal to `schema` as `rust_type` (see
-    /// [`CodeGenSettings::conversions`]); conversions added earlier match first.
+    /// [`CodeGenSettings::conversions`]); conversions added earlier match first. Read a schema's
+    /// text with [`schema_value_from_str`](crate::schema_value_from_str), which refuses a key
+    /// repeated in one object: a [`Value`](serde_json::Value) cannot show one.
     #[must_use]
     pub fn convert(mut self, schema: serde_json::Value, rust_type: impl Into<String>) -> Self {
         self.conversions.push(TypeConversion {

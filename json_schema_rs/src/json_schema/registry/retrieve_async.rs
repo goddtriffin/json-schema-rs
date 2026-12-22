@@ -49,7 +49,9 @@ pub type RetrieveFuture<'a> =
 /// }
 /// ```
 pub trait AsyncRetrieve: Send + Sync {
-    /// Returns the JSON document identified by `uri`.
+    /// Returns the JSON document identified by `uri`. Read its text with
+    /// [`schema_value_from_str`](crate::schema_value_from_str), which refuses a key repeated in
+    /// one object: a [`Value`](serde_json::Value) cannot show one.
     ///
     /// # Errors
     ///

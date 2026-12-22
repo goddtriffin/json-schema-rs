@@ -243,7 +243,7 @@ fn type_customizations(
         let (rust_type, schema) = value
             .split_once('=')
             .ok_or_else(|| format!("--cgs-convert {value}: expected TYPE=SCHEMA"))?;
-        let schema: serde_json::Value = serde_json::from_str(schema)
+        let schema: serde_json::Value = json_schema_rs::schema_value_from_str(schema)
             .map_err(|e| format!("--cgs-convert {value}: the schema is not JSON: {e}"))?;
         b = b.convert(schema, rust_type);
     }

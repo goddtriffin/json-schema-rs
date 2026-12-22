@@ -362,6 +362,31 @@ mod tests {
     }
 
     #[test]
+    fn schema_with_a_key_given_twice_is_an_error() {
+        let error = |key: &str, column: usize| -> Vec<(String, usize, usize)> {
+            vec![(
+                format!("invalid JSON Schema: duplicate field `{key}` at line 1 column {column}"),
+                1,
+                0,
+            )]
+        };
+        let expected: [Vec<(String, usize, usize)>; 4] = [
+            error("type", 23),
+            error("a", 25),
+            error("k", 17),
+            error("a", 30),
+        ];
+        let actual: [Vec<(String, usize, usize)>; 4] = [
+            r##"r#"{"type":"string","type":"number"}"#"##,
+            r##"r#"{"properties":{"a":{},"a":{}}}"#"##,
+            r##"r#"{"x-a":{"k":1,"k":2}}"#"##,
+            r##"r#"{"properties":{"a":{},"\u0061":{}}}"#"##,
+        ]
+        .map(expansion_errors);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn disallow_unknown_fields_rejects_unknown_key() {
         let expected: Vec<(String, usize, usize)> =
             vec![(r#"unknown keyword "colour" at root"#.to_string(), 1, 0)];

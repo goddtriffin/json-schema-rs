@@ -5,7 +5,7 @@
 //! is [`OfflineRetriever`](super::OfflineRetriever). The CLI and the `json_schema_to_rust!` macro
 //! use a [`FileRetriever`] (see DESIGN.md, *Schema registry*).
 
-use super::json_schema::skip_bom;
+use super::json_schema::schema_value_from_str;
 use super::registry::{Retrieve, RetrieveError};
 use fluent_uri::Iri;
 use fluent_uri::pct_enc::EString;
@@ -99,7 +99,8 @@ pub struct FileText {
 /// outside the root is read. A URI that names no local file is
 /// [`RetrieveError::UnsupportedUri`], a file outside the root [`RetrieveError::OutsideFileRoot`],
 /// a root or file that cannot be read [`RetrieveError::FileRootUnreadable`] or
-/// [`RetrieveError::Io`], and a file that is not JSON [`RetrieveError::NotJson`]. A leading
+/// [`RetrieveError::Io`], and a file that is not JSON, or repeats a key in one object
+/// ([`schema_value_from_str`]), [`RetrieveError::NotJson`]. A leading
 /// byte order mark is skipped, as RFC 8259 §8.1 allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRetriever {
@@ -155,7 +156,7 @@ impl FileRetriever {
 impl Retrieve for FileRetriever {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
         let FileText { path, text }: FileText = self.read_text(uri)?;
-        serde_json::from_str(skip_bom(&text)).map_err(|e| RetrieveError::NotJson {
+        schema_value_from_str(&text).map_err(|e| RetrieveError::NotJson {
             path: Some(path),
             message: e.to_string(),
         })
@@ -166,7 +167,8 @@ impl Retrieve for FileRetriever {
 /// redirect policy, proxy and TLS settings). Any other scheme is
 /// [`RetrieveError::UnsupportedUri`], a request that fails or a status that is not a success
 /// [`RetrieveError::Http`] (with the status, `Some(404)` for a missing document), and a body that
-/// is not JSON [`RetrieveError::NotJson`]. A leading byte order mark is skipped, as RFC 8259
+/// is not JSON, or repeats a key in one object ([`schema_value_from_str`]),
+/// [`RetrieveError::NotJson`]. A leading byte order mark is skipped, as RFC 8259
 /// §8.1 allows.
 ///
 /// Only with the `http` feature. Retrieving a URL a schema names lets that schema make network
@@ -230,7 +232,7 @@ impl Retrieve for HttpRetriever {
         let text: String = response
             .text()
             .map_err(|e| http(&e, format!("the response body cannot be read: {e}")))?;
-        serde_json::from_str(skip_bom(&text)).map_err(|e| RetrieveError::NotJson {
+        schema_value_from_str(&text).map_err(|e| RetrieveError::NotJson {
             path: None,
             message: e.to_string(),
         })
@@ -368,6 +370,7 @@ mod tests {
         std::fs::write(root.join("bom.json"), "\u{FEFF}{\"type\":\"string\"}").expect("write");
         std::fs::write(root.join("bom_only.json"), "\u{FEFF}").expect("write");
         std::fs::write(root.join("two_boms.json"), "\u{FEFF}\u{FEFF}{}").expect("write");
+        std::fs::write(root.join("twice.json"), r#"{"$defs":{"a":{},"a":{}}}"#).expect("write");
         std::fs::write(dir.path().join("outside.json"), "{}").expect("write");
         (dir, root)
     }
@@ -435,6 +438,19 @@ mod tests {
         let expected: Result<Value, RetrieveError> = Err(RetrieveError::NotJson {
             path: Some(path.clone()),
             message: "EOF while parsing an object at line 1 column 1".to_string(),
+        });
+        let actual: Result<Value, RetrieveError> = retriever.retrieve(&uri_of(&path));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn file_retriever_refuses_key_given_twice() {
+        let (_dir, root) = tree();
+        let path: PathBuf = root.join("twice.json").canonicalize().expect("path");
+        let retriever: FileRetriever = FileRetriever::new(&root);
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::NotJson {
+            path: Some(path.clone()),
+            message: "duplicate field `a` at line 1 column 20".to_string(),
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&uri_of(&path));
         assert_eq!(expected, actual);
@@ -529,6 +545,19 @@ mod tests {
         let url: String = serve_once("200 OK", r#"{"type":"string"}"#);
         let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
         let expected: Result<Value, RetrieveError> = Ok(json!({"type": "string"}));
+        let actual: Result<Value, RetrieveError> = retriever.retrieve(&url);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[cfg(feature = "http")]
+    fn http_retriever_refuses_key_given_twice() {
+        let url: String = serve_once("200 OK", r#"{"$defs":{"a":{},"a":{}}}"#);
+        let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::NotJson {
+            path: None,
+            message: "duplicate field `a` at line 1 column 20".to_string(),
+        });
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&url);
         assert_eq!(expected, actual);
     }

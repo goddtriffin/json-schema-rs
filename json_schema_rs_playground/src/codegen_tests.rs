@@ -831,3 +831,15 @@ fn lenient_booleans_toggle_generates_from_a_draft_4_boolean_subschema() {
         });
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn schema_with_a_key_given_twice_is_a_problem() {
+    let report: CodegenReport = generate(&request(
+        &[("s.json", r#"{"properties": {"a": {}, "a": {}}}"#)],
+        CodegenSettings::default(),
+    ));
+    let expected: Result<(String, Vec<String>, String), Vec<String>> =
+        Err(vec!["duplicate field `a`".to_string()]);
+    let actual: Result<(String, Vec<String>, String), Vec<String>> = code(&report);
+    assert_eq!(expected, actual);
+}

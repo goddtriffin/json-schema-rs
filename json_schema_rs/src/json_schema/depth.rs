@@ -5,6 +5,7 @@ use super::error::JsonSchemaParseError;
 use super::json_schema::{JsonSchema, Schema, SchemaRef};
 use crate::json_pointer::JsonPointer;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::map::Entry;
 use serde_json::{Map, Number, Value};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -79,9 +80,10 @@ impl<'de, S: DeserializeSeed<'de> + Copy> Visitor<'de> for List<S> {
 }
 
 /// Reads a JSON value in a data position (`const`, `enum`, `default`, `examples`, an unknown
-/// keyword, an array `items`) exactly as `Value`'s own `Deserialize` does, but with one nesting
-/// level per array and object, so a deep value fails with an error instead of overflowing the
-/// stack.
+/// keyword, an array `items`), or a whole document read as a `Value`, as `Value`'s own
+/// `Deserialize` does but for two things: a key repeated in one object is an error (`Value` keeps
+/// its last value), and each array and object is one nesting level, so a deep value fails with an
+/// error instead of overflowing the stack.
 #[derive(Clone, Copy)]
 pub(super) struct DataValue;
 
@@ -154,26 +156,72 @@ impl<'de> Visitor<'de> for DataValue {
     /// over (a one-entry map holding its text), which is no container and opens no level.
     /// Without the feature that map is an object like any other, as in `serde_json`'s own `Value`.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let first: Option<String> = map.next_key()?;
         #[cfg(feature = "arbitrary-precision")]
-        if first.as_deref() == Some(crate::integer::NUMBER_TOKEN) {
-            let text: String = map.next_value()?;
-            return text
-                .parse::<Number>()
-                .map(Value::Number)
-                .map_err(de::Error::custom);
-        }
+        let first: Option<String> = match map.next_key_seed(FirstKey)? {
+            Some(None) => {
+                let text: String = map.next_value()?;
+                return text
+                    .parse::<Number>()
+                    .map(Value::Number)
+                    .map_err(de::Error::custom);
+            }
+            Some(key) => key,
+            None => None,
+        };
+        #[cfg(not(feature = "arbitrary-precision"))]
+        let first: Option<String> = map.next_key()?;
         let _level: Level = Level::enter()?;
         let mut object: Map<String, Value> = Map::new();
-        if let Some(key) = first {
-            object.insert(key, map.next_value_seed(self)?);
-            while let Some(key) = map.next_key::<String>()? {
-                let value: Value = map.next_value_seed(self)?;
-                object.insert(key, value);
+        let mut next: Option<String> = first;
+        while let Some(key) = next {
+            match object.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(map.next_value_seed(self)?);
+                }
+                Entry::Occupied(entry) => return Err(repeated_key(entry.key())),
             }
+            next = map.next_key()?;
         }
         Ok(Value::Object(object))
     }
+}
+
+/// Reads an object's first key: `None` is the key `serde_json` hands a number over under, told apart
+/// without copying it.
+#[cfg(feature = "arbitrary-precision")]
+struct FirstKey;
+
+#[cfg(feature = "arbitrary-precision")]
+impl<'de> DeserializeSeed<'de> for FirstKey {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+#[cfg(feature = "arbitrary-precision")]
+impl Visitor<'_> for FirstKey {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string key")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok((v != crate::integer::NUMBER_TOKEN).then(|| v.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok((v != crate::integer::NUMBER_TOKEN).then_some(v))
+    }
+}
+
+/// The error for a key an object holds twice, worded as serde's `duplicate_field`. Raised before
+/// the second value is read, so the position `serde_json` adds is the second key's.
+#[cold]
+pub(super) fn repeated_key<E: de::Error>(key: &str) -> E {
+    E::custom(format_args!("duplicate field `{key}`"))
 }
 
 /// How the walk reached a container, for the pointer of the error.

@@ -259,6 +259,9 @@ impl fmt::Display for LintFinding {
 /// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
 /// is an entry point, so `unreachable-definition` does not run. Other settings do not apply.
 ///
+/// A [`Value`] cannot show a key its text repeated in one object: read text with
+/// [`schema_value_from_str`](crate::schema_value_from_str), which refuses one.
+///
 /// # Errors
 ///
 /// Only under [`InputFormat::OpenApi`], the [`OpenApiError`] parsing gives with
