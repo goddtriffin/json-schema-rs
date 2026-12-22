@@ -321,16 +321,7 @@ pub(crate) fn to_json_schema(
     }
     let (keywords, schema_uri): (OpenApiKeywords, String) =
         schema_dialect(schema_object, &document);
-    let document_uri: Option<Uri> = settings
-        .openapi_document_uri
-        .as_deref()
-        .map(|uri| {
-            parse_uri(uri).map_err(|reason| OpenApiError::InvalidDocumentUri {
-                uri: uri.to_string(),
-                reason,
-            })
-        })
-        .transpose()?;
+    let document_uri: Option<Uri> = document_uri(settings)?;
     // Reference Objects in `paths` resolve against the document as written.
     let written: Option<Value> = (settings.openapi_operation_schemas == OperationSchemas::Included)
         .then(|| Value::Object(document.clone()));
@@ -420,15 +411,74 @@ fn schema_dialect(
     }
 }
 
-/// The `OpenAPI` keywords `document`'s Schema Objects may hold and the `$schema` of the draft
-/// they are read in ([`schema_dialect`]), or `None` when its `openapi` version is not 3.0, 3.1
-/// or 3.2.
-pub(crate) fn schema_object_dialect(
-    document: &Map<String, Value>,
-) -> Option<(OpenApiKeywords, String)> {
-    SchemaObject::of(document)
-        .ok()
-        .map(|schema_object: SchemaObject| schema_dialect(schema_object, document))
+/// The Schema Objects of an `OpenAPI` document as written ([`schema_objects`]).
+pub(crate) struct SchemaObjects {
+    /// The `OpenAPI` keywords they may hold ([`schema_dialect`]).
+    pub(crate) keywords: OpenApiKeywords,
+    /// The `$schema` of the draft they are read in ([`schema_dialect`]).
+    pub(crate) schema_uri: String,
+    /// Where each one is in the document, each once: the `components/schemas` entries, then the
+    /// inline schemas of its operations.
+    pub(crate) locations: Vec<JsonPointer>,
+}
+
+/// Where the schemas are that [`to_json_schema`] reads from `document` under
+/// [`OperationSchemas::Included`], whatever [`JsonSchemaSettings::openapi_operation_schemas`]
+/// says, with the same errors for a document it cannot read.
+pub(crate) fn schema_objects(
+    document: &Value,
+    settings: &JsonSchemaSettings,
+) -> Result<SchemaObjects, OpenApiError> {
+    let Value::Object(map) = document else {
+        return Err(OpenApiError::MissingVersion);
+    };
+    let schema_object: SchemaObject = SchemaObject::of(map)?;
+    let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, map);
+    let rewrite: Rewrite = Rewrite {
+        schema_object,
+        container: schema_object.container(),
+        names: BTreeSet::new(),
+        document_uri: document_uri(settings)?,
+        root: None,
+        nullable_ref: NullableRef::Ignored,
+        lenient_refs: settings.lenient_refs,
+        null_components: BTreeSet::new(),
+    };
+    let references: References<'_> = References {
+        document,
+        rewrite: &rewrite,
+    };
+    let mut rest: Map<String, Value> = map.clone();
+    let components: JsonPointer = JsonPointer::root().push("components").push("schemas");
+    let mut locations: Vec<JsonPointer> = take_schemas(&mut rest)?
+        .keys()
+        .map(|name: &String| components.push(name))
+        .collect();
+    let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+    for found in document_operation_schemas(&mut rest, &references)? {
+        if seen.insert(found.origin.clone()) {
+            locations.push(JsonPointer::from(found.origin));
+        }
+    }
+    Ok(SchemaObjects {
+        keywords,
+        schema_uri,
+        locations,
+    })
+}
+
+/// [`JsonSchemaSettings::openapi_document_uri`], parsed.
+fn document_uri(settings: &JsonSchemaSettings) -> Result<Option<Uri>, OpenApiError> {
+    settings
+        .openapi_document_uri
+        .as_deref()
+        .map(|uri| {
+            parse_uri(uri).map_err(|reason| OpenApiError::InvalidDocumentUri {
+                uri: uri.to_string(),
+                reason,
+            })
+        })
+        .transpose()
 }
 
 /// Whether `document` (a document a `$ref` loaded) is an `OpenAPI` document: an object whose
@@ -546,13 +596,35 @@ fn take_schemas(document: &mut Map<String, Value>) -> Result<Map<String, Value>,
 
 /// Moves every inline schema of an operation (under `document`'s `paths` and, `OpenAPI` 3.1 and
 /// 3.2, `webhooks`) into `schemas` under a unique name, recording where each came from;
-/// components keep their names. A `paths` or `webhooks` that is not an object is an error.
+/// components keep their names.
 fn hoist_operation_schemas(
     document: &mut Map<String, Value>,
     references: &References<'_>,
     schemas: &mut Map<String, Value>,
     locations: &mut Locations,
 ) -> Result<(), OpenApiError> {
+    let found: Vec<OperationSchema> = document_operation_schemas(document, references)?;
+    let mut names: Names = Names::new(
+        schemas
+            .keys()
+            .flat_map(|name| [name.clone(), pascal_case(name)])
+            .collect(),
+    );
+    for found in found {
+        let name: String = names.unique(&found.words);
+        locations.insert(name.clone(), found.origin);
+        schemas.insert(name, found.schema);
+    }
+    Ok(())
+}
+
+/// The inline schemas of the operations under `document`'s `paths` and, `OpenAPI` 3.1 and 3.2,
+/// `webhooks`, both of which it removes ([`operation_schemas`]). A `paths` or `webhooks` that is
+/// not an object is an error.
+fn document_operation_schemas(
+    document: &mut Map<String, Value>,
+    references: &References<'_>,
+) -> Result<Vec<OperationSchema>, OpenApiError> {
     // OAS 3.1 §4.8.1 added `webhooks`; 3.0 has none.
     let webhooks: Option<Value> = match references.rewrite.schema_object {
         SchemaObject::Draft04 => None,
@@ -568,18 +640,7 @@ fn hoist_operation_schemas(
         Some(Value::Object(webhooks)) => webhooks,
         Some(_) => return Err(OpenApiError::InvalidWebhooks),
     };
-    let mut names: Names = Names::new(
-        schemas
-            .keys()
-            .flat_map(|name| [name.clone(), pascal_case(name)])
-            .collect(),
-    );
-    for found in operation_schemas(paths, webhooks, references)? {
-        let name: String = names.unique(&found.words);
-        locations.insert(name.clone(), found.origin);
-        schemas.insert(name, found.schema);
-    }
-    Ok(())
+    operation_schemas(paths, webhooks, references)
 }
 
 /// An inline schema of an operation ([`operation_schemas`]).

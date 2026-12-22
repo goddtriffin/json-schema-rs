@@ -17,7 +17,7 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 | Validator | Validates JSON against a schema on any of the five drafts, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
 | Codegen | Generates Rust types from a schema: a library call, the `jsonschemars generate` CLI, or the `json_schema_to_rust!` macro. Generated types are **self-validating**: they check the whole schema, not just its shape. |
 | Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 4 to 2020-12 or OpenAPI 3.0 and 3.1. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
-| Lint | `jsonschemars lint` and `json_schema_rs::lint::lint` report likely mistakes a schema's validation silently accepts: misspelt or other-draft keywords, a `required` property `additionalProperties: false` forbids, unused definitions and more. |
+| Lint | `jsonschemars lint` and `json_schema_rs::lint::lint` report likely mistakes a schema's validation silently accepts: misspelt or other-draft keywords, a `required` property `additionalProperties: false` forbids, keywords ignored beside a `$ref`, a `format` that does not fit its `type`, unused definitions and more. |
 | CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference`, `canonicalize` and `lint`. |
 
 ## Install
@@ -351,6 +351,7 @@ jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
 jsonschemars generate json-schema src/model.rs --root Order -o schema.json
 jsonschemars lint schema.json other.yaml --output json
+jsonschemars lint schema.json --allow unknown-keyword --allow unreachable-definition
 ```
 
 `generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
@@ -378,6 +379,9 @@ error[JSRS02004] required-undeclared: /required/1: "age" is required, but "addit
 ```
 
 The rules, each with an example: [`json_schema_rs::lint`](https://docs.rs/json-schema-rs/latest/json_schema_rs/lint/).
+`--allow <rule>`, repeatable, leaves a rule out: its findings are not printed and do not affect the exit
+code. An OpenAPI document (`--jss-input-format openapi`) has its component schemas and the inline schemas
+of its `paths` and `webhooks` linted.
 
 Every error and warning has a permanent code and name: `JSRS`, a two-digit area (01 parsing, 02 lint,
 03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats, 08 CLI), then a three-digit

@@ -12,6 +12,7 @@ mod yaml;
 
 use clap::{Arg, ArgMatches, Command};
 use json_schema_rs::diagnostics::{self, Diagnostic};
+use json_schema_rs::lint::LintRule;
 use json_schema_rs::{
     CompiledSchemaBuilder, ContentMode, ErrorMessages, ExclusiveBounds, FormatMode, InputFormat,
     IntegerSemantics, JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas,
@@ -205,11 +206,8 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
             _ => ExclusiveBounds::Numeric,
         });
     }
-    if let Some(rule) = matches.get_one::<String>("jss-ref-siblings") {
-        builder = builder.ref_siblings(match rule.as_str() {
-            "ignored" => RefSiblings::Ignored,
-            _ => RefSiblings::Evaluated,
-        });
+    if let Some(siblings) = ref_siblings(matches) {
+        builder = builder.ref_siblings(siblings);
     }
     if let Some(policy) = matches.get_one::<String>("jss-unknown-schema-uri") {
         builder = builder.unknown_schema_uri(match policy.as_str() {
@@ -247,6 +245,16 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     builder.build()
 }
 
+/// What `--jss-ref-siblings` picks, if given.
+fn ref_siblings(matches: &ArgMatches) -> Option<RefSiblings> {
+    matches
+        .get_one::<String>("jss-ref-siblings")
+        .map(|rule: &String| match rule.as_str() {
+            "ignored" => RefSiblings::Ignored,
+            _ => RefSiblings::Evaluated,
+        })
+}
+
 /// The draft a `--jss-forced-spec-version` / `--jss-default-spec-version` flag names, if given.
 fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
     matches.get_one::<String>(flag).and_then(|name: &String| {
@@ -258,13 +266,14 @@ fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
 }
 
 /// The `jss-` arguments `lint` takes: the ones that pick how a schema is read (its draft, an
-/// `OpenAPI` document's components), and the leniencies, so the flags another command needs for a
-/// schema are not an error here. Lint resolves no `$ref` and refuses no value, so those change no
-/// finding.
-const LINT_JSS_ARGS: [&str; 5] = [
+/// `OpenAPI` document's schemas, whether the keywords beside a `$ref` apply), and the leniencies,
+/// so the flags another command needs for a schema are not an error here. Lint refuses no value
+/// and reads references leniently, so those change no finding.
+const LINT_JSS_ARGS: [&str; 6] = [
     "jss-forced-spec-version",
     "jss-default-spec-version",
     "jss-input-format",
+    "jss-ref-siblings",
     "jss-lenient-refs",
     "jss-lenient-booleans",
 ];
@@ -279,6 +288,14 @@ fn lint_args(command: Command) -> Command {
                 .action(clap::ArgAction::Append)
                 .required(true)
                 .help("A JSON Schema file to lint (YAML 1.2 when it ends in .yaml or .yml). Use \"-\" for stdin. Repeatable; with several, each finding names its file"),
+        )
+        .arg(
+            Arg::new("allow")
+                .long("allow")
+                .value_name("RULE")
+                .value_parser(|rule: &str| rule.parse::<LintRule>())
+                .action(clap::ArgAction::Append)
+                .help("Leave out a rule's findings, which then do not affect the exit code, by the rule's name (unknown-keyword) or code. Repeatable"),
         )
         .arg(
             Arg::new("output")
@@ -858,11 +875,17 @@ pub fn run() {
             {
                 settings = settings.input_format(InputFormat::OpenApi);
             }
+            if let Some(siblings) = ref_siblings(lint_m) {
+                settings = settings.ref_siblings(siblings);
+            }
+            let allow: Vec<LintRule> = lint_m
+                .get_many::<LintRule>("allow")
+                .map_or_default(|it| it.copied().collect());
             let output: lint::LintOutput = match lint_m.get_one::<String>("output") {
                 Some(format) if format == "json" => lint::LintOutput::Json,
                 _ => lint::LintOutput::Text,
             };
-            lint::run_lint(&schemas, &settings.build(), output)
+            lint::run_lint(&schemas, &settings.build(), &allow, output)
         }
         _ => Err(CliFailure::new(
             diagnostics::USAGE,
