@@ -808,6 +808,7 @@ json_schema_rs_macro/tests/derive_target_dialect.rs	Flat	3352	081e41cfbe5ac902
 json_schema_rs_macro/tests/derive_target_dialect.rs	Numbers	4106	7116ef225a848fee
 json_schema_rs_macro/tests/derive_target_dialect.rs	Bounded	2620	7a0a36699a91aca5
 json_schema_rs_macro/tests/derive_target_dialect.rs	Wrapper	2547	f7e5922289fa3135
+json_schema_rs_macro/tests/derive_target_dialect.rs	Counter	2548	1122507a5e9f41bc
 json_schema_rs_macro/tests/derive_target_dialect.rs	WrappedAddress	2947	754d3f14bee4c5c3
 json_schema_rs_macro/tests/derive_target_dialect.rs	HoldsWrappedAddress	2646	be92a4c1d5a1fd63
 json_schema_rs_macro/tests/derive_target_dialect.rs	HoldsHandWrittenWrappedAddress	2745	b2145f82938ed617

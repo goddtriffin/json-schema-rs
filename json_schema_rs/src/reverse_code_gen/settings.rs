@@ -9,7 +9,8 @@ use std::fmt;
 ///
 /// Each variant is a target the generator converts to exactly or refuses with a
 /// [`ReverseCodeGenError::UnrepresentableKeyword`](super::ReverseCodeGenError) naming the keyword
-/// the target cannot express; it never approximates.
+/// the target cannot express; it never approximates. The one exception is `integer` in
+/// [`OpenApi30`](Self::OpenApi30).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetDialect {
     /// JSON Schema draft-00: the draft-03 rewrite in draft-00's keywords (`optional` on each
@@ -38,6 +39,10 @@ pub enum TargetDialect {
     /// JSON Schema 2020-12, the default.
     Draft202012,
     /// The Schema Object of `OpenAPI` 3.0: a draft-04 based subset with `nullable`.
+    ///
+    /// `"type": "integer"` is kept, so client generators emit integer types. Before `OpenAPI`
+    /// 3.0.4, `integer` excludes a number written with a fraction or exponent, so a validator that
+    /// follows 3.0.0 to 3.0.3 rejects `1.0`, which 3.0.4 and every later dialect accept.
     OpenApi30,
     /// The Schema Object of `OpenAPI` 3.1: JSON Schema 2020-12 in an `OpenAPI` document layout.
     OpenApi31,

@@ -1753,7 +1753,7 @@ pub(crate) fn parse_loaded_openapi(
             .map_err(JsonSchemaParseError::OpenApi)?;
     let mut settings: JsonSchemaSettings = settings.clone();
     if loaded.oas30 && settings.integer_semantics.is_none() {
-        // As in the root: goddtriffin/json-schema-rs#670.
+        // As in the root (`openapi::to_json_schema`).
         settings.integer_semantics = Some(IntegerSemantics::Numeric);
     }
     let document: Value = Value::Object(document);

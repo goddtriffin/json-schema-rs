@@ -513,8 +513,8 @@ validation and codegen then see only JSON Schema.
   accepts null for a typed schema; with `type` both agree). `enum` is kept as written, as 3.0.3 says. A
   boolean `nullable` is removed after use.
 - **3.0 integers.** 3.0 sets `integer_semantics = Numeric` unless the caller set it, so `1.0` is an
-  integer as in draft 6+ and in most OpenAPI tools. Whether a 3.0 integer should reject `1.0` is
-  [#670](https://github.com/goddtriffin/json-schema-rs/issues/670).
+  integer as in draft 6+, in 3.0.4 and in most OpenAPI tools, although 3.0.0 to 3.0.3 define it lexically.
+  Schema generation keeps `integer` on this target too ([Conversions](#conversions)).
 - **Loaded OpenAPI documents.** Under a root read from OpenAPI, a document a `$ref` loads whose root has a
   string `openapi` field (`common.yaml#/components/schemas/Error`) is read as OpenAPI too, in place: its
   `components/schemas` get the root's rewrite (3.0 `nullable`, `openapi_nullable_ref`, references to its own
@@ -4335,7 +4335,7 @@ path, inlining, the `$schema` written, number formats and transforms; the defaul
 
 #### Conversions
 
-Each conversion is exact. Rows follow the order of `convert_keywords` in `dialect.rs`.
+Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Rows follow the order of `convert_keywords` in `dialect.rs`.
 
 | Construct | Target | Written as | Why / quirk |
 |---|---|---|---|
@@ -4361,6 +4361,16 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   `1.0` too (the converter cannot tell derived from hand-written schemas, and `schema()` and `to_value()`
   would disagree); reporting `integer` as unrepresentable (no integer field could target draft 4). A
   draft-04 resource kept as written keeps its `integer`.
+- **OpenAPI 3.0 keeps `integer`, a deliberate divergence before 3.0.4.** 3.0.4 defines `integer`
+  mathematically ("both `1` and `1.0` are equivalent",
+  [Data Types](https://spec.openapis.org/oas/v3.0.4.html#data-types)), as the model does, so there it is
+  exact. 3.0.0 to 3.0.3 define it lexically ("a JSON number without a fraction or exponent part",
+  [Data Types](https://spec.openapis.org/oas/v3.0.3#data-types)), so a validator that follows them rejects
+  `1.0` where the model accepts it, and under `not` the verdicts flip: `{"not": {"type": "integer"}}` accepts
+  `1.0` there and the model rejects it. The draft-4 rewrite would be exact for every 3.0 version, but OpenAPI
+  documents mostly feed client generators, which emit `int` for `integer` and `double` for `number` with
+  `multipleOf: 1`: every integer field would become a float. Rejected: that rewrite always, for this reason;
+  an opt-in setting for it, which makes the caller choose between exact verdicts and integer client types.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
   resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms rewritten) is converted
   from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
@@ -4521,7 +4531,8 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 Every construct the target cannot express is `UnrepresentableKeyword { dialect, keyword, pointer }`, all
 collected, the schema left unconverted there. A lossy schema silently accepts or rejects wrong instances, so
 approximations (`unevaluatedProperties` dropped, `Option<$ref>` as `allOf` + `nullable`, a `null`-only type
-as `nullable` alone) are rejected. Notable cases: `unevaluatedItems` before 2019-09, `unevaluatedProperties`
+as `nullable` alone) are rejected; the one exception is `integer` on OpenAPI 3.0 ([Conversions](#conversions)).
+Notable cases: `unevaluatedItems` before 2019-09, `unevaluatedProperties`
 on OpenAPI 3.0 and wherever drafts 4-7 have no exact form (see below); in OpenAPI 3.0 every key that is neither its Schema Object's nor `x-` (3.0 forbids them;
 the drafts ignore unknown keywords, so there they pass through). A field of type `Option<T>` is optional,
 not nullable, so it stays a plain `$ref`.

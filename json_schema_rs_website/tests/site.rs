@@ -1196,8 +1196,8 @@ async fn both_playgrounds_have_the_toggles_their_errors_name() {
     for path in [VALIDATE_PATH, CODEGEN_PATH] {
         let body: String = text(get(path).await).await;
         actual.push([
-            body.contains("id=\"lenient-refs\"> Lenient <code>$ref</code> spelling"),
-            body.contains("id=\"lenient-booleans\"> Lenient booleans"),
+            body.contains("id=\"lenient-refs\"> <span>Lenient <code>$ref</code> spelling"),
+            body.contains("id=\"lenient-booleans\"> <span>Lenient booleans"),
         ]);
     }
     assert_eq!(expected, actual);

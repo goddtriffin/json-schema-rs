@@ -385,7 +385,7 @@ pub(crate) fn to_json_schema(
     settings.openapi_nullable_ref = NullableRef::default();
     settings.openapi_operation_schemas = OperationSchemas::default();
     if schema_object == SchemaObject::Draft04 && settings.integer_semantics.is_none() {
-        // Kept numeric while goddtriffin/json-schema-rs#670 decides OpenAPI 3.0's integers.
+        // `OpenAPI` 3.0's integers read numerically: DESIGN.md, *OpenAPI input*, "3.0 integers".
         settings.integer_semantics = Some(IntegerSemantics::Numeric);
     }
     Ok(Converted {
