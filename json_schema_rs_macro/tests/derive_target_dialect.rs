@@ -1235,6 +1235,74 @@ fn ids_beside_refs_from_schema_with_and_json_schema_with_are_kept_on_2020_12() {
     assert_eq!(expected, actual);
 }
 
+/// A type whose schema comes as JSON without `$schema`, holding keywords drafts 4 to 7 do not
+/// define, one of them named by a `$ref`.
+struct UndefinedKeywords;
+
+/// The schema of [`UndefinedKeywords`], whose `$ref` names `reference`.
+fn undefined_keywords_schema(reference: &str) -> Value {
+    json!({
+        "dependentSchemas": {"b": {"type": "string"}},
+        "dependentRequired": {"c": ["d"]},
+        "properties": {
+            "c": {"$ref": reference},
+            "n": {"dependentSchemas": {"k": {"dependentRequired": {"a": ["b"]}}}}
+        }
+    })
+}
+
+impl ToJsonSchema for UndefinedKeywords {
+    fn json_schema() -> ReverseCodeGenResult {
+        let text: String = undefined_keywords_schema("#/dependentSchemas/b").to_string();
+        let schema: Schema = Schema::try_from(text.as_str()).expect("a schema");
+        Ok(schema.as_object().expect("an object schema").clone())
+    }
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsUndefinedKeywords {
+    f: UndefinedKeywords,
+}
+
+/// The draft ignores the keywords, so the document holds them as written, and the model under
+/// names of its own that never reach the document.
+#[test]
+fn keywords_the_draft_does_not_define_in_an_inlined_schema_are_kept_as_written_on_draft_4_to_7() {
+    let instances: [Value; 2] = [
+        json!({"f": {"c": "x", "n": {"k": 1, "a": 1}}}),
+        json!({"f": {"c": 1}}),
+    ];
+    let expected: Vec<(Option<Value>, Vec<bool>)> = vec![
+        (
+            Some(undefined_keywords_schema(
+                "#/definitions/Inlined/dependentSchemas/b",
+            )),
+            vec![true, true, false, false],
+        );
+        DRAFT_4_TO_7.len()
+    ];
+    let actual: Vec<(Option<Value>, Vec<bool>)> = DRAFT_4_TO_7
+        .into_iter()
+        .map(|dialect: TargetDialect| {
+            let document: Value =
+                written_in::<HoldsUndefinedKeywords>(dialect).expect("a document");
+            let verdicts: Vec<bool> = instances
+                .iter()
+                .flat_map(|instance: &Value| {
+                    [
+                        model_accepts::<HoldsUndefinedKeywords>(dialect, instance),
+                        target_accepts::<HoldsUndefinedKeywords>(dialect, instance),
+                    ]
+                })
+                .collect();
+            let body: Option<Value> = document.pointer("/definitions/Inlined").cloned();
+            (body, verdicts)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 // --- draft-05: draft-04's document under its own name ---
 
 /// What `T` writes as draft-05, and as draft-04.

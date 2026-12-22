@@ -55,8 +55,8 @@ pub enum ReverseCodeGenError {
     /// the generator rewrites as JSON (settling `$recursiveRef`s and `$dynamicAnchor`s) does not
     /// read back because it nests arrays and objects deeper than
     /// [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT); that schema then stays unrewritten.
-    /// Also a standalone that holds a key starting with `json-schema-rs:inert:` on a draft 4 to
-    /// 2019-09 target: that prefix is reserved for the keywords the target's draft ignores
+    /// Also a standalone that holds the key `json-schema-rs:inert:<keyword>` on a draft 4 to
+    /// 2019-09 target whose draft ignores that keyword: the model holds the keyword there
     /// ([`GeneratedSchema::schema`](super::GeneratedSchema::schema)).
     InvalidSchema {
         /// The JSON: as written, or the standalone or rewritten schema's.

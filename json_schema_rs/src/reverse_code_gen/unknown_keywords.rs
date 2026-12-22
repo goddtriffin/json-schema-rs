@@ -19,14 +19,28 @@
 //! enter more keywords: [`RefPointers`] matches each ref and each keyword once, whichever comes
 //! first, so the whole fixpoint is linear in the refs' tokens and the keywords' locations.
 //!
+//! One keyword is a schema to the target and unknown to the model: an `additionalItems` beside no
+//! array `items` ([`is_opaque`]). The conversion walks it as the schema it is, but a ref whose
+//! pointer passes through it makes the model read its whole value, so it enters every unknown
+//! keyword anywhere below ([`RefPointers::add_opaque`]).
+//!
 //! [`is_schema_content`]: crate::json_schema::registry::is_schema_content
 
 use crate::json_pointer::{decode_token, fragment_to_pointer};
+use crate::json_schema::Dialect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 
 /// The multiplier of the rolling hash of a token sequence: `H(s + [t]) = H(s) * B + h(t)`.
 const BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Whether `key`, a subschema keyword of the target's draft in a schema written in `source`, is
+/// unknown to `source` (2020-12, the model): the registry reads its value there as an unknown
+/// keyword's, whole once a ref's pointer passes through it. Only `additionalItems` is such a
+/// keyword.
+pub(super) fn is_opaque(key: &str, source: Dialect) -> bool {
+    key == "additionalItems" && source.keyword(key).is_none()
+}
 
 /// An unknown keyword waiting for a ref to enter it.
 struct Keyword {
@@ -34,6 +48,10 @@ struct Keyword {
     location: Vec<String>,
     name: String,
     entered: bool,
+    /// Its number, none for an opaque keyword ([`RefPointers::add_opaque`]).
+    number: Option<usize>,
+    /// The keywords below an opaque one, which enter with it.
+    below: Vec<usize>,
 }
 
 /// The decoded JSON Pointer fragments of the refs of a document, matched against its unknown
@@ -48,6 +66,10 @@ pub(super) struct RefPointers {
     /// Each ref, by the hash of all its tokens.
     wholes: HashMap<u64, Vec<usize>>,
     keywords: Vec<Keyword>,
+    /// The index in `keywords` of each numbered keyword.
+    numbered: Vec<usize>,
+    /// The index in `keywords` of each opaque keyword, by the location of its value.
+    opaque: HashMap<Vec<String>, usize>,
     /// Each keyword not yet entered, by the hash of each suffix of its location and of its
     /// name: the key a ref's token naming it looks up.
     waiting: HashMap<u64, Vec<usize>>,
@@ -73,6 +95,8 @@ impl RefPointers {
             prefixes: HashMap::new(),
             wholes: HashMap::new(),
             keywords: Vec::new(),
+            numbered: Vec::new(),
+            opaque: HashMap::new(),
             waiting: HashMap::new(),
             entered: VecDeque::new(),
             data: Vec::new(),
@@ -105,20 +129,22 @@ impl RefPointers {
             let key: u64 = self.key(before, hash);
             self.prefixes.entry(key).or_default().push((pointer, index));
             if let Some(waiting) = self.waiting.get_mut(&key) {
-                let keywords: &mut Vec<Keyword> = &mut self.keywords;
-                let entered: &mut VecDeque<usize> = &mut self.entered;
+                let keywords: &[Keyword] = &self.keywords;
+                let mut matched: Vec<usize> = Vec::new();
                 waiting.retain(|&id: &usize| {
-                    let keyword: &mut Keyword = &mut keywords[id];
+                    let keyword: &Keyword = &keywords[id];
                     if keyword.entered {
                         return false;
                     }
                     if keyword.name == *token && keyword.location.ends_with(&tokens[..index]) {
-                        keyword.entered = true;
-                        entered.push_back(id);
+                        matched.push(id);
                         return false;
                     }
                     true
                 });
+                for id in matched {
+                    self.enter(id);
+                }
             }
             if let Some(waiting) = self.data_waiting.get(&key) {
                 for &id in waiting {
@@ -137,12 +163,43 @@ impl RefPointers {
         self.pointers.push(tokens);
     }
 
+    /// Marks the keyword at `index` entered, and with an opaque one every keyword below it (the
+    /// opaque ones there included, so nothing below those is left), and queues the numbered ones.
+    fn enter(&mut self, index: usize) {
+        let below: Vec<usize> = std::mem::take(&mut self.keywords[index].below);
+        for index in std::iter::once(index).chain(below) {
+            let keyword: &mut Keyword = &mut self.keywords[index];
+            if !std::mem::replace(&mut keyword.entered, true) {
+                self.entered.extend(keyword.number);
+            }
+        }
+    }
+
+    /// Adds the opaque keyword `keyword` ([`is_opaque`]) of the schema at `location`: a ref that
+    /// would enter it, were it added by [`RefPointers::add_keyword`], enters every unknown keyword
+    /// below it instead, and it is neither numbered nor handed out. Every opaque keyword is added
+    /// before the unknown and opaque keywords below it.
+    pub(super) fn add_opaque(&mut self, location: Vec<String>, keyword: String) {
+        let index: usize = self.keywords.len();
+        let mut value: Vec<String> = location.clone();
+        value.push(keyword.clone());
+        self.register(location, keyword, None);
+        self.opaque.insert(value, index);
+    }
+
     /// Adds the unknown keyword `keyword` of the schema at `location` (its JSON Pointer tokens
     /// in the document), numbered by the order of these calls. It is entered once some ref's
     /// pointer names `keyword` right after tokens that end `location`, then queued for
     /// [`RefPointers::next_entered`].
     pub(super) fn add_keyword(&mut self, location: Vec<String>, keyword: String) {
-        let id: usize = self.keywords.len();
+        let number: usize = self.numbered.len();
+        self.numbered.push(self.keywords.len());
+        self.register(location, keyword, Some(number));
+    }
+
+    /// [`RefPointers::add_keyword`], or [`RefPointers::add_opaque`] when `number` is none.
+    fn register(&mut self, location: Vec<String>, keyword: String, number: Option<usize>) {
+        let index: usize = self.keywords.len();
         let name: u64 = self.token_hash(&keyword);
         let mut keys: Vec<u64> = Vec::with_capacity(location.len() + 1);
         let mut entered: bool = false;
@@ -166,18 +223,29 @@ impl RefPointers {
             }
             keys.push(key);
         }
-        if entered {
-            self.entered.push_back(id);
-        } else {
+        if !self.opaque.is_empty() {
+            for end in 1..=location.len() {
+                if let Some(&above) = self.opaque.get(&location[..end]) {
+                    entered |= self.keywords[above].entered;
+                    self.keywords[above].below.push(index);
+                }
+            }
+        }
+        if !entered {
             for key in keys {
-                self.waiting.entry(key).or_default().push(id);
+                self.waiting.entry(key).or_default().push(index);
             }
         }
         self.keywords.push(Keyword {
             location,
             name: keyword,
-            entered,
+            entered: false,
+            number,
+            below: Vec::new(),
         });
+        if entered {
+            self.enter(index);
+        }
     }
 
     /// Adds the data keyword `keyword` (one whose value the registry reads as data, such as
@@ -225,9 +293,9 @@ impl RefPointers {
 
     /// Whether the keyword numbered `id` is entered.
     pub(super) fn is_entered(&self, id: usize) -> bool {
-        self.keywords
+        self.numbered
             .get(id)
-            .is_some_and(|keyword: &Keyword| keyword.entered)
+            .is_some_and(|&index: &usize| self.keywords[index].entered)
     }
 
     /// Whether some ref's pointer ends at `location` (JSON Pointer tokens in the document): a
@@ -352,6 +420,37 @@ mod tests {
         refs.add_keyword(Vec::new(), "x-other".to_string());
         refs.add("https://example.com/r#/x-k/S");
         let actual: Vec<usize> = drain(&mut refs);
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref through an opaque keyword enters every keyword below it, whether the ref comes before
+    /// or after them, and no other; one that names a keyword below it enters only that one.
+    #[test]
+    fn a_ref_through_an_opaque_keyword_enters_the_keywords_below_it() {
+        let expected: [Vec<usize>; 3] = [vec![0, 1], vec![0, 1], Vec::new()];
+        let entered = |before: Option<&str>, after: &str| -> Vec<usize> {
+            let mut refs: RefPointers = RefPointers::new();
+            if let Some(reference) = before {
+                refs.add(reference);
+            }
+            refs.add_opaque(tokens(&["properties", "p"]), "additionalItems".to_string());
+            let below: &[&str] = &["properties", "p", "additionalItems"];
+            refs.add_opaque(tokens(below), "additionalItems".to_string());
+            refs.add_keyword(tokens(below), "x-k".to_string());
+            refs.add_keyword(
+                tokens(&[below, &["additionalItems"]].concat()),
+                "x-k".to_string(),
+            );
+            refs.add_keyword(tokens(&["properties", "p"]), "x-other".to_string());
+            refs.add(after);
+            drain(&mut refs)
+        };
+        let through: &str = "#/properties/p/additionalItems/properties/q";
+        let actual: [Vec<usize>; 3] = [
+            entered(None, through),
+            entered(Some(through), "#/properties/q"),
+            entered(None, "#/properties/p"),
+        ];
         assert_eq!(expected, actual);
     }
 

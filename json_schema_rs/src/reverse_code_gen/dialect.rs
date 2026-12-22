@@ -14,11 +14,11 @@
 
 use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
+use super::ref_tails::is_kept;
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, tokens_of};
-use super::upgrade::{holds_inert_keywords, inert_original, is_inert_keyword};
+use super::unknown_keywords::{RefPointers, is_opaque, tokens_of};
+use super::upgrade::{inert_original, is_inert_keyword, is_model_schema_content};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
     SubschemaPosition, embedded_spec_version,
@@ -364,7 +364,7 @@ enum Region {
     /// are classified as the registry reads them (see [`super::unknown_keywords`]).
     Entered,
     /// A value inside an entered unknown keyword, not yet known to be a schema: it is one when
-    /// its content says so ([`is_schema_content`]) or a ref names it, else its values are
+    /// its content says so ([`is_model_schema_content`]) or a ref names it, else its values are
     /// classified the same way.
     Unclassified,
 }
@@ -380,8 +380,8 @@ impl Region {
     }
 }
 
-/// An unknown keyword the walk left, to enter once the document's refs are known (see
-/// [`Converter::enter_unknown_keywords`]).
+/// An unknown keyword the walk left, to enter once the document's refs are known, or a data
+/// keyword, a value inside which a ref may name (see [`Converter::enter_unknown_keywords`]).
 struct Deferred {
     /// The definition the keyword sits in, none for the document body.
     piece: Option<String>,
@@ -427,11 +427,18 @@ pub(super) struct Converter<'a> {
     piece: Option<String>,
     /// The unknown keywords of schemas the walk left, to enter once every ref is known.
     deferred: Vec<Deferred>,
-    /// The pointer fragments of the refs of the schemas walked outside unknown keywords, and
-    /// of those inside the ones entered.
+    /// The data keywords the walk found whose value may hold a schema a ref names.
+    data: Vec<Deferred>,
+    /// The opaque keywords the walk found ([`is_opaque`]): the JSON Pointer, in the document, of
+    /// the schema that holds each, and its name.
+    opaque: Vec<(String, String)>,
+    /// The pointer fragments of the refs of the schemas walked outside unknown keywords, of
+    /// those inside the ones entered, and of those in the values refs name inside data keywords.
     refs: RefPointers,
     /// Whether the walk is inside entered unknown keywords, every ref known.
     entering: bool,
+    /// Whether the entered unknown keyword the walk is inside is one the model held inert.
+    in_held: bool,
 }
 
 impl<'a> Converter<'a> {
@@ -444,8 +451,11 @@ impl<'a> Converter<'a> {
             root_siblings: false,
             piece: None,
             deferred: Vec::new(),
+            data: Vec::new(),
+            opaque: Vec::new(),
             refs: RefPointers::new(),
             entering: false,
+            in_held: false,
         }
     }
 
@@ -498,26 +508,54 @@ impl<'a> Converter<'a> {
             return;
         }
         let deferred: Vec<Deferred> = std::mem::take(&mut self.deferred);
+        for (location, keyword) in std::mem::take(&mut self.opaque) {
+            self.refs.add_opaque(tokens_of(&location), keyword);
+        }
         for keyword in &deferred {
             self.refs
                 .add_keyword(tokens_of(&keyword.location), keyword.keyword.clone());
         }
-        // The refs inside an entered keyword may enter more: read every entered one for its
-        // refs first, so each value a ref names is known before any is converted.
-        while let Some(id) = self.refs.next_entered() {
-            let keyword: &Deferred = &deferred[id];
+        let mut data: Vec<Deferred> = std::mem::take(&mut self.data);
+        for keyword in &data {
+            self.refs
+                .add_data_keyword(tokens_of(&keyword.location), keyword.keyword.clone());
+        }
+        // The refs inside an entered keyword, or in a value a ref names inside a data keyword, may
+        // enter more: read each such value for its refs first, so each value a ref names is known
+        // before any is converted. Data itself is never converted.
+        loop {
+            let (keyword, rest, schema): (&Deferred, String, bool) =
+                if let Some(id) = self.refs.next_entered() {
+                    (&deferred[id], String::new(), false)
+                } else if let Some((id, rest)) = self.refs.next_data_target() {
+                    let mut below: String = String::new();
+                    for token in &rest {
+                        below.push('/');
+                        below.push_str(&escape(token));
+                    }
+                    (&data[id], below, true)
+                } else {
+                    break;
+                };
             let piece: Option<&Value> = match &keyword.piece {
                 None => Some(&*body),
                 Some(name) => definitions.get(name),
             };
-            if let Some(value) = piece.and_then(|piece: &Value| piece.pointer(&keyword.inner)) {
-                entered_refs(
-                    value,
-                    keyword.source,
-                    (self.target, self.target_table),
-                    &mut self.refs,
-                );
+            let found: Vec<Deferred> = piece
+                .and_then(|piece: &Value| piece.pointer(&format!("{}{rest}", keyword.inner)))
+                .map_or_else(Vec::new, |value: &Value| {
+                    entered_refs(
+                        value,
+                        (keyword, &rest, schema),
+                        (self.target, self.target_table),
+                        &mut self.refs,
+                    )
+                });
+            for keyword in &found {
+                self.refs
+                    .add_data_keyword(tokens_of(&keyword.location), keyword.keyword.clone());
             }
+            data.extend(found);
         }
         self.entering = true;
         for (id, deferred) in deferred.into_iter().enumerate() {
@@ -542,9 +580,12 @@ impl<'a> Converter<'a> {
                 source: deferred.source,
                 region: Region::Unclassified,
             };
+            self.in_held =
+                deferred.source.model && is_inert_keyword(self.target, &deferred.keyword);
             self.walk(start, &deferred.absolute);
         }
         self.entering = false;
+        self.in_held = false;
     }
 
     /// Whether a ref names the value at the pointer entry `at` (see [`RefPointers::names`]).
@@ -570,7 +611,9 @@ impl<'a> Converter<'a> {
             let in_unknown: bool = region != Region::Document;
             if region == Region::Unclassified {
                 let schema: bool = match &*node {
-                    Value::Object(map) => is_schema_content(map, source.dialect) || self.named(at),
+                    Value::Object(map) => {
+                        is_model_schema_content(self.target, map, source.dialect) || self.named(at)
+                    }
                     Value::Bool(_) => self.named(at),
                     _ => false,
                 };
@@ -641,31 +684,47 @@ impl<'a> Converter<'a> {
                     source,
                     in_unknown,
                 };
-                let mut unknown: Vec<usize> = Vec::new();
-                push_subschemas(map, parent, &mut self.pointers, &mut stack, &mut unknown);
-                for child in unknown {
-                    self.defer(at, child, source);
+                let mut left: Vec<(usize, bool)> = Vec::new();
+                // The array `items` beside an `additionalItems` comes from the model's `prefixItems`,
+                // which makes it the model's `items`.
+                if !in_unknown
+                    && map.contains_key("additionalItems")
+                    && is_opaque("additionalItems", source.dialect)
+                    && !map.get("items").is_some_and(Value::is_array)
+                {
+                    self.opaque
+                        .push((self.pointer(at), "additionalItems".to_string()));
+                }
+                push_subschemas(map, parent, &mut self.pointers, &mut stack, &mut left);
+                for (child, data) in left {
+                    self.defer(at, child, source, data);
                 }
             }
         }
     }
 
-    /// Records the unknown keyword at the pointer entry `child`, of the schema at `at` written
-    /// in `source`, for [`Converter::enter_unknown_keywords`].
-    fn defer(&mut self, at: usize, child: usize, source: Source) {
+    /// Records the unknown keyword (or, when `data`, the data keyword) at the pointer entry
+    /// `child`, of the schema at `at` written in `source`, for
+    /// [`Converter::enter_unknown_keywords`].
+    fn defer(&mut self, at: usize, child: usize, source: Source, data: bool) {
         let prefix: usize = self.pointers[0].1.len();
         let absolute: String = self.pointer(child);
         let keyword: String = tokens_of(&format!("/{}", self.pointers[child].1))
             .pop()
             .unwrap_or_default();
-        self.deferred.push(Deferred {
+        let deferred: Deferred = Deferred {
             piece: self.piece.clone(),
             inner: absolute[prefix..].to_string(),
             location: self.pointer(at),
             absolute,
             keyword,
             source,
-        });
+        };
+        if data {
+            self.data.push(deferred);
+        } else {
+            self.deferred.push(deferred);
+        }
     }
 
     /// Pushes the values of the container `node` (no schema, inside an entered unknown keyword,
@@ -748,11 +807,11 @@ impl<'a> Converter<'a> {
         // Empty, and so no allocation, for the schemas that hold none.
         let keys: Vec<String> = map
             .keys()
-            .filter(|key: &&String| inert_original(key).is_some())
+            .filter(|key: &&String| inert_original(self.target, key).is_some())
             .cloned()
             .collect();
         for key in keys {
-            let Some(keyword) = inert_original(&key).map(str::to_string) else {
+            let Some(keyword) = inert_original(self.target, &key).map(str::to_string) else {
                 continue;
             };
             if map.contains_key(&keyword) {
@@ -857,6 +916,9 @@ impl<'a> Converter<'a> {
             enclosing,
         } = place;
         let target: TargetDialect = self.target;
+        if self.in_held && source.model && is_unread(target, map) {
+            return false;
+        }
         let mut reported: BTreeSet<String> = BTreeSet::new();
         let is_draft_4_to_7: bool = matches!(
             target,
@@ -1067,12 +1129,6 @@ impl<'a> Converter<'a> {
                 }
             }
         }
-        // A keyword the target's draft does not define, of a standalone read in that draft, is
-        // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
-        // written back as written.
-        if source.model && holds_inert_keywords(target) {
-            self.restore_inert_keywords(map, at, &mut reported);
-        }
         if is_openapi_30 && matches!(map.get("items"), Some(Value::Array(_))) {
             self.report("items", at);
             reported.insert("items".to_string());
@@ -1094,6 +1150,12 @@ impl<'a> Converter<'a> {
 
         if written_as("dependentRequired", dialect, target.spec_version()) == "dependencies" {
             self.convert_dependent(map, at, &mut reported);
+        }
+        // A keyword the target's draft does not define, of a standalone read in that draft, is
+        // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
+        // written back as written, once no conversion above can take it for the model's.
+        if source.model {
+            self.restore_inert_keywords(map, at, &mut reported);
         }
 
         if written_as("examples", dialect, target.spec_version()) == "example"
@@ -1559,6 +1621,18 @@ impl Converter<'_> {
     }
 }
 
+/// Whether no ref enters `map`, a schema inside a keyword the model holds inert, though the refs'
+/// tokens match it (see [`super::unknown_keywords`]): nothing in it was renamed as
+/// [`super::upgrade`] renames what a ref enters. It is unread, so it stays as written, and nothing
+/// in it is reported.
+fn is_unread(target: TargetDialect, map: &Map<String, Value>) -> bool {
+    map.keys().any(|key: &String| {
+        is_inert_keyword(target, key)
+            // An entered array `items` is a `prefixItems` too, its `additionalItems` renamed.
+            && (key != "prefixItems" || map.contains_key("additionalItems"))
+    })
+}
+
 /// A `dependencies` entry as a schema: a list of property names is `{"required": [...]}`.
 fn as_schema(entry: Value) -> Value {
     if let Value::Array(_) = entry {
@@ -1585,15 +1659,17 @@ struct Parent {
 /// Pushes the schemas `map`'s keywords hold, per the source's keyword table, then the target's
 /// (the conversion writes `additionalItems`, which 2020-12 lacks). Each pushed schema gets an
 /// entry of its own in `pointers`, below `parent`'s. The value of a keyword the document reads
-/// as unknown ([`document_data`]) goes to `unknown` (an object, an array, or a boolean a ref may name: nothing else
-/// is a schema); inside an entered unknown keyword, that of every keyword the registry reads as
-/// unknown there ([`entered_data`]) is pushed to be classified instead.
+/// as unknown ([`document_data`]) goes to `left` (an object, an array, or a boolean a ref may
+/// name: nothing else is a schema), and so does that of a data keyword a ref may name a schema
+/// inside ([`is_kept`]), marked `true`. Inside an entered unknown keyword, where every ref is known,
+/// the value of every keyword the registry reads as unknown there ([`entered_data`]) is pushed to
+/// be classified instead.
 fn push_subschemas<'a>(
     map: &'a mut Map<String, Value>,
     parent: Parent,
     pointers: &mut Vec<(usize, String)>,
     stack: &mut Vec<Work<'a>>,
-    unknown: &mut Vec<usize>,
+    left: &mut Vec<(usize, bool)>,
 ) {
     let Parent {
         at,
@@ -1611,10 +1687,7 @@ fn push_subschemas<'a>(
         // What is left of a model keyword a target that holds inert keywords lacks is the
         // unknown keyword written back from its inert key (`super::upgrade`): the model's own
         // was converted (`prefixItems` became `items`), or reported.
-        let inert: bool = source.model
-            && holds_inert_keywords(target)
-            && is_inert_keyword(key)
-            && target_table.is_some_and(|table: Dialect| table.keyword(key).is_none());
+        let inert: bool = source.model && is_inert_keyword(target, key);
         let Some(position) = (!inert)
             .then(|| subschema_position(key, table, target_table))
             .flatten()
@@ -1638,8 +1711,10 @@ fn push_subschemas<'a>(
                         region: Region::Unclassified,
                     });
                 } else {
-                    unknown.push(here);
+                    left.push((here, false));
                 }
+            } else if defined && !in_unknown && is_kept(true, value) {
+                left.push((child(at, key), true));
             }
             continue;
         };
@@ -1720,50 +1795,143 @@ fn record_refs(map: &Map<String, Value>, refs: &mut RefPointers) {
     }
 }
 
-/// Adds to `refs` the refs of the schemas in `value`, the value of an entered unknown keyword
-/// of a schema written in `source`, found as [`Converter::walk`] finds them there (for the
-/// target and its keyword table, `target`). A value is read as a schema by its content alone:
-/// one that only a ref names is read as a container, which reaches every ref its reading as a
-/// schema would (its keywords are all unknown, or `$ref` would make it content), and the refs
-/// are known only once every one is read.
+/// The keyword the conversion writes the keyword `key` of the schema `map`, written in `source`, as,
+/// where it only renames it (the model's `prefixItems`, `items`, `$defs` and inert keywords).
+fn document_key<'k>(
+    target: TargetDialect,
+    map: &Map<String, Value>,
+    source: Source,
+    key: &'k str,
+) -> &'k str {
+    if source.as_written(target) {
+        return key;
+    }
+    let version: Option<SpecVersion> = target.spec_version();
+    let moves = |keyword: &str| -> bool {
+        source.dialect.keyword(keyword).is_some() && !table_defines(version, keyword)
+    };
+    match key {
+        "$defs" if moves("$defs") => "definitions",
+        "items" if moves("prefixItems") && map.contains_key("prefixItems") => "additionalItems",
+        _ => inert_original(target, key)
+            .filter(|_: &&str| source.model)
+            .unwrap_or_else(|| written_as(key, source.dialect, version)),
+    }
+}
+
+/// A value [`entered_refs`] reads.
+struct Entered<'v> {
+    value: &'v Value,
+    /// Its JSON Pointer below the deferred keyword's value.
+    inner: String,
+    /// The same as the document writes it, which is how refs name it.
+    written: String,
+    source: Source,
+    /// Whether it is a schema position (else to classify by its content).
+    schema: bool,
+}
+
+impl<'v> Entered<'v> {
+    /// The value `child` at `token`, which the document writes as `written`.
+    fn child(&self, child: &'v Value, token: &str, written: &str, schema: bool) -> Self {
+        Entered {
+            value: child,
+            inner: format!("{}/{}", self.inner, escape(token)),
+            written: format!("{}/{}", self.written, escape(written)),
+            source: self.source,
+            schema,
+        }
+    }
+
+    /// The entries of an object, or the items of an array.
+    fn children(&self, schema: bool) -> Vec<Self> {
+        match self.value {
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, child)| self.child(child, key, key, schema))
+                .collect(),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let index: String = index.to_string();
+                    self.child(item, &index, &index, schema)
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Adds to `refs` the refs of the schemas in `value`, found as [`Converter::walk`] finds them
+/// there (for the target and its keyword table, `target`), and returns the data keywords there
+/// whose value may hold a schema a ref names. `at` is where `value` lies: a deferred keyword, the
+/// JSON Pointer below its value, and whether `value` is a schema a ref names inside a data keyword,
+/// where the conversion renames nothing, or to classify (the value of an entered unknown keyword).
+/// A value to classify is read as a schema by its content alone: one that only a ref names is read
+/// as a container, which reaches every ref its reading as a schema would (its keywords are all
+/// unknown, or `$ref` would make it content), and the refs are known only once every one is read.
 fn entered_refs(
     value: &Value,
-    source: Source,
+    at: (&Deferred, &str, bool),
     target: (TargetDialect, Option<Dialect>),
     refs: &mut RefPointers,
-) {
+) -> Vec<Deferred> {
     let (target, target_table): (TargetDialect, Option<Dialect>) = target;
-    // Each value with its source, and whether it is a schema position (else to classify).
-    let mut stack: Vec<(&Value, Source, bool)> = vec![(value, source, false)];
-    while let Some((value, source, schema)) = stack.pop() {
-        let map: &Map<String, Value> = match value {
-            Value::Object(map) if schema || is_schema_content(map, source.dialect) => map,
-            Value::Object(map) if !schema => {
-                stack.extend(map.values().map(|child: &Value| (child, source, false)));
-                continue;
+    let (keyword, rest, in_data): (&Deferred, &str, bool) = at;
+    let mut data: Vec<Deferred> = Vec::new();
+    let mut stack: Vec<Entered<'_>> = vec![Entered {
+        value,
+        inner: rest.to_string(),
+        written: rest.to_string(),
+        source: keyword.source,
+        schema: in_data,
+    }];
+    while let Some(mut here) = stack.pop() {
+        let map: &Map<String, Value> = match here.value {
+            Value::Object(map)
+                if here.schema || is_model_schema_content(target, map, here.source.dialect) =>
+            {
+                map
             }
-            Value::Array(items) if !schema => {
-                stack.extend(items.iter().map(|child: &Value| (child, source, false)));
+            _ if !here.schema => {
+                stack.extend(here.children(false));
                 continue;
             }
             _ => continue,
         };
-        let source: Source = Source::of(target, map, source.dialect).unwrap_or(source);
+        here.source = Source::of(target, map, here.source.dialect).unwrap_or(here.source);
+        let source: Source = here.source;
         record_refs(map, refs);
-        for (key, child) in map {
+        for (key, value) in map {
+            let written: &str = if in_data {
+                key
+            } else {
+                document_key(target, map, source, key)
+            };
+            let child: Entered<'_> = here.child(value, key, written, true);
             let Some(position) = subschema_position(key, source.dialect, target_table) else {
                 if !entered_data(target, source, key) {
-                    stack.push((child, source, false));
+                    stack.push(Entered {
+                        schema: false,
+                        ..child
+                    });
+                } else if is_kept(true, value) {
+                    data.push(Deferred {
+                        piece: keyword.piece.clone(),
+                        inner: format!("{}{}", keyword.inner, child.inner),
+                        absolute: format!("{}{}", keyword.absolute, child.written),
+                        location: format!("{}{}", keyword.absolute, here.written),
+                        keyword: written.to_string(),
+                        source,
+                    });
                 }
                 continue;
             };
-            let holds_list: bool = holds_list(key, position);
-            match child {
-                Value::Array(items) if holds_list => {
-                    stack.extend(items.iter().map(|item: &Value| (item, source, true)));
-                }
-                Value::Object(entries) if position == SubschemaPosition::Map => {
-                    stack.extend(entries.values().map(|entry: &Value| (entry, source, true)));
+            match value {
+                Value::Array(_) if holds_list(key, position) => stack.extend(child.children(true)),
+                Value::Object(_) if position == SubschemaPosition::Map => {
+                    stack.extend(child.children(true));
                 }
                 Value::Object(_)
                     if matches!(
@@ -1771,12 +1939,13 @@ fn entered_refs(
                         SubschemaPosition::Single | SubschemaPosition::SingleOrArray
                     ) =>
                 {
-                    stack.push((child, source, true));
+                    stack.push(child);
                 }
                 _ => {}
             }
         }
     }
+    data
 }
 
 /// The `$id` that declares the plain-name anchor `anchor` before 2019-09, written beside the

@@ -30,12 +30,12 @@ use super::dialect::{
 };
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, tokens_of, value_in};
-use super::upgrade::{holds_inert_keywords, inert_original};
+use super::unknown_keywords::{RefPointers, is_opaque, tokens_of, value_in};
+use super::upgrade::{inert_original, is_model_schema_content};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, SubschemaPosition};
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Keywords the conversion renames, or under which it moves schemas: only a pointer holding one
@@ -66,7 +66,13 @@ struct Document<'d> {
     model_path: Vec<String>,
     root: &'d Value,
     definitions: &'d [(String, Value)],
+    /// Whether each value [`Document::follow`] met inside an unknown keyword is a schema by its
+    /// content: many refs may pass through one, and the check reads all its keys.
+    schemas_by_content: RefCell<HashMap<ReadAs, bool>>,
 }
+
+/// A value, by its address, and the dialect it is read in.
+type ReadAs = (*const Map<String, Value>, Dialect);
 
 /// Where the next token of a pointer is read.
 #[derive(Clone, Copy)]
@@ -78,7 +84,7 @@ enum Role {
     /// An array of schemas (`allOf`, `prefixItems`): the token is an index.
     List,
     /// A value inside a keyword the schema's dialect does not define: a schema when its
-    /// content says so ([`is_schema_content`]), else a container whose token is an entry name
+    /// content says so ([`is_model_schema_content`]), else a container whose token is an entry name
     /// or an index (see [`super::unknown_keywords`]).
     Unknown,
     /// Any other value: the rest of the pointer is kept as written.
@@ -160,6 +166,9 @@ struct Walk<'d> {
     pending: Vec<Pending<'d>>,
     rewrites: Vec<Rewrite>,
     deferred: Vec<Deferred<'d>>,
+    /// The opaque keywords outside every entered value ([`is_opaque`]): each one's piece, the JSON
+    /// Pointer, within it, of the schema that holds the keyword, and its name.
+    opaque: Vec<(Option<usize>, String, &'d str)>,
     /// The data keywords whose value may hold a schema a ref names (an object, or an array that
     /// holds one or another array), numbered as `refs` numbers them once registered.
     data: Vec<Deferred<'d>>,
@@ -220,6 +229,7 @@ pub(super) fn convert_ref_tails(
             model_path,
             root,
             definitions,
+            schemas_by_content: RefCell::default(),
         };
         let mut walk: Walk<'_> = Walk {
             resources: vec![Resource {
@@ -231,6 +241,7 @@ pub(super) fn convert_ref_tails(
             pending: Vec::new(),
             rewrites: Vec::new(),
             deferred: Vec::new(),
+            opaque: Vec::new(),
             data: Vec::new(),
             refs: RefPointers::new(),
             unadded: Some(Vec::new()),
@@ -283,6 +294,10 @@ impl<'d> Document<'d> {
         let deferred: Vec<Deferred<'d>> = std::mem::take(&mut walk.deferred);
         for reference in walk.unadded.take().into_iter().flatten() {
             walk.refs.add(reference);
+        }
+        for (piece, holder, keyword) in std::mem::take(&mut walk.opaque) {
+            walk.refs
+                .add_opaque(self.model_tokens(piece, &holder), keyword.to_string());
         }
         for keyword in &deferred {
             walk.refs.add_keyword(
@@ -369,7 +384,7 @@ impl<'d> Document<'d> {
             if classify
                 && !value
                     .as_object()
-                    .is_some_and(|map| is_schema_content(map, source.dialect))
+                    .is_some_and(|map| is_model_schema_content(self.target, map, source.dialect))
             {
                 for (step, child) in container_children(value) {
                     steps.push((at, step));
@@ -426,6 +441,9 @@ impl<'d> Document<'d> {
                     }
                     continue;
                 };
+                if !in_unknown && is_opaque(key, source.dialect) {
+                    walk.opaque.push((index, here(&steps, at), key));
+                }
                 let here: usize = steps.len();
                 steps.push((at, Step::Key(key)));
                 match child {
@@ -547,7 +565,8 @@ impl<'d> Document<'d> {
     /// reading its fragment from that resource like a fragment-only ref there. Each resource's
     /// URI is resolved under the two placeholder document bases (see [`placeholder_bases`]), and
     /// a ref counts as naming a resource only when it does under both: it then does not depend
-    /// on where the document is loaded from. Any other ref names another document and is kept.
+    /// on where the document is loaded from. Any other ref names another document and is kept, but for
+    /// its inert keys.
     fn map_pending(&self, walk: &mut Walk<'d>) {
         if walk.pending.is_empty() {
             return;
@@ -588,19 +607,20 @@ impl<'d> Document<'d> {
             }
         }
         for pending in &walk.pending {
-            let Some(from) = &placed[pending.resource] else {
-                continue;
+            let target: Option<usize> = placed[pending.resource]
+                .as_ref()
+                .and_then(|from: &Placed| place(from, pending.uri).ok())
+                .and_then(|[a, b]: Placed| by_uri.get(&[a.as_str(), b.as_str()]).copied());
+            let mapped: Option<String> = match target {
+                Some(target) => {
+                    let resource: &Resource<'d> = &walk.resources[target];
+                    self.map_fragment(resource.base, resource.source, pending.fragment)
+                }
+                None => self.map_tokens(pending.fragment, |tokens: &[String]| {
+                    self.without_inert_keys(tokens.to_vec())
+                }),
             };
-            let Ok([a, b]) = place(from, pending.uri) else {
-                continue;
-            };
-            let Some(&target) = by_uri.get(&[a.as_str(), b.as_str()]) else {
-                continue;
-            };
-            let resource: &Resource<'d> = &walk.resources[target];
-            if let Some(mapped) =
-                self.map_fragment(resource.base, resource.source, pending.fragment)
-            {
+            if let Some(mapped) = mapped {
                 walk.rewrites.push((
                     pending.piece,
                     pending.location.clone(),
@@ -641,6 +661,32 @@ impl<'d> Document<'d> {
     /// reads after the conversion, with its `#`: `None` when it stays as written (it is not a
     /// JSON Pointer, or no token changes).
     fn map_fragment(&self, base: Base<'d>, source: Source, fragment: &str) -> Option<String> {
+        self.map_tokens(fragment, |tokens: &[String]| {
+            self.without_inert_keys(self.follow(base, source, tokens))
+        })
+    }
+
+    /// `tokens` with every inert key as the keyword it stands for. The model alone holds inert
+    /// keys, so the document gets none, not even in a ref that names nothing the conversion finds
+    /// (in draft 4 a `$id` is an unknown keyword the refs below it ignore, and the model reads it
+    /// as the start of a resource).
+    fn without_inert_keys(&self, tokens: Vec<String>) -> Vec<String> {
+        tokens
+            .into_iter()
+            .map(|token: String| match inert_original(self.target, &token) {
+                Some(keyword) => keyword.to_string(),
+                None => token,
+            })
+            .collect()
+    }
+
+    /// The fragment `fragment` with the tokens of its JSON Pointer as `map` writes them, with its
+    /// `#`: `None` when it is no JSON Pointer or no token changes.
+    fn map_tokens(
+        &self,
+        fragment: &str,
+        map: impl FnOnce(&[String]) -> Vec<String>,
+    ) -> Option<String> {
         if !may_move(self.target, fragment) {
             return None;
         }
@@ -651,7 +697,7 @@ impl<'d> Document<'d> {
             .map(decode_token)
             .collect::<Result<Vec<String>, _>>()
             .ok()?;
-        let mapped: Vec<String> = self.follow(base, source, &tokens);
+        let mapped: Vec<String> = map(&tokens);
         if mapped == tokens {
             return None;
         }
@@ -693,7 +739,16 @@ impl<'d> Document<'d> {
             };
             let token: &String = &tokens[at];
             if let (Role::Unknown, Value::Object(map)) = (role, current)
-                && is_schema_content(map, source.dialect)
+                && *self
+                    .schemas_by_content
+                    .borrow_mut()
+                    .entry((std::ptr::from_ref(map), source.dialect))
+                    .or_insert_with(|| {
+                        #[cfg(test)]
+                        super::WORK
+                            .with(|work| work.content_keys_read.update(|keys| keys + map.len()));
+                        is_model_schema_content(self.target, map, source.dialect)
+                    })
             {
                 role = Role::Schema;
             }
@@ -803,12 +858,8 @@ impl<'d> Document<'d> {
                 }
             }
             // A keyword the model holds inert is written back as the unknown keyword it was.
-            _ if converts
-                && source.is_model()
-                && holds_inert_keywords(self.target)
-                && inert_original(token).is_some() =>
-            {
-                let keyword: &str = inert_original(token).unwrap_or(token);
+            _ if converts && source.is_model() && inert_original(self.target, token).is_some() => {
+                let keyword: &str = inert_original(self.target, token).unwrap_or(token);
                 Mapped::one(keyword, map.get(token), Role::Unknown)
             }
             "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
@@ -923,11 +974,11 @@ fn position(source: Source, target_table: Option<Dialect>, key: &str) -> Option<
     subschema_position(key, source.dialect, target_table)
 }
 
-/// Whether [`Document::collect_from`] keeps `value`, the value of a keyword that holds no
+/// Whether a walk that enters what refs name keeps `value`, the value of a keyword that holds no
 /// subschemas: a data keyword's (`data`) when a ref may name a schema inside it (an object, or an
 /// array that holds one or another array), an unknown keyword's when it may hold schemas (an
 /// object or an array).
-fn is_kept(data: bool, value: &Value) -> bool {
+pub(super) fn is_kept(data: bool, value: &Value) -> bool {
     match value {
         Value::Object(_) => true,
         Value::Array(items) => {
@@ -947,9 +998,9 @@ fn may_move(target: TargetDialect, fragment: &str) -> bool {
     fragment_to_pointer(fragment).is_some_and(|pointer| {
         pointer.starts_with('/')
             && (target == TargetDialect::OpenApi30
-                || pointer
-                    .split('/')
-                    .any(|token: &str| MOVED.contains(&token) || inert_original(token).is_some()))
+                || pointer.split('/').any(|token: &str| {
+                    MOVED.contains(&token) || inert_original(target, token).is_some()
+                }))
     })
 }
 
@@ -1079,6 +1130,7 @@ fn container_children(value: &Value) -> Vec<(Step<'_>, &Value)> {
 #[cfg(test)]
 mod tests {
     use super::convert_ref_tails;
+    use crate::reverse_code_gen::WORK;
     use crate::reverse_code_gen::settings::TargetDialect;
     use serde_json::{Value, json};
 
@@ -1943,6 +1995,33 @@ mod tests {
         )];
         convert_ref_tails(TargetDialect::Draft07, "/x", &mut root, &mut definitions);
         let actual: Value = root["properties"]["r"]["$ref"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn many_refs_through_one_unknown_keyword_read_its_keys_once() {
+        const COUNT: usize = 100;
+        let names: Vec<String> = (0..COUNT).map(|index: usize| format!("u{index}")).collect();
+        let held: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name: &String| (name.clone(), json!({"type": "string"})))
+            .collect();
+        let properties: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name: &String| {
+                (
+                    name.clone(),
+                    json!({"$ref": format!("#/$defs/I/x-u/{name}")}),
+                )
+            })
+            .collect();
+        WORK.with(|work| work.content_keys_read.set(0));
+        mapped(
+            TargetDialect::Draft07,
+            json!({"$defs": {"I": {"x-u": held}}, "properties": properties}),
+        );
+        let expected: usize = COUNT;
+        let actual: usize = WORK.with(|work| work.content_keys_read.get());
         assert_eq!(expected, actual);
     }
 
