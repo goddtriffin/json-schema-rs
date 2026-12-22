@@ -5727,6 +5727,15 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   in any case, the code followed by `-` and anything, or the name in any case) gets a server 301 to the
   page, and anything else under `/diagnostics/` the site's 404; redirects are not in the sitemap. Names
   never change, so there are no old-name redirects. Pages show no since-version (the registry has none).
+- **The diagnostics are easy to find, and quieter than the playgrounds** (goddtriffin/json-schema-rs#813).
+  The header links them outside the playgrounds' tabs, behind a divider, because they are a reference and not a
+  playground; the link is current on the index and on every code's page. At 560px and below the three tabs
+  fill the bar, so the link is hidden there, and the home page's section and the footer link the index. The
+  home page shows one real message, which the server gets from the linter at boot, and the number of codes
+  from the registry, so neither goes stale.
+- **Every code the site shows links to its page.** Tests in `tests/site.rs` read every page, and the core's
+  results for every registry example, and fail on a code outside a link to its own page. Exceptions: a code
+  page's own heading, and code samples in `pre`.
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
   loading state. The page's module worker runs the same core as wasm for every later edit, so both draw the

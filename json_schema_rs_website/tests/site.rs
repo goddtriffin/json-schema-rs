@@ -1,7 +1,10 @@
 //! The site, driven through the router `main` serves, without a socket. It serves the built
 //! `bin/` (`make website`, which `make test` runs first), so the hashed assets are real.
 
-use json_schema_rs::diagnostics::{ALL, Diagnostic};
+use json_schema_rs::diagnostics::{ALL, Diagnostic, Example, find};
+use json_schema_rs_playground::codegen::{self, CodegenRequest, CodegenSettings};
+use json_schema_rs_playground::reverse::{self, ReverseRequest};
+use json_schema_rs_playground::{Document, Request as ValidateRequest, html, validate};
 use json_schema_rs_website::reverse::{DIALECTS, EXAMPLES, Generated, SchemaFile};
 use json_schema_rs_website::{CODEGEN_PATH, REVERSE_PATH, Settings, VALIDATE_PATH, web_server};
 use tower::ServiceExt;
@@ -656,6 +659,36 @@ fn differential_rows() -> Vec<(String, String, String)> {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_shows_a_diagnostic_as_the_cli_prints_it_and_counts_them_all() {
+    let body: String = text(get("/").await).await;
+    let section: String = element_text(
+        &body,
+        "<section class=\"home-section\" aria-labelledby=\"diagnostics\">",
+        "</section>",
+    );
+    // The message is what `jsonschemars lint` prints for `{"type": "string", "minLenght": 3}`.
+    let expected: Vec<String> = vec![
+        String::from("Every error explained"),
+        String::from(
+            "Every error and warning has a permanent code, and each code has a page that says \
+             what it means and, where known, how to fix it. This is what a misspelled minLength \
+             gets:",
+        ),
+        String::from(
+            "warning[JSRS02001] unknown-keyword: /minLenght: \"minLenght\" is not a draft \
+             2020-12 keyword, so it is ignored; did you mean \"minLength\"?",
+        ),
+        format!("See all {} codes", ALL.len()),
+    ];
+    let actual: Vec<String> = strip_tags(&section)
+        .lines()
+        .map(|line: &str| line.trim().to_owned())
+        .filter(|line: &String| !line.is_empty())
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn home_compliance_comes_from_the_differential_results() {
     let body: String = text(get("/").await).await;
     let expected: Vec<(String, String, String)> = differential_rows()
@@ -1263,6 +1296,41 @@ async fn codegen_header_tab_is_current_only_on_its_page() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn header_links_the_diagnostics_apart_from_the_playgrounds_and_marks_them_current() {
+    // The link's text after its `href`, on each page: the index is the page, a code's page is in
+    // its section, and any other page is neither.
+    let expected: Vec<(&str, &str)> = HTML_PAGES
+        .iter()
+        .map(|path: &&str| {
+            let current: &str = match *path {
+                "/diagnostics" => " aria-current=\"page\">Diagnostics",
+                UNKNOWN_KEYWORD => " aria-current=\"true\">Diagnostics",
+                _ => ">Diagnostics",
+            };
+            (*path, current)
+        })
+        .collect();
+    let mut bodies: Vec<(&str, String)> = Vec::new();
+    for path in HTML_PAGES {
+        bodies.push((path, text(get(path).await).await));
+    }
+    let actual: Vec<(&str, &str)> = bodies
+        .iter()
+        .map(|(path, body): &(&str, String)| {
+            let (_, after): (&str, &str) = body
+                .split_once("<nav class=\"bar__tabs\" aria-label=\"Playgrounds\">")
+                .and_then(|(_, tabs): (&str, &str)| tabs.split_once("</nav>"))
+                .expect("the playgrounds' tabs");
+            let (_, link): (&str, &str) = after
+                .split_once("<a class=\"bar__reference\" href=\"/diagnostics\"")
+                .expect("the link, after the tabs");
+            (*path, link.split_once("</a>").expect("the link's end").0)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn home_hero_links_the_codegen_playground() {
     let expected: bool = true;
     let actual: bool = text(get("/").await).await.contains(&format!(
@@ -1637,4 +1705,135 @@ async fn the_sitemap_lists_every_diagnostic_page_and_no_redirect() {
         .collect();
     actual.sort();
     assert_eq!(expected, actual);
+}
+
+/// The diagnostic codes `html` shows outside a link to their own page, each with the text around
+/// it. What a reader does not see as prose is skipped: scripts, editors, a code page's own
+/// heading, and code samples in `pre`.
+fn unlinked_codes(html: &str) -> Vec<String> {
+    const SKIPPED: [&str; 5] = ["head", "script", "textarea", "h1", "pre"];
+    let mut unlinked: Vec<String> = Vec::new();
+    let mut href: &str = "";
+    let mut skipping: Option<&str> = None;
+    // Each piece is a tag and the text after it; text before the first tag has none.
+    for (index, piece) in html.split('<').enumerate() {
+        let (tag, text): (&str, &str) = if index == 0 {
+            ("", piece)
+        } else {
+            piece.split_once('>').unwrap_or((piece, ""))
+        };
+        let name: &str = tag.split_whitespace().next().unwrap_or_default();
+        if let Some(skipped) = skipping {
+            if name.strip_prefix('/') == Some(skipped) {
+                skipping = None;
+            } else {
+                continue;
+            }
+        } else if let Some(skipped) = SKIPPED.iter().find(|skipped: &&&str| **skipped == name) {
+            skipping = Some(skipped);
+            continue;
+        }
+        if name == "a" {
+            href = tag
+                .split_once("href=\"")
+                .and_then(|(_, rest): (&str, &str)| rest.split_once('"'))
+                .map_or("", |(href, _): (&str, &str)| href);
+        } else if name == "/a" {
+            href = "";
+        }
+        for (at, _) in text.match_indices("JSRS") {
+            let page: Option<String> = text
+                .get(at..at + "JSRS00000".len())
+                .and_then(find)
+                .map(json_schema_rs_website::diagnostics::path);
+            if page.is_none_or(|page: String| {
+                href.trim_start_matches(json_schema_rs_website::BASE_URL) != page
+            }) {
+                unlinked.push(text.trim().to_owned());
+            }
+        }
+    }
+    unlinked
+}
+
+#[test]
+fn unlinked_codes_reads_links_and_skips_samples() {
+    let expected: Vec<&str> = vec!["JSRS02002 plain", "JSRS02001 wrong page", "JSRS after"];
+    let actual: Vec<String> = unlinked_codes(
+        "<head><title>JSRS02001</title></head><h1>JSRS02001 <i>x</i></h1><pre><b>JSRS02001</b></pre>\
+         <a class=\"x\" href=\"/diagnostics/jsrs02001-unknown-keyword\"><code>JSRS02001</code></a>\
+         <a href=\"https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword\">JSRS02001</a>\
+         <p>JSRS02002 plain</p>\
+         <a href=\"/diagnostics/jsrs02002-other-draft-keyword\">JSRS02001 wrong page</a>JSRS after",
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn every_page_links_every_code_it_shows() {
+    let mut paths: Vec<String> = HTML_PAGES.map(String::from).to_vec();
+    paths.extend(
+        ALL.iter()
+            .map(|d: &&Diagnostic| json_schema_rs_website::diagnostics::path(d)),
+    );
+    let mut actual: Vec<(String, Vec<String>)> = Vec::new();
+    for path in paths {
+        let unlinked: Vec<String> = unlinked_codes(&text(get(&path).await).await);
+        if !unlinked.is_empty() {
+            actual.push((path, unlinked));
+        }
+    }
+    assert_eq!(Vec::<(String, Vec<String>)>::new(), actual);
+}
+
+/// The playgrounds' results, on the server and in the worker alike, come from the core: every
+/// registry example through the validator and codegen, and Rust with one problem of each kind
+/// (an attribute, the generator, the reader, the syntax) through reverse codegen.
+#[test]
+fn every_playground_result_links_every_code_it_shows() {
+    let mut results: Vec<String> = Vec::new();
+    for diagnostic in ALL {
+        let (schema, instance): (&str, &str) = match diagnostic.example {
+            Some(Example::Schema { failing, .. }) => (failing, "{}"),
+            Some(Example::Instance {
+                schema, failing, ..
+            }) => (schema, failing),
+            _ => continue,
+        };
+        let schemas: Vec<Document> = vec![Document::new("schema.json", schema)];
+        results.push(html::render(&validate(&ValidateRequest {
+            schemas: schemas.clone(),
+            instances: vec![Document::new("instance.json", instance)],
+            ..ValidateRequest::default()
+        })));
+        results.push(html::render_codegen(&codegen::generate(&CodegenRequest {
+            schemas,
+            settings: CodegenSettings::default(),
+        })));
+    }
+    for source in [
+        "#[derive(ToJsonSchema)]\n#[json_schema(nope = 1)]\nstruct A { b: u8 }",
+        "#[derive(ToJsonSchema)]\nstruct A { b: Unknown }",
+        "struct A { b: u8 }",
+        "struct A {",
+    ] {
+        results.push(html::render_reverse(
+            &reverse::generate(&ReverseRequest {
+                source: source.to_owned(),
+                ..ReverseRequest::default()
+            }),
+            None,
+        ));
+    }
+    results.push(html::unreadable("not a request"));
+    let shown: usize = results
+        .iter()
+        .map(|html: &String| html.matches("class=\"error__code\"").count())
+        .sum();
+    assert!(shown > 50, "the inputs show problems, got {shown}");
+    let actual: Vec<String> = results
+        .iter()
+        .flat_map(|html: &String| unlinked_codes(html))
+        .collect();
+    assert_eq!(Vec::<String>::new(), actual);
 }

@@ -221,10 +221,13 @@ impl CodegenPage {
 }
 
 /// The home page's data: the small playground's first view (the full playground's example,
-/// already validated), the benchmark charts and the compliance table.
+/// already validated), a diagnostic as the CLI prints it and how many there are, the benchmark
+/// charts and the compliance table.
 #[derive(Debug, Clone, Serialize)]
 struct HomePage {
     playground: ValidatePage,
+    finding: diagnostics::Finding,
+    diagnostics: usize,
     charts: Vec<home::Chart>,
     compliance: home::Compliance,
 }
@@ -232,10 +235,13 @@ struct HomePage {
 impl HomePage {
     /// # Panics
     ///
-    /// When a committed results file is malformed (the tests read both).
+    /// When a committed results file is malformed, or the linter no longer reports the example of
+    /// `unknown-keyword` (the tests read all three).
     fn new() -> Self {
         Self {
             playground: ValidatePage::new(&example()),
+            finding: diagnostics::finding().expect("the linter reports unknown-keyword's example"),
+            diagnostics: json_schema_rs::diagnostics::ALL.len(),
             charts: home::charts(home::BENCHMARK_RESULTS)
                 .expect("json_schema_rs_benchmark/results.json is the benchmark harness's JSON"),
             compliance: home::compliance(home::DIFFERENTIAL_RESULTS)
