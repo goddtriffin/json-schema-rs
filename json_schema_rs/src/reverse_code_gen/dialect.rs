@@ -2,7 +2,7 @@
 //!
 //! The generator builds every document as 2020-12. For any other target one pass walks the
 //! document (an explicit stack, so depth cannot overflow) and rewrites each schema object in
-//! place. Every rewrite is exact (`OpenAPI` 3.0's kept `integer` is the one divergence: DESIGN.md,
+//! place. Every rewrite is exact (`OpenAPI` 3.0's kept `integer`, before 3.0.4, is the one divergence: DESIGN.md,
 //! *Conversions*): a construct the target cannot express is reported as a
 //! [`ReverseCodeGenError::UnrepresentableKeyword`] and left as it was, never approximated.
 //! An embedded resource whose `$schema` names another draft is read, and converted, in that
@@ -1082,7 +1082,7 @@ impl<'a> Converter<'a> {
             convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
         }
-        // `OpenAPI` 3.0 has no table, so it keeps `integer`, though lexical there too: client
+        // `OpenAPI` 3.0 has no table, so it keeps `integer`, though lexical before 3.0.4: client
         // generators would emit floats for the rewrite (DESIGN.md, *Conversions*).
         if dialect.integer_semantics == IntegerSemantics::Numeric
             && self
@@ -5511,8 +5511,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Deliberate, though `OpenAPI` 3.0's `integer` rejects `1.0` as draft 4's does: DESIGN.md,
-    /// *Conversions*, "`OpenAPI` 3.0 keeps `integer`".
+    /// Deliberate, though before 3.0.4 `OpenAPI`'s `integer` rejects `1.0` as draft 4's does:
+    /// DESIGN.md, *Conversions*, "`OpenAPI` 3.0 keeps `integer`".
     #[test]
     fn integer_stays_integer_in_openapi_30() {
         let schemas: [Value; 2] = [

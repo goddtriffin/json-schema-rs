@@ -971,8 +971,8 @@ fn openapi_number_formats_are_written_on_number_fields() {
     assert_eq!(expected, actual);
 }
 
-/// Deliberate, though `OpenAPI` 3.0's `integer` rejects `1.0`: client generators emit `int` for
-/// it (DESIGN.md, *Conversions*, "`OpenAPI` 3.0 keeps `integer`").
+/// Deliberate, though before 3.0.4 `OpenAPI`'s `integer` rejects `1.0`: client generators emit
+/// `int` for it (DESIGN.md, *Conversions*, "`OpenAPI` 3.0 keeps `integer`").
 #[test]
 fn a_u32_field_stays_an_integer_with_its_format_in_openapi_30() {
     #[derive(ToJsonSchema)]

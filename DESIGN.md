@@ -513,7 +513,7 @@ validation and codegen then see only JSON Schema.
   accepts null for a typed schema; with `type` both agree). `enum` is kept as written, as 3.0.3 says. A
   boolean `nullable` is removed after use.
 - **3.0 integers.** 3.0 sets `integer_semantics = Numeric` unless the caller set it, so `1.0` is an
-  integer as in draft 6+ and in most OpenAPI tools, although 3.0 defines it lexically. Schema generation
+  integer as in draft 6+, in 3.0.4 and in most OpenAPI tools, although 3.0.0 to 3.0.3 define it lexically. Schema generation
   keeps `integer` on this target too ([Conversions](#conversions)).
 - **Loaded OpenAPI documents.** Under a root read from OpenAPI, a document a `$ref` loads whose root has a
   string `openapi` field (`common.yaml#/components/schemas/Error`) is read as OpenAPI too, in place: its
@@ -4361,11 +4361,13 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   `1.0` too (the converter cannot tell derived from hand-written schemas, and `schema()` and `to_value()`
   would disagree); reporting `integer` as unrepresentable (no integer field could target draft 4). A
   draft-04 resource kept as written keeps its `integer`.
-- **OpenAPI 3.0 keeps `integer`, a deliberate divergence.** OpenAPI 3.0 defines `integer` lexically too
-  ("a JSON number without a fraction or exponent part",
-  [Data Types](https://spec.openapis.org/oas/v3.0.3#data-types)), so a strict validator rejects `1.0` where
-  the model accepts it, and under `not` the verdicts flip: `{"not": {"type": "integer"}}` accepts `1.0`
-  there and the model rejects it. The draft-4 rewrite would be exact, but OpenAPI documents mostly feed client
+- **OpenAPI 3.0 keeps `integer`, a deliberate divergence before 3.0.4.** 3.0.4 defines `integer`
+  mathematically ("both `1` and `1.0` are equivalent",
+  [Data Types](https://spec.openapis.org/oas/v3.0.4.html#data-types)), as the model does, so there it is
+  exact. 3.0.0 to 3.0.3 define it lexically ("a JSON number without a fraction or exponent part",
+  [Data Types](https://spec.openapis.org/oas/v3.0.3#data-types)), so a validator that follows them rejects
+  `1.0` where the model accepts it, and under `not` the verdicts flip: `{"not": {"type": "integer"}}` accepts
+  `1.0` there and the model rejects it. The draft-4 rewrite would be exact for every 3.0 version, but OpenAPI documents mostly feed client
   generators, which emit `int` for `integer` and `double` for `number` with `multipleOf: 1`: every integer
   field would become a float. Rejected: that rewrite always, for this reason; an opt-in setting for it, which
   makes the caller choose between exact verdicts and integer client types.

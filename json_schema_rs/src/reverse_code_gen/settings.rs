@@ -40,9 +40,9 @@ pub enum TargetDialect {
     Draft202012,
     /// The Schema Object of `OpenAPI` 3.0: a draft-04 based subset with `nullable`.
     ///
-    /// `"type": "integer"` is kept, so client generators emit integer types. `OpenAPI` 3.0's
-    /// `integer` excludes a number written with a fraction or exponent, so a strict validator
-    /// rejects `1.0` there, which every later dialect's `integer` accepts.
+    /// `"type": "integer"` is kept, so client generators emit integer types. Before `OpenAPI`
+    /// 3.0.4, `integer` excludes a number written with a fraction or exponent, so a validator that
+    /// follows 3.0.0 to 3.0.3 rejects `1.0`, which 3.0.4 and every later dialect accept.
     OpenApi30,
     /// The Schema Object of `OpenAPI` 3.1: JSON Schema 2020-12 in an `OpenAPI` document layout.
     OpenApi31,
