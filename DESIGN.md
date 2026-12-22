@@ -763,8 +763,9 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
   would lose the lenient ones silently.
 - **Output needs no setting.** `bundle` and `canonicalize` write a lenient `$ref` percent-encoded, so a strict
   reader resolves what they write, and in the canonical form one meaning has one spelling. That covers
-  `contentSchema` and the unknown keywords a `$ref` enters. The value of a data keyword (`enum`, `default`) is
-  never rewritten, since it is an instance too, so a lenient `$ref` inside one stays as written.
+  `contentSchema` and the unknown keywords a `$ref` enters (see *Bundling*). The value of `enum`, `const`,
+  `default` or `examples` is never rewritten, since it is an instance too, so a lenient `$ref` inside one stays
+  as written.
 - **Forms 2 to 6** are never accepted: each is a valid reference to another place (or an anchor), and
   guessing would resolve some to the wrong schema. When such a `$ref` fails, the error adds "did you mean
   …?" with the standard spelling. A loaded document is checked, so the hint names a schema that exists there;
@@ -897,6 +898,7 @@ there and reach them by `$ref`.
   subschema keywords hold schemas, data keywords hold data that is never entered, and its own unknown keywords
   are classified again by this rule;
 - any other object, and any array, is a container whose values are classified;
+- `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other;
 - the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
@@ -1089,6 +1091,14 @@ documents the validator uses.
   bundle has no resource at the retrieval URI. The rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
   touches only the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09,
   `$dynamicRef` in 2020-12).
+- **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
+  may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
+  the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
+  it) and of each value of a data keyword a `$ref` names, and only there are references rewritten. The walk
+  follows those pointers as a tree, so it stays linear, and skips every other unknown keyword. Values of `enum`,
+  `const`, `default` and `examples` are kept even where a `$ref` names one: they are instances, and rewriting
+  one would change what it accepts or documents. Rejected: keeping the pointer of every reference found, which
+  grows with each schema in a large `components/schemas`.
 - **Relative ids.** An embedded `$id` is written relative to the root's base when they share scheme and
   authority, so a bundle of local files names no absolute path and reads the same wherever it moves. Cost: a
   root without `$id` takes its base from wherever the bundle is read, so a reference from an embedded document

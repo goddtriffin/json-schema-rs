@@ -49,10 +49,10 @@ impl Registry<'_> {
     /// No rewrite moves or removes a subschema, so every JSON Pointer into the document still
     /// reaches the same schema, and a `$ref` is kept as written, except that one read under
     /// [`JsonSchemaSettings::lenient_refs`](crate::JsonSchemaSettings::lenient_refs) is
-    /// percent-encoded as it was read (`#/$defs/A<B>` as `#/$defs/A%3CB%3E`), wherever it is, so
-    /// one meaning has one spelling and the output needs no setting. Otherwise the value of `contentSchema`
-    /// is left as written, since it is itself an annotation. Canonicalizing the output returns
-    /// it unchanged.
+    /// percent-encoded as it was read (`#/$defs/A<B>` as `#/$defs/A%3CB%3E`), so one meaning has
+    /// one spelling and the output needs no setting. The value of `contentSchema` is itself an
+    /// annotation, so no other rewrite touches it: only such a `$ref` in it changes.
+    /// Canonicalizing the output returns it unchanged.
     ///
     /// ```
     /// use json_schema_rs::{JsonSchemaSettings, Registry, Schema};
@@ -89,7 +89,8 @@ impl Registry<'_> {
                     let dialect: Dialect = self.dialect(scope);
                     let mut children: Vec<Vec<String>> = subschema_paths(object, dialect);
                     // The value of `contentSchema` is the annotation it produces (2020-12
-                    // validation §8.5), so it is kept as written.
+                    // validation §8.5), so no rewrite here enters it (`rewrite_refs` above encodes
+                    // the lenient `$ref`s in it).
                     children.retain(|child| child.first().is_none_or(|k| k != "contentSchema"));
                     stack.push(Step::Leave(path.clone(), dialect));
                     for child in children {
@@ -1111,5 +1112,29 @@ mod tests {
         // Read back strictly, it is canonical already.
         let actual: [Value; 2] = [once.clone(), canonicalize(&once)];
         assert_eq!([expected.clone(), expected], actual);
+    }
+
+    #[test]
+    fn data_spelled_like_a_lenient_reference_elsewhere_is_kept() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_refs(true).build();
+        let schema: Schema = Schema::new_from_serde_value(
+            &json!({
+                "$defs": {"A<B>": {"type": "string"}},
+                "$ref": "#/x-defs/C",
+                "x-defs": {"C": {"$ref": "#/$defs/A<B>"}},
+                "x-data": {"$ref": "#/$defs/A<B>"}
+            }),
+            &settings,
+        )
+        .expect("parse root");
+        let registry: Registry<'_> = Registry::builder().build(&schema).expect("build registry");
+        let expected: Value = json!({
+            "$defs": {"A<B>": {"type": "string"}},
+            "$ref": "#/x-defs/C",
+            "x-defs": {"C": {"$ref": "#/$defs/A%3CB%3E"}},
+            "x-data": {"$ref": "#/$defs/A<B>"}
+        });
+        let actual: Value = registry.canonicalize().expect("canonicalize");
+        assert_eq!(expected, actual);
     }
 }

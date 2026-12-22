@@ -857,6 +857,21 @@ struct Document<'a> {
     /// Whether its `$ref`s are read leniently ([`JsonSchemaSettings::lenient_refs`]): the
     /// registry's settings say so, or the ones the document was parsed with.
     lenient_refs: bool,
+    /// The values outside its schema positions whose schemas were discovered because a `$ref`
+    /// entered them: the only ones whose own `$ref`s were resolved.
+    entered: Vec<Entered>,
+}
+
+/// A value outside a document's schema positions that a pointer `$ref` entered, by its JSON
+/// Pointer from the document's root.
+#[derive(Debug)]
+enum Entered {
+    /// The value of an unknown keyword, whose schemas were all discovered by their content (see
+    /// [`Builder::discover_unknown`]). One inside another is not listed.
+    Unknown(Vec<String>),
+    /// The value of a keyword that holds no schema, or a value in it, which a `$ref` names, so it
+    /// is read as a schema: an entry named `type` in a map under an unknown keyword.
+    Data(Vec<String>),
 }
 
 /// How a document entered a [`Registry`] (see [`Registry::embeddable_documents`]).
@@ -1556,6 +1571,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             scope,
             kind,
             lenient_refs,
+            entered: Vec::new(),
         });
         // A model the caller built (a borrowed root or parsed document, or an owned root) can
         // nest without limit, and the walks after discovery recurse over it, so discovery
@@ -2339,7 +2355,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             }
             Step::RawContainer(_) | Step::NotSchema | Step::Missing => false,
         };
-        schema.then(|| keys.split_off(above))
+        if !schema {
+            return None;
+        }
+        // The root's own tokens each name a key, so they come first, one key each. Were they ever
+        // joined into fewer, there would be no hint.
+        keys.get(above..).map(<[String]>::to_vec)
     }
 
     /// Resolves a queued `$ref` whose resource is `known` (or is loaded now) at `target_uri`
@@ -2536,7 +2557,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             if let Step::RawUnknown(value) = next
                 && matches!(step, Step::Typed(_) | Step::RawSchema(_))
             {
-                self.discover_unknown(document, &pointer[..i + consumed], value, scope);
+                let at: &[String] = &pointer[..i + consumed];
+                // One inside another was discovered with it.
+                if self.discover_unknown(document, at, value, scope) && !in_unknown {
+                    self.registry.documents[document]
+                        .entered
+                        .push(Entered::Unknown(at.to_vec()));
+                }
                 in_unknown = true;
             }
             scope_before = scope;
@@ -2559,6 +2586,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             Step::RawSchema(value) | Step::RawData(value)
                 if matches!(value, Value::Object(_) | Value::Bool(_)) =>
             {
+                let known: usize = self.registry.detached.len();
                 let index: usize = self.detach(
                     document,
                     &pointer,
@@ -2567,6 +2595,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     target_uri,
                     !discovered,
                 )?;
+                if index == known && matches!(step, Step::RawData(_)) {
+                    self.registry.documents[document]
+                        .entered
+                        .push(Entered::Data(pointer.clone()));
+                }
                 Ok(Target {
                     schema: TargetSchema::Detached(index),
                     pointer,
@@ -2611,16 +2644,17 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// subschemas, and the values of its own unknown keywords are classified the same way. Any
     /// other object, and any array, is a container whose values are classified. Data keyword
     /// values (`enum`, `const`, `examples`, `default`) are never entered. The walk uses an
-    /// explicit stack and enters each value once.
+    /// explicit stack and enters each value once. Returns whether this call classified it: `false`
+    /// when an earlier one had.
     fn discover_unknown(
         &mut self,
         document: usize,
         pointer: &[String],
         value: &Value,
         scope: Scope,
-    ) {
+    ) -> bool {
         if !self.discovered_unknown.insert((document, pointer.to_vec())) {
-            return;
+            return false;
         }
         let mut stack: ClassifyStack<'_> = vec![(value, pointer.to_vec(), scope, false)];
         while let Some((value, at, scope, known_schema)) = stack.pop() {
@@ -2675,6 +2709,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 _ => {}
             }
         }
+        true
     }
 
     /// Parses the raw `value` at `pointer` into a detached schema (once) and, when `discover`,
@@ -3148,11 +3183,20 @@ fn typed_step<'r>(
             .map_or((Step::Missing, 2), |s| (Step::Typed(s.as_schema_ref()), 2)),
         _ => (Step::NotSchema, 1),
     };
+    // The model reads `const` and `examples` in every draft; a draft that does not define them
+    // (draft 4) has them as unknown keywords.
+    let value_step = |value: &'r Value| {
+        if dialect.keyword(seg).is_some() {
+            Step::RawData(value)
+        } else {
+            Step::RawUnknown(value)
+        }
+    };
     let in_values =
         |values: Option<&'r Vec<Value>>| match (values, next.and_then(|n| n.parse().ok())) {
             (Some(values), Some(index)) => values
                 .get::<usize>(index)
-                .map_or((Step::Missing, 2), |v| (Step::RawData(v), 2)),
+                .map_or((Step::Missing, 2), |v| (value_step(v), 2)),
             _ => (Step::NotSchema, 1),
         };
     let single = |schema: Option<&'r Schema>| {
@@ -3176,11 +3220,11 @@ fn typed_step<'r>(
         "const" => s
             .const_value
             .as_ref()
-            .map_or((Step::NotSchema, 1), |v| (Step::RawData(v), 1)),
+            .map_or((Step::NotSchema, 1), |v| (value_step(v), 1)),
         "default" => s
             .default_value
             .as_ref()
-            .map_or((Step::NotSchema, 1), |v| (Step::RawData(v), 1)),
+            .map_or((Step::NotSchema, 1), |v| (value_step(v), 1)),
         _ => match s.extensions.get(seg) {
             Some(v) => (raw_keyword_step(v, seg, dialect), 1),
             None => (Step::NotSchema, 1),
@@ -3264,16 +3308,23 @@ fn raw_entries(value: &Value) -> Vec<(String, &Value)> {
     }
 }
 
-/// The values of [`raw_entries`], to rewrite.
-fn raw_entries_mut(value: &mut Value) -> impl Iterator<Item = &mut Value> {
+/// [`raw_entries`], to rewrite.
+fn raw_entries_mut(value: &mut Value) -> impl Iterator<Item = (Segment<'_>, &mut Value)> {
     let (map, items) = match value {
         Value::Object(map) => (Some(map), None),
         Value::Array(items) => (None, Some(items)),
         _ => (None, None),
     };
     map.into_iter()
-        .flat_map(Map::values_mut)
-        .chain(items.into_iter().flatten())
+        .flatten()
+        .map(|(key, entry)| (Segment::Key(key), entry))
+        .chain(
+            items
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, item)| (Segment::Index(index), item)),
+        )
 }
 
 /// `value[seg]` for an object key or an array index.
@@ -11107,6 +11158,40 @@ mod tests {
             Ok(false),
         ];
         let actual: [Result<bool, Vec<String>>; 2] = [false, true].map(verdict);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn spelling_hint_joins_a_key_of_at_most_32_tokens() {
+        // In a map of schemas, and under an unknown keyword.
+        let hint = |keyword: &str, tokens: usize| -> Option<String> {
+            let key: String = vec!["k"; tokens].join("/");
+            let schema: JsonSchema = parse(&json!({
+                (keyword): {(key.as_str()): {"type": "string"}},
+                "$ref": format!("#/{keyword}/{key}")
+            }));
+            Registry::new(&schema)
+                .err()
+                .map_or_else(Vec::new, super::ErrorList::into_vec)
+                .into_iter()
+                .find_map(|error| match error {
+                    RegistryError::NonStandardRef { suggestion, .. } => Some(suggestion),
+                    _ => None,
+                })
+        };
+        let joined: String = vec!["k"; 32].join("~1");
+        let expected: [Option<String>; 4] = [
+            Some(format!("#/$defs/{joined}")),
+            None,
+            Some(format!("#/x-defs/{joined}")),
+            None,
+        ];
+        let actual: [Option<String>; 4] = [
+            hint("$defs", 32),
+            hint("$defs", 33),
+            hint("x-defs", 32),
+            hint("x-defs", 33),
+        ];
         assert_eq!(expected, actual);
     }
 
