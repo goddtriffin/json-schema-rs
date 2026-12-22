@@ -898,7 +898,8 @@ there and reach them by `$ref`.
   subschema keywords hold schemas, data keywords hold data that is never entered, and its own unknown keywords
   are classified again by this rule;
 - any other object, and any array, is a container whose values are classified;
-- `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other;
+- `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other, but a `$ref`
+  into an `examples` list reads only the item it enters (a `const` list is read whole);
 - the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
