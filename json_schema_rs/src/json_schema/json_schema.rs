@@ -3264,6 +3264,9 @@ impl TryFrom<&[u8]> for Schema {
 
 /// Parses a JSON Schema document from an already-parsed [`serde_json::Value`] using default
 /// settings. For custom settings, use [`Schema::new_from_serde_value`].
+///
+/// A `Value` cannot show a key its text repeated in one object: parsing the text kept the last one.
+/// Read text with `Schema::try_from(&str)` or [`schema_value_from_str`], which refuse one.
 impl TryFrom<&serde_json::Value> for Schema {
     type Error = JsonSchemaParseErrors;
 

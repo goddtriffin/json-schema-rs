@@ -129,6 +129,7 @@ JSRS04041 unevaluated-items active
 JSRS04042 properties active
 JSRS04043 pattern-properties active
 JSRS04044 dependent-schemas active
+JSRS04045 duplicate-key active
 JSRS05001 duplicate-schema-id active
 JSRS05002 duplicate-schema-anchor active
 JSRS05003 invalid-schema-id active

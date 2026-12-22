@@ -3,6 +3,7 @@
 //! A pointer is either the empty string (whole document) or a sequence of reference tokens, each
 //! after a `/`. In each token, `~0` represents `~` and `~1` represents `/`.
 
+use crate::shown::escaped;
 use std::borrow::Cow;
 use std::fmt;
 
@@ -365,13 +366,15 @@ impl JsonPointer {
         &self.buffer[..self.encoded_len]
     }
 
-    /// Returns a display-friendly location: "root" when empty, otherwise the pointer string.
+    /// The location as messages show it: "root" when empty, otherwise the pointer string, with
+    /// the characters that would control a terminal or change the text's direction as JSON
+    /// escapes (`/a\u001b`). To look a value up, use [`as_str`](JsonPointer::as_str).
     #[must_use]
-    pub fn display_root_or_path(&self) -> &str {
+    pub fn display_root_or_path(&self) -> Cow<'_, str> {
         if self.encoded_len == 0 {
-            "root"
+            Cow::Borrowed("root")
         } else {
-            self.as_str()
+            escaped(self.as_str())
         }
     }
 }

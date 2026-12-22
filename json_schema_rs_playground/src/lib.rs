@@ -27,8 +27,9 @@ use std::num::NonZeroUsize;
 
 use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::{
-    CompiledSchema, FormatMode, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry,
-    RegistryBuilder, Schema, SpecVersion, ValidationError, schema_value_from_str, skip_bom,
+    CompiledSchema, FormatMode, InstanceParseError, InstanceSettings, JsonSchemaSettings,
+    JsonSchemaSettingsBuilder, Registry, RegistryBuilder, Schema, SpecVersion, ValidationError,
+    instance_value_from_str, schema_value_from_str,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -163,6 +164,10 @@ pub enum Formats {
 }
 
 /// The playground's settings.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one independent toggle of the page"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Settings {
     pub dialect: Dialect,
@@ -177,6 +182,9 @@ pub struct Settings {
     /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas before draft 6.
     #[serde(default)]
     pub lenient_booleans: bool,
+    /// [`InstanceSettings::reject_duplicate_keys`]: refuse an instance that repeats a key.
+    #[serde(default)]
+    pub reject_duplicate_keys: bool,
 }
 
 /// The playground's words for the fix [`Settings::lenient_refs`] makes: its toggle.
@@ -347,7 +355,7 @@ pub enum Outcome {
         errors: Vec<Error>,
         limited: bool,
     },
-    /// The instance is not JSON.
+    /// The instance cannot be read: it is not JSON, or it repeats a key that the settings refuse.
     Malformed {
         problem: Problem,
     },
@@ -425,7 +433,7 @@ pub fn validate(request: &Request) -> Report {
         .iter()
         .map(|instance: &Document| InstanceReport {
             name: instance.name.clone(),
-            outcome: judge(instance, &compiled, root.name.as_deref()),
+            outcome: judge(instance, request.settings, &compiled, root.name.as_deref()),
         })
         .collect();
     let validate_ms: f64 = started.elapsed_ms();
@@ -583,10 +591,11 @@ fn mentions(message: &str, uri: &str) -> bool {
 
 fn judge(
     instance: &Document,
+    settings: Settings,
     compiled: &Result<(CompiledSchema, Vec<Parsed<'_>>), Vec<Problem>>,
     root_name: Option<&str>,
 ) -> Outcome {
-    let value: Value = match parse_instance(instance) {
+    let value: Value = match parse_instance(instance, settings) {
         Ok(value) => value,
         Err(problem) => return Outcome::Malformed { problem },
     };
@@ -681,24 +690,36 @@ fn percent_decode(fragment: &str) -> String {
 /// leading byte order mark is skipped, as the library and the CLI do (a file a Windows tool wrote,
 /// pasted in); positions still count it, since the editor holds it.
 fn parse_schema(document: &Document) -> Result<Value, Problem> {
-    schema_value_from_str(&document.text).map_err(|error| json_problem(document, &error))
+    schema_value_from_str(&document.text)
+        .map_err(|error| json_problem(document, diagnostics::INVALID_JSON, &error))
 }
 
 /// An instance's text as JSON, as [`parse_schema`] reads a schema's, but a repeated key keeps its
-/// last value, as in the CLI.
-fn parse_instance(document: &Document) -> Result<Value, Problem> {
-    serde_json::from_str(skip_bom(&document.text)).map_err(|error| json_problem(document, &error))
+/// last value unless [`Settings::reject_duplicate_keys`] is on, as in the CLI.
+fn parse_instance(document: &Document, settings: Settings) -> Result<Value, Problem> {
+    let settings: InstanceSettings = InstanceSettings {
+        reject_duplicate_keys: settings.reject_duplicate_keys,
+    };
+    instance_value_from_str(&document.text, &settings).map_err(|error: InstanceParseError| {
+        let (InstanceParseError::InvalidJson(cause) | InstanceParseError::DuplicateKey(cause)) =
+            &error;
+        json_problem(document, error.diagnostic(), cause)
+    })
 }
 
-/// Where and why `document` is not JSON.
-fn json_problem(document: &Document, error: &serde_json::Error) -> Problem {
+/// Where and why `document` cannot be read.
+fn json_problem(
+    document: &Document,
+    diagnostic: &'static Diagnostic,
+    error: &serde_json::Error,
+) -> Problem {
     let message: String = error.to_string();
     // serde_json appends " at line L column C"; the position is reported on its own.
     let message: &str = message
         .rfind(" at line ")
         .map_or(message.as_str(), |end: usize| &message[..end]);
     Problem::new(
-        diagnostics::INVALID_JSON,
+        diagnostic,
         Some(document.name.clone()),
         message,
         Some(locate::position_of_parse_error(

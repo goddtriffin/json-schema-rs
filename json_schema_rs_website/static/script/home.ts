@@ -40,6 +40,7 @@ const state: Request = {
     formats: DEFAULT_FORMATS,
     lenient_refs: false,
     lenient_booleans: false,
+    reject_duplicate_keys: false,
   },
   demo: true,
 };

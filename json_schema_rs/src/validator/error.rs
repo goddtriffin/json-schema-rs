@@ -1,6 +1,7 @@
 use super::compiled::CompileErrors;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{RegistryErrors, TypeSet};
+use crate::shown::shown_key;
 use serde_json::{Number, Value};
 use std::fmt;
 use std::sync::Arc;
@@ -602,10 +603,14 @@ impl fmt::Display for ValidationErrorKind {
                 )
             }
             ValidationErrorKind::MissingRequired { property, .. } => {
-                write!(f, "missing required property \"{property}\"")
+                write!(f, "missing required property \"{}\"", shown_key(property))
             }
             ValidationErrorKind::DisallowedAdditionalProperty { property, .. } => {
-                write!(f, "additional property \"{property}\" not allowed")
+                write!(
+                    f,
+                    "additional property \"{}\" not allowed",
+                    shown_key(property)
+                )
             }
             ValidationErrorKind::NotInEnum {
                 invalid_value,
@@ -729,12 +734,15 @@ impl fmt::Display for ValidationErrorKind {
                 ..
             } => write!(
                 f,
-                "missing property \"{property}\", required when \"{required_by}\" is present"
+                "missing property \"{}\", required when \"{}\" is present",
+                shown_key(property),
+                shown_key(required_by)
             ),
             ValidationErrorKind::InvalidPropertyName { property, .. } => {
                 write!(
                     f,
-                    "property name \"{property}\" does not match propertyNames"
+                    "property name \"{}\" does not match propertyNames",
+                    shown_key(property)
                 )
             }
             ValidationErrorKind::TooFewContains {
@@ -754,7 +762,11 @@ impl fmt::Display for ValidationErrorKind {
                 "{match_count} item(s) match contains, maximum is {max_contains}"
             ),
             ValidationErrorKind::DisallowedUnevaluatedProperty { property, .. } => {
-                write!(f, "unevaluated property \"{property}\" not allowed")
+                write!(
+                    f,
+                    "unevaluated property \"{}\" not allowed",
+                    shown_key(property)
+                )
             }
             ValidationErrorKind::RefCycle { ref_str, .. } => write!(
                 f,

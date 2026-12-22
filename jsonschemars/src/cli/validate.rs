@@ -16,8 +16,8 @@ use json_schema_rs::RegexEngine;
 use json_schema_rs::diagnostics::{self, HasDiagnostic, Severity};
 use json_schema_rs::{
     CoerceTypes, CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat,
-    JsonSchemaSettings, Output, OutputFormat, Registry, RemoveAdditional, Schema, ValidationError,
-    ValidationResult, best_match, file_uri,
+    InstanceSettings, JsonSchemaSettings, Output, OutputFormat, Registry, RemoveAdditional, Schema,
+    ValidationError, ValidationResult, best_match, file_uri,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -189,10 +189,11 @@ fn output_format(matches: &ArgMatches) -> Option<OutputFormat> {
 }
 
 /// The files `validate` reads: the schema (`None`: each payload's `$schema` names it), the
-/// payloads (none: one from stdin) and the resources.
+/// payloads (none: one from stdin), how their text is read, and the resources.
 pub(crate) struct Inputs<'a> {
     pub(crate) schema: Option<&'a Path>,
     pub(crate) payloads: &'a [PathBuf],
+    pub(crate) payload_settings: &'a InstanceSettings,
     pub(crate) resources: &'a [PathBuf],
 }
 
@@ -240,15 +241,17 @@ pub(crate) fn run_validate(
         read_documents(inputs.schema, inputs.resources, schema_settings)?;
     let retriever: CliRetriever = CliRetriever::new(retrieval).map_err(no_verdict)?;
     let mut payloads: Vec<Result<Payload, Problem>> = if inputs.payloads.is_empty() {
-        vec![read_payload_from_reader(io::stdin()).map(|value| Payload {
-            base_uri: stdin_base_uri(),
-            value,
-        })]
+        vec![
+            read_payload_from_reader(io::stdin(), inputs.payload_settings).map(|value| Payload {
+                base_uri: stdin_base_uri(),
+                value,
+            }),
+        ]
     } else {
         inputs
             .payloads
             .iter()
-            .map(|path| read_payload(path))
+            .map(|path| read_payload(path, inputs.payload_settings))
             .collect()
     };
     // Payloads that share a schema share its registry and compiled schema: (schema, its base URI)
@@ -383,8 +386,8 @@ fn names(paths: &[PathBuf]) -> Vec<String> {
 }
 
 /// Reads a payload file, with the `file:` URI its `$schema` resolves against.
-fn read_payload(path: &Path) -> Result<Payload, Problem> {
-    let value: Value = read_payload_from_path(path)?;
+fn read_payload(path: &Path, settings: &InstanceSettings) -> Result<Payload, Problem> {
+    let value: Value = read_payload_from_path(path, settings)?;
     let base_uri: Option<String> = path.canonicalize().ok().and_then(|p| file_uri(&p));
     Ok(Payload { base_uri, value })
 }

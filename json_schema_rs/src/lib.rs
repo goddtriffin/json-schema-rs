@@ -54,6 +54,7 @@ mod number;
 pub mod reverse_code_gen;
 #[cfg(feature = "codegen")]
 pub mod sanitizers;
+mod shown;
 mod validated;
 pub mod validator;
 
@@ -105,10 +106,12 @@ pub use validator::{
     Annotation, BasicOutput, CoerceTypes, CompileError, CompileErrors, CompiledSchema,
     CompiledSchemaBuilder, CustomKeyword, EmbeddedDocument, EmbeddedDocumentError,
     EmbeddedDocumentKind, EmbeddedSchemaError, ErrorIter, ErrorMessages, ErrorMessagesError,
-    ErrorMessagesErrors, FlagOutput, Instance, InstanceObject, InstanceRef, MaskedValidationError,
-    MaskedValidationErrorKind, NewtypeValue, Output, OutputFormat, OutputUnit, RemoveAdditional,
-    SchemaError, TypeValidationError, TypeValidators, UnionMatch, UnionVariants, ValidateError,
-    ValidationError, ValidationErrorKind, ValidationResult, WithMessages, best_match, validate,
+    ErrorMessagesErrors, FlagOutput, Instance, InstanceObject, InstanceParseError, InstanceRef,
+    InstanceSettings, MaskedValidationError, MaskedValidationErrorKind, NewtypeValue, Output,
+    OutputFormat, OutputUnit, RemoveAdditional, SchemaError, TypeValidationError, TypeValidators,
+    UnionMatch, UnionVariants, ValidateError, ValidationError, ValidationErrorKind,
+    ValidationResult, WithMessages, best_match, instance_value_from_slice, instance_value_from_str,
+    validate,
 };
 
 /// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each

@@ -9,11 +9,11 @@ use super::utils::{
 };
 use clap::ArgMatches;
 use json_schema_rs::diagnostics;
-use json_schema_rs::skip_bom;
 use json_schema_rs::{
     CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, Discriminators,
     FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, ReadWriteOnly, Schema, TypePatch,
     UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, file_uri, generate_rust,
+    schema_value_from_str,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -142,8 +142,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
 fn read_patches(path: &Path) -> Result<BTreeMap<String, TypePatch>, String> {
     let fail = |reason: String| format!("--cgs-patch {}: {reason}", path.display());
     let text: String = fs::read_to_string(path).map_err(|e| fail(e.to_string()))?;
-    let value: serde_json::Value =
-        serde_json::from_str(skip_bom(&text)).map_err(|e| fail(e.to_string()))?;
+    let value: serde_json::Value = schema_value_from_str(&text).map_err(|e| fail(e.to_string()))?;
     let serde_json::Value::Object(entries) = value else {
         return Err(fail(
             "expected an object of type names to patches".to_string(),

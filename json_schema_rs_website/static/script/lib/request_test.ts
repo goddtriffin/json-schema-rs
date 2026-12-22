@@ -35,6 +35,7 @@ Deno.test("a request the page made is read unchanged", (): void => {
       formats: "assert",
       lenient_refs: true,
       lenient_booleans: true,
+      reject_duplicate_keys: true,
     },
   };
   assertEquals(readRequest(request, CHOICES), request);
@@ -51,7 +52,22 @@ Deno.test("unknown dialect and formats become the defaults", (): void => {
     formats: "draft",
     lenient_refs: false,
     lenient_booleans: false,
+    reject_duplicate_keys: false,
   });
+});
+
+Deno.test("a link shared before a setting existed gets it off", (): void => {
+  const read: Request | null = readRequest(
+    withSettings({
+      dialect: "draft-07",
+      force_dialect: false,
+      formats: "assert",
+      lenient_refs: true,
+      lenient_booleans: true,
+    }),
+    CHOICES,
+  );
+  assertEquals(read?.settings.reject_duplicate_keys, false);
 });
 
 Deno.test("settings of the wrong type become the defaults", (): void => {
@@ -61,11 +77,19 @@ Deno.test("settings of the wrong type become the defaults", (): void => {
     formats: "draft",
     lenient_refs: false,
     lenient_booleans: false,
+    reject_duplicate_keys: false,
   };
   assertEquals(
     [
       readRequest(
-        withSettings({ dialect: 7, force_dialect: "yes", formats: null, lenient_refs: "yes", lenient_booleans: 1 }),
+        withSettings({
+          dialect: 7,
+          force_dialect: "yes",
+          formats: null,
+          lenient_refs: "yes",
+          lenient_booleans: 1,
+          reject_duplicate_keys: "true",
+        }),
         CHOICES,
       )?.settings,
       readRequest(withSettings("draft-07"), CHOICES)?.settings,

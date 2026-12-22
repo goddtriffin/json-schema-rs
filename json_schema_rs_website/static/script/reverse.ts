@@ -127,6 +127,7 @@ async function validateUrl(): Promise<string> {
       formats: "draft",
       lenient_refs: false,
       lenient_booleans: false,
+      reject_duplicate_keys: false,
     },
   };
   return VALIDATE_PATH + (await encodeFragment(request) ?? "");

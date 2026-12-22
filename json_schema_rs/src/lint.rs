@@ -62,6 +62,7 @@ use crate::json_schema::{
     SchemaObjects, SpecVersion, schema_objects,
 };
 use crate::number::json_equal;
+use crate::shown::shown_key;
 use crate::validator::ecma_regex::{self, EcmaRegex};
 
 /// A lint rule. Each has a stable id and a fixed [`Severity`](diagnostics::Severity), both in its [`LintRule::diagnostic`];
@@ -258,6 +259,9 @@ impl fmt::Display for LintFinding {
 /// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
 /// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
 /// is an entry point, so `unreachable-definition` does not run. Other settings do not apply.
+///
+/// Only `document` is read: the documents its `$ref`s name are neither loaded nor linted, so
+/// lint each of them, too.
 ///
 /// A [`Value`] cannot show a key its text repeated in one object: read text with
 /// [`schema_value_from_str`](crate::schema_value_from_str), which refuses one.
@@ -882,7 +886,8 @@ fn keyword_findings(
                 rule: LintRule::UnknownKeyword,
                 location: node.at.push(key),
                 message: format!(
-                    "\"{key}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?"
+                    "\"{}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?",
+shown_key(key)
                 ),
             });
         }
@@ -1068,7 +1073,8 @@ fn required_undeclared<'a>(
                 rule: LintRule::RequiredUndeclared,
                 location: node.at.push("required").push(&index.to_string()),
                 message: format!(
-                    "\"{name}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid"
+                    "\"{}\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid",
+shown_key(name)
                 ),
             });
         }
@@ -1101,7 +1107,8 @@ fn dependent_required_undeclared<'a>(
                     rule: LintRule::DependentRequiredUndeclared,
                     location: at,
                     message: format!(
-                        "\"additionalProperties\": false forbids \"{property}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies"
+                        "\"additionalProperties\": false forbids \"{}\" (no \"properties\" or \"patternProperties\" entry allows it), so this \"{key}\" entry never applies",
+shown_key(property)
                     ),
                 });
                 continue;
@@ -1112,7 +1119,9 @@ fn dependent_required_undeclared<'a>(
                         rule: LintRule::DependentRequiredUndeclared,
                         location: at.push(&index.to_string()),
                         message: format!(
-                            "\"{property}\" requires \"{name}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{property}\" is valid"
+                            "\"{0}\" requires \"{1}\", but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object with \"{0}\" is valid",
+shown_key(property),
+shown_key(name)
                         ),
                     });
                 }
@@ -1172,7 +1181,8 @@ fn required_unevaluated<'a>(surroundings: &mut Surroundings<'a>, findings: &mut 
                 rule: LintRule::RequiredUnevaluated,
                 location: node.at.push("required").push(&index.to_string()),
                 message: format!(
-                    "\"{name}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid"
+                    "\"{}\" is required, but \"unevaluatedProperties\": false forbids it (nothing in this schema evaluates it), so no object is valid",
+shown_key(name)
                 ),
             });
         }

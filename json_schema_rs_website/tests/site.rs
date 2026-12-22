@@ -4,7 +4,9 @@
 use json_schema_rs::diagnostics::{ALL, Diagnostic, Example, find};
 use json_schema_rs_playground::codegen::{self, CodegenRequest, CodegenSettings};
 use json_schema_rs_playground::reverse::{self, ReverseRequest};
-use json_schema_rs_playground::{Document, Request as ValidateRequest, html, validate};
+use json_schema_rs_playground::{
+    Document, Request as ValidateRequest, Settings as ValidateSettings, html, validate,
+};
 use json_schema_rs_website::reverse::{DIALECTS, EXAMPLES, Generated, SchemaFile};
 use json_schema_rs_website::{CODEGEN_PATH, REVERSE_PATH, Settings, VALIDATE_PATH, web_server};
 use tower::ServiceExt;
@@ -1237,6 +1239,14 @@ async fn both_playgrounds_have_the_toggles_their_errors_name() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_playground_has_the_repeated_key_toggle_off() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: bool = true;
+    let actual: bool = body.contains("id=\"reject-duplicate-keys\"> <span>Reject an instance");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn codegen_says_how_files_are_named_and_that_remote_refs_are_not_fetched() {
     let body: String = text(get(CODEGEN_PATH).await).await;
     let expected: (bool, bool) = (true, true);
@@ -1795,15 +1805,24 @@ fn every_playground_result_links_every_code_it_shows() {
     for diagnostic in ALL {
         let (schema, instance): (&str, &str) = match diagnostic.example {
             Some(Example::Schema { failing, .. }) => (failing, "{}"),
-            Some(Example::Instance {
-                schema, failing, ..
-            }) => (schema, failing),
+            Some(
+                Example::Instance {
+                    schema, failing, ..
+                }
+                | Example::InstanceText {
+                    schema, failing, ..
+                },
+            ) => (schema, failing),
             _ => continue,
         };
         let schemas: Vec<Document> = vec![Document::new("schema.json", schema)];
         results.push(html::render(&validate(&ValidateRequest {
             schemas: schemas.clone(),
             instances: vec![Document::new("instance.json", instance)],
+            settings: ValidateSettings {
+                reject_duplicate_keys: true,
+                ..ValidateSettings::default()
+            },
             ..ValidateRequest::default()
         })));
         results.push(html::render_codegen(&codegen::generate(&CodegenRequest {

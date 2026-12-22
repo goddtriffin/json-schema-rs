@@ -2,6 +2,7 @@
 
 use super::{ValidationError, ValidationErrorKind};
 use crate::error_list::ErrorList;
+use crate::shown::shown_key;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -537,7 +538,7 @@ fn write_field(
             | K::InvalidPropertyName { property }
             | K::DisallowedUnevaluatedProperty { property },
             "property",
-        ) => property,
+        ) => return Some(f.write_str(&shown_key(property))),
         (K::NotInEnum { invalid_value, .. }, "invalid_value") => invalid_value,
         (K::NotInEnum { allowed, .. }, "allowed") => {
             return Some(write_list(allowed, f));
@@ -594,7 +595,9 @@ fn write_field(
         (K::InvalidContentMediaType { media_type, .. }, "media_type") => media_type,
         (K::TooFewProperties { min_properties, .. }, "min_properties") => min_properties,
         (K::TooManyProperties { max_properties, .. }, "max_properties") => max_properties,
-        (K::MissingDependentProperty { required_by, .. }, "required_by") => required_by,
+        (K::MissingDependentProperty { required_by, .. }, "required_by") => {
+            return Some(f.write_str(&shown_key(required_by)));
+        }
         (K::TooFewContains { min_contains, .. }, "min_contains") => min_contains,
         (K::TooManyContains { max_contains, .. }, "max_contains") => max_contains,
         (

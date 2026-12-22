@@ -17,6 +17,7 @@ pub mod spec_version;
 pub mod type_set;
 
 pub use depth::SCHEMA_NESTING_LIMIT;
+pub(crate) use depth::is_repeated_key;
 #[cfg(feature = "from-rust")]
 pub(crate) use depth::schema_count;
 pub use dialect::{

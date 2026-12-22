@@ -1137,3 +1137,59 @@ fn instance_with_a_key_given_twice_keeps_the_last_value() {
     let actual: [bool; 2] = [is_valid(&report, 0), is_valid(&report, 1)];
     assert_eq!(expected, actual);
 }
+
+/// The summary, and the first instance's problem as code, message and position.
+fn refused(texts: &[&str]) -> (String, Option<(String, String, Option<Position>)>) {
+    let report: Report = validate(&request(
+        &[("s.json", r#"{"properties": {"a": {"type": "integer"}}}"#)],
+        texts,
+        Settings {
+            reject_duplicate_keys: true,
+            ..Settings::default()
+        },
+    ));
+    let problem: Option<(String, String, Option<Position>)> = match outcome(&report, 0) {
+        Outcome::Malformed { problem } => {
+            Some((problem.code.clone(), problem.message.clone(), problem.at))
+        }
+        _ => None,
+    };
+    (html::summary(&report), problem)
+}
+
+#[test]
+fn reject_duplicate_keys_toggle_places_the_problem_at_the_second_key() {
+    let expected: (String, Option<(String, String, Option<Position>)>) = (
+        "Instance repeats a key".to_string(),
+        Some((
+            "JSRS04045".to_string(),
+            "duplicate field `a`".to_string(),
+            Some(Position { line: 2, column: 4 }),
+        )),
+    );
+    let actual: (String, Option<(String, String, Option<Position>)>) =
+        refused(&["{\"a\": \"x\",\n \"a\": 5}"]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn text_that_is_not_json_keeps_its_code_with_reject_duplicate_keys_on() {
+    let expected: Option<String> = Some("JSRS01001".to_string());
+    let actual: Option<String> = refused(&["[1,"]).1.map(|(code, _, _)| code);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn summary_counts_repeated_keys_apart_from_text_that_is_not_json() {
+    let expected: String =
+        "5 instances: 1 valid, 1 invalid, 1 not JSON, 2 with a repeated key".to_string();
+    let actual: String = refused(&[
+        r#"{"a": 1, "a": 2}"#,
+        r#"{"b": [{"c": 1, "c": 2}]}"#,
+        "[1,",
+        r#"{"a": 1}"#,
+        r#"{"a": "x"}"#,
+    ])
+    .0;
+    assert_eq!(expected, actual);
+}

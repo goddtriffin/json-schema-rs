@@ -262,6 +262,26 @@ impl DiagnosticPage {
                     },
                 ],
             ),
+            Some(Example::InstanceText {
+                schema,
+                failing,
+                fixed,
+                ..
+            }) => (
+                schema,
+                vec![
+                    Snippet {
+                        caption: "An instance it refuses, with reject_duplicate_keys on",
+                        text: failing,
+                        failing: true,
+                    },
+                    Snippet {
+                        caption: "Fixed: an instance it accepts",
+                        text: fixed,
+                        failing: false,
+                    },
+                ],
+            ),
             _ => ("", Vec::new()),
         };
         Self {

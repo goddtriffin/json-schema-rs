@@ -11670,3 +11670,125 @@ fn cli_validate_json_payload_with_a_key_given_twice_keeps_the_last_value() {
     let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
     assert_eq!(expected, actual);
 }
+
+/// A schema that both values of a repeated `a` could fail or pass.
+const INTEGER_A: (&str, &str) = ("s.json", r#"{"properties":{"a":{"type":"integer"}}}"#);
+
+#[test]
+fn cli_validate_reject_duplicate_keys_refuses_a_payload_that_repeats_a_key() {
+    let cases: [(&str, &str, usize); 5] = [
+        (r#"{"a":"x","a":5}"#, "a", 12),
+        (r#"{"o":{"k":1,"k":2}}"#, "k", 15),
+        (r#"[{"k":1},{"k":1,"k":2}]"#, "k", 19),
+        (r#"{"a":1,"\u0061":2}"#, "a", 15),
+        (r#"{"\u001b[2J":1,"\u001b[2J":2}"#, r"\u001b[2J", 26),
+    ];
+    for (payload, key, column) in cases {
+        let (_dir, path): (tempfile::TempDir, PathBuf) =
+            cross_file_dir(&[INTEGER_A, ("a.json", payload)]);
+        let problem = || -> (i32, String, String) {
+            (
+                2,
+                String::new(),
+                format!(
+                    "error[JSRS04045] duplicate-key: the payload repeats a key: duplicate field `{key}` at line 1 column {column}\nFor more information about JSRS04045, see https://jsonschemars.com/diagnostics/jsrs04045-duplicate-key\n"
+                ),
+            )
+        };
+        let expected: [(i32, String, String); 2] = [problem(), problem()];
+        let mut from_stdin: Command = Command::new(jsonschemars_bin());
+        from_stdin
+            .current_dir(&path)
+            .args(["validate", "--reject-duplicate-keys", "-s", "s.json"]);
+        let output: std::process::Output = output_with_stdin(&mut from_stdin, payload);
+        let actual: [(i32, String, String); 2] = [
+            cli_validate_args(
+                &path,
+                &["--reject-duplicate-keys", "-s", "s.json", "-p", "a.json"],
+            ),
+            (
+                output.status.code().expect("exit code"),
+                String::from_utf8(output.stdout).expect("utf8 stdout"),
+                String::from_utf8(output.stderr).expect("utf8 stderr"),
+            ),
+        ];
+        assert_eq!(expected, actual, "{payload}");
+    }
+}
+
+#[test]
+fn cli_validate_reject_duplicate_keys_reads_one_key_in_sibling_objects() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        INTEGER_A,
+        ("a.json", r#"{"a":1,"b":{"a":1},"c":[{"a":1},{"a":2}]}"#),
+    ]);
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    let actual: (i32, String, String) = cli_validate_args(
+        &path,
+        &["--reject-duplicate-keys", "-s", "s.json", "-p", "a.json"],
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_yaml_payload_with_a_key_given_twice_is_refused_without_the_setting() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[INTEGER_A, ("a.yaml", "a: x\na: 5\n")]);
+    let expected: i32 = 2;
+    let actual: i32 = cli_validate_args(&path, &["-s", "s.json", "-p", "a.yaml"]).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_patch_file_with_a_key_given_twice_is_an_error() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", "{}"),
+        ("patch.json", r#"{"Veg":{"rename":"A","rename":"B"}}"#),
+    ]);
+    let expected: (i32, String) = (
+        1,
+        "error[JSRS08002] invalid-option-value: --cgs-patch patch.json: duplicate field `rename` at line 1 column 29".to_string(),
+    );
+    let actual: (i32, String) = exit_and_first_error(
+        &path,
+        &[
+            "generate",
+            "rust",
+            "s.json",
+            "-o",
+            "out",
+            "--cgs-patch",
+            "patch.json",
+        ],
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_errors_escape_control_characters_in_a_payloads_keys() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"additionalProperties":{"type":"integer"},"propertyNames":{"maxLength":2}}"#,
+        ),
+        ("a.json", r#"{"\u001b[2J":"x"}"#),
+    ]);
+    let expected: bool = false;
+    let (_, stdout, stderr): (i32, String, String) =
+        cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let actual: bool = format!("{stdout}{stderr}").contains('\u{1b}');
+    assert_eq!(expected, actual, "{stderr}");
+}
+
+#[test]
+fn cli_lint_help_says_that_referenced_documents_are_not_loaded() {
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .args(["lint", "--help"])
+        .output()
+        .expect("run jsonschemars");
+    let expected: bool = true;
+    let actual: bool = String::from_utf8(output.stdout)
+        .expect("utf8 stdout")
+        .contains("one that a `$ref` names is not loaded");
+    assert_eq!(expected, actual);
+}
