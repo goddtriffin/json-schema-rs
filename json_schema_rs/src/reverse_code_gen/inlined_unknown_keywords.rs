@@ -20,8 +20,9 @@
 
 use super::REFERENCE_KEYWORDS;
 use super::dialect::{holds_list, subschema_position, table_defines, written_as};
+use super::ref_tails::is_kept;
 use super::resource_uri;
-use super::unknown_keywords::{RefPointers, value_in};
+use super::unknown_keywords::{RefPointers, is_opaque, value_in};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition};
 use serde_json::{Map, Value};
@@ -95,6 +96,9 @@ struct Walk<'a> {
     references: Vec<&'a str>,
     /// The unknown keywords read.
     keywords: Vec<Keyword<'a>>,
+    /// The opaque keywords read ([`is_opaque`]): the index of each one's schema's location, and
+    /// its name.
+    opaque: Vec<(usize, &'a str)>,
     /// The data keywords read whose value may hold a schema a ref names (an object, or an array
     /// that holds one or another array).
     data: Vec<Keyword<'a>>,
@@ -221,7 +225,7 @@ impl<'a> Walk<'a> {
         ];
         for (name, value) in singles {
             if let Some(value) = value
-                && value.is_object()
+                && is_kept(true, value)
                 && matches!(self.reading.held(name), Held::Data)
             {
                 self.data.push(Keyword {
@@ -272,6 +276,9 @@ impl<'a> Walk<'a> {
             }
             Held::Schemas(position, list) => (position, list),
         };
+        if is_opaque(key, self.reading.model) {
+            self.opaque.push((at, key));
+        }
         let container: usize = self.child(at, Cow::Borrowed(key));
         match (position, value) {
             (_, Value::Array(items)) if list => {
@@ -417,6 +424,7 @@ fn enter<'a>(
         stack: Vec::new(),
         references: Vec::new(),
         keywords: Vec::new(),
+        opaque: Vec::new(),
         data: Vec::new(),
         targets: Vec::new(),
         root: 0,
@@ -447,6 +455,9 @@ fn enter<'a>(
     }
     for reference in &walk.references {
         refs.add(reference);
+    }
+    for &(at, name) in &walk.opaque {
+        refs.add_opaque(walk.tokens(at), name.to_string());
     }
     for keyword in &walk.keywords {
         refs.add_keyword(walk.tokens(keyword.at), keyword.name.to_string());

@@ -30,7 +30,7 @@ use super::dialect::{
 };
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, tokens_of, value_in};
+use super::unknown_keywords::{RefPointers, is_opaque, tokens_of, value_in};
 use super::upgrade::{inert_original, is_model_schema_content};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{Dialect, SubschemaPosition};
@@ -159,6 +159,9 @@ struct Walk<'d> {
     pending: Vec<Pending<'d>>,
     rewrites: Vec<Rewrite>,
     deferred: Vec<Deferred<'d>>,
+    /// The opaque keywords outside every entered value ([`is_opaque`]): each one's piece, the JSON
+    /// Pointer, within it, of the schema that holds the keyword, and its name.
+    opaque: Vec<(Option<usize>, String, &'d str)>,
     /// The data keywords whose value may hold a schema a ref names (an object, or an array that
     /// holds one or another array), numbered as `refs` numbers them once registered.
     data: Vec<Deferred<'d>>,
@@ -230,6 +233,7 @@ pub(super) fn convert_ref_tails(
             pending: Vec::new(),
             rewrites: Vec::new(),
             deferred: Vec::new(),
+            opaque: Vec::new(),
             data: Vec::new(),
             refs: RefPointers::new(),
             unadded: Some(Vec::new()),
@@ -282,6 +286,10 @@ impl<'d> Document<'d> {
         let deferred: Vec<Deferred<'d>> = std::mem::take(&mut walk.deferred);
         for reference in walk.unadded.take().into_iter().flatten() {
             walk.refs.add(reference);
+        }
+        for (piece, holder, keyword) in std::mem::take(&mut walk.opaque) {
+            walk.refs
+                .add_opaque(self.model_tokens(piece, &holder), keyword.to_string());
         }
         for keyword in &deferred {
             walk.refs.add_keyword(
@@ -425,6 +433,9 @@ impl<'d> Document<'d> {
                     }
                     continue;
                 };
+                if !in_unknown && is_opaque(key, source.dialect) {
+                    walk.opaque.push((index, here(&steps, at), key));
+                }
                 let here: usize = steps.len();
                 steps.push((at, Step::Key(key)));
                 match child {
@@ -546,7 +557,8 @@ impl<'d> Document<'d> {
     /// reading its fragment from that resource like a fragment-only ref there. Each resource's
     /// URI is resolved under the two placeholder document bases (see [`placeholder_bases`]), and
     /// a ref counts as naming a resource only when it does under both: it then does not depend
-    /// on where the document is loaded from. Any other ref names another document and is kept.
+    /// on where the document is loaded from. Any other ref names another document and is kept, but for
+    /// its inert keys.
     fn map_pending(&self, walk: &mut Walk<'d>) {
         if walk.pending.is_empty() {
             return;
@@ -587,19 +599,20 @@ impl<'d> Document<'d> {
             }
         }
         for pending in &walk.pending {
-            let Some(from) = &placed[pending.resource] else {
-                continue;
+            let target: Option<usize> = placed[pending.resource]
+                .as_ref()
+                .and_then(|from: &Placed| place(from, pending.uri).ok())
+                .and_then(|[a, b]: Placed| by_uri.get(&[a.as_str(), b.as_str()]).copied());
+            let mapped: Option<String> = match target {
+                Some(target) => {
+                    let resource: &Resource<'d> = &walk.resources[target];
+                    self.map_fragment(resource.base, resource.source, pending.fragment)
+                }
+                None => self.map_tokens(pending.fragment, |tokens: &[String]| {
+                    self.without_inert_keys(tokens.to_vec())
+                }),
             };
-            let Ok([a, b]) = place(from, pending.uri) else {
-                continue;
-            };
-            let Some(&target) = by_uri.get(&[a.as_str(), b.as_str()]) else {
-                continue;
-            };
-            let resource: &Resource<'d> = &walk.resources[target];
-            if let Some(mapped) =
-                self.map_fragment(resource.base, resource.source, pending.fragment)
-            {
+            if let Some(mapped) = mapped {
                 walk.rewrites.push((
                     pending.piece,
                     pending.location.clone(),
@@ -640,6 +653,32 @@ impl<'d> Document<'d> {
     /// reads after the conversion, with its `#`: `None` when it stays as written (it is not a
     /// JSON Pointer, or no token changes).
     fn map_fragment(&self, base: Base<'d>, source: Source, fragment: &str) -> Option<String> {
+        self.map_tokens(fragment, |tokens: &[String]| {
+            self.without_inert_keys(self.follow(base, source, tokens))
+        })
+    }
+
+    /// `tokens` with every inert key as the keyword it stands for. The model alone holds inert
+    /// keys, so the document gets none, not even in a ref that names nothing the conversion finds
+    /// (in draft 4 a `$id` is an unknown keyword the refs below it ignore, and the model reads it
+    /// as the start of a resource).
+    fn without_inert_keys(&self, tokens: Vec<String>) -> Vec<String> {
+        tokens
+            .into_iter()
+            .map(|token: String| match inert_original(self.target, &token) {
+                Some(keyword) => keyword.to_string(),
+                None => token,
+            })
+            .collect()
+    }
+
+    /// The fragment `fragment` with the tokens of its JSON Pointer as `map` writes them, with its
+    /// `#`: `None` when it is no JSON Pointer or no token changes.
+    fn map_tokens(
+        &self,
+        fragment: &str,
+        map: impl FnOnce(&[String]) -> Vec<String>,
+    ) -> Option<String> {
         if !may_move(self.target, fragment) {
             return None;
         }
@@ -650,7 +689,7 @@ impl<'d> Document<'d> {
             .map(decode_token)
             .collect::<Result<Vec<String>, _>>()
             .ok()?;
-        let mapped: Vec<String> = self.follow(base, source, &tokens);
+        let mapped: Vec<String> = map(&tokens);
         if mapped == tokens {
             return None;
         }
@@ -918,11 +957,11 @@ fn position(source: Source, target_table: Option<Dialect>, key: &str) -> Option<
     subschema_position(key, source.dialect, target_table)
 }
 
-/// Whether [`Document::collect_from`] keeps `value`, the value of a keyword that holds no
+/// Whether a walk that enters what refs name keeps `value`, the value of a keyword that holds no
 /// subschemas: a data keyword's (`data`) when a ref may name a schema inside it (an object, or an
 /// array that holds one or another array), an unknown keyword's when it may hold schemas (an
 /// object or an array).
-fn is_kept(data: bool, value: &Value) -> bool {
+pub(super) fn is_kept(data: bool, value: &Value) -> bool {
     match value {
         Value::Object(_) => true,
         Value::Array(items) => {

@@ -618,6 +618,12 @@
     "type": "HoldsIdsBesideRefs"
   },
   {
+    "file": "json_schema_rs_macro/tests/derive_target_dialect.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`UndefinedKeywords` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsUndefinedKeywords"
+  },
+  {
     "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
     "kind": "Macro",
     "reason": "`include_str!` in a doc attribute is not expanded here: only string literals and `concat!` of literals are read",
