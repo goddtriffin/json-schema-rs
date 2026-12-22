@@ -8,6 +8,8 @@
 //! [`macro@crate::Deserialize`].
 
 use crate::rename_rule::{RenameRule, rename_rule_from_lit};
+use json_schema_rs_reverse_core::codes;
+use json_schema_rs_reverse_core::reader::string_literal;
 use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree, token_stream};
 use quote::{ToTokens, format_ident, quote};
 use syn::ext::IdentExt;
@@ -63,29 +65,35 @@ fn container_spec(input: &DeriveInput, errors: &mut Option<Error>) -> ContainerS
                 spec.deny = true;
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
-                let lit: LitStr = meta.value()?.parse()?;
+                let lit: LitStr = string_literal(&meta)?;
                 spec.rule = Some(rename_rule_from_lit(&lit)?);
                 Ok(())
             } else if meta.path.is_ident("rename") {
                 if meta.input.peek(syn::token::Paren) {
                     meta.parse_nested_meta(|inner| {
-                        let lit: LitStr = inner.value()?.parse()?;
+                        let lit: LitStr = string_literal(&inner)?;
                         if inner.path.is_ident("deserialize") {
                             spec.rename = Some(lit.value());
                             Ok(())
                         } else if inner.path.is_ident("serialize") {
                             Ok(())
                         } else {
-                            Err(inner.error("expected `serialize` or `deserialize`"))
+                            Err(inner.error(
+                                codes::UNSUPPORTED_SERDE_ATTRIBUTE
+                                    .label("expected `serialize` or `deserialize`"),
+                            ))
                         }
                     })
                 } else {
-                    let lit: LitStr = meta.value()?.parse()?;
+                    let lit: LitStr = string_literal(&meta)?;
                     spec.rename = Some(lit.value());
                     Ok(())
                 }
             } else {
-                Err(meta.error("unsupported serde container attribute"))
+                Err(meta.error(
+                    codes::UNSUPPORTED_SERDE_ATTRIBUTE
+                        .label("unsupported serde container attribute"),
+                ))
             }
         });
         if let Err(error) = parsed {
@@ -111,24 +119,31 @@ fn field_spec(field: &syn::Field, errors: &mut Option<Error>) -> FieldSpec {
     for attr in field.attrs.iter().filter(|a| a.path().is_ident("serde")) {
         let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename") {
-                let lit: LitStr = meta.value()?.parse()?;
+                let lit: LitStr = string_literal(&meta)?;
                 spec.key = lit.value();
                 spec.renamed = true;
             } else if meta.path.is_ident("default") {
                 if meta.input.peek(syn::Token![=]) {
-                    return Err(meta.error("`default = \"...\"` is unsupported; use `default`"));
+                    return Err(meta.error(
+                        codes::UNSUPPORTED_SERDE_ATTRIBUTE
+                            .label("`default = \"...\"` is unsupported; use `default`"),
+                    ));
                 }
                 spec.default = true;
             } else if meta.path.is_ident("deserialize_with") {
-                let lit: LitStr = meta.value()?.parse()?;
-                spec.with = Some(lit.parse()?);
+                let lit: LitStr = string_literal(&meta)?;
+                spec.with = Some(lit.parse().map_err(|error: Error| {
+                    codes::coded(error, codes::MALFORMED_ATTRIBUTE_STRING)
+                })?);
             } else if meta.path.is_ident("flatten") {
                 spec.flatten = true;
             } else if meta.path.is_ident("skip_serializing_if") {
                 // Serialization only.
-                let _: LitStr = meta.value()?.parse()?;
+                let _: LitStr = string_literal(&meta)?;
             } else {
-                return Err(meta.error("unsupported serde field attribute"));
+                return Err(meta.error(
+                    codes::UNSUPPORTED_SERDE_ATTRIBUTE.label("unsupported serde field attribute"),
+                ));
             }
             Ok(())
         });
@@ -139,6 +154,67 @@ fn field_spec(field: &syn::Field, errors: &mut Option<Error>) -> FieldSpec {
     spec
 }
 
+/// The fields read by key, and the `flatten` field: two fields with one key, and a `flatten` where it cannot
+/// apply (`deny` is the container's `deny_unknown_fields`), are errors.
+fn split_fields<'s>(
+    specs: &'s [FieldSpec],
+    deny: bool,
+    errors: &mut Option<Error>,
+) -> (Vec<&'s FieldSpec>, Option<&'s FieldSpec>) {
+    let mut flatten: Option<&FieldSpec> = None;
+    let mut fields: Vec<&FieldSpec> = Vec::new();
+    for spec in specs {
+        if !spec.flatten {
+            if let Some(earlier) = fields.iter().find(|f| f.key == spec.key) {
+                push_error(
+                    errors,
+                    Error::new(
+                        spec.span,
+                        codes::DUPLICATE_SERDE_NAME.label(format!(
+                            "key \"{}\" is also field `{}`'s",
+                            spec.key, earlier.ident
+                        )),
+                    ),
+                );
+            }
+            fields.push(spec);
+        } else if flatten.is_some() {
+            push_error(
+                errors,
+                Error::new(
+                    spec.span,
+                    codes::INVALID_FLATTEN.label("at most one field can be `flatten`"),
+                ),
+            );
+        } else if spec.default || spec.renamed {
+            push_error(
+                errors,
+                Error::new(
+                    spec.span,
+                    codes::INVALID_FLATTEN
+                        .label("a `flatten` field takes no `rename` or `default`"),
+                ),
+            );
+        } else {
+            flatten = Some(spec);
+        }
+    }
+    if let Some(spec) = flatten
+        && deny
+    {
+        push_error(
+            errors,
+            Error::new(
+                spec.span,
+                codes::INVALID_FLATTEN.label(
+                    "`flatten` keeps every unknown key, so `deny_unknown_fields` cannot apply",
+                ),
+            ),
+        );
+    }
+    (fields, flatten)
+}
+
 /// The `#[derive(Deserialize)]` expansion for a struct with named fields or an enum of unit
 /// variants.
 pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
@@ -147,7 +223,10 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
         push_error(
             &mut errors,
-            Error::new(input.generics.span(), "generic types are unsupported"),
+            Error::new(
+                input.generics.span(),
+                codes::UNDESERIALIZABLE_TYPE.label("generic types are unsupported"),
+            ),
         );
     }
     let named = match &input.data {
@@ -163,7 +242,9 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
             &mut errors,
             Error::new(
                 name.span(),
-                "only structs with named fields and enums of unit variants are supported",
+                codes::UNDESERIALIZABLE_TYPE.label(
+                    "only structs with named fields and enums of unit variants are supported",
+                ),
             ),
         );
         return Err(errors.expect("an error"));
@@ -183,48 +264,8 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
         }
     }
 
-    let mut flatten: Option<&FieldSpec> = None;
-    let mut fields: Vec<&FieldSpec> = Vec::new();
-    for spec in &specs {
-        if !spec.flatten {
-            if let Some(earlier) = fields.iter().find(|f| f.key == spec.key) {
-                push_error(
-                    &mut errors,
-                    Error::new(
-                        spec.span,
-                        format!("key \"{}\" is also field `{}`'s", spec.key, earlier.ident),
-                    ),
-                );
-            }
-            fields.push(spec);
-        } else if flatten.is_some() {
-            push_error(
-                &mut errors,
-                Error::new(spec.span, "at most one field can be `flatten`"),
-            );
-        } else if spec.default || spec.renamed {
-            push_error(
-                &mut errors,
-                Error::new(
-                    spec.span,
-                    "a `flatten` field takes no `rename` or `default`",
-                ),
-            );
-        } else {
-            flatten = Some(spec);
-        }
-    }
-    if let Some(spec) = flatten
-        && container.deny
-    {
-        push_error(
-            &mut errors,
-            Error::new(
-                spec.span,
-                "`flatten` keeps every unknown key, so `deny_unknown_fields` cannot apply",
-            ),
-        );
-    }
+    let (fields, flatten): (Vec<&FieldSpec>, Option<&FieldSpec>) =
+        split_fields(&specs, container.deny, &mut errors);
     if let Some(errors) = errors {
         return Err(errors);
     }
@@ -263,18 +304,24 @@ fn expand_string_enum(
         if !matches!(variant.fields, Fields::Unit) {
             push_error(
                 &mut errors,
-                Error::new(variant.span(), "only unit variants are supported"),
+                Error::new(
+                    variant.span(),
+                    codes::UNDESERIALIZABLE_TYPE.label("only unit variants are supported"),
+                ),
             );
         }
         let mut serde_name: Option<String> = None;
         for attr in variant.attrs.iter().filter(|a| a.path().is_ident("serde")) {
             let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("rename") {
-                    let lit: LitStr = meta.value()?.parse()?;
+                    let lit: LitStr = string_literal(&meta)?;
                     serde_name = Some(lit.value());
                     Ok(())
                 } else {
-                    Err(meta.error("unsupported serde variant attribute"))
+                    Err(meta.error(
+                        codes::UNSUPPORTED_SERDE_ATTRIBUTE
+                            .label("unsupported serde variant attribute"),
+                    ))
                 }
             });
             if let Err(error) = parsed {
@@ -293,7 +340,9 @@ fn expand_string_enum(
                 &mut errors,
                 Error::new(
                     variant.span(),
-                    format!("name \"{serde_name}\" is also variant `{earlier}`'s"),
+                    codes::DUPLICATE_SERDE_NAME.label(format!(
+                        "name \"{serde_name}\" is also variant `{earlier}`'s"
+                    )),
                 ),
             );
         }
@@ -758,12 +807,65 @@ mod tests {
     #[test]
     fn unknown_rename_all_rule_is_an_error_at_its_literal() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "unknown rename rule `rename_all = \"Title\"`, expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", \"SCREAMING-KEBAB-CASE\"".to_string(),
+            "[JSRS05035] unknown-rename-rule: unknown rename rule `rename_all = \"Title\"`, expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", \"SCREAMING-KEBAB-CASE\"".to_string(),
             1,
             21,
         )];
         let actual: Vec<(String, usize, usize)> =
             derive_errors(r#"#[serde(rename_all = "Title")] struct S { a: u8 }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn values_that_are_not_strings_are_errors_at_the_value() {
+        let sources: [&str; 8] = [
+            "#[serde(rename = 1)] struct S { a: u8 }",
+            "#[serde(rename(deserialize = 1))] struct S { a: u8 }",
+            "#[serde(rename_all = 1)] struct S { a: u8 }",
+            "struct S { #[serde(rename = 1)] a: u8 }",
+            "struct S { #[serde(deserialize_with = 1)] a: u8 }",
+            "struct S { #[serde(skip_serializing_if = 1)] a: u8 }",
+            "enum E { #[serde(rename = 1)] A }",
+            "#[json_schema(crate = 1)] struct S { a: u8 }",
+        ];
+        let expected: Vec<Vec<(String, usize, usize)>> = sources
+            .iter()
+            .map(|source: &&str| {
+                vec![(
+                    "[JSRS05034] invalid-attribute-value: expected string literal".to_string(),
+                    1,
+                    source.find('1').expect("a value"),
+                )]
+            })
+            .collect();
+        let actual: Vec<Vec<(String, usize, usize)>> = sources
+            .iter()
+            .map(|source: &&str| derive_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Without a code here, the entry point gives them `invalid-attribute`.
+    #[test]
+    fn missing_values_keep_the_error_syn_raised() {
+        let expected: Vec<Vec<String>> = vec![
+            vec!["expected `=`".to_string()],
+            vec!["unexpected end of input, expected string literal".to_string()],
+            vec!["expected string literal".to_string()],
+        ];
+        let actual: Vec<Vec<String>> = [
+            "struct S { #[serde(rename)] a: u8 }",
+            "struct S { #[serde(rename = )] a: u8 }",
+            "struct S { #[serde(rename = , default)] a: u8 }",
+        ]
+        .iter()
+        .map(|source: &&str| {
+            derive_errors(source)
+                .into_iter()
+                .map(|(message, _, _): (String, usize, usize)| message)
+                .collect()
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 
@@ -778,10 +880,10 @@ mod tests {
     #[test]
     fn unsupported_attributes_are_errors_at_their_span() {
         let expected: Vec<(String, usize, usize)> = vec![
-            ("unsupported serde container attribute".to_string(), 1, 8),
-            ("unsupported serde field attribute".to_string(), 1, 54),
+            ("[JSRS03034] unsupported-serde-attribute: unsupported serde container attribute".to_string(), 1, 8),
+            ("[JSRS03034] unsupported-serde-attribute: unsupported serde field attribute".to_string(), 1, 54),
             (
-                "`default = \"...\"` is unsupported; use `default`".to_string(),
+                "[JSRS03034] unsupported-serde-attribute: `default = \"...\"` is unsupported; use `default`".to_string(),
                 1,
                 83,
             ),
@@ -809,8 +911,12 @@ mod tests {
 
     #[test]
     fn container_rename_list_with_another_key_is_an_error_at_it() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![("expected `serialize` or `deserialize`".to_string(), 1, 15)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS03034] unsupported-serde-attribute: expected `serialize` or `deserialize`"
+                .to_string(),
+            1,
+            15,
+        )];
         let actual: Vec<(String, usize, usize)> =
             derive_errors(r#"#[serde(rename(both = "x"))] struct S { a: u8 }"#);
         assert_eq!(expected, actual);
@@ -818,8 +924,11 @@ mod tests {
 
     #[test]
     fn generic_struct_is_an_error() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![("generic types are unsupported".to_string(), 1, 8)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS03037] undeserializable-type: generic types are unsupported".to_string(),
+            1,
+            8,
+        )];
         let actual: Vec<(String, usize, usize)> = derive_errors("struct S<T> { a: T }");
         assert_eq!(expected, actual);
     }
@@ -827,7 +936,7 @@ mod tests {
     #[test]
     fn tuple_struct_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "only structs with named fields and enums of unit variants are supported".to_string(),
+            "[JSRS03037] undeserializable-type: only structs with named fields and enums of unit variants are supported".to_string(),
             1,
             7,
         )];
@@ -854,8 +963,16 @@ mod tests {
     #[test]
     fn enum_with_payload_variants_is_an_error_at_each() {
         let expected: Vec<(String, usize, usize)> = vec![
-            ("only unit variants are supported".to_string(), 1, 12),
-            ("only unit variants are supported".to_string(), 1, 19),
+            (
+                "[JSRS03037] undeserializable-type: only unit variants are supported".to_string(),
+                1,
+                12,
+            ),
+            (
+                "[JSRS03037] undeserializable-type: only unit variants are supported".to_string(),
+                1,
+                19,
+            ),
         ];
         let actual: Vec<(String, usize, usize)> = derive_errors("enum E { A, B(u8), C { x: u8 } }");
         assert_eq!(expected, actual);
@@ -863,8 +980,11 @@ mod tests {
 
     #[test]
     fn generic_enum_is_an_error() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![("generic types are unsupported".to_string(), 1, 6)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS03037] undeserializable-type: generic types are unsupported".to_string(),
+            1,
+            6,
+        )];
         let actual: Vec<(String, usize, usize)> = derive_errors("enum E<T> { A }");
         assert_eq!(expected, actual);
     }
@@ -872,8 +992,18 @@ mod tests {
     #[test]
     fn unsupported_enum_attributes_are_errors_at_their_span() {
         let expected: Vec<(String, usize, usize)> = vec![
-            ("unsupported serde container attribute".to_string(), 1, 8),
-            ("unsupported serde variant attribute".to_string(), 1, 43),
+            (
+                "[JSRS03034] unsupported-serde-attribute: unsupported serde container attribute"
+                    .to_string(),
+                1,
+                8,
+            ),
+            (
+                "[JSRS03034] unsupported-serde-attribute: unsupported serde variant attribute"
+                    .to_string(),
+                1,
+                43,
+            ),
         ];
         let actual: Vec<(String, usize, usize)> =
             derive_errors(r#"#[serde(expecting = "x")] enum E { #[serde(alias = "x")] A }"#);
@@ -893,8 +1023,11 @@ mod tests {
 
     #[test]
     fn repeated_variant_name_is_an_error() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![("name \"a\" is also variant `A`'s".to_string(), 1, 47)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS03036] duplicate-serde-name: name \"a\" is also variant `A`'s".to_string(),
+            1,
+            47,
+        )];
         let actual: Vec<(String, usize, usize)> = derive_errors(
             r#"#[serde(rename_all = "lowercase")] enum E { A, #[serde(rename = "a")] B }"#,
         );
@@ -903,8 +1036,11 @@ mod tests {
 
     #[test]
     fn second_flatten_field_is_an_error() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![("at most one field can be `flatten`".to_string(), 1, 54)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS03035] invalid-flatten: at most one field can be `flatten`".to_string(),
+            1,
+            54,
+        )];
         let actual: Vec<(String, usize, usize)> = derive_errors(
             "struct S { #[serde(flatten)] a: BTreeMap<String, u8>, #[serde(flatten)] b: BTreeMap<String, u8> }",
         );
@@ -914,7 +1050,8 @@ mod tests {
     #[test]
     fn renamed_flatten_field_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "a `flatten` field takes no `rename` or `default`".to_string(),
+            "[JSRS03035] invalid-flatten: a `flatten` field takes no `rename` or `default`"
+                .to_string(),
             1,
             11,
         )];
@@ -927,7 +1064,7 @@ mod tests {
     #[test]
     fn flatten_with_deny_unknown_fields_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "`flatten` keeps every unknown key, so `deny_unknown_fields` cannot apply".to_string(),
+            "[JSRS03035] invalid-flatten: `flatten` keeps every unknown key, so `deny_unknown_fields` cannot apply".to_string(),
             1,
             41,
         )];
@@ -939,8 +1076,11 @@ mod tests {
 
     #[test]
     fn repeated_key_is_an_error() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![("key \"a\" is also field `a`'s".to_string(), 1, 18)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS03036] duplicate-serde-name: key \"a\" is also field `a`'s".to_string(),
+            1,
+            18,
+        )];
         let actual: Vec<(String, usize, usize)> =
             derive_errors(r#"struct S { a: u8, #[serde(rename = "a")] b: u8 }"#);
         assert_eq!(expected, actual);

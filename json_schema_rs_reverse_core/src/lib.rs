@@ -11,6 +11,7 @@
 //! **Internal:** only json-schema-rs's own crates use it, each at this exact version. It has no stable API: any
 //! release may change or remove any item.
 
+pub mod codes;
 pub mod depth;
 pub mod model;
 pub mod reader;

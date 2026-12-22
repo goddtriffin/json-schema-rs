@@ -5,6 +5,8 @@
  * @module
  */
 
+import { LINK_TOO_LARGE, type Notice } from "./problems.ts";
+
 /** The fragment that starts a share link; its payload is base64url. */
 export const SHARE_PREFIX: string = "#v1=";
 
@@ -105,11 +107,20 @@ export function flash(button: HTMLElement, label: string): void {
   }, 2000);
 }
 
-/** Make `button` put a share link holding `state()` in the address bar and on the clipboard. */
-export function setUpShare(button: HTMLButtonElement, state: () => unknown): void {
+/**
+ * Make `button` put a share link holding `state()` in the address bar and on the clipboard, or call `refuse` with
+ * why it cannot.
+ */
+export function setUpShare(button: HTMLButtonElement, state: () => unknown, refuse: (why: Notice) => void): void {
   button.addEventListener("click", async (): Promise<void> => {
     const fragment: string | null = await encodeFragment(state());
-    if (fragment === null) return flash(button, "Too large to share");
+    if (fragment === null) {
+      refuse({
+        problem: LINK_TOO_LARGE,
+        detail: `This input is too large to share: its link would be over ${MAX_FRAGMENT / 1024} KiB.`,
+      });
+      return flash(button, "Too large to share");
+    }
     history.replaceState(null, "", fragment);
     try {
       await navigator.clipboard.writeText(location.href);

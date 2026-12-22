@@ -11,8 +11,9 @@ import type { Doc } from "./lib/files.ts";
 import { type Layout, setUpLayout } from "./lib/layout.ts";
 import { setUpOpening } from "./lib/opening.ts";
 import { type CodegenRequest, type CodegenSettings, readCodegenRequest } from "./lib/request.ts";
+import { linkNotice, type Notice, type Problem, problemSection, showNotice } from "./lib/problems.ts";
 import { type Decoded, decodeFragment, flash, setUpShare } from "./lib/share.ts";
-import { type Action, problemSection, type ReportView, startValidator, type Validator } from "./lib/validator.ts";
+import { type Action, type ReportView, startValidator, type Validator } from "./lib/validator.ts";
 
 /** The settings' checkboxes, by the setting each one sets. */
 const FLAGS: readonly (keyof Omit<CodegenSettings, "dialect">)[] = [
@@ -88,8 +89,8 @@ let output: { code: string; file: string } | null = null;
   if (code !== undefined && downloadButton.dataset.file) output = { code, file: downloadButton.dataset.file };
 }
 
-/** Shown above the output until the first change (why a shared link did not open). */
-let notice: string | null = null;
+/** Shown above the output until the first change (why a share link could not be opened or made). */
+let notice: Notice | null = null;
 
 const core: Validator = startValidator({
   worker: root.dataset.worker!,
@@ -97,18 +98,21 @@ const core: Validator = startValidator({
   state: (): CodegenRequest => state,
   draw,
   problem: showProblem,
-  startFailed(): void {
-    summary.textContent = "Codegen could not start in this browser";
-    summary.className = "summary summary--problem";
-  },
   words: {
     slow: "Generating took more than 10 seconds and was stopped (the schema may be too large to generate " +
       "here). Edit to try again.",
     stopped: "Generating stopped",
     failed: "Codegen failed",
     refused: "Codegen could not apply that change",
+    unstarted: "Codegen could not start in this browser",
   },
 });
+
+/** Say why the state could not become a share link. */
+function refuseShare(why: Notice): void {
+  notice = why;
+  showNotice(results, why);
+}
 
 function send(action: Action): void {
   notice = null;
@@ -147,12 +151,7 @@ function drawDiagnostics(): void {
 
 function draw(view: ReportView): void {
   results.innerHTML = view.html;
-  if (notice) {
-    const note: HTMLParagraphElement = document.createElement("p");
-    note.className = "note";
-    note.textContent = notice;
-    results.prepend(note);
-  }
+  if (notice) showNotice(results, notice);
   summary.textContent = view.summary;
   summary.className = `summary summary--${view.status}`;
   root.dataset.status = view.status;
@@ -162,8 +161,8 @@ function draw(view: ReportView): void {
 }
 
 /** Output replaced by one problem: why the core could not answer. */
-function showProblem(line: string, title: string, detail: string): void {
-  results.replaceChildren(problemSection(title, detail));
+function showProblem(problem: Problem, line: string, title: string, detail: string): void {
+  results.replaceChildren(problemSection(problem, title, detail));
   summary.textContent = line;
   summary.className = "summary summary--problem";
   root.dataset.status = "problem";
@@ -242,7 +241,7 @@ downloadButton.addEventListener("click", (): void => {
   setTimeout((): void => URL.revokeObjectURL(url), 1000);
 });
 
-setUpShare(root.querySelector("#share")!, (): CodegenRequest => state);
+setUpShare(root.querySelector("#share")!, (): CodegenRequest => state, refuseShare);
 
 // ---- Start. ----
 
@@ -255,9 +254,7 @@ async function shared(): Promise<void> {
     ? readCodegenRequest(decoded.state, dialects, renderedSettings())
     : null;
   if (request) return load(request);
-  notice = decoded.kind === "too-large"
-    ? "This share link is too large to open (over 10 MB unpacked); showing the example instead."
-    : "This share link is damaged; showing the example instead.";
+  notice = linkNotice(decoded.kind === "too-large" ? "too-large" : "damaged");
 }
 
 function load(request: CodegenRequest): void {

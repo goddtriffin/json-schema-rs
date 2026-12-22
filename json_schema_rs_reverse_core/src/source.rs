@@ -79,9 +79,13 @@ pub enum DiagnosticKind {
     GenericRoot,
     /// Text, types or generic instantiation nested too deep to read.
     RecursionLimit,
-    /// A `serde` or `json_schema` attribute that is valid Rust but not one the derive accepts (an
-    /// unknown key, a value of the wrong type, two keys that contradict).
-    Attribute,
+    /// A `serde` or `json_schema` attribute, or a type under one, that is valid Rust but not one the derive
+    /// accepts (an unknown key, a value of the wrong type, two keys that contradict): the derive's own compile
+    /// error. A number that names no code of the derive reads as `JSRS05029` `invalid-attribute`.
+    Attribute {
+        /// The compile error's diagnostic code as a number, as in [`Generator`](DiagnosticKind::Generator).
+        code: u16,
+    },
     /// A `cfg_attr` whose condition does not hold with nothing set, so what it holds is not read.
     InactiveCfgAttr,
     /// The generator could not write the schema of a readable type (a keyword the target dialect

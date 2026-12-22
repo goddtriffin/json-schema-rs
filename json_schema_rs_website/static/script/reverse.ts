@@ -11,8 +11,9 @@
 import { createEditor, type Editor, type Span } from "./lib/editor.ts";
 import { type Layout, setUpLayout } from "./lib/layout.ts";
 import { readReverseRequest, type Request, type ReverseRequest, type ReverseSettings } from "./lib/request.ts";
+import { linkNotice, type Notice, type Problem, problemSection, showNotice } from "./lib/problems.ts";
 import { type Decoded, decodeFragment, encodeFragment, flash, setUpShare } from "./lib/share.ts";
-import { type Action, problemSection, type ReportView, startValidator, type Validator } from "./lib/validator.ts";
+import { type Action, type ReportView, startValidator, type Validator } from "./lib/validator.ts";
 
 const root: HTMLElement = document.querySelector("#playground")!;
 const results: HTMLElement = root.querySelector("#results")!;
@@ -65,8 +66,8 @@ function output(): string | null {
   return generated ? results.querySelector("pre.code")?.textContent ?? null : null;
 }
 
-/** Shown above the output until the first change (why a shared link did not open). */
-let notice: string | null = null;
+/** Shown above the output until the first change (why a share link could not be opened or made). */
+let notice: Notice | null = null;
 
 const core: Validator = startValidator({
   worker: root.dataset.worker!,
@@ -74,18 +75,22 @@ const core: Validator = startValidator({
   state: (): ReverseRequest => state,
   draw,
   problem: showProblem,
-  startFailed(): void {
-    summary.textContent = "Reverse codegen could not start in this browser";
-    summary.className = "summary summary--problem";
-  },
   words: {
     slow: "Generating took more than 10 seconds and was stopped (the Rust may be too large to read " +
       "here). Edit to try again.",
     stopped: "Generating stopped",
     failed: "Reverse codegen failed",
     refused: "Reverse codegen could not apply that change",
+    unstarted: "Reverse codegen could not start in this browser",
   },
 });
+
+/** Say why the state could not become a share link. */
+function refuseShare(why: Notice): void {
+  notice = why;
+  if (drawn) drawn.notice = why;
+  showNotice(results, why);
+}
 
 function send(action: Action): void {
   notice = null;
@@ -198,7 +203,7 @@ function drawSpans(): void {
 }
 
 /** What the pane shows: the core's HTML and the notice above it; null when it shows neither. */
-let drawn: { html: string; notice: string | null } | null = null;
+let drawn: { html: string; notice: Notice | null } | null = null;
 
 function draw(view: ReportView): void {
   // Many edits (a comment, whitespace, a type the root does not reach) leave the output as it is.
@@ -218,18 +223,13 @@ function draw(view: ReportView): void {
 function drawPane(html: string): void {
   drawn = { html, notice };
   results.innerHTML = html;
-  if (notice) {
-    const note: HTMLParagraphElement = document.createElement("p");
-    note.className = "note";
-    note.textContent = notice;
-    results.prepend(note);
-  }
+  if (notice) showNotice(results, notice);
 }
 
 /** Output replaced by one problem: why the core could not answer. */
-function showProblem(line: string, title: string, detail: string): void {
+function showProblem(problem: Problem, line: string, title: string, detail: string): void {
   drawn = null;
-  results.replaceChildren(problemSection(title, detail));
+  results.replaceChildren(problemSection(problem, title, detail));
   summary.textContent = line;
   summary.className = "summary summary--problem";
   root.dataset.status = "problem";
@@ -323,7 +323,7 @@ downloadButton.addEventListener("click", (): void => {
   setTimeout((): void => URL.revokeObjectURL(url), 1000);
 });
 
-setUpShare(root.querySelector("#share")!, (): ReverseRequest => state);
+setUpShare(root.querySelector("#share")!, (): ReverseRequest => state, refuseShare);
 
 // ---- Start. ----
 
@@ -340,9 +340,7 @@ async function fromHash(started: boolean): Promise<void> {
     ? readReverseRequest(decoded.state, dialects, renderedSettings())
     : null;
   if (request) return load(request);
-  notice = decoded.kind === "too-large"
-    ? "This share link is too large to open (over 10 MB unpacked); showing the example instead."
-    : "This share link is damaged; showing the example instead.";
+  notice = linkNotice(decoded.kind === "too-large" ? "too-large" : "damaged");
 }
 
 function load(request: ReverseRequest): void {

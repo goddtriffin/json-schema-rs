@@ -14,6 +14,7 @@
 import { connect, CoreClient } from "../engine/client.ts";
 import type { FromWorker } from "../engine/protocol.ts";
 import type { Doc } from "./files.ts";
+import { CHANGE_REFUSED, type Problem, START_FAILED, TIMEOUT, WORKER_FAILED } from "./problems.ts";
 import type { CodegenSettings, ReverseSettings, Settings } from "./request.ts";
 
 /** How long the core may take to answer before its worker is stopped (a pathological pattern). */
@@ -69,6 +70,8 @@ export interface Words {
   failed: string;
   /** The core refused a change. */
   refused: string;
+  /** The core could not start. */
+  unstarted: string;
 }
 
 const VALIDATOR_WORDS: Words = {
@@ -77,6 +80,7 @@ const VALIDATOR_WORDS: Words = {
   stopped: "Validation stopped",
   failed: "Validator failed",
   refused: "The validator could not apply that change",
+  unstarted: "The validator could not start in this browser",
 };
 
 /** What the page gives the core and what it draws. */
@@ -91,14 +95,12 @@ export interface Page {
   /** Draw a report. */
   draw(view: ReportView): void;
   /** Replace the results with one problem: why the core could not answer. */
-  problem(line: string, title: string, detail: string): void;
-  /** The worker could not start (a flaky wasm fetch); the next change tries again. */
-  startFailed(): void;
+  problem(problem: Problem, line: string, title: string, detail: string): void;
 }
 
 /** The running validator. */
 export interface Validator {
-  /** Start the worker (the page's state boots it). Never rejects: a failed start calls `startFailed`. */
+  /** Start the worker (the page's state boots it). Never rejects: a failed start is a problem on the page. */
   start(): Promise<void>;
   /** Apply a change the page has already made to its state. */
   send(action: Action): void;
@@ -138,6 +140,13 @@ export function isNetworkFailure(error: unknown): boolean {
   return error instanceof NetworkFailure || (error instanceof DOMException && error.name === "AbortError");
 }
 
+/** What to say about a failed start, as a sentence. */
+function message(error: unknown): string {
+  if (isNetworkFailure(error)) return "Its engine could not be downloaded.";
+  const text: string = error instanceof Error ? error.message : String(error);
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
 /** The validator for `page`; nothing runs until {@link Validator.start}. */
 export function startValidator(page: Page): Validator {
   const words: Words = page.words ?? VALIDATOR_WORDS;
@@ -164,7 +173,7 @@ export function startValidator(page: Page): Validator {
     if (watchdog !== null) clearTimeout(watchdog);
     watchdog = waiting()
       ? setTimeout((): void => {
-        stop("Took too long", words.slow);
+        stop(TIMEOUT, "Took too long", words.slow);
       }, TIMEOUT_MS)
       : null;
   }
@@ -199,13 +208,13 @@ export function startValidator(page: Page): Validator {
   /** The core refused an action (it applied nothing, so its revision did not move): show why. */
   function refused(error: string): void {
     sent--;
-    page.problem("Change not applied", words.refused, error);
+    page.problem(CHANGE_REFUSED, "Change not applied", words.refused, error);
     arm();
     pump();
   }
 
   /** Stop the worker (it hung or failed) and say why; the next change starts a new one. */
-  function stop(line: string, detail: string): void {
+  function stop(problem: Problem, line: string, detail: string): void {
     if (watchdog !== null) clearTimeout(watchdog);
     watchdog = null;
     worker?.terminate();
@@ -216,12 +225,12 @@ export function startValidator(page: Page): Validator {
     sent = 0;
     seen = 0;
     queue.length = 0;
-    page.problem(line, words.stopped, detail);
+    page.problem(problem, line, words.stopped, detail);
   }
 
   /**
    * {@link boot}, never rejecting: a failed start (a dropped wasm fetch, a blocked worker) shows
-   * the page's start failure and is retried by the next change. It goes to the error reports as an
+   * the page's start problem and is retried by the next change. It goes to the error reports as an
    * uncaught error would, unless it is a {@link isNetworkFailure network failure}.
    */
   async function launch(): Promise<void> {
@@ -229,7 +238,7 @@ export function startValidator(page: Page): Validator {
       await boot();
     } catch (error) {
       stopped = true;
-      page.startFailed();
+      page.problem(START_FAILED, words.unstarted, words.unstarted, `${message(error)} Edit to try again.`);
       if (!isNetworkFailure(error)) reportError(error);
     }
   }
@@ -265,11 +274,11 @@ export function startValidator(page: Page): Validator {
       if (worker !== started) return;
       // Every error reply answers an act this page sent: the page never calls the client's
       // restart or start, which could also produce one.
-      if (event.data.t === "fail") stop(words.failed, event.data.error);
+      if (event.data.t === "fail") stop(WORKER_FAILED, words.failed, event.data.error);
       else if (event.data.t === "out" && event.data.error) refused(event.data.error);
     });
     started.addEventListener("error", (event: ErrorEvent): void => {
-      if (worker === started) stop(words.failed, event.message || "Its worker failed.");
+      if (worker === started) stop(WORKER_FAILED, words.failed, event.message || "Its worker failed.");
     });
     queue.length = 0;
     sent = 0;
@@ -281,30 +290,4 @@ export function startValidator(page: Page): Validator {
   }
 
   return { start: launch, send };
-}
-
-/** A results pane's content when the core could not answer: one problem, titled. */
-export function problemSection(title: string, detail: string): HTMLElement {
-  const section: HTMLElement = document.createElement("section");
-  section.className = "result result--problem";
-  const head: HTMLHeadingElement = document.createElement("h2");
-  head.className = "result__head";
-  const badge: HTMLSpanElement = document.createElement("span");
-  badge.className = "badge badge--problem";
-  badge.textContent = "Error";
-  const name: HTMLSpanElement = document.createElement("span");
-  name.className = "result__name";
-  name.textContent = title;
-  head.append(badge, name);
-  const list: HTMLOListElement = document.createElement("ol");
-  list.className = "errors";
-  const item: HTMLLIElement = document.createElement("li");
-  item.className = "error";
-  const message: HTMLParagraphElement = document.createElement("p");
-  message.className = "error__message";
-  message.textContent = detail;
-  item.append(message);
-  list.append(item);
-  section.append(head, list);
-  return section;
 }

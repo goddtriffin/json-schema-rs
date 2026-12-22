@@ -5,6 +5,8 @@
 //! for it would make every derive wait for the whole library to compile (DESIGN.md, *Crates*). A test in
 //! `json-schema-rs-macro` checks that the two agree on every rule.
 
+use crate::codes;
+use crate::reader::string_literal;
 use syn::{Attribute, Error, LitStr, Result as SynResult, Token};
 
 /// A case rule of serde's container `#[serde(rename_all = "...")]`: how serde names the members that have no
@@ -168,13 +170,13 @@ pub fn rename_rule_from_attrs(attrs: &[Attribute], key: &str) -> SynResult<Optio
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident(key) && meta.input.peek(Token![=]) {
-                let lit: LitStr = meta.value()?.parse()?;
+                let lit: LitStr = string_literal(&meta)?;
                 rule = Some(rename_rule_from_lit(&lit)?);
             } else if meta.path.is_ident(key) && meta.input.peek(syn::token::Paren) {
                 // `rename_all(serialize = "...", deserialize = "...")`: the deserialize rule
                 // names what serde reads.
                 meta.parse_nested_meta(|inner| {
-                    let lit: LitStr = inner.value()?.parse()?;
+                    let lit: LitStr = string_literal(&inner)?;
                     if inner.path.is_ident("deserialize") {
                         rule = Some(rename_rule_from_lit(&lit)?);
                     }
@@ -207,10 +209,10 @@ pub fn rename_rule_from_lit(lit: &LitStr) -> SynResult<RenameRule> {
             .collect();
         Error::new(
             lit.span(),
-            format!(
+            codes::UNKNOWN_RENAME_RULE.label(format!(
                 "unknown rename rule `rename_all = \"{value}\"`, expected one of {}",
                 names.join(", ")
-            ),
+            )),
         )
     })
 }
@@ -268,13 +270,39 @@ mod tests {
     #[test]
     fn unknown_rule_is_an_error_at_its_literal() {
         let expected: Option<(String, usize)> = Some((
-            "unknown rename rule `rename_all = \"Title Case\"`, expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", \"SCREAMING-KEBAB-CASE\"".to_string(),
+            "[JSRS05035] unknown-rename-rule: unknown rename rule `rename_all = \"Title Case\"`, expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", \"SCREAMING-KEBAB-CASE\"".to_string(),
             21,
         ));
         let actual: Option<(String, usize)> =
             rule_of("#[serde(rename_all = \"Title Case\")] struct S;")
                 .err()
                 .map(|error| (error.to_string(), error.span().start().column));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn rule_that_is_not_a_string_is_an_error_at_the_value() {
+        let sources: [&str; 2] = [
+            "#[serde(rename_all = 1)] struct S;",
+            "#[serde(rename_all(deserialize = 1))] struct S;",
+        ];
+        let expected: Vec<Option<(String, usize)>> = sources
+            .iter()
+            .map(|source: &&str| {
+                Some((
+                    "[JSRS05034] invalid-attribute-value: expected string literal".to_string(),
+                    source.find('1').expect("a value"),
+                ))
+            })
+            .collect();
+        let actual: Vec<Option<(String, usize)>> = sources
+            .iter()
+            .map(|source: &&str| {
+                rule_of(source)
+                    .err()
+                    .map(|error| (error.to_string(), error.span().start().column))
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 }

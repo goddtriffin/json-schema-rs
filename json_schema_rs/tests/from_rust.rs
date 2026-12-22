@@ -277,7 +277,12 @@ fn transform_on_a_flattened_field_is_an_attribute_error() {
     let text: &str = "#[derive(ToJsonSchema)]\nstruct B { y: u8 }\n#[derive(ToJsonSchema)]\nstruct A {\n    #[serde(flatten)]\n    #[json_schema(transform = add_x)]\n    b: B,\n}\n";
     assert_eq!(
         located(text, Some("A")),
-        vec![(DiagnosticKind::Attribute, "transform".to_owned(), 6, 19)]
+        vec![(
+            DiagnosticKind::Attribute { code: 5032 },
+            "transform".to_owned(),
+            6,
+            19
+        )]
     );
 }
 

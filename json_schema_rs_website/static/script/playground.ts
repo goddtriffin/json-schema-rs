@@ -10,15 +10,9 @@ import type { Doc } from "./lib/files.ts";
 import { type Layout, type Pane, setUpLayout } from "./lib/layout.ts";
 import { setUpOpening } from "./lib/opening.ts";
 import { type Choices, readRequest, type Request } from "./lib/request.ts";
+import { linkNotice, type Notice, type Problem, problemSection, showNotice } from "./lib/problems.ts";
 import { type Decoded, decodeFragment, setUpShare } from "./lib/share.ts";
-import {
-  type Action,
-  problemSection,
-  type ReportView,
-  type RootChoice,
-  startValidator,
-  type Validator,
-} from "./lib/validator.ts";
+import { type Action, type ReportView, type RootChoice, startValidator, type Validator } from "./lib/validator.ts";
 
 const PANES: readonly Pane[] = ["schema", "instance"];
 
@@ -80,8 +74,8 @@ function docs(pane: Pane): Doc[] {
   return pane === "schema" ? state.schemas : state.instances;
 }
 
-/** Shown above the results until the first change (why a shared link did not open). */
-let notice: string | null = null;
+/** Shown above the results until the first change (why a share link could not be opened or made). */
+let notice: Notice | null = null;
 
 const validator: Validator = startValidator({
   worker: root.dataset.worker!,
@@ -89,11 +83,13 @@ const validator: Validator = startValidator({
   state: (): Request => state,
   draw,
   problem: showProblem,
-  startFailed(): void {
-    summary.textContent = "The validator could not start in this browser";
-    summary.className = "summary summary--problem";
-  },
 });
+
+/** Say why the state could not become a share link. */
+function refuseShare(why: Notice): void {
+  notice = why;
+  showNotice(results, why);
+}
 
 function send(action: Action): void {
   notice = null;
@@ -147,12 +143,7 @@ function drawDiagnostics(): void {
 
 function draw(view: ReportView): void {
   results.innerHTML = view.html;
-  if (notice) {
-    const note: HTMLParagraphElement = document.createElement("p");
-    note.className = "note";
-    note.textContent = notice;
-    results.prepend(note);
-  }
+  if (notice) showNotice(results, notice);
   summary.textContent = view.summary;
   summary.className = `summary summary--${view.status}`;
   root.dataset.status = view.status;
@@ -162,8 +153,8 @@ function draw(view: ReportView): void {
 }
 
 /** Results replaced by one problem: why the core could not answer. */
-function showProblem(line: string, title: string, detail: string): void {
-  results.replaceChildren(problemSection(title, detail));
+function showProblem(problem: Problem, line: string, title: string, detail: string): void {
+  results.replaceChildren(problemSection(problem, title, detail));
   summary.textContent = line;
   summary.className = "summary summary--problem";
   root.dataset.status = "problem";
@@ -245,7 +236,7 @@ results.addEventListener("click", (event: MouseEvent): void => {
   editors[pane].reveal(Number(jump.dataset.line), Number(jump.dataset.col));
 });
 
-setUpShare(shareButton, (): Request => state);
+setUpShare(shareButton, (): Request => state, refuseShare);
 
 // ---- Start. ----
 
@@ -255,9 +246,7 @@ async function shared(): Promise<void> {
   if (decoded.kind === "none") return;
   const request: Request | null = decoded.kind === "state" ? readRequest(decoded.state, choices()) : null;
   if (request) return load(request);
-  notice = decoded.kind === "too-large"
-    ? "This share link is too large to open (over 10 MB unpacked); showing the example instead."
-    : "This share link is damaged; showing the example instead.";
+  notice = linkNotice(decoded.kind === "too-large" ? "too-large" : "damaged");
 }
 
 function load(request: Request): void {

@@ -1,5 +1,7 @@
 //! The settings arguments of `json_schema_to_rust!`. Their syntax: the crate docs.
 
+use crate::codegen::{code, label};
+use json_schema_rs::diagnostics::{self, Diagnostic};
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, Discriminators, ExclusiveBounds,
     FormatMode, FormatTypes, InputFormat, IntegerSemantics, JsonSchemaSettings, MapType,
@@ -7,6 +9,7 @@ use json_schema_rs::{
     SpecVersion, TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats,
     UnknownProperties, UnknownSchemaUri, Visibility,
 };
+use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::reader::one_of;
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
@@ -69,40 +72,48 @@ impl Parse for SettingArg {
     fn parse(input: ParseStream<'_>) -> SynResult<Self> {
         let name: Ident = input.parse()?;
         input.parse::<Token![=]>()?;
-        let braced: bool = input.peek(syn::token::Brace);
-        let value: SettingValue = if name == "convert" && braced {
-            parse_conversions(input)?
-        } else if name == "replace" && braced {
-            parse_replacements(input)?
-        } else if name == "crates" && input.peek(syn::token::Bracket) {
-            let content;
-            let bracket = syn::bracketed!(content in input);
-            let items: Punctuated<LitStr, Token![,]> = Punctuated::parse_terminated(&content)?;
-            SettingValue::Strings(bracket.span.join(), items.into_iter().collect())
-        } else if input.peek(LitBool) {
-            SettingValue::Bool(input.parse()?)
-        } else if input.peek(Ident) {
-            SettingValue::Ident(input.parse()?)
-        } else if input.peek(LitStr) {
-            SettingValue::Str(input.parse()?)
-        } else if input.peek(syn::token::Bracket) {
-            let content;
-            let bracket = syn::bracketed!(content in input);
-            let items: Punctuated<Meta, Token![,]> = Punctuated::parse_terminated(&content)?;
-            SettingValue::List(bracket.span.join(), items.into_iter().collect())
-        } else if input.peek(syn::token::Brace) {
-            let content;
-            let brace = syn::braced!(content in input);
-            let args: Punctuated<SettingArg, Token![,]> = Punctuated::parse_terminated(&content)?;
-            SettingValue::Group(brace.span.join(), args.into_iter().collect())
-        } else {
-            return Err(input.error(
-                "expected a setting value: `true`, `false`, a variant name, a string, `[..]` or \
-                 `{..}`",
-            ));
-        };
+        // What syn itself raises inside the value is about this setting, not the macro's input.
+        let value: SettingValue = parse_value(&name, input)
+            .map_err(|error| codes::coded(error, code(diagnostics::INVALID_MACRO_SETTING)))?;
         Ok(SettingArg { name, value })
     }
+}
+
+/// The value of the setting `name`.
+fn parse_value(name: &Ident, input: ParseStream<'_>) -> SynResult<SettingValue> {
+    let braced: bool = input.peek(syn::token::Brace);
+    Ok(if name == "convert" && braced {
+        parse_conversions(input)?
+    } else if name == "replace" && braced {
+        parse_replacements(input)?
+    } else if name == "crates" && input.peek(syn::token::Bracket) {
+        let content;
+        let bracket = syn::bracketed!(content in input);
+        let items: Punctuated<LitStr, Token![,]> = Punctuated::parse_terminated(&content)?;
+        SettingValue::Strings(bracket.span.join(), items.into_iter().collect())
+    } else if input.peek(LitBool) {
+        SettingValue::Bool(input.parse()?)
+    } else if input.peek(Ident) {
+        SettingValue::Ident(input.parse()?)
+    } else if input.peek(LitStr) {
+        SettingValue::Str(input.parse()?)
+    } else if input.peek(syn::token::Bracket) {
+        let content;
+        let bracket = syn::bracketed!(content in input);
+        let items: Punctuated<Meta, Token![,]> = Punctuated::parse_terminated(&content)?;
+        SettingValue::List(bracket.span.join(), items.into_iter().collect())
+    } else if input.peek(syn::token::Brace) {
+        let content;
+        let brace = syn::braced!(content in input);
+        let args: Punctuated<SettingArg, Token![,]> = Punctuated::parse_terminated(&content)?;
+        SettingValue::Group(brace.span.join(), args.into_iter().collect())
+    } else {
+        return Err(input.error(label(
+            diagnostics::INVALID_MACRO_SETTING,
+            "expected a setting value: `true`, `false`, a variant name, a string, `[..]` or \
+             `{..}`",
+        )));
+    })
 }
 
 /// `{ schema => path, .. }`: each schema JSON tokens or a string literal holding JSON.
@@ -119,7 +130,13 @@ fn parse_conversions(input: ParseStream<'_>) -> SynResult<SettingValue> {
         };
         let schema: serde_json::Value =
             json_schema_rs::schema_value_from_str(&json).map_err(|error| {
-                syn::Error::new(span, format!("conversion schema is not JSON: {error}"))
+                syn::Error::new(
+                    span,
+                    label(
+                        diagnostics::INVALID_CONVERSION_SCHEMA,
+                        format!("conversion schema is not JSON: {error}"),
+                    ),
+                )
             })?;
         content.parse::<Token![=>]>()?;
         let ty: syn::Type = content.parse()?;
@@ -527,9 +544,12 @@ fn boolean(setting: &str, value: &SettingValue) -> SynResult<bool> {
         SettingValue::Bool(lit) => Ok(lit.value),
         _ => Err(syn::Error::new(
             value.span(),
-            format!(
-                "`{setting}` takes `true` or `false`, not `{}`",
-                value.written()
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!(
+                    "`{setting}` takes `true` or `false`, not `{}`",
+                    value.written()
+                ),
             ),
         )),
     }
@@ -541,7 +561,10 @@ fn string(setting: &str, value: &SettingValue) -> SynResult<String> {
         SettingValue::Str(lit) => Ok(lit.value()),
         _ => Err(syn::Error::new(
             value.span(),
-            format!("`{setting}` takes a string, not `{}`", value.written()),
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!("`{setting}` takes a string, not `{}`", value.written()),
+            ),
         )),
     }
 }
@@ -563,9 +586,12 @@ fn unknown_value(setting: &str, value: &SettingValue, names: &[&str]) -> syn::Er
     let written: String = value.written();
     syn::Error::new(
         value.span(),
-        format!(
-            "unknown value `{written}` for `{setting}`; expected {}",
-            one_of(names)
+        label(
+            diagnostics::INVALID_MACRO_SETTING,
+            format!(
+                "unknown value `{written}` for `{setting}`; expected {}",
+                one_of(names)
+            ),
         ),
     )
 }
@@ -584,7 +610,10 @@ fn index_set(_span: Span) -> SynResult<UniqueItemsType> {
 fn index_set(span: Span) -> SynResult<UniqueItemsType> {
     Err(syn::Error::new(
         span,
-        "`unique_items = IndexSet` needs the `indexmap` feature of `json-schema-rs-macro`",
+        label(
+            diagnostics::MISSING_MACRO_FEATURE,
+            "`unique_items = IndexSet` needs the `indexmap` feature of `json-schema-rs-macro`",
+        ),
     ))
 }
 
@@ -619,7 +648,10 @@ fn index_map(_span: Span) -> SynResult<MapType> {
 fn index_map(span: Span) -> SynResult<MapType> {
     Err(syn::Error::new(
         span,
-        "`map_type = IndexMap` needs the `indexmap` feature of `json-schema-rs-macro`",
+        label(
+            diagnostics::MISSING_MACRO_FEATURE,
+            "`map_type = IndexMap` needs the `indexmap` feature of `json-schema-rs-macro`",
+        ),
     ))
 }
 
@@ -645,7 +677,10 @@ fn list<'v>(setting: &str, value: &'v SettingValue) -> SynResult<&'v [Meta]> {
         SettingValue::List(_, items) => Ok(items),
         _ => Err(syn::Error::new(
             value.span(),
-            format!("`{setting}` takes a list `[..]`, not `{}`", value.written()),
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!("`{setting}` takes a list `[..]`, not `{}`", value.written()),
+            ),
         )),
     }
 }
@@ -667,7 +702,10 @@ fn derives(setting: &str, value: &SettingValue) -> SynResult<Vec<String>> {
             }
             _ => Err(syn::Error::new_spanned(
                 item,
-                format!("`{setting}` takes derive macro paths"),
+                label(
+                    diagnostics::INVALID_MACRO_SETTING,
+                    format!("`{setting}` takes derive macro paths"),
+                ),
             )),
         })
         .collect()
@@ -688,7 +726,10 @@ fn group<'v>(value: &'v SettingValue, what: &str) -> SynResult<&'v [SettingArg]>
         SettingValue::Group(_, args) => Ok(args),
         _ => Err(syn::Error::new(
             value.span(),
-            format!("{what} takes `{{..}}`, not `{}`", value.written()),
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!("{what} takes `{{..}}`, not `{}`", value.written()),
+            ),
         )),
     }
 }
@@ -719,22 +760,31 @@ fn patches(value: &SettingValue) -> SynResult<BTreeMap<String, TypePatch>> {
                         }
                         other => Err(syn::Error::new(
                             other.span(),
-                            format!("`rename` takes a string, not `{}`", other.written()),
+                            label(
+                                diagnostics::INVALID_MACRO_SETTING,
+                                format!("`rename` takes a string, not `{}`", other.written()),
+                            ),
                         )),
                     },
                     "derives" => derives("derives", &field.value).map(|d| patch.derives = d),
                     "attrs" => attrs("attrs", &field.value).map(|a| patch.attrs = a),
                     _ => Err(syn::Error::new(
                         field.name.span(),
-                        format!(
-                            "unknown patch field `{key}`; expected `rename`, `derives` or `attrs`"
+                        label(
+                            diagnostics::UNKNOWN_MACRO_SETTING,
+                            format!(
+                                "unknown patch field `{key}`; expected `rename`, `derives` or `attrs`"
+                            ),
                         ),
                     )),
                 }
             } else {
                 Err(syn::Error::new(
                     field.name.span(),
-                    format!("`{key}` is given more than once"),
+                    label(
+                        diagnostics::DUPLICATE_MACRO_SETTING,
+                        format!("`{key}` is given more than once"),
+                    ),
                 ))
             };
             if let Err(error) = result {
@@ -746,7 +796,10 @@ fn patches(value: &SettingValue) -> SynResult<BTreeMap<String, TypePatch>> {
                 &mut errors,
                 syn::Error::new(
                     entry.name.span(),
-                    format!("type `{name}` is patched more than once"),
+                    label(
+                        diagnostics::DUPLICATE_MACRO_SETTING,
+                        format!("type `{name}` is patched more than once"),
+                    ),
                 ),
             );
         }
@@ -766,9 +819,12 @@ fn conversions(value: &SettingValue) -> SynResult<Vec<TypeConversion>> {
             .collect()),
         other => Err(syn::Error::new(
             other.span(),
-            format!(
-                "`convert` takes `{{ schema => path, .. }}`, not `{}`",
-                other.written()
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!(
+                    "`convert` takes `{{ schema => path, .. }}`, not `{}`",
+                    other.written()
+                ),
             ),
         )),
     }
@@ -779,9 +835,12 @@ fn replacements(value: &SettingValue) -> SynResult<BTreeMap<String, String>> {
     let SettingValue::Replacements(_, entries) = value else {
         return Err(syn::Error::new(
             value.span(),
-            format!(
-                "`replace` takes `{{ Name = path, .. }}`, not `{}`",
-                value.written()
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!(
+                    "`replace` takes `{{ Name = path, .. }}`, not `{}`",
+                    value.written()
+                ),
             ),
         ));
     };
@@ -793,7 +852,10 @@ fn replacements(value: &SettingValue) -> SynResult<BTreeMap<String, String>> {
                 &mut errors,
                 syn::Error::new(
                     name.span(),
-                    format!("type `{name}` is replaced more than once"),
+                    label(
+                        diagnostics::DUPLICATE_MACRO_SETTING,
+                        format!("type `{name}` is replaced more than once"),
+                    ),
                 ),
             );
         }
@@ -810,23 +872,31 @@ fn crates(value: &SettingValue) -> SynResult<BTreeMap<String, CrateSpec>> {
     let SettingValue::Strings(_, specs) = value else {
         return Err(syn::Error::new(
             value.span(),
-            format!(
-                "`crates` takes `[\"[rename=]crate@version\", ..]`, not `{}`",
-                value.written()
+            label(
+                diagnostics::INVALID_MACRO_SETTING,
+                format!(
+                    "`crates` takes `[\"[rename=]crate@version\", ..]`, not `{}`",
+                    value.written()
+                ),
             ),
         ));
     };
     let mut out: BTreeMap<String, CrateSpec> = BTreeMap::new();
     let mut errors: Option<syn::Error> = None;
     for lit in specs {
-        let error: Option<String> = match CrateSpec::parse_named(&lit.value()) {
-            Ok((name, spec)) => out
-                .insert(name.clone(), spec)
-                .map(|_| format!("crate `{name}` is listed more than once")),
-            Err(message) => Some(message),
-        };
-        if let Some(message) = error {
-            crate::codegen::push_error(&mut errors, syn::Error::new(lit.span(), message));
+        let problem: Option<(&'static Diagnostic, String)> =
+            match CrateSpec::parse_named(&lit.value()) {
+                Ok((name, spec)) => out.insert(name.clone(), spec).map(|_| {
+                    (
+                        diagnostics::DUPLICATE_MACRO_SETTING,
+                        format!("crate `{name}` is listed more than once"),
+                    )
+                }),
+                Err(message) => Some((diagnostics::INVALID_MACRO_SETTING, message)),
+            };
+        if let Some((diagnostic, message)) = problem {
+            let error: syn::Error = syn::Error::new(lit.span(), label(diagnostic, message));
+            crate::codegen::push_error(&mut errors, error);
         }
     }
     match errors {
@@ -971,10 +1041,13 @@ fn apply_json_schema(overrides: &mut Overrides, setting: &str, arg: &SettingArg)
 fn unknown_setting(arg: &SettingArg) -> syn::Error {
     syn::Error::new(
         arg.name.span(),
-        format!(
-            "unknown setting `{}`; expected {}",
-            arg.name,
-            one_of(&SETTING_NAMES)
+        label(
+            diagnostics::UNKNOWN_MACRO_SETTING,
+            format!(
+                "unknown setting `{}`; expected {}",
+                arg.name,
+                one_of(&SETTING_NAMES)
+            ),
         ),
     )
 }
@@ -995,7 +1068,10 @@ pub(crate) fn resolve(args: &[SettingArg]) -> SynResult<MacroSettings> {
         } else {
             Err(syn::Error::new(
                 arg.name.span(),
-                format!("setting `{setting}` is given more than once"),
+                label(
+                    diagnostics::DUPLICATE_MACRO_SETTING,
+                    format!("setting `{setting}` is given more than once"),
+                ),
             ))
         };
         if let Err(error) = result {
@@ -1230,7 +1306,7 @@ mod tests {
     #[test]
     fn unknown_setting_is_an_error_at_its_name() {
         let expected: Vec<Located> = vec![(
-            "unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
+            "[JSRS03039] unknown-macro-setting: unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
              `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
              `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, \
              `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
@@ -1246,7 +1322,7 @@ mod tests {
     #[test]
     fn unknown_enum_value_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "unknown value `None` for `dedupe_mode`; expected `Disabled`, `Functional` or `Full`"
+            "[JSRS03041] invalid-macro-setting: unknown value `None` for `dedupe_mode`; expected `Disabled`, `Functional` or `Full`"
                 .to_string(),
             1,
             14,
@@ -1258,7 +1334,7 @@ mod tests {
     #[test]
     fn boolean_for_enum_setting_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "unknown value `true` for `ref_siblings`; expected `Ignored` or `Evaluated`"
+            "[JSRS03041] invalid-macro-setting: unknown value `true` for `ref_siblings`; expected `Ignored` or `Evaluated`"
                 .to_string(),
             1,
             15,
@@ -1270,7 +1346,7 @@ mod tests {
     #[test]
     fn identifier_for_flag_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "`self_validating` takes `true` or `false`, not `On`".to_string(),
+            "[JSRS03041] invalid-macro-setting: `self_validating` takes `true` or `false`, not `On`".to_string(),
             1,
             18,
         )];
@@ -1281,7 +1357,8 @@ mod tests {
     #[test]
     fn identifier_for_root_name_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "`root_name` takes a string, not `Config`".to_string(),
+            "[JSRS03041] invalid-macro-setting: `root_name` takes a string, not `Config`"
+                .to_string(),
             1,
             12,
         )];
@@ -1292,7 +1369,7 @@ mod tests {
     #[test]
     fn unknown_visibility_value_lists_variants() {
         let expected: Vec<Located> = vec![(
-            "unknown value `Private` for `visibility`; expected `Public` or `Crate`".to_string(),
+            "[JSRS03041] invalid-macro-setting: unknown value `Private` for `visibility`; expected `Public` or `Crate`".to_string(),
             1,
             13,
         )];
@@ -1303,7 +1380,7 @@ mod tests {
     #[test]
     fn unknown_unique_items_value_lists_index_set() {
         let expected: Vec<Located> = vec![(
-            "unknown value `Set` for `unique_items`; expected `Vec`, `HashSet`, `BTreeSet` or \
+            "[JSRS03041] invalid-macro-setting: unknown value `Set` for `unique_items`; expected `Vec`, `HashSet`, `BTreeSet` or \
              `IndexSet`"
                 .to_string(),
             1,
@@ -1316,7 +1393,7 @@ mod tests {
     #[test]
     fn unknown_map_type_value_lists_index_map() {
         let expected: Vec<Located> = vec![(
-            "unknown value `Map` for `map_type`; expected `BTreeMap`, `HashMap` or `IndexMap`"
+            "[JSRS03041] invalid-macro-setting: unknown value `Map` for `map_type`; expected `BTreeMap`, `HashMap` or `IndexMap`"
                 .to_string(),
             1,
             11,
@@ -1340,7 +1417,7 @@ mod tests {
     #[cfg(not(feature = "indexmap"))]
     fn index_map_without_feature_is_an_error_naming_the_feature() {
         let expected: Vec<Located> = vec![(
-            "`map_type = IndexMap` needs the `indexmap` feature of `json-schema-rs-macro`"
+            "[JSRS03042] missing-macro-feature: `map_type = IndexMap` needs the `indexmap` feature of `json-schema-rs-macro`"
                 .to_string(),
             1,
             11,
@@ -1353,12 +1430,12 @@ mod tests {
     fn repeated_setting_is_an_error_at_each_repeat() {
         let expected: Vec<Located> = vec![
             (
-                "setting `dedupe_mode` is given more than once".to_string(),
+                "[JSRS03040] duplicate-macro-setting: setting `dedupe_mode` is given more than once".to_string(),
                 1,
                 24,
             ),
             (
-                "setting `dedupe_mode` is given more than once".to_string(),
+                "[JSRS03040] duplicate-macro-setting: setting `dedupe_mode` is given more than once".to_string(),
                 1,
                 44,
             ),
@@ -1372,7 +1449,7 @@ mod tests {
     fn every_problem_is_its_own_error() {
         let expected: Vec<Located> = vec![
             (
-                "unknown setting `colour`; expected `model_name_source`, `dedupe_mode`, \
+                "[JSRS03039] unknown-macro-setting: unknown setting `colour`; expected `model_name_source`, `dedupe_mode`, \
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, \
                  `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
@@ -1382,7 +1459,7 @@ mod tests {
                 0,
             ),
             (
-                "unknown value `Draft08` for `forced_spec_version`; expected `Draft00`, \
+                "[JSRS03041] invalid-macro-setting: unknown value `Draft08` for `forced_spec_version`; expected `Draft00`, \
                  `Draft01`, `Draft02`, `Draft03`, `Draft04`, `Draft05`, `Draft06`, `Draft07`, \
                  `Draft201909` or `Draft202012`"
                     .to_string(),
@@ -1390,7 +1467,7 @@ mod tests {
                 22,
             ),
             (
-                "`constrained_newtypes` takes `true` or `false`, not `yes`".to_string(),
+                "[JSRS03041] invalid-macro-setting: `constrained_newtypes` takes `true` or `false`, not `yes`".to_string(),
                 3,
                 23,
             ),
@@ -1415,7 +1492,7 @@ mod tests {
     #[cfg(not(feature = "indexmap"))]
     fn index_set_without_feature_is_an_error_naming_the_feature() {
         let expected: Vec<Located> = vec![(
-            "`unique_items = IndexSet` needs the `indexmap` feature of `json-schema-rs-macro`"
+            "[JSRS03042] missing-macro-feature: `unique_items = IndexSet` needs the `indexmap` feature of `json-schema-rs-macro`"
                 .to_string(),
             1,
             15,
@@ -1427,7 +1504,8 @@ mod tests {
     #[test]
     fn non_list_for_extra_derives_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "`extra_derives` takes a list `[..]`, not `Hash`".to_string(),
+            "[JSRS03041] invalid-macro-setting: `extra_derives` takes a list `[..]`, not `Hash`"
+                .to_string(),
             1,
             16,
         )];
@@ -1438,7 +1516,8 @@ mod tests {
     #[test]
     fn derive_that_is_not_a_path_is_an_error_at_it() {
         let expected: Vec<Located> = vec![(
-            "`extra_derives` takes derive macro paths".to_string(),
+            "[JSRS03041] invalid-macro-setting: `extra_derives` takes derive macro paths"
+                .to_string(),
             1,
             23,
         )];
@@ -1448,7 +1527,11 @@ mod tests {
 
     #[test]
     fn non_group_for_patch_is_an_error_at_the_value() {
-        let expected: Vec<Located> = vec![("`patch` takes `{..}`, not `[..]`".to_string(), 1, 8)];
+        let expected: Vec<Located> = vec![(
+            "[JSRS03041] invalid-macro-setting: `patch` takes `{..}`, not `[..]`".to_string(),
+            1,
+            8,
+        )];
         let actual: Vec<Located> = errors("patch = []");
         assert_eq!(expected, actual);
     }
@@ -1457,17 +1540,17 @@ mod tests {
     fn patch_field_errors_are_collected_at_each_field() {
         let expected: Vec<Located> = vec![
             (
-                "`rename` takes a string, not `Vegetable`".to_string(),
+                "[JSRS03041] invalid-macro-setting: `rename` takes a string, not `Vegetable`".to_string(),
                 1,
                 27,
             ),
             (
-                "unknown patch field `derive`; expected `rename`, `derives` or `attrs`".to_string(),
+                "[JSRS03039] unknown-macro-setting: unknown patch field `derive`; expected `rename`, `derives` or `attrs`".to_string(),
                 1,
                 38,
             ),
             (
-                "the patch for `Fruit` takes `{..}`, not `true`".to_string(),
+                "[JSRS03041] invalid-macro-setting: the patch for `Fruit` takes `{..}`, not `true`".to_string(),
                 1,
                 65,
             ),
@@ -1479,8 +1562,11 @@ mod tests {
 
     #[test]
     fn type_patched_twice_is_an_error_at_its_second_name() {
-        let expected: Vec<Located> =
-            vec![("type `Veg` is patched more than once".to_string(), 1, 20)];
+        let expected: Vec<Located> = vec![(
+            "[JSRS03040] duplicate-macro-setting: type `Veg` is patched more than once".to_string(),
+            1,
+            20,
+        )];
         let actual: Vec<Located> = errors("patch = { Veg = {}, Veg = {} }");
         assert_eq!(expected, actual);
     }
@@ -1514,7 +1600,7 @@ mod tests {
     #[test]
     fn conversion_schema_with_a_key_given_twice_is_an_error_at_it() {
         let expected: (String, usize, usize) = (
-            "conversion schema is not JSON: duplicate field `k` at line 1 column 19".to_string(),
+            "[JSRS03012] invalid-conversion-schema: conversion schema is not JSON: duplicate field `k` at line 1 column 19".to_string(),
             1,
             12,
         );
@@ -1535,7 +1621,7 @@ mod tests {
     #[test]
     fn conversion_schema_that_is_not_json_is_an_error_at_it() {
         let expected: (String, usize, usize) = (
-            "conversion schema is not JSON: key must be a string at line 1 column 2".to_string(),
+            "[JSRS03012] invalid-conversion-schema: conversion schema is not JSON: key must be a string at line 1 column 2".to_string(),
             1,
             12,
         );
@@ -1555,7 +1641,7 @@ mod tests {
     #[test]
     fn non_group_for_convert_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "`convert` takes `{ schema => path, .. }`, not `[..]`".to_string(),
+            "[JSRS03041] invalid-macro-setting: `convert` takes `{ schema => path, .. }`, not `[..]`".to_string(),
             1,
             10,
         )];
@@ -1566,7 +1652,8 @@ mod tests {
     #[test]
     fn non_group_for_replace_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "`replace` takes `{ Name = path, .. }`, not `true`".to_string(),
+            "[JSRS03041] invalid-macro-setting: `replace` takes `{ Name = path, .. }`, not `true`"
+                .to_string(),
             1,
             10,
         )];
@@ -1576,8 +1663,12 @@ mod tests {
 
     #[test]
     fn type_replaced_twice_is_an_error_at_its_second_name() {
-        let expected: Vec<Located> =
-            vec![("type `Veg` is replaced more than once".to_string(), 1, 24)];
+        let expected: Vec<Located> = vec![(
+            "[JSRS03040] duplicate-macro-setting: type `Veg` is replaced more than once"
+                .to_string(),
+            1,
+            24,
+        )];
         let actual: Vec<Located> = errors("replace = { Veg = a::B, Veg = c::D }");
         assert_eq!(expected, actual);
     }
@@ -1614,7 +1705,7 @@ mod tests {
     #[test]
     fn non_list_for_crates_is_an_error_at_the_value() {
         let expected: Vec<Located> = vec![(
-            "`crates` takes `[\"[rename=]crate@version\", ..]`, not `true`".to_string(),
+            "[JSRS03041] invalid-macro-setting: `crates` takes `[\"[rename=]crate@version\", ..]`, not `true`".to_string(),
             1,
             9,
         )];
@@ -1625,7 +1716,7 @@ mod tests {
     #[test]
     fn crate_that_does_not_parse_is_an_error_at_it() {
         let expected: Vec<Located> = vec![(
-            "crate `my-types` is not of the form `[rename=]crate@version`".to_string(),
+            "[JSRS03041] invalid-macro-setting: crate `my-types` is not of the form `[rename=]crate@version`".to_string(),
             1,
             10,
         )];
@@ -1635,8 +1726,11 @@ mod tests {
 
     #[test]
     fn crate_listed_twice_is_an_error_at_its_second_spec() {
-        let expected: Vec<Located> =
-            vec![("crate `a` is listed more than once".to_string(), 1, 17)];
+        let expected: Vec<Located> = vec![(
+            "[JSRS03040] duplicate-macro-setting: crate `a` is listed more than once".to_string(),
+            1,
+            17,
+        )];
         let actual: Vec<Located> = errors(r#"crates = ["a@1", "b=a@2"]"#);
         assert_eq!(expected, actual);
     }

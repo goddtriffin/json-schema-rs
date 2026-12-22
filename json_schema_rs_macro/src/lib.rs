@@ -126,6 +126,7 @@ mod settings;
 use codegen::json_schema_to_rust_impl;
 use derive::expand_to_json_schema;
 use deserialize::expand_deserialize;
+use json_schema_rs_reverse_core::codes::{self, Code};
 use json_schema_rs_reverse_core::reader::crate_path;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -153,14 +154,17 @@ struct TransparentTypeThatHoldsItself;
 /// Implements `json_schema_rs::ToJsonSchema` for a struct or enum: see the [crate docs](crate).
 #[proc_macro_derive(ToJsonSchema, attributes(json_schema))]
 pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
-    let input: DeriveInput = syn::parse_macro_input!(input as DeriveInput);
+    let input: DeriveInput = match syn::parse(input) {
+        Ok(input) => input,
+        Err(e) => return compile_error(e, codes::RUST_SYNTAX),
+    };
     let check: SynResult<TokenStream2> = version_check(&input);
     match expand_to_json_schema(&input).and_then(|stream| {
         let check: TokenStream2 = check?;
         Ok(quote! { #stream #check })
     }) {
         Ok(stream) => stream.into(),
-        Err(e) => e.to_compile_error().into(),
+        Err(e) => compile_error(e, codes::INVALID_ATTRIBUTE),
     }
 }
 
@@ -194,14 +198,22 @@ pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
 /// `#[json_schema(crate = "path")]` names the library's path (default `::json_schema_rs`).
 #[proc_macro_derive(Deserialize, attributes(serde, json_schema))]
 pub fn derive_deserialize(input: TokenStream) -> TokenStream {
-    let input: DeriveInput = syn::parse_macro_input!(input as DeriveInput);
+    let input: DeriveInput = match syn::parse(input) {
+        Ok(input) => input,
+        Err(e) => return compile_error(e, codes::RUST_SYNTAX),
+    };
     match expand_deserialize(&input).and_then(|stream| {
         let check: TokenStream2 = version_check(&input)?;
         Ok(quote! { #stream #check })
     }) {
         Ok(stream) => stream.into(),
-        Err(e) => e.to_compile_error().into(),
+        Err(e) => compile_error(e, codes::INVALID_ATTRIBUTE),
     }
+}
+
+/// `error` as `compile_error!`s. Those syn raised itself have no code: they get `fallback`'s.
+fn compile_error(error: syn::Error, fallback: Code) -> TokenStream {
+    codes::coded(error, fallback).to_compile_error().into()
 }
 
 /// The compile-time check that the library (at its `#[json_schema(crate = "...")]` path) is this crate's release
@@ -216,11 +228,11 @@ fn version_check(input: &DeriveInput) -> SynResult<TokenStream2> {
 /// The error a derive gives when the library is not `version`, this crate's own: the library cannot name the
 /// macro's version itself, so the macro builds the message.
 fn version_mismatch_message(version: &str) -> String {
-    format!(
+    codes::MACRO_VERSION_MISMATCH.label(format!(
         "json-schema-rs-macro {version} needs json-schema-rs {version} exactly, but this build has another \
          json-schema-rs version. Pin both to the same exact version with `=`: json-schema-rs = \"={version}\" \
          and json-schema-rs-macro = \"={version}\" in Cargo.toml"
-    )
+    ))
 }
 
 /// Generates Rust types from JSON Schema literals and settings: see the [crate docs](crate). Needs
@@ -231,7 +243,10 @@ pub fn json_schema_to_rust(input: TokenStream) -> TokenStream {
     let result = json_schema_to_rust_impl(input.into());
     match result {
         Ok(stream) => proc_macro::TokenStream::from(stream),
-        Err(e) => syn::Error::to_compile_error(&e).into(),
+        Err(e) => compile_error(
+            e,
+            codegen::code(json_schema_rs::diagnostics::INVALID_MACRO_INPUT),
+        ),
     }
 }
 
@@ -243,7 +258,7 @@ mod tests {
     fn version_mismatch_message_names_the_version_and_the_fix() {
         assert_eq!(
             version_mismatch_message("1.2.3"),
-            "json-schema-rs-macro 1.2.3 needs json-schema-rs 1.2.3 exactly, but this build has another \
+            "[JSRS05040] macro-version-mismatch: json-schema-rs-macro 1.2.3 needs json-schema-rs 1.2.3 exactly, but this build has another \
              json-schema-rs version. Pin both to the same exact version with `=`: json-schema-rs = \"=1.2.3\" \
              and json-schema-rs-macro = \"=1.2.3\" in Cargo.toml"
         );

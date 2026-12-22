@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use json_schema_rs::diagnostics;
+use json_schema_rs::diagnostics::{self, Diagnostic};
 
 use crate::codegen::{CodegenOutcome, CodegenReport};
 #[cfg(feature = "reverse")]
@@ -131,13 +131,15 @@ pub fn status(report: &Report) -> &'static str {
 /// The results pane when the documents could not be read (a damaged shared link).
 #[must_use]
 pub fn unreadable(error: &str) -> String {
-    format!(
-        "<section class=\"result result--problem\"><h2 class=\"result__head\">\
+    let problem: &'static Diagnostic = diagnostics::PLAYGROUND_REQUEST_UNREADABLE;
+    let mut out: String = "<section class=\"result result--problem\"><h2 class=\"result__head\">\
          <span class=\"badge badge--problem\">Error</span>\
          <span class=\"result__name\">The documents could not be read</span></h2>\
-         <ol class=\"errors\"><li class=\"error\"><p class=\"error__message\">{}</p></li></ol></section>",
-        escape(error)
-    )
+         <ol class=\"errors\">"
+        .to_string();
+    open_problem(&mut out, problem.code, problem.name, error);
+    out.push_str("</li></ol></section>");
+    out
 }
 
 /// The results pane's contents.

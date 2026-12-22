@@ -2,11 +2,13 @@
 //! need).
 
 use crate::settings::{self, MacroSettings, SettingArg};
+use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::sanitizers::{path_stem, unique_module_names};
 use json_schema_rs::{
     CodeGenBackend, CodeGenInput, FileRetriever, InputFormat, JsonSchemaSettings, Retrieve,
     RetrieveError, Schema, file_path, file_uri,
 };
+use json_schema_rs_reverse_core::codes::Code;
 use proc_macro2::Span;
 use quote::quote;
 use serde_json::Value;
@@ -37,7 +39,10 @@ impl Parse for MacroInput {
                 if !settings.is_empty() {
                     return Err(syn::Error::new(
                         literal.span(),
-                        "schema literals come before the settings",
+                        label(
+                            diagnostics::INVALID_MACRO_INPUT,
+                            "schema literals come before the settings",
+                        ),
                     ));
                 }
                 literals.push(literal);
@@ -99,6 +104,37 @@ pub(crate) fn push_error(errors: &mut Option<syn::Error>, error: syn::Error) {
     }
 }
 
+/// `message` after `diagnostic`'s code and name (see [`Code::label`]).
+pub(crate) fn label(diagnostic: &'static Diagnostic, message: impl std::fmt::Display) -> String {
+    code(diagnostic).label(message)
+}
+
+/// The code and name of a registry entry.
+pub(crate) const fn code(diagnostic: &'static Diagnostic) -> Code {
+    Code {
+        code: diagnostic.code,
+        name: diagnostic.name,
+    }
+}
+
+/// Add each problem `error` reports to `errors`, at `span`, with its own code and `prefix` before its message.
+fn push_problems<E: HasDiagnostic + std::fmt::Display>(
+    errors: &mut Option<syn::Error>,
+    span: Span,
+    error: &E,
+    prefix: &str,
+) {
+    for (diagnostic, problem) in error.problems() {
+        push_error(
+            errors,
+            syn::Error::new(
+                span,
+                label(diagnostic, format!("{prefix}{}", message(&problem))),
+            ),
+        );
+    }
+}
+
 /// The parsed input schemas, each with its retrieval URI, the module name and span for each,
 /// and the `include_bytes!` argument for each path input.
 struct LoadedSchemas {
@@ -135,7 +171,13 @@ fn load_schemas(
                 Err(e) => {
                     push_error(
                         &mut errors,
-                        syn::Error::new(lit.span(), format!("failed to read schema file {s}: {e}")),
+                        syn::Error::new(
+                            lit.span(),
+                            label(
+                                diagnostics::READ_FAILED,
+                                format!("failed to read schema file {s}: {e}"),
+                            ),
+                        ),
                     );
                     continue;
                 }
@@ -170,10 +212,7 @@ fn load_schemas(
             }
             Err(parse_errors) => {
                 for parse_error in parse_errors {
-                    push_error(
-                        &mut errors,
-                        syn::Error::new(lit.span(), message(&parse_error)),
-                    );
+                    push_problems(&mut errors, lit.span(), &parse_error, "");
                 }
             }
         }
@@ -193,13 +232,32 @@ fn load_schemas(
     })
 }
 
+/// The items of `code`, the `what` code codegen wrote. An error here is a bug in codegen.
+fn parse_generated(code: Vec<u8>, span: Span, what: &str) -> SynResult<Vec<syn::Item>> {
+    let unparsable = |problem: String| {
+        syn::Error::new(span, label(diagnostics::UNPARSABLE_GENERATED_CODE, problem))
+    };
+    let text: String = String::from_utf8(code)
+        .map_err(|e| unparsable(format!("{what} code was not UTF-8: {e}")))?;
+    let file: syn::File =
+        syn::parse_str(&text).map_err(|e| unparsable(format!("{what} Rust did not parse: {e}")))?;
+    Ok(file.items)
+}
+
 pub(crate) fn json_schema_to_rust_impl(
     input: proc_macro2::TokenStream,
 ) -> SynResult<proc_macro2::TokenStream> {
     let schema_inputs: MacroInput = syn::parse2(input)?;
     let settings: MacroSettings = settings::resolve(&schema_inputs.settings)?;
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
-        .map_err(|_| syn::Error::new(Span::call_site(), "CARGO_MANIFEST_DIR not set"))?;
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
+        syn::Error::new(
+            Span::call_site(),
+            label(
+                diagnostics::MISSING_MANIFEST_DIR,
+                "CARGO_MANIFEST_DIR not set",
+            ),
+        )
+    })?;
 
     // Every file read here is also `include_bytes!`ed into an unused constant, so Cargo rebuilds
     // the crate when it changes (DESIGN.md, *Entry points*).
@@ -232,12 +290,15 @@ pub(crate) fn json_schema_to_rust_impl(
     }
     let backend = json_schema_rs::RustBackend;
     let output: json_schema_rs::GenerateRustOutput =
-        backend.generate(&input, &settings.code_gen).map_err(|e| {
-            syn::Error::new(
-                Span::call_site(),
-                format!("codegen failed: {}", message(&e)),
-            )
-        })?;
+        match backend.generate(&input, &settings.code_gen) {
+            Ok(output) => output,
+            Err(error) => {
+                let mut errors: Option<syn::Error> = None;
+                push_problems(&mut errors, Span::call_site(), &error, "codegen failed: ");
+                // A single error reports itself, and a list of them is an `ErrorList`.
+                return Err(errors.expect("a problem: an `ErrorList` is never empty"));
+            }
+        };
 
     drop(input);
     let manifest_root: PathBuf = Path::new(&manifest_dir)
@@ -257,28 +318,16 @@ pub(crate) fn json_schema_to_rust_impl(
     );
 
     let mut modules = Vec::new();
-    if let Some(shared_bytes) = &output.shared {
-        let rust_str = String::from_utf8(shared_bytes.clone()).map_err(|e| {
-            syn::Error::new(Span::call_site(), format!("shared code was not UTF-8: {e}"))
-        })?;
-        let file: syn::File = syn::parse_str(&rust_str).map_err(|e| {
-            syn::Error::new(Span::call_site(), format!("shared Rust did not parse: {e}"))
-        })?;
-        let items = &file.items;
+    if let Some(shared) = output.shared {
+        let items: Vec<syn::Item> = parse_generated(shared, Span::call_site(), "shared")?;
         modules.push(quote! {
             pub mod shared {
                 #(#items)*
             }
         });
     }
-    for ((mod_name, span), bytes) in mod_names.into_iter().zip(output.per_schema) {
-        let rust_str = String::from_utf8(bytes)
-            .map_err(|e| syn::Error::new(span, format!("generated code was not UTF-8: {e}")))?;
-
-        let file: syn::File = syn::parse_str(&rust_str)
-            .map_err(|e| syn::Error::new(span, format!("generated Rust did not parse: {e}")))?;
-
-        let items = &file.items;
+    for ((mod_name, span), code) in mod_names.into_iter().zip(output.per_schema) {
+        let items: Vec<syn::Item> = parse_generated(code, span, "generated")?;
         let mod_ident = syn::Ident::new(&mod_name, span);
         modules.push(quote! {
             pub mod #mod_ident {
@@ -295,9 +344,9 @@ pub(crate) fn json_schema_to_rust_impl(
 
 /// `error`'s message, a lenient setting's fix in the macro's words (the setting to add) in place
 /// of the library's (DESIGN.md, *Lenient `$ref` spelling*).
-fn message(error: &impl std::fmt::Display) -> String {
-    json_schema_rs::diagnostics::spell_fixes(
-        &error.to_string(),
+fn message(error: &str) -> String {
+    diagnostics::spell_fixes(
+        error,
         "add `lenient_refs = true`",
         "add `lenient_booleans = true`",
     )
@@ -338,7 +387,7 @@ mod tests {
     #[test]
     fn literal_after_setting_is_an_error_at_the_literal() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "schema literals come before the settings".to_string(),
+            "[JSRS03038] invalid-macro-input: schema literals come before the settings".to_string(),
             1,
             48,
         )];
@@ -351,7 +400,7 @@ mod tests {
     #[test]
     fn setting_without_value_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "expected a setting value: `true`, `false`, a variant name, a string, `[..]` or `{..}`"
+            "[JSRS03041] invalid-macro-setting: expected a setting value: `true`, `false`, a variant name, a string, `[..]` or `{..}`"
                 .to_string(),
             1,
             38,
@@ -362,10 +411,64 @@ mod tests {
     }
 
     #[test]
+    fn wrong_kind_inside_a_setting_s_value_is_an_error_at_it() {
+        let error = |message: &str, column: usize| -> Vec<(String, usize, usize)> {
+            vec![(message.to_string(), 1, column)]
+        };
+        let expected: Vec<Vec<(String, usize, usize)>> = vec![
+            error(
+                "[JSRS03041] invalid-macro-setting: expected string literal",
+                16,
+            ),
+            error(
+                "[JSRS03041] invalid-macro-setting: expected one of: `for`, parentheses, `unsafe`, `fn`, `extern`, identifier, `::`, `<`, `dyn`, square brackets, `*`, `&`, `!`, `impl`, `_`, lifetime",
+                25,
+            ),
+            error("[JSRS03041] invalid-macro-setting: expected `=>`", 21),
+            error("[JSRS03041] invalid-macro-setting: expected identifier", 23),
+        ];
+        let actual: Vec<Vec<(String, usize, usize)>> = [
+            r#""{}", crates = [1]"#,
+            r#""{}", replace = { Root = 1 }"#,
+            r#""{}", convert = { {} 1 }"#,
+            r#""{}", extra_derives = [1]"#,
+        ]
+        .iter()
+        .map(|source: &&str| expansion_errors(source))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The value's own code stays, at any depth; outside a value there is none here, so the entry point
+    /// gives `invalid-macro-input`.
+    #[test]
+    fn only_errors_without_a_code_inside_a_value_become_invalid_macro_setting() {
+        let expected: Vec<String> = vec![
+            "[JSRS03041] invalid-macro-setting: expected a setting value: `true`, `false`, a variant name, a string, `[..]` or `{..}`".to_string(),
+            "[JSRS03012] invalid-conversion-schema: conversion schema is not JSON: expected ident at line 1 column 2".to_string(),
+            "expected `=`".to_string(),
+            "expected `,`".to_string(),
+        ];
+        let actual: Vec<String> = [
+            r#""{}", patch = { Root = { rename = 1 } }"#,
+            r#""{}", convert = { nope => u8 }"#,
+            r#""{}", dedupe_mode Full"#,
+            r#""{}", dedupe_mode = Full 1"#,
+        ]
+        .iter()
+        .flat_map(|source: &&str| expansion_errors(source))
+        .map(|(message, _, _): (String, usize, usize)| message)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn schema_with_a_key_given_twice_is_an_error() {
         let error = |key: &str, column: usize| -> Vec<(String, usize, usize)> {
             vec![(
-                format!("invalid JSON Schema: duplicate field `{key}` at line 1 column {column}"),
+                format!(
+                    "[JSRS01001] invalid-json: invalid JSON Schema: duplicate field `{key}` at line 1 column {column}"
+                ),
                 1,
                 0,
             )]
@@ -388,8 +491,12 @@ mod tests {
 
     #[test]
     fn disallow_unknown_fields_rejects_unknown_key() {
-        let expected: Vec<(String, usize, usize)> =
-            vec![(r#"unknown keyword "colour" at root"#.to_string(), 1, 0)];
+        let expected: Vec<(String, usize, usize)> = vec![(
+            r#"[JSRS01002] disallowed-unknown-keyword: unknown keyword "colour" at root"#
+                .to_string(),
+            1,
+            0,
+        )];
         let actual: Vec<(String, usize, usize)> = expansion_errors(
             r##"r#"{"type":"string","colour":"blue"}"#, disallow_unknown_fields = true"##,
         );
@@ -399,7 +506,7 @@ mod tests {
     #[test]
     fn ref_with_angle_brackets_names_the_lenient_refs_setting() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "codegen failed: schema at index 0: $ref \"#/$defs/A<B>\" at root is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; add `lenient_refs = true` to read it as \"#/$defs/A%3CB%3E\""
+            "[JSRS06020] ref-needs-encoding: codegen failed: schema at index 0: $ref \"#/$defs/A<B>\" at root is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; add `lenient_refs = true` to read it as \"#/$defs/A%3CB%3E\""
                 .to_string(),
             1,
             0,
@@ -422,7 +529,7 @@ mod tests {
     #[test]
     fn draft4_boolean_subschema_names_the_lenient_booleans_setting() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: add `lenient_booleans = true` to read true as {} and false as {\"not\": {}}"
+            "[JSRS01026] boolean-subschema: invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: add `lenient_booleans = true` to read true as {} and false as {\"not\": {}}"
                 .to_string(),
             1,
             0,
@@ -445,9 +552,9 @@ mod tests {
     #[test]
     fn every_unknown_key_is_its_own_error() {
         let expected: Vec<(String, usize, usize)> = vec![
-            (r#"unknown keyword "colour" at root"#.to_string(), 1, 0),
+            (r#"[JSRS01002] disallowed-unknown-keyword: unknown keyword "colour" at root"#.to_string(), 1, 0),
             (
-                r#"unknown keyword "size" at /properties/a"#.to_string(),
+                r#"[JSRS01002] disallowed-unknown-keyword: unknown keyword "size" at /properties/a"#.to_string(),
                 1,
                 0,
             ),
@@ -462,18 +569,18 @@ mod tests {
     fn every_failing_literal_is_reported() {
         let expected: Vec<(String, usize, usize)> = vec![
             (
-                "invalid \"minimum\" value \"x\" at root: expected a number".to_string(),
+                "[JSRS01003] invalid-keyword-value: invalid \"minimum\" value \"x\" at root: expected a number".to_string(),
                 1,
                 0,
             ),
             (
-                "failed to read schema file missing.json: No such file or directory (os error 2)"
+                "[JSRS01004] read-failed: failed to read schema file missing.json: No such file or directory (os error 2)"
                     .to_string(),
                 1,
                 22,
             ),
             (
-                "invalid \"maximum\" value \"y\" at root: expected a number".to_string(),
+                "[JSRS01003] invalid-keyword-value: invalid \"maximum\" value \"y\" at root: expected a number".to_string(),
                 1,
                 38,
             ),
@@ -494,7 +601,8 @@ mod tests {
     #[test]
     fn unknown_schema_uri_reject_rejects_unrecognised_schema() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            r#"unknown $schema "https://example.com/meta""#.to_string(),
+            r#"[JSRS01005] unknown-schema-uri: unknown $schema "https://example.com/meta""#
+                .to_string(),
             1,
             0,
         )];
@@ -507,7 +615,7 @@ mod tests {
     #[test]
     fn metaschema_check_validate_rejects_a_nonconforming_schema() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            r#"does not conform to its metaschema: /required: array has duplicate items (value: "a")"#
+            r#"[JSRS01008] metaschema-violation: does not conform to its metaschema: /required: array has duplicate items (value: "a")"#
                 .to_string(),
             1,
             0,
@@ -521,7 +629,7 @@ mod tests {
     #[test]
     fn input_format_openapi_rejects_a_document_without_openapi_field() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            r#"not an OpenAPI 3.x document: no string "openapi" field"#.to_string(),
+            r#"[JSRS01012] openapi-missing-version: not an OpenAPI 3.x document: no string "openapi" field"#.to_string(),
             1,
             0,
         )];
@@ -542,7 +650,8 @@ mod tests {
     #[test]
     fn openapi_schema_naming_no_component_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            r#"no schema "Cat" in "components/schemas""#.to_string(),
+            r#"[JSRS01015] openapi-unknown-schema: no schema "Cat" in "components/schemas""#
+                .to_string(),
             1,
             0,
         )];
@@ -555,7 +664,7 @@ mod tests {
     #[test]
     fn openapi_schema_without_openapi_input_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            r#"an OpenAPI schema ("Pet") is named, but the input is read as JSON Schema"#
+            r#"[JSRS01017] openapi-schema-without-openapi: an OpenAPI schema ("Pet") is named, but the input is read as JSON Schema"#
                 .to_string(),
             1,
             0,
@@ -585,7 +694,7 @@ mod tests {
     #[test]
     fn boolean_exclusive_minimum_is_an_error_by_default() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "invalid \"exclusiveMinimum\" value true at root: expected a number".to_string(),
+            "[JSRS01003] invalid-keyword-value: invalid \"exclusiveMinimum\" value true at root: expected a number".to_string(),
             1,
             0,
         )];
@@ -606,7 +715,7 @@ mod tests {
     fn settings_errors_are_reported_together() {
         let expected: Vec<(String, usize, usize)> = vec![
             (
-                "unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
+                "[JSRS03039] unknown-macro-setting: unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
@@ -617,7 +726,7 @@ mod tests {
                 24,
             ),
             (
-                "unknown value `List` for `unique_items`; expected `Vec`, `HashSet`, `BTreeSet` \
+                "[JSRS03041] invalid-macro-setting: unknown value `List` for `unique_items`; expected `Vec`, `HashSet`, `BTreeSet` \
                  or `IndexSet`"
                     .to_string(),
                 1,

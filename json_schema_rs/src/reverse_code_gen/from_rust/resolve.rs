@@ -18,6 +18,7 @@ use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
     self, AdjacentContent, FlattenedKeys, LeafVTable, NumberLiteral, Positional, Tagging,
 };
+use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
     Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue, FieldModel,
     NewtypeModel, NumericLiteral, ObjectModel, ReadsAbsent, Required, SchemaOf,
@@ -1706,8 +1707,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 Ok(model) => Some(model),
                 Err(errors) => {
                     for error in errors {
-                        let message: String = error.to_string();
-                        self.report(DiagnosticKind::Attribute, error.span(), message, None);
+                        // Every error of the reader has a code; the kind carries it apart from the message.
+                        let text: String = error.to_string();
+                        let (code, message): (u16, &str) =
+                            codes::split(&text).unwrap_or((0, &text));
+                        let kind: DiagnosticKind = DiagnosticKind::Attribute { code };
+                        self.report(kind, error.span(), message.to_owned(), None);
                     }
                     None
                 }

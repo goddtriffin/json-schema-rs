@@ -8,6 +8,7 @@
 //! reader lived in the macro: compiled here instead, the derive's expansion ran about 7% slower
 //! (`make benchmark_reverse`).
 
+use crate::codes::{self, Code};
 use crate::depth;
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
@@ -19,10 +20,11 @@ use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use syn::ext::IdentExt;
-use syn::parse::Parse;
+use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
     Attribute, DeriveInput, Error, Expr, Field, Fields, Ident, Lit, LitStr, Meta,
@@ -286,27 +288,33 @@ fn unknown_key(key: &Ident, position: Position) -> Error {
     let written: String = key.unraw().to_string();
     let names: Vec<&str> = position.keys().iter().map(|(name, _)| *name).collect();
     let places: Vec<&str> = places_taking(&written);
-    let mut message: String = if places.is_empty() {
+    let (code, mut message): (Code, String) = if places.is_empty() {
         let suggestion: String = closest_key(&written, &names)
             .map_or_else(String::new, |name: &str| {
                 format!(" (did you mean `{name}`?)")
             });
-        format!(
-            "unknown json_schema key `{written}` on {}{suggestion}",
-            position.name()
+        (
+            codes::UNKNOWN_ATTRIBUTE_KEY,
+            format!(
+                "unknown json_schema key `{written}` on {}{suggestion}",
+                position.name()
+            ),
         )
     } else {
-        format!(
-            "json_schema key `{written}` does not apply to {}; it applies to {}",
-            position.name(),
-            and_list(&places)
+        (
+            codes::MISPLACED_ATTRIBUTE_KEY,
+            format!(
+                "json_schema key `{written}` does not apply to {}; it applies to {}",
+                position.name(),
+                and_list(&places)
+            ),
         )
     };
     if !names.is_empty() {
         message.push_str("; expected ");
         message.push_str(&one_of(&names));
     }
-    Error::new_spanned(key, message)
+    Error::new_spanned(key, code.label(message))
 }
 
 /// `items` joined as prose: `a`, `a and b`, `a, b and c`.
@@ -393,12 +401,13 @@ fn json_schema_arg(attrs: &[Attribute], key: &str) -> SynResult<Option<Meta>> {
     Ok(None)
 }
 
-/// An error at `meta`'s value (or at `meta` when it has none).
+/// The error `message` about the value of `meta`, at that value (or at `meta` when it has none).
 #[inline]
-fn value_error(meta: &Meta, message: String) -> Error {
+fn value_error(meta: &Meta, message: impl Display) -> Error {
+    let code: Code = codes::INVALID_ATTRIBUTE_VALUE;
     match meta {
-        Meta::NameValue(nv) => Error::new_spanned(&nv.value, message),
-        Meta::Path(_) | Meta::List(_) => Error::new_spanned(meta, message),
+        Meta::NameValue(nv) => Error::new_spanned(&nv.value, code.label(message)),
+        Meta::Path(_) | Meta::List(_) => Error::new_spanned(meta, code.label(message)),
     }
 }
 
@@ -451,12 +460,16 @@ fn flag_value(meta: &Meta, key: &str) -> SynResult<bool> {
             }) => Ok(b.value()),
             other => Err(Error::new_spanned(
                 other,
-                format!("json_schema({key} = ...) requires a boolean literal (true or false)"),
+                codes::INVALID_ATTRIBUTE_VALUE.label(format!(
+                    "json_schema({key} = ...) requires a boolean literal (true or false)"
+                )),
             )),
         },
         Meta::List(list) => Err(Error::new_spanned(
             list,
-            format!("json_schema({key}) takes no arguments; write `{key}` or `{key} = true`"),
+            codes::INVALID_ATTRIBUTE_VALUE.label(format!(
+                "json_schema({key}) takes no arguments; write `{key}` or `{key} = true`"
+            )),
         )),
     }
 }
@@ -469,7 +482,9 @@ fn count_value(meta: &Meta, key: &str) -> SynResult<u64> {
             lit: Lit::Int(lit), ..
         }) = ungrouped(&nv.value)
     {
-        return lit.base10_parse();
+        return lit
+            .base10_parse()
+            .map_err(|error: Error| codes::coded(error, codes::INVALID_ATTRIBUTE_VALUE));
     }
     Err(value_error(
         meta,
@@ -496,8 +511,7 @@ fn default_value(meta: &Meta) -> SynResult<DefaultValue> {
     let error = || {
         value_error(
             meta,
-            "json_schema(default = ...) requires a string, integer, float, or bool literal"
-                .to_string(),
+            "json_schema(default = ...) requires a string, integer, float, or bool literal",
         )
     };
     let Meta::NameValue(nv) = meta else {
@@ -537,8 +551,7 @@ fn transform_value(meta: &Meta) -> SynResult<&Expr> {
     let Meta::NameValue(nv) = meta else {
         return Err(value_error(
             meta,
-            "json_schema(transform = ...) requires an expression, such as a function path"
-                .to_string(),
+            "json_schema(transform = ...) requires an expression, such as a function path",
         ));
     };
     let expr: &Expr = ungrouped(&nv.value);
@@ -548,11 +561,11 @@ fn transform_value(meta: &Meta) -> SynResult<&Expr> {
     {
         return Err(Error::new_spanned(
             lit,
-            format!(
+            codes::INVALID_ATTRIBUTE_VALUE.label(format!(
                 "json_schema(transform = ...) takes an expression, not a string: did you mean \
                  `transform = {}`?",
                 lit.value()
-            ),
+            )),
         ));
     }
     Ok(expr)
@@ -595,7 +608,11 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
             let Some(key) = meta.path().get_ident() else {
                 push_error(
                     errors,
-                    Error::new_spanned(meta.path(), "expected a json_schema key, not a path"),
+                    Error::new_spanned(
+                        meta.path(),
+                        codes::UNKNOWN_ATTRIBUTE_KEY
+                            .label("expected a json_schema key, not a path"),
+                    ),
                 );
                 continue;
             };
@@ -611,7 +628,11 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
             if seen.contains(key) {
                 push_error(
                     errors,
-                    Error::new_spanned(key, format!("json_schema key `{name}` given twice")),
+                    Error::new_spanned(
+                        key,
+                        codes::DUPLICATE_ATTRIBUTE_KEY
+                            .label(format!("json_schema key `{name}` given twice")),
+                    ),
                 );
                 continue;
             }
@@ -720,7 +741,9 @@ fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
     let error = || {
         Error::new_spanned(
             expr,
-            format!("json_schema({key} = ...) requires an integer or float literal"),
+            codes::INVALID_ATTRIBUTE_VALUE.label(format!(
+                "json_schema({key} = ...) requires an integer or float literal"
+            )),
         )
     };
     let (negative, lit): (bool, &Lit) = match ungrouped(expr) {
@@ -744,19 +767,28 @@ fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
                 Some(rest) => (!negative, rest),
                 None => (negative, digits),
             };
-            let magnitude: u64 = magnitude
-                .parse()
-                .map_err(|e| Error::new_spanned(expr, format!("json_schema({key} = ...): {e}")))?;
+            let magnitude: u64 = magnitude.parse().map_err(|e| {
+                Error::new_spanned(
+                    expr,
+                    codes::INVALID_ATTRIBUTE_VALUE.label(format!("json_schema({key} = ...): {e}")),
+                )
+            })?;
             if !negative {
                 return Ok(NumericLiteral::Unsigned(magnitude));
             }
             let value: i64 = 0_i64.checked_sub_unsigned(magnitude).ok_or_else(|| {
-                Error::new_spanned(expr, format!("json_schema({key} = ...) is below i64::MIN"))
+                Error::new_spanned(
+                    expr,
+                    codes::INVALID_ATTRIBUTE_VALUE
+                        .label(format!("json_schema({key} = ...) is below i64::MIN")),
+                )
             })?;
             Ok(NumericLiteral::Signed(value))
         }
         Lit::Float(lit_float) => {
-            let value: f64 = lit_float.base10_parse()?;
+            let value: f64 = lit_float
+                .base10_parse()
+                .map_err(|error: Error| codes::coded(error, codes::INVALID_ATTRIBUTE_VALUE))?;
             Ok(NumericLiteral::Float(if negative { -value } else { value }))
         }
         _ => Err(error()),
@@ -846,6 +878,25 @@ struct SerdeArg {
     value: Option<String>,
 }
 
+/// The string literal of the serde argument `key = "..."`.
+///
+/// # Errors
+///
+/// A value of another kind, as an `invalid-attribute-value`; a missing or malformed one, as syn's own error,
+/// without a code (the attribute does not parse).
+#[inline]
+pub fn string_literal(meta: &syn::meta::ParseNestedMeta<'_>) -> SynResult<LitStr> {
+    let value: ParseStream<'_> = meta.value()?;
+    let written = value.fork();
+    value.parse().map_err(|error: Error| {
+        if written.parse::<Expr>().is_ok() {
+            codes::coded(error, codes::INVALID_ATTRIBUTE_VALUE)
+        } else {
+            error
+        }
+    })
+}
+
 /// The string of the serde argument `name = "..."`; any other value is an error at the value.
 #[inline]
 fn serde_string(meta: &syn::meta::ParseNestedMeta, name: &str) -> SynResult<String> {
@@ -858,7 +909,8 @@ fn serde_string(meta: &syn::meta::ParseNestedMeta, name: &str) -> SynResult<Stri
     }
     Err(Error::new_spanned(
         &expr,
-        format!("serde({name} = ...) requires a string literal"),
+        codes::INVALID_ATTRIBUTE_VALUE
+            .label(format!("serde({name} = ...) requires a string literal")),
     ))
 }
 
@@ -965,10 +1017,16 @@ fn check_text(text: &str) -> SynResult<()> {
     Ok(())
 }
 
-/// Parses `text` (a type or path in a string), after [`check_text`].
-fn parse_text<T: Parse>(text: &str) -> SynResult<T> {
-    check_text(text)?;
-    syn::parse_str(text)
+/// Parses `text` (a type, path or bound in a string) with `parse`, after [`check_text`]. An error comes with the
+/// code of the error to report about the attribute the text is in.
+fn read_text<T>(text: &str, parse: impl FnOnce(&str) -> SynResult<T>) -> Result<T, (Code, Error)> {
+    check_text(text).map_err(|error: Error| (codes::RUST_RECURSION_LIMIT, error))?;
+    parse(text).map_err(|error: Error| (codes::MALFORMED_ATTRIBUTE_STRING, error))
+}
+
+/// [`read_text`] with the parser of `T`.
+fn parse_text<T: Parse>(text: &str) -> Result<T, (Code, Error)> {
+    read_text(text, syn::parse_str)
 }
 
 /// The arguments of every `#[serde(...)]` attribute in `attrs`, parsed (see [`serde_args`]).
@@ -1135,7 +1193,7 @@ fn field_property_key(field: &Field, rule: Option<RenameRule>) -> SynResult<Stri
     let ident = field.ident.as_ref().ok_or_else(|| {
         Error::new_spanned(
             field,
-            "ToJsonSchema derive only supports named struct fields",
+            codes::UNDERIVABLE_TYPE.label("ToJsonSchema derive only supports named struct fields"),
         )
     })?;
     let name: String = ident.unraw().to_string();
@@ -1217,7 +1275,7 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
                 if found.is_some() {
                     return Err(Error::new_spanned(
                         &key,
-                        "json_schema key `value` given twice",
+                        codes::DUPLICATE_ATTRIBUTE_KEY.label("json_schema key `value` given twice"),
                     ));
                 }
                 input.parse::<Token![=]>()?;
@@ -1228,7 +1286,8 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
                 if tokens.is_empty() {
                     return Err(Error::new_spanned(
                         &key,
-                        "json_schema(value = ...) requires a JSON literal",
+                        codes::INVALID_ATTRIBUTE_VALUE
+                            .label("json_schema(value = ...) requires a JSON literal"),
                     ));
                 }
                 found = Some(tokens);
@@ -1281,13 +1340,15 @@ pub fn crate_path(attrs: &[Attribute]) -> SynResult<syn::Path> {
         let mut found: Option<syn::Path> = None;
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {
-                let value: LitStr = meta.value()?.parse()?;
-                found = Some(parse_text::<syn::Path>(&value.value()).map_err(|_| {
-                    Error::new(
-                        value.span(),
-                        format!("`{}` is not a Rust path", value.value()),
-                    )
-                })?);
+                let value: LitStr = string_literal(&meta)?;
+                found = Some(
+                    parse_text::<syn::Path>(&value.value()).map_err(|(code, _)| {
+                        Error::new(
+                            value.span(),
+                            code.label(format!("`{}` is not a Rust path", value.value())),
+                        )
+                    })?,
+                );
             } else if meta.input.peek(Token![=]) {
                 let _: Expr = meta.value()?.parse()?;
             } else if meta.input.peek(syn::token::Paren) {
@@ -1348,8 +1409,11 @@ fn struct_taken_keys<'a>(
 fn forwarded_type(name: &Ident, attrs: &[Attribute]) -> SynResult<Option<Type>> {
     for key in ["from", "try_from"] {
         if let Some(path) = serde_str(attrs, key)? {
-            let ty: Type = parse_text(&path).map_err(|error: Error| {
-                Error::new_spanned(name, format!("serde({key} = \"{path}\"): {error}"))
+            let ty: Type = parse_text(&path).map_err(|(code, error): (Code, Error)| {
+                Error::new_spanned(
+                    name,
+                    code.label(format!("serde({key} = \"{path}\"): {error}")),
+                )
             })?;
             return Ok(Some(ty));
         }
@@ -1376,7 +1440,7 @@ fn transparent_field<'a>(
     let syn::Data::Struct(data_struct) = data else {
         return Err(Error::new_spanned(
             name,
-            "#[serde(transparent)] applies to structs only",
+            codes::INVALID_TRANSPARENT.label("#[serde(transparent)] applies to structs only"),
         ));
     };
     let mut read: Vec<&Field> = Vec::new();
@@ -1398,7 +1462,8 @@ fn transparent_field<'a>(
         first_kept.ok_or_else(|| {
             Error::new_spanned(
                 name,
-                "#[serde(transparent)] needs one field that is not skipped",
+                codes::INVALID_TRANSPARENT
+                    .label("#[serde(transparent)] needs one field that is not skipped"),
             )
         })?
     };
@@ -1429,8 +1494,11 @@ fn serde_reads_transparent(field: &Field) -> SynResult<bool> {
 /// The type named by a field's `#[json_schema(with = "Type")]`.
 #[inline]
 fn parse_with(field: &Field, with: &str) -> SynResult<Type> {
-    parse_text(with).map_err(|error: Error| {
-        Error::new_spanned(field, format!("json_schema(with = \"{with}\"): {error}"))
+    parse_text(with).map_err(|(code, error): (Code, Error)| {
+        Error::new_spanned(
+            field,
+            code.label(format!("json_schema(with = \"{with}\"): {error}")),
+        )
     })
 }
 
@@ -1573,7 +1641,14 @@ pub fn read_source_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
 
 /// The model of `input`, whose attributes are parsed once in `_parsed`.
 #[inline]
-fn read_model_in<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<TypeModel<'i>> {
+fn read_model_in<'i>(input: &'i DeriveInput, parsed: &ParsedScope) -> SynResult<TypeModel<'i>> {
+    read_uncoded(input, parsed)
+        .map_err(|error: Error| codes::coded(error, codes::INVALID_ATTRIBUTE))
+}
+
+/// [`read_model_in`], syn's own errors still without a code.
+#[inline]
+fn read_uncoded<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<TypeModel<'i>> {
     check_input_attrs(input)?;
     let crate_path: syn::Path = crate_path(&input.attrs)?;
     let bound: Bound<'_> = read_bound(input)?;
@@ -1593,18 +1668,20 @@ fn read_model_in<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult
 fn read_bound(input: &DeriveInput) -> SynResult<Bound<'_>> {
     Ok(match str_attr(&input.attrs, "bound")? {
         Some(bound) => Bound::Explicit(
-            check_text(&bound.value())
-                .and_then(|()| {
-                    bound.parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)
-                })
-                .map_err(|error: Error| {
-                    Error::new(
-                        bound.span(),
-                        format!("json_schema(bound = \"{}\"): {error}", bound.value()),
-                    )
-                })?
-                .into_iter()
-                .collect(),
+            read_text(&bound.value(), |_| {
+                bound.parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)
+            })
+            .map_err(|(code, error): (Code, Error)| {
+                Error::new(
+                    bound.span(),
+                    code.label(format!(
+                        "json_schema(bound = \"{}\"): {error}",
+                        bound.value()
+                    )),
+                )
+            })?
+            .into_iter()
+            .collect(),
         ),
         None => Bound::Inferred(read_types(input)?),
     })
@@ -1629,7 +1706,7 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
     let syn::Data::Struct(data_struct) = &input.data else {
         return Err(Error::new_spanned(
             name,
-            "ToJsonSchema derive only supports structs and enums",
+            codes::UNDERIVABLE_TYPE.label("ToJsonSchema derive only supports structs and enums"),
         ));
     };
     let container: Container = read_container(attrs)?;
@@ -1752,10 +1829,9 @@ fn read_object<'a>(
             // the field's own to rewrite, so a `transform` there would do nothing.
             if let Some(meta) = json_schema_arg(&field.attrs, "transform")? {
                 return Err(Error::new_spanned(
-                    meta.path(),
-                    "json_schema key `transform` does not apply to a `#[serde(flatten)]` field: \
+                    meta.path(), codes::MISPLACED_ATTRIBUTE_KEY.label("json_schema key `transform` does not apply to a `#[serde(flatten)]` field: \
                      its keys merge into the enclosing object, which has no schema of the \
-                     field's own; put `transform` on the flattened type or on this struct",
+                     field's own; put `transform` on the flattened type or on this struct"),
                 ));
             }
             let ty: TypeRef<'a> = match field_str_attr(field, "with")? {
@@ -1860,10 +1936,10 @@ fn read_field(
     let positional: Positional =
         positional_spec(field, strip_option && own_schema, container_default)?;
     let schema: SchemaOf<'_> = if let Some(path) = schema_with {
-        let path: syn::ExprPath = parse_text(&path).map_err(|error: Error| {
+        let path: syn::ExprPath = parse_text(&path).map_err(|(code, error): (Code, Error)| {
             Error::new_spanned(
                 field,
-                format!("json_schema(schema_with = \"{path}\"): {error}"),
+                code.label(format!("json_schema(schema_with = \"{path}\"): {error}")),
             )
         })?;
         SchemaOf::Function(path)
@@ -1992,8 +2068,7 @@ fn read_enum<'a>(
     for variant in &variants {
         if variant_value_tokens(variant)?.is_some() {
             return Err(Error::new_spanned(
-                variant,
-                "json_schema(value = ...) applies to the variants of an enum of unit variants only",
+                variant, codes::MISPLACED_ATTRIBUTE_KEY.label("json_schema(value = ...) applies to the variants of an enum of unit variants only"),
             ));
         }
         if internal
@@ -2002,7 +2077,8 @@ fn read_enum<'a>(
         {
             return Err(Error::new_spanned(
                 variant,
-                "serde cannot deserialize a tuple variant of an internally tagged enum",
+                codes::INTERNALLY_TAGGED_TUPLE
+                    .label("serde cannot deserialize a tuple variant of an internally tagged enum"),
             ));
         }
     }

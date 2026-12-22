@@ -635,6 +635,12 @@ body:has(.pg) {
   background-attachment: local, local, scroll, scroll;
 }
 
+.results--code > .result,
+.results--code > .note {
+  margin: 0;
+  padding: 10px 12px;
+}
+
 // The generated Rust scrolls inside the output box (its embedded schema is one long line).
 .results--code .code {
   margin: 0;
@@ -815,10 +821,4 @@ body:has(.pg) {
 // Fainter than a current schema, with every color still at 4.5:1 in light and dark.
 .stale .code {
   opacity: 0.85;
-}
-
-.pg--reverse .results--code > .result,
-.pg--reverse .results--code > .note {
-  margin: 0;
-  padding: 10px 12px;
 }
