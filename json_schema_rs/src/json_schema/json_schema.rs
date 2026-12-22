@@ -1,6 +1,6 @@
 //! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
-use super::depth::{DataValue, Level, check_nesting, drop_iteratively};
+use super::depth::{DataValue, Level, check_nesting, drop_iteratively, repeated_key};
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
@@ -21,12 +21,12 @@ use crate::json_pointer::JsonPointer;
 use crate::number;
 use crate::validator::ValidationResult;
 use memchr::memmem;
-use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
@@ -167,7 +167,8 @@ impl Schema {
     }
 
     /// Parses a JSON Schema document from an already-parsed [`serde_json::Value`] with the given
-    /// settings. The value is borrowed and never modified.
+    /// settings. The value is borrowed and never modified. A value cannot show a key its text
+    /// repeated in one object: read text with [`schema_value_from_str`], which refuses one.
     ///
     /// # Errors
     ///
@@ -912,7 +913,7 @@ fn entry_to_raw<E: de::Error>(entry: OrRaw<Schema>) -> Result<Value, E> {
 
 /// Reads a `$defs`, `definitions` or `properties` value, one nesting level: an object whose
 /// values are schemas, or any other value kept raw (an object with a value that is not a
-/// schema is kept raw whole). A repeated key keeps its last value, as serde's `BTreeMap` does.
+/// schema is kept raw whole). A repeated key is an error.
 #[derive(Clone, Copy)]
 struct SchemaMapOrRaw;
 
@@ -965,14 +966,27 @@ impl<'de> Visitor<'de> for SchemaMapOrRaw {
                     None => break,
                 },
             };
-            match (map.next_value_seed(SchemaOrRaw)?, &mut raw) {
-                (OrRaw::Field(schema), None) => {
-                    typed.insert(key, schema);
+            if let Some(raw) = &mut raw {
+                match raw.entry(key) {
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(entry_to_raw(map.next_value_seed(SchemaOrRaw)?)?);
+                    }
+                    serde_json::map::Entry::Occupied(entry) => {
+                        return Err(repeated_key(entry.key()));
+                    }
                 }
-                (entry, Some(raw)) => {
-                    raw.insert(key, entry_to_raw(entry)?);
+                continue;
+            }
+            let entry: btree_map::VacantEntry<'_, String, Schema> = match typed.entry(key) {
+                btree_map::Entry::Vacant(entry) => entry,
+                btree_map::Entry::Occupied(entry) => return Err(repeated_key(entry.key())),
+            };
+            match map.next_value_seed(SchemaOrRaw)? {
+                OrRaw::Field(schema) => {
+                    entry.insert(schema);
                 }
-                (OrRaw::Raw(value), None) => {
+                OrRaw::Raw(value) => {
+                    let key: String = entry.into_key();
                     let mut written: serde_json::Map<String, Value> = std::mem::take(&mut typed)
                         .into_iter()
                         .map(|(key, schema)| entry_to_raw(OrRaw::Field(schema)).map(|v| (key, v)))
@@ -1081,12 +1095,14 @@ fn read_schema_object<'de, A: MapAccess<'de>>(
         };
         match field {
             Field::Extension(key) => {
-                let value: Value = map.next_value_seed(DataValue)?;
                 if Dialect::is_standard_keyword(&key) {
                     mark(KEPT_RAW);
                 }
-                if schema.extensions.insert(key.clone(), value).is_some() {
-                    return Err(de::Error::custom(format!("duplicate field `{key}`")));
+                match schema.extensions.entry(key) {
+                    btree_map::Entry::Vacant(entry) => {
+                        entry.insert(map.next_value_seed(DataValue)?);
+                    }
+                    btree_map::Entry::Occupied(entry) => return Err(repeated_key(entry.key())),
                 }
             }
             Field::Defs
@@ -1605,6 +1621,55 @@ pub fn skip_bom_bytes(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(UTF8_BOM.as_bytes()).unwrap_or(bytes)
 }
 
+/// Reads the JSON text of a schema document as a [`Value`]. Unlike `serde_json::from_str`, a key
+/// repeated in one object is an error, at any depth and also when only its escapes differ
+/// (`"a"` and `"\u0061"`): `Value` keeps the last one silently. One leading byte order mark is
+/// skipped ([`skip_bom`]).
+///
+/// [`Schema::new_from_str`] and the retrievers read text the same way. Call this for schema text
+/// you hand over as a `Value` ([`RegistryBuilder::document`], [`lint`], a [`Retrieve`] of your
+/// own): in a `Value` a repeated key can no longer be seen.
+///
+/// ```
+/// use json_schema_rs::schema_value_from_str;
+///
+/// let actual: String = schema_value_from_str(r#"{"properties": {"a": true, "a": false}}"#)
+///     .expect_err("a is there twice")
+///     .to_string();
+/// assert_eq!(actual, "duplicate field `a` at line 1 column 30");
+/// ```
+///
+/// # Errors
+///
+/// When the text is not JSON, repeats a key, or nests arrays and objects deeper than
+/// [`SCHEMA_NESTING_LIMIT`].
+///
+/// [`RegistryBuilder::document`]: crate::RegistryBuilder::document
+/// [`lint`]: crate::lint::lint
+/// [`Retrieve`]: crate::Retrieve
+/// [`SCHEMA_NESTING_LIMIT`]: crate::SCHEMA_NESTING_LIMIT
+pub fn schema_value_from_str(text: &str) -> serde_json::Result<Value> {
+    RawSchema::Str(skip_bom(text)).parse_value()
+}
+
+/// [`schema_value_from_str`] for bytes not yet decoded.
+///
+/// # Errors
+///
+/// As [`schema_value_from_str`], and when a string is not UTF-8.
+pub fn schema_value_from_slice(bytes: &[u8]) -> serde_json::Result<Value> {
+    RawSchema::Slice(skip_bom_bytes(bytes)).parse_value()
+}
+
+/// Reads one [`Value`] with [`DataValue`], then checks that nothing follows it.
+fn read_value<'de, R: serde_json::de::Read<'de>>(
+    mut deserializer: serde_json::Deserializer<R>,
+) -> serde_json::Result<Value> {
+    let value: Value = DataValue.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
 /// Raw schema text, parsed with the matching `serde_json` entry point.
 #[derive(Clone, Copy)]
 enum RawSchema<'a> {
@@ -1613,10 +1678,18 @@ enum RawSchema<'a> {
 }
 
 impl RawSchema<'_> {
-    fn parse<T: DeserializeOwned>(&self) -> serde_json::Result<T> {
+    fn parse_model(self) -> serde_json::Result<Schema> {
         match self {
             RawSchema::Str(s) => serde_json::from_str(s),
             RawSchema::Slice(b) => serde_json::from_slice(b),
+        }
+    }
+
+    /// The document as a [`Value`], a repeated key an error as in the model.
+    fn parse_value(self) -> serde_json::Result<Value> {
+        match self {
+            RawSchema::Str(s) => read_value(serde_json::Deserializer::from_str(s)),
+            RawSchema::Slice(b) => read_value(serde_json::Deserializer::from_slice(b)),
         }
     }
 }
@@ -1637,7 +1710,7 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
         && settings.openapi_operation_schemas == OperationSchemas::Ignored
     {
         start_marking();
-        let read: serde_json::Result<Schema> = raw.parse();
+        let read: serde_json::Result<Schema> = raw.parse_model();
         let (bits, marked): (u8, Vec<(usize, u8)>) = finish_marking();
         let schema: Schema = read?;
         let schema_uri: Option<&str> = schema.as_object().and_then(|s| s.schema.as_deref());
@@ -1653,7 +1726,7 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
             return finish_checked(schema, &resolved, settings, &marks);
         }
     }
-    let value: Value = raw.parse()?;
+    let value: Value = raw.parse_value()?;
     parse_value(Cow::Owned(value), settings)
 }
 
@@ -4706,7 +4779,7 @@ mod tests {
     #[test]
     fn duplicate_extension_is_an_error() {
         let expected: String =
-            "invalid JSON Schema: duplicate field `x-a` at line 1 column 17".to_string();
+            "invalid JSON Schema: duplicate field `x-a` at line 1 column 14".to_string();
         let actual: String = Schema::try_from(r#"{"x-a":1,"x-a":2}"#)
             .expect_err("duplicate")
             .to_string();
@@ -7905,6 +7978,210 @@ mod metaschema_check_tests {
             &settings,
         )
         .is_err();
+        assert_eq!(expected, actual);
+    }
+}
+
+#[cfg(test)]
+mod repeated_key_tests {
+    use super::{Schema, schema_value_from_slice, schema_value_from_str};
+    use crate::json_schema::{InputFormat, JsonSchemaSettings, MetaschemaCheck};
+    use serde_json::{Value, json};
+
+    /// Every read a schema text can take: into the model, or through a `Value`.
+    fn every_settings() -> [JsonSchemaSettings; 3] {
+        [
+            JsonSchemaSettings::default(),
+            JsonSchemaSettings::builder()
+                .disallow_unknown_fields(true)
+                .build(),
+            JsonSchemaSettings::builder()
+                .metaschema_check(MetaschemaCheck::Validate)
+                .build(),
+        ]
+    }
+
+    /// The message each entry point refuses `json` with; `None` where it is read.
+    fn refusals(json: &str) -> Vec<Option<String>> {
+        let mut refusals: Vec<Option<String>> = Vec::new();
+        for settings in every_settings() {
+            refusals.push(
+                Schema::new_from_str(json, &settings)
+                    .err()
+                    .map(|e| e.to_string()),
+            );
+            refusals.push(
+                Schema::new_from_slice(json.as_bytes(), &settings)
+                    .err()
+                    .map(|e| e.to_string()),
+            );
+        }
+        let values: [serde_json::Result<Value>; 2] = [
+            schema_value_from_str(json),
+            schema_value_from_slice(json.as_bytes()),
+        ];
+        refusals.extend(values.map(|read| read.err().map(|e| format!("invalid JSON Schema: {e}"))));
+        refusals
+    }
+
+    /// Asserts every entry point refuses each document, naming `key` at the end of its second
+    /// occurrence, `column` of line 1.
+    fn assert_refused(cases: &[(&str, &str, usize)]) {
+        for (json, key, column) in cases {
+            let expected: Vec<Option<String>> = vec![
+                Some(format!(
+                    "invalid JSON Schema: duplicate field `{key}` at line 1 column {column}"
+                ));
+                8
+            ];
+            let actual: Vec<Option<String>> = refusals(json);
+            assert_eq!(expected, actual, "{json}");
+        }
+    }
+
+    #[test]
+    fn keyword_given_twice_is_refused() {
+        assert_refused(&[
+            (r#"{"type":"string","type":"number"}"#, "type", 23),
+            (r#"{"not":{},"not":{}}"#, "not", 15),
+            (r#"{"x-a":1,"x-a":2}"#, "x-a", 14),
+            (r#"{"items":{"title":"a","title":"b"}}"#, "title", 29),
+            (
+                r#"{"$schema":"http://json-schema.org/draft-04/schema#","id":"a","id":"b"}"#,
+                "id",
+                66,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn name_given_twice_in_a_map_is_refused() {
+        assert_refused(&[
+            (r#"{"properties":{"a":{},"a":{}}}"#, "a", 25),
+            (r#"{"definitions":{"a":{},"a":{}}}"#, "a", 26),
+            (r#"{"$defs":{"a":{},"a":{}}}"#, "a", 20),
+            (r#"{"patternProperties":{"a":{},"a":{}}}"#, "a", 32),
+            (r#"{"dependentSchemas":{"a":{},"a":{}}}"#, "a", 31),
+            (r#"{"dependentRequired":{"a":[],"a":[]}}"#, "a", 32),
+            (r#"{"allOf":[{"properties":{"a":{},"a":{}}}]}"#, "a", 35),
+            (r#"{"not":{"properties":{"a":{},"a":{}}}}"#, "a", 32),
+        ]);
+    }
+
+    /// `5` is no schema, so the map is kept as written from there on.
+    #[test]
+    fn name_given_twice_in_a_map_with_a_value_that_is_not_a_schema_is_refused() {
+        assert_refused(&[
+            (r#"{"properties":{"a":{},"b":5,"a":{}}}"#, "a", 31),
+            (r#"{"properties":{"a":5,"a":{}}}"#, "a", 24),
+            (r#"{"properties":{"a":{},"a":5}}"#, "a", 25),
+            (r#"{"properties":{"a":5,"b":{},"b":5}}"#, "b", 31),
+        ]);
+    }
+
+    #[test]
+    fn key_given_twice_in_data_is_refused() {
+        assert_refused(&[
+            (r#"{"x-a":{"k":1,"k":1}}"#, "k", 17),
+            (r#"{"x-a":[{"b":{"k":1,"k":2}}]}"#, "k", 23),
+            (r#"{"enum":[{"k":1,"k":2}]}"#, "k", 19),
+            (r#"{"const":{"k":1,"k":2}}"#, "k", 19),
+            (r#"{"default":{"k":1,"k":2}}"#, "k", 21),
+            (r#"{"examples":[{"k":1,"k":2}]}"#, "k", 23),
+        ]);
+    }
+
+    #[test]
+    fn keys_that_differ_only_in_their_escapes_are_the_same_key() {
+        assert_refused(&[
+            (r#"{"type":"string","\u0074ype":"number"}"#, "type", 28),
+            (r#"{"properties":{"a":{},"\u0061":{}}}"#, "a", 30),
+            (r#"{"x-a":{"\/":1,"/":2}}"#, "/", 18),
+        ]);
+    }
+
+    #[test]
+    fn repeated_key_names_its_line() {
+        let expected: Vec<Option<String>> =
+            vec![
+                Some("invalid JSON Schema: duplicate field `a` at line 4 column 7".to_string());
+                8
+            ];
+        let actual: Vec<Option<String>> =
+            refusals("{\n  \"properties\": {\n    \"a\": {},\n    \"a\": {}\n  }\n}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn name_given_twice_in_an_openapi_document_is_refused() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .build();
+        let expected: Option<String> =
+            Some("invalid JSON Schema: duplicate field `A` at line 1 column 62".to_string());
+        let actual: Option<String> = Schema::new_from_str(
+            r#"{"openapi":"3.1.0","components":{"schemas":{"A":{"type":1},"A":{}}}}"#,
+            &settings,
+        )
+        .err()
+        .map(|e| e.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    /// The same name in two objects, names that differ in case, and equal array items.
+    #[test]
+    fn document_whose_objects_have_distinct_keys_is_read() {
+        let json: &str = r#"{"type":"object","properties":{"type":{"type":"string"},"Type":{"default":{"type":1}}},"enum":[{"k":1},{"k":1}]}"#;
+        let expected: Vec<Option<String>> = vec![None; 8];
+        let actual: Vec<Option<String>> = refusals(json);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schema_value_is_the_value_serde_json_reads() {
+        let json: &str =
+            r#"{"a":[null,true,-1,18446744073709551615,1.5e300,"\u00e9",{}],"b":{"c":[]}}"#;
+        let expected: Value = serde_json::from_str(json).expect("JSON");
+        let actual: Value = schema_value_from_str(json).expect("JSON");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schema_value_skips_one_byte_order_mark() {
+        let expected: [Option<Value>; 3] = [Some(json!({})), Some(json!({})), None];
+        let actual: [Option<Value>; 3] = [
+            schema_value_from_str("\u{FEFF}{}").ok(),
+            schema_value_from_slice(b"\xEF\xBB\xBF{}").ok(),
+            schema_value_from_str("\u{FEFF}\u{FEFF}{}").ok(),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schema_value_refuses_text_after_the_document() {
+        let expected: Option<String> = Some("trailing characters at line 1 column 4".to_string());
+        let actual: Option<String> = schema_value_from_str("{} 1").err().map(|e| e.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    /// The deepest nesting is `serde_json`'s own.
+    #[test]
+    fn schema_value_nests_as_deep_as_serde_json_reads() {
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let expected: Vec<Option<String>> = [127, 128]
+            .map(|depth| {
+                serde_json::from_str::<Value>(&nested(depth))
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .to_vec();
+        let actual: Vec<Option<String>> = [127, 128]
+            .map(|depth| {
+                schema_value_from_str(&nested(depth))
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .to_vec();
         assert_eq!(expected, actual);
     }
 }

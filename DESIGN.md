@@ -315,8 +315,25 @@ keywords.
   a schema goes, typed or raw (`not`), to `{}` for `true` and `{"not": {}}` for `false`, the forms draft 6
   later gave them, so every consumer sees a plain draft-4 schema. Strict stays the default because a
   draft-4 validator must reject these documents. The setting is recorded in the root's dialect settings, so
-  a document a `$ref` loads is read the same way. A duplicate object key stays an error with no setting:
-  parsers disagree on which value wins (Todd, 2026-12-20, #779).
+  a document a `$ref` loads is read the same way.
+- **A key given twice in one object is an error**, with no setting: parsers disagree on which value wins
+  (Todd, 2026-12-20, #779). It holds at every depth of a schema document: a keyword, a name in `properties`
+  or `$defs`, a key inside an unknown keyword's value or inside `enum`, `const`, `default` and `examples`
+  data. Keys are compared unescaped (`"a"` and `"\u0061"` are one key), and the error names the key and the
+  line and column where its second occurrence ends (`invalid-json`; `retrieved-not-json` inside the
+  `$ref`'s error for a document a `$ref` loads).
+  - *One reader.* `serde_json`'s `Value` keeps the last value silently, so schema text is never read
+    with it: `DataValue` reads every data position of the model and every document that is needed as a
+    `Value` (strict parsing, the metaschema check, OpenAPI, some draft-4 documents), and the public
+    `schema_value_from_str` / `schema_value_from_slice` give it to `FileRetriever`, `HttpRetriever`, the
+    CLI's `lint` and `--cgs-convert`, the macro's `convert` and the playground. It finds a repeated key
+    as it inserts it, with one lookup per key. Rejected: a check of its own over the text, which reads
+    every document twice.
+  - *What arrives as a `Value` cannot be checked*: `Schema::new_from_serde_value` (and
+    `TryFrom<&Value>`), `RegistryBuilder::document`, a user's own `Retrieve` or `AsyncRetrieve`,
+    `lint::lint` and `CodeGenSettings::convert`. Their callers read the text with `schema_value_from_str`.
+  - *Instances are not schemas*: a JSON payload keeps the last value, as `serde_json` reads it (a YAML
+    payload is refused by `serde-saphyr`).
 - **A draft-4 bound that is not a number** keeps its `exclusiveMinimum` / `exclusiveMaximum` flag as
   written, so the error names `minimum` / `maximum`, the keyword actually wrong.
 - **An unknown `$schema`** is resolved only by the registry, so at parse time the vocabularies are not
@@ -5599,8 +5616,8 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
   settings) are the only ways to parse a document. Codegen, the CLI and the macro take the `Schema` they
   return, so draft resolution, strict parsing and the metaschema check happen in one place.
 - **A leading byte order mark is skipped** wherever JSON text is read: `Schema::new_from_*`,
-  `FileRetriever`, `HttpRetriever`, the CLI's payloads and `--cgs-patch` file, and the playground's panes,
-  all through the public `skip_bom` and `skip_bom_bytes`. The playground's positions still count it, one
+  `schema_value_from_*`, `FileRetriever`, `HttpRetriever`, the CLI's payloads and `--cgs-patch` file, and
+  the playground's panes, all through the public `skip_bom` and `skip_bom_bytes`. The playground's positions still count it, one
   column on the first line, because its editor holds the character and places the caret by it. Windows tools write one by
   default (PowerShell's `Out-File -Encoding utf8`, Notepad's "UTF-8 with BOM"), and
   [RFC 8259 §8.1](https://www.rfc-editor.org/rfc/rfc8259#section-8.1) lets a parser ignore it. Only the

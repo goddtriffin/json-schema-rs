@@ -29,7 +29,10 @@ pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResu
 pub(crate) use json_schema::check_unparsed_model;
 pub(crate) use json_schema::embedded_spec_version;
 pub(crate) use json_schema::opens_embedded_resource;
-pub use json_schema::{JsonSchema, Schema, SchemaRef, skip_bom, skip_bom_bytes};
+pub use json_schema::{
+    JsonSchema, Schema, SchemaRef, schema_value_from_slice, schema_value_from_str, skip_bom,
+    skip_bom_bytes,
+};
 pub(crate) use keyword_value::ValueShape;
 pub use openapi::OpenApiSource;
 pub(crate) use openapi::{OpenApiKeywords, SchemaObjects, schema_objects};

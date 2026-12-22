@@ -28,7 +28,7 @@ use std::num::NonZeroUsize;
 use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::{
     CompiledSchema, FormatMode, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry,
-    RegistryBuilder, Schema, SpecVersion, ValidationError, skip_bom,
+    RegistryBuilder, Schema, SpecVersion, ValidationError, schema_value_from_str, skip_bom,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -459,7 +459,7 @@ fn compile<'a>(
     let mut parsed: Vec<Parsed<'a>> = Vec::with_capacity(request.schemas.len());
     let mut problems: Vec<Problem> = Vec::new();
     for document in &request.schemas {
-        match parse_json(document) {
+        match parse_schema(document) {
             Ok(value) => {
                 let id: Option<String> = root_id(&value, request.settings);
                 parsed.push(Parsed {
@@ -586,7 +586,7 @@ fn judge(
     compiled: &Result<(CompiledSchema, Vec<Parsed<'_>>), Vec<Problem>>,
     root_name: Option<&str>,
 ) -> Outcome {
-    let value: Value = match parse_json(instance) {
+    let value: Value = match parse_instance(instance) {
         Ok(value) => value,
         Err(problem) => return Outcome::Malformed { problem },
     };
@@ -677,27 +677,36 @@ fn percent_decode(fragment: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| fragment.to_string())
 }
 
-/// The document's text as JSON, or where and why it is not. One leading byte order mark is
-/// skipped, as the library and the CLI do (a file a Windows tool wrote, pasted in); positions
-/// still count it, since the editor holds it.
-fn parse_json(document: &Document) -> Result<Value, Problem> {
-    serde_json::from_str(skip_bom(&document.text)).map_err(|error: serde_json::Error| {
-        let message: String = error.to_string();
-        // serde_json appends " at line L column C"; the position is reported on its own.
-        let message: String = message
-            .rfind(" at line ")
-            .map_or_else(|| message.clone(), |end: usize| message[..end].to_string());
-        Problem::new(
-            diagnostics::INVALID_JSON,
-            Some(document.name.clone()),
-            &message,
-            Some(locate::position_of_parse_error(
-                &document.text,
-                error.line(),
-                error.column(),
-            )),
-        )
-    })
+/// A schema document's text as JSON, or where and why it is not. A repeated key is an error. One
+/// leading byte order mark is skipped, as the library and the CLI do (a file a Windows tool wrote,
+/// pasted in); positions still count it, since the editor holds it.
+fn parse_schema(document: &Document) -> Result<Value, Problem> {
+    schema_value_from_str(&document.text).map_err(|error| json_problem(document, &error))
+}
+
+/// An instance's text as JSON, as [`parse_schema`] reads a schema's, but a repeated key keeps its
+/// last value, as in the CLI.
+fn parse_instance(document: &Document) -> Result<Value, Problem> {
+    serde_json::from_str(skip_bom(&document.text)).map_err(|error| json_problem(document, &error))
+}
+
+/// Where and why `document` is not JSON.
+fn json_problem(document: &Document, error: &serde_json::Error) -> Problem {
+    let message: String = error.to_string();
+    // serde_json appends " at line L column C"; the position is reported on its own.
+    let message: &str = message
+        .rfind(" at line ")
+        .map_or(message.as_str(), |end: usize| &message[..end]);
+    Problem::new(
+        diagnostics::INVALID_JSON,
+        Some(document.name.clone()),
+        message,
+        Some(locate::position_of_parse_error(
+            &document.text,
+            error.line(),
+            error.column(),
+        )),
+    )
 }
 
 /// A schema's root `$id` (`id` in draft 4 and earlier), without its fragment. The draft is the
@@ -778,7 +787,7 @@ pub fn choose_root(request: &Request) -> RootChoice {
 fn referenced_documents(documents: &[Document], settings: Settings) -> BTreeSet<usize> {
     let values: Vec<Option<Value>> = documents
         .iter()
-        .map(|document: &Document| serde_json::from_str(skip_bom(&document.text)).ok())
+        .map(|document: &Document| schema_value_from_str(&document.text).ok())
         .collect();
     let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
     for (index, (document, value)) in documents.iter().zip(&values).enumerate() {

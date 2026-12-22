@@ -1095,3 +1095,45 @@ fn a_file_referenced_by_its_unencoded_name_is_not_the_root() {
         (root.name, root.by, is_valid(&validate(&request), 0));
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn schema_with_a_key_given_twice_is_a_problem_at_the_second() {
+    let texts: [&str; 4] = [
+        "{\"type\": \"string\",\n \"type\": \"number\"}",
+        "{\"properties\": {\"a\": {},\n \"a\": {}}}",
+        "{\"x-a\": {\"a\": 1,\n \"a\": 2}}",
+        "{\"$defs\": {\"a\": {},\n \"\\u0061\": {}}}",
+    ];
+    let expected: Vec<(String, Option<Position>)> = [("type", 7), ("a", 4), ("a", 4), ("a", 9)]
+        .map(|(key, column): (&str, u32)| {
+            (
+                format!("duplicate field `{key}`"),
+                Some(Position { line: 2, column }),
+            )
+        })
+        .to_vec();
+    let actual: Vec<(String, Option<Position>)> = texts
+        .iter()
+        .flat_map(|text: &&str| {
+            problems(&validate(&request(
+                &[("s.json", text)],
+                &["1"],
+                Settings::default(),
+            )))
+        })
+        .map(|problem: Problem| (problem.message, problem.at))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn instance_with_a_key_given_twice_keeps_the_last_value() {
+    let report: Report = validate(&request(
+        &[("s.json", r#"{"properties": {"a": {"type": "string"}}}"#)],
+        &[r#"{"a": 1, "a": "x"}"#, r#"{"a": "x", "a": 1}"#],
+        Settings::default(),
+    ));
+    let expected: [bool; 2] = [true, false];
+    let actual: [bool; 2] = [is_valid(&report, 0), is_valid(&report, 1)];
+    assert_eq!(expected, actual);
+}

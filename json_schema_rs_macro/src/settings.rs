@@ -117,9 +117,10 @@ fn parse_conversions(input: ParseStream<'_>) -> SynResult<SettingValue> {
             Ok(lit) => lit.value(),
             Err(_) => json_text(schema),
         };
-        let schema: serde_json::Value = serde_json::from_str(&json).map_err(|error| {
-            syn::Error::new(span, format!("conversion schema is not JSON: {error}"))
-        })?;
+        let schema: serde_json::Value =
+            json_schema_rs::schema_value_from_str(&json).map_err(|error| {
+                syn::Error::new(span, format!("conversion schema is not JSON: {error}"))
+            })?;
         content.parse::<Token![=>]>()?;
         let ty: syn::Type = content.parse()?;
         out.push((
@@ -1506,6 +1507,27 @@ mod tests {
         let actual: (Vec<TypeConversion>, BTreeMap<String, String>) = (
             settings.code_gen.conversions,
             settings.code_gen.replacements,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn conversion_schema_with_a_key_given_twice_is_an_error_at_it() {
+        let expected: (String, usize, usize) = (
+            "conversion schema is not JSON: duplicate field `k` at line 1 column 19".to_string(),
+            1,
+            12,
+        );
+        let tokens: TokenStream =
+            TokenStream::from_str(r#"convert = { "{\"const\":{\"k\":1,\"k\":2}}" => my::T }"#)
+                .expect("tokenize");
+        let Err(error) = syn::parse2::<SettingArg>(tokens) else {
+            panic!("a schema with a key given twice parsed");
+        };
+        let actual: (String, usize, usize) = (
+            error.to_string(),
+            error.span().start().line,
+            error.span().start().column,
         );
         assert_eq!(expected, actual);
     }

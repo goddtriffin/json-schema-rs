@@ -5,11 +5,12 @@ use super::CliFailure;
 use super::documents::no_verdict;
 use super::stderr::{Problem, write_diagnostic};
 use super::stdout::write_stdout;
-use super::utils::{display_schema_path, is_yaml, parse_json, with_openapi_document_uri};
+use super::utils::{display_schema_path, is_yaml, json_problem, with_openapi_document_uri};
 use super::yaml;
 use json_schema_rs::JsonSchemaSettings;
 use json_schema_rs::diagnostics;
 use json_schema_rs::lint::{LintFinding, LintRule, lint};
+use json_schema_rs::schema_value_from_slice;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
@@ -188,7 +189,7 @@ fn read_schema(path: &Path) -> Result<Value, Problem> {
             });
         }
     }
-    parse_json(&bytes, "schema")
+    schema_value_from_slice(&bytes).map_err(|e| json_problem("schema", &e))
 }
 
 const fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
