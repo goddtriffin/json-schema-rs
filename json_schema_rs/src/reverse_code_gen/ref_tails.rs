@@ -35,6 +35,7 @@ use super::upgrade::{inert_original, is_model_schema_content};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{Dialect, SubschemaPosition};
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Keywords the conversion renames, or under which it moves schemas: only a pointer holding one
@@ -65,7 +66,13 @@ struct Document<'d> {
     model_path: Vec<String>,
     root: &'d Value,
     definitions: &'d [(String, Value)],
+    /// Whether each value [`Document::follow`] met inside an unknown keyword is a schema by its
+    /// content: many refs may pass through one, and the check reads all its keys.
+    schemas_by_content: RefCell<HashMap<ReadAs, bool>>,
 }
+
+/// A value, by its address, and the dialect it is read in.
+type ReadAs = (*const Map<String, Value>, Dialect);
 
 /// Where the next token of a pointer is read.
 #[derive(Clone, Copy)]
@@ -222,6 +229,7 @@ pub(super) fn convert_ref_tails(
             model_path,
             root,
             definitions,
+            schemas_by_content: RefCell::default(),
         };
         let mut walk: Walk<'_> = Walk {
             resources: vec![Resource {
@@ -731,7 +739,16 @@ impl<'d> Document<'d> {
             };
             let token: &String = &tokens[at];
             if let (Role::Unknown, Value::Object(map)) = (role, current)
-                && is_model_schema_content(self.target, map, source.dialect)
+                && *self
+                    .schemas_by_content
+                    .borrow_mut()
+                    .entry((std::ptr::from_ref(map), source.dialect))
+                    .or_insert_with(|| {
+                        #[cfg(test)]
+                        super::WORK
+                            .with(|work| work.content_keys_read.update(|keys| keys + map.len()));
+                        is_model_schema_content(self.target, map, source.dialect)
+                    })
             {
                 role = Role::Schema;
             }
@@ -1113,6 +1130,7 @@ fn container_children(value: &Value) -> Vec<(Step<'_>, &Value)> {
 #[cfg(test)]
 mod tests {
     use super::convert_ref_tails;
+    use crate::reverse_code_gen::WORK;
     use crate::reverse_code_gen::settings::TargetDialect;
     use serde_json::{Value, json};
 
@@ -1977,6 +1995,33 @@ mod tests {
         )];
         convert_ref_tails(TargetDialect::Draft07, "/x", &mut root, &mut definitions);
         let actual: Value = root["properties"]["r"]["$ref"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn many_refs_through_one_unknown_keyword_read_its_keys_once() {
+        const COUNT: usize = 100;
+        let names: Vec<String> = (0..COUNT).map(|index: usize| format!("u{index}")).collect();
+        let held: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name: &String| (name.clone(), json!({"type": "string"})))
+            .collect();
+        let properties: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name: &String| {
+                (
+                    name.clone(),
+                    json!({"$ref": format!("#/$defs/I/x-u/{name}")}),
+                )
+            })
+            .collect();
+        WORK.with(|work| work.content_keys_read.set(0));
+        mapped(
+            TargetDialect::Draft07,
+            json!({"$defs": {"I": {"x-u": held}}, "properties": properties}),
+        );
+        let expected: usize = COUNT;
+        let actual: usize = WORK.with(|work| work.content_keys_read.get());
         assert_eq!(expected, actual);
     }
 

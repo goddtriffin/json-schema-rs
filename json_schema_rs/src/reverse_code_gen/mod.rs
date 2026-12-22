@@ -4108,6 +4108,8 @@ struct Work {
     uris_placed: std::cell::Cell<usize>,
     /// Lookups [`repeated_resources`] made for the replaced copy a JSON Pointer ref goes into.
     copies_looked_up: std::cell::Cell<usize>,
+    /// Keys of the values [`ref_tails`] checked for being a schema by their content.
+    content_keys_read: std::cell::Cell<usize>,
     /// Tokens [`anchors::Walk::pointer_below`] read.
     pointer_tokens: std::cell::Cell<usize>,
     /// Standalones [`InlinedSchemas::find`] compared with one inlined before.

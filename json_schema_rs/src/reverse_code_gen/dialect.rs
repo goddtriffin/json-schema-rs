@@ -437,6 +437,8 @@ pub(super) struct Converter<'a> {
     refs: RefPointers,
     /// Whether the walk is inside entered unknown keywords, every ref known.
     entering: bool,
+    /// Whether the entered unknown keyword the walk is inside is one the model held inert.
+    in_held: bool,
 }
 
 impl<'a> Converter<'a> {
@@ -453,6 +455,7 @@ impl<'a> Converter<'a> {
             opaque: Vec::new(),
             refs: RefPointers::new(),
             entering: false,
+            in_held: false,
         }
     }
 
@@ -577,9 +580,12 @@ impl<'a> Converter<'a> {
                 source: deferred.source,
                 region: Region::Unclassified,
             };
+            self.in_held =
+                deferred.source.model && is_inert_keyword(self.target, &deferred.keyword);
             self.walk(start, &deferred.absolute);
         }
         self.entering = false;
+        self.in_held = false;
     }
 
     /// Whether a ref names the value at the pointer entry `at` (see [`RefPointers::names`]).
@@ -910,6 +916,9 @@ impl<'a> Converter<'a> {
             enclosing,
         } = place;
         let target: TargetDialect = self.target;
+        if self.in_held && source.model && is_unread(target, map) {
+            return false;
+        }
         let mut reported: BTreeSet<String> = BTreeSet::new();
         let is_draft_4_to_7: bool = matches!(
             target,
@@ -1610,6 +1619,18 @@ impl Converter<'_> {
         }
         map.insert("dependencies".to_string(), Value::Object(dependencies));
     }
+}
+
+/// Whether no ref enters `map`, a schema inside a keyword the model holds inert, though the refs'
+/// tokens match it (see [`super::unknown_keywords`]): nothing in it was renamed as
+/// [`super::upgrade`] renames what a ref enters. It is unread, so it stays as written, and nothing
+/// in it is reported.
+fn is_unread(target: TargetDialect, map: &Map<String, Value>) -> bool {
+    map.keys().any(|key: &String| {
+        is_inert_keyword(target, key)
+            // An entered array `items` is a `prefixItems` too, its `additionalItems` renamed.
+            && (key != "prefixItems" || map.contains_key("additionalItems"))
+    })
 }
 
 /// A `dependencies` entry as a schema: a list of property names is `{"required": [...]}`.

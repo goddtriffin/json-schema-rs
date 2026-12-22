@@ -172,7 +172,7 @@ struct Unit {
     converted: String,
     /// The resource it is embedded in.
     parent: Option<usize>,
-    /// Its `$id` (draft-04 `id`), for a nested resource.
+    /// Its `$id` (draft-04 `id`), when it is a resource.
     id: Option<String>,
     /// The old place (relative to this resource) of every location recorded, and the new one.
     moves: BTreeMap<String, Moved>,
@@ -541,8 +541,11 @@ fn invalid_schema(schema: &JsonSchema, error: &serde_json::Error) -> ReverseCode
 /// `lifted` location (JSON Pointer as written) into the `$defs` of its schema resource, and
 /// returns each schema resource with where its locations went, and every ref.
 fn convert(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>) -> (Vec<Unit>, Vec<Found>) {
+    let id: Option<String> = root
+        .as_object()
+        .and_then(|object: &Map<String, Value>| named_resource(object, pass));
     let mut walked: Walked = Walked {
-        units: vec![Unit::new(String::new(), String::new(), None, None)],
+        units: vec![Unit::new(String::new(), String::new(), None, id)],
         ..Walked::default()
     };
     let top: Node<'_> = Node {
@@ -872,6 +875,8 @@ fn walk(
         let schema: bool = region != Region::Unclassified
             || value.as_object().is_some_and(|map: &Map<String, Value>| {
                 is_model_schema_content(pass.target, map, model)
+                    // Alone, a draft-4 `id` makes it a schema too once spelled `$id` below.
+                    || (rewrite == Rewrite::Inert && resource_id(map, dialect).is_some())
             });
         if !schema {
             let paths: [&str; 4] = [&old, &new, &written, &converted];
@@ -920,6 +925,15 @@ fn walk(
             };
         if rewrite != Rewrite::OwnDraft {
             refs.extend(refs_of(object, &converted, unit));
+        }
+        // `inline_subschema` reads identifiers outside entered values only: here, one beside a
+        // `$ref` that hides it is dropped, and a draft-4 `id` is spelled `$id`.
+        if rewrite == Rewrite::Inert && region != Region::Document && !in_data {
+            if dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref") {
+                object.remove(dialect.id_keyword());
+            } else {
+                name_embedded_resource_by_model_id(object, dialect);
+            }
         }
         let changes: Changes = if in_data {
             Changes::default()
@@ -1255,8 +1269,12 @@ fn outermost_under<'a>(lifted: &'a BTreeSet<String>, prefix: &str) -> Vec<&'a St
 /// The identifier with which `object` starts a schema resource of its own in `pass`: as
 /// [`resource_id`], but [`Rewrite::Inert`] reads a draft-4 `$id` too, before any `id`. Draft 4
 /// ignores it, but the model and the document both hold it as the identifier, so they read the
-/// refs below it from there.
+/// refs below it from there. An identifier beside a `$ref` that hides its siblings (draft 7 and
+/// below) names nothing in any pass.
 fn named_resource(object: &Map<String, Value>, pass: Pass) -> Option<String> {
+    if pass.dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref") {
+        return None;
+    }
     let model_id: Option<String> = (pass.rewrite == Rewrite::Inert)
         .then(|| resource_id(object, Dialect::for_spec_version(SpecVersion::Draft202012)))
         .flatten();
@@ -1273,8 +1291,8 @@ fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> 
         .map(str::to_string)
 }
 
-/// Spells the identifier of `object`, a subschema with a `$schema` of its own left as written
-/// inside a schema read as `dialect`, with the model's `$id` when `dialect`'s id keyword (draft
+/// Spells the identifier of `object`, a subschema left as written (one with a `$schema` of its
+/// own, or in a value a ref enters) inside a schema read as `dialect`, with the model's `$id` when `dialect`'s id keyword (draft
 /// 4's `id`) names it a resource: the enclosing draft's keyword names an embedded resource
 /// (2020-12 core §9.3), so a `$id` beside a draft-4 `id` named nothing, and is dropped.
 fn name_embedded_resource_by_model_id(object: &mut Map<String, Value>, dialect: Dialect) {
@@ -1583,8 +1601,8 @@ fn find_refs(root: &Value, units: &[Unit], pass: Pass) -> Vec<Found> {
 /// [`placeholder_bases`]).
 struct Resources {
     bases: Placed,
-    /// Each unit's URI: the bases themselves for the standalone, which is no resource, and `None`
-    /// for a nested `$id` that does not resolve.
+    /// Each unit's URI: the bases themselves for a standalone without an `$id` that resolves, and
+    /// `None` for a nested `$id` that does not resolve.
     placed: Vec<Option<Placed>>,
     /// The first unit with each URI.
     by_uri: HashMap<[String; 2], usize>,
@@ -1630,7 +1648,9 @@ impl Resources {
         // A unit comes after the one it is embedded in.
         for (index, unit) in units.iter().enumerate().skip(self.placed.len()) {
             let here: Option<Placed> = match (unit.parent, unit.id.as_deref()) {
-                (None, _) => Some(self.bases.clone()),
+                (None, id) => id
+                    .and_then(|id: &str| place(&self.bases, id).ok())
+                    .or_else(|| Some(self.bases.clone())),
                 (Some(parent), Some(id)) => self.placed[parent]
                     .as_ref()
                     .and_then(|from: &Placed| place(from, id).ok()),
@@ -4502,6 +4522,299 @@ mod tests {
             &targets,
             &standalone,
             &[json!({"x": {"y": 1}}), json!({"x": {"y": "a"}})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// For each (target, standalone, text), the verdicts and text of `standalone` when all three
+    /// readings give `verdicts` and the document holds `text`, then the actual ones.
+    fn read_as_and_actual(
+        cases: &[(TargetDialect, Value, Value)],
+        instances: &[Value],
+        verdicts: &[bool],
+    ) -> [Vec<Vec<Reading>>; 2] {
+        [
+            cases
+                .iter()
+                .map(|(target, _, text)| kept_as_written(&[*target], text, verdicts))
+                .collect(),
+            cases
+                .iter()
+                .map(|(target, standalone, _)| verdicts_and_text(&[*target], standalone, instances))
+                .collect(),
+        ]
+    }
+
+    /// `standalone` on `target`, kept as written, its refs included.
+    fn unmoved(target: TargetDialect, standalone: Value) -> (TargetDialect, Value, Value) {
+        (target, standalone.clone(), standalone)
+    }
+
+    #[test]
+    fn refs_by_the_root_id_into_an_inert_dependent_schemas_keep_their_schemas() {
+        let held = |id_keyword: &str, id: &str, reference: &str| -> Value {
+            x_naming(
+                reference,
+                &json!({id_keyword: id, "dependentSchemas": {"a": {"type": "string"}}}),
+            )
+        };
+        let uri: &str = "https://example.com/a/s.json";
+        let absolute: String = format!("{uri}#/dependentSchemas/a");
+        let relative: &str = "s.json#/dependentSchemas/a";
+        let urn: &str = "urn:s#/dependentSchemas/a";
+        let mut cases: Vec<(TargetDialect, Value, Value)> = Vec::new();
+        for (target, id_keyword) in [
+            (TargetDialect::Draft04, "id"),
+            (TargetDialect::Draft06, "$id"),
+            (TargetDialect::Draft07, "$id"),
+        ] {
+            for (id, reference) in [
+                ("urn:s", urn),
+                ("urn:s#", urn),
+                (uri, absolute.as_str()),
+                (uri, relative),
+                ("s.json", relative),
+                (uri, "#/dependentSchemas/a"),
+            ] {
+                cases.push(unmoved(target, held(id_keyword, id, reference)));
+            }
+        }
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &cases,
+            &[json!({"x": 1}), json!({"x": "s"})],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_the_root_id_through_defs_into_an_inert_dependent_schemas_keeps_its_schema() {
+        let through = |container: &str| -> Value {
+            x_naming(
+                &format!("https://example.com/s#/{container}/d/dependentSchemas/a"),
+                &json!({
+                    "$id": "https://example.com/s",
+                    container: {"d": {"dependentSchemas": {"a": {"type": "string"}}}}
+                }),
+            )
+        };
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &[(
+                TargetDialect::Draft07,
+                through("$defs"),
+                through("definitions"),
+            )],
+            &[json!({"x": 1}), json!({"x": "s"})],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_a_nested_id_that_resolves_against_the_root_id_keeps_its_schema() {
+        let nested = |id_keyword: &str| -> Value {
+            x_naming(
+                "https://example.com/a/n.json#/dependentSchemas/a",
+                &json!({
+                    id_keyword: "https://example.com/a/s.json",
+                    "definitions": {"n": {
+                        id_keyword: "n.json",
+                        "dependentSchemas": {"a": {"type": "string"}}
+                    }}
+                }),
+            )
+        };
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &[
+                unmoved(TargetDialect::Draft04, nested("id")),
+                unmoved(TargetDialect::Draft06, nested("$id")),
+                unmoved(TargetDialect::Draft07, nested("$id")),
+            ],
+            &[json!({"x": 1}), json!({"x": "s"})],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_beside_an_anchor_only_root_id_follows_its_inert_keyword_on_drafts_06_and_07() {
+        let standalone: Value = x_naming(
+            "#/dependentSchemas/a",
+            &json!({"$id": "#x", "dependentSchemas": {"a": {"type": "string"}}}),
+        );
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = refs_kept_as_written(
+            &[TargetDialect::Draft06, TargetDialect::Draft07],
+            &[standalone],
+            &[json!(1), json!("s")],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Drafts 4 to 7 ignore an identifier beside a `$ref`, so refs are read as if it were absent,
+    /// at the root, below it and in what a ref enters. The document drops it.
+    #[test]
+    fn an_identifier_beside_a_ref_names_nothing_to_refs_into_an_inert_keyword() {
+        let string: Value = json!({"type": "string"});
+        let entered: Value = json!({"type": "string", "dependentRequired": {"a": ["b"]}});
+        let entered_text: Value = moved_into_inlined(&json!({
+            "dependentSchemas": {"y": entered},
+            "foo": {"q": {"$ref": "#/dependentSchemas/y"}},
+            "properties": {"x": {"$ref": "#/foo/q"}}
+        }));
+        let cases: [(TargetDialect, Value, Value); 4] = [
+            (
+                TargetDialect::Draft07,
+                json!({
+                    "$id": "urn:s",
+                    "$ref": "#/dependentSchemas/r",
+                    "dependentSchemas": {
+                        "a": string,
+                        "r": {"properties": {"x": {"$ref": "#/dependentSchemas/a"}}}
+                    }
+                }),
+                json!({
+                    "allOf": [{"$ref": "#/definitions/Inlined/dependentSchemas/r"}],
+                    "dependentSchemas": {
+                        "a": string,
+                        "r": {"properties": {
+                            "x": {"$ref": "#/definitions/Inlined/dependentSchemas/a"}
+                        }}
+                    }
+                }),
+            ),
+            (
+                TargetDialect::Draft07,
+                json!({
+                    "$id": "urn:s",
+                    "dependentSchemas": {"a": string},
+                    "properties": {"x": {"$id": "urn:q", "$ref": "urn:s#/dependentSchemas/a"}}
+                }),
+                json!({
+                    "$id": "urn:s",
+                    "dependentSchemas": {"a": string},
+                    "properties": {"x": {"$ref": "urn:s#/dependentSchemas/a"}}
+                }),
+            ),
+            (
+                TargetDialect::Draft07,
+                x_naming(
+                    "#/foo/q",
+                    &json!({
+                        "dependentSchemas": {"y": entered},
+                        "foo": {"q": {"$id": "n.json", "$ref": "#/dependentSchemas/y"}}
+                    }),
+                ),
+                entered_text.clone(),
+            ),
+            (
+                TargetDialect::Draft04,
+                x_naming(
+                    "#/foo/q",
+                    &json!({
+                        "dependentSchemas": {"y": entered},
+                        "foo": {"q": {"id": "n.json", "$ref": "#/dependentSchemas/y"}}
+                    }),
+                ),
+                entered_text,
+            ),
+        ];
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &cases,
+            &[json!({"x": 1}), json!({"x": "s"})],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_resource_with_the_root_id_is_an_error_beside_an_inert_dependent_schemas() {
+        let standalone: Value = x_naming(
+            "urn:s#/dependentSchemas/a",
+            &json!({
+                "$id": "urn:s",
+                "definitions": {"n": {"$id": "urn:s"}},
+                "dependentSchemas": {"a": {"type": "string"}}
+            }),
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "`#/properties/s/definitions/n` ($id \"urn:s\") resolves to the same URI as \
+             `#/properties/s` ($id \"urn:s\")"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = invalid_reasons(TargetDialect::Draft07, &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_the_root_id_follows_a_tuple_entry_on_drafts_06_to_2019_09() {
+        let standalone: Value = json!({
+            "$id": "urn:s",
+            "items": [{"type": "string"}],
+            "additionalItems": {"$ref": "urn:s#/items/0"}
+        });
+        let cases: [(TargetDialect, Value, Value); 3] = [
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+            TargetDialect::Draft201909,
+        ]
+        .map(|target: TargetDialect| unmoved(target, standalone.clone()));
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &cases,
+            &[json!(["a", 1]), json!(["a", "b"])],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-4 `id` in what a ref enters names a resource, as the standalone reads it.
+    #[test]
+    fn a_draft_04_id_in_an_inert_dependent_schemas_a_ref_enters_names_its_schema() {
+        let cases: [(TargetDialect, Value, Value); 2] = [
+            json!({
+                "dependentSchemas": {"a": {"id": "https://example.com/n", "type": "string"}},
+                "properties": {
+                    "w": {"$ref": "#/dependentSchemas/a"},
+                    "x": {"$ref": "https://example.com/n"}
+                }
+            }),
+            // An `id` alone is a schema too.
+            json!({
+                "dependentSchemas": {"a": {"id": "https://example.com/n"}},
+                "properties": {
+                    "w": {"$ref": "#/dependentSchemas/a"},
+                    "x": {"allOf": [{"$ref": "https://example.com/n"}], "type": "string"}
+                }
+            }),
+        ]
+        .map(|standalone: Value| {
+            let text: Value = moved_into_inlined(&standalone);
+            (TargetDialect::Draft04, standalone, text)
+        });
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &cases,
+            &[json!({"x": 1}), json!({"x": "s"})],
+            &[false, true],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The converter matches a ref by the end of its pointer, so it reaches this second
+    /// `dependentSchemas` too, which no ref names: what is in it is not reported.
+    #[test]
+    fn an_unentered_dependent_schemas_whose_schemas_cannot_convert_is_kept_as_written() {
+        let standalone: Value = json!({
+            "$id": "s.json",
+            "dependentSchemas": {"a": {"type": "string"}},
+            "properties": {
+                "x": {"$ref": "#/dependentSchemas/a"},
+                "y": {"dependentSchemas": {"b": {"prefixItems": [{}], "additionalItems": {}}}}
+            }
+        });
+        let [expected, actual]: [Vec<Vec<Reading>>; 2] = read_as_and_actual(
+            &[unmoved(TargetDialect::Draft07, standalone)],
+            &[json!({"x": 1}), json!({"x": "s"})],
+            &[false, true],
         );
         assert_eq!(expected, actual);
     }

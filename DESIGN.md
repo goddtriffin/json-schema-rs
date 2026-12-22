@@ -4202,8 +4202,14 @@ as a separate document.
     a ref it cannot resolve.
   - A ref that names a value inside a data keyword (`#/default`, `#/enum/0`) makes that value a schema. Its
     refs are rewritten in the model and mapped back in the document. Its keywords stay as written, since the
-    same value is still data, so one the target lacks (`const` in draft 4, array `items`) reads as 2020-12
-    there. Data no ref names is untouched.
+    same value is still data, so what the target reads differently (`const` in draft 4, `dependentRequired` and
+    `dependentSchemas` in drafts 4 to 7, an array `items` below 2020-12) reads as 2020-12 there. Data no ref
+    names is untouched.
+  - A standalone's own `$id` (draft 4 `id`) places it, so a ref may name it by that URI (`urn:s#/items/0`). A
+    ref that names a resource only because of where the document was loaded from is left as written.
+  - In a standalone that holds such a keyword, what a ref enters spells its identifiers as the model reads
+    them: a draft 4 `id` as `$id`, and none beside a `$ref` that hides it. An anchor-only `$id` (`#a`) there is
+    not made an `$anchor`, so a ref to `#a` does not resolve in the model, as in any unknown keyword.
   - An `additionalItems` beside no array `items` is a schema in drafts 4 to 2019-09 and unknown to the 2020-12
     model, whose registry reads all of it once a ref passes through it, refs in nested unknown keywords
     included. So such a ref enters every unknown keyword below it, in all four walks
