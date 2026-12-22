@@ -1340,7 +1340,7 @@ pub fn crate_path(attrs: &[Attribute]) -> SynResult<syn::Path> {
         let mut found: Option<syn::Path> = None;
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {
-                let value: LitStr = meta.value()?.parse()?;
+                let value: LitStr = string_literal(&meta)?;
                 found = Some(
                     parse_text::<syn::Path>(&value.value()).map_err(|(code, _)| {
                         Error::new(

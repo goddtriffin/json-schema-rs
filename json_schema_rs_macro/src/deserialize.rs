@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn values_that_are_not_strings_are_errors_at_the_value() {
-        let sources: [&str; 7] = [
+        let sources: [&str; 8] = [
             "#[serde(rename = 1)] struct S { a: u8 }",
             "#[serde(rename(deserialize = 1))] struct S { a: u8 }",
             "#[serde(rename_all = 1)] struct S { a: u8 }",
@@ -826,6 +826,7 @@ mod tests {
             "struct S { #[serde(deserialize_with = 1)] a: u8 }",
             "struct S { #[serde(skip_serializing_if = 1)] a: u8 }",
             "enum E { #[serde(rename = 1)] A }",
+            "#[json_schema(crate = 1)] struct S { a: u8 }",
         ];
         let expected: Vec<Vec<(String, usize, usize)>> = sources
             .iter()
