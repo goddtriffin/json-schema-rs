@@ -136,7 +136,9 @@
   color: var(--valid);
 }
 
+// Its links can wrap onto neighbouring lines: the line height keeps 24px of each one tappable.
 .diag-more {
   margin-top: 32px;
+  line-height: 25px;
   color: var(--muted);
 }

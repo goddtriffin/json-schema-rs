@@ -115,9 +115,10 @@
   border-radius: 50%;
 }
 
-// The whole bar needs about 855px. Below that the icons stand alone first (each keeps its name for screen
-// readers), then the logo (it keeps its label) and the reverse codegen tab, which reads "Reverse".
-@media (max-width: 870px) {
+// The whole bar needs up to 870px (the reverse codegen page, whose current tab is bold), and the breakpoint leaves
+// room for a slightly wider font. Below it the icons stand alone first (each keeps its name for screen readers),
+// then the logo (it keeps its label) and the reverse codegen tab, which reads "Reverse".
+@media (max-width: 890px) {
   .bar__label {
     display: none;
   }
@@ -162,8 +163,10 @@
   text-align: center;
 }
 
+// The lines are as tall as the links' tap targets, so when the footer wraps no link covers the one above it.
 .footer p {
   margin: 4px 0;
+  line-height: 25px;
 }
 
 // A 24px tap target: padding does not change an inline link's line.
