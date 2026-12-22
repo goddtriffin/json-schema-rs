@@ -43,7 +43,7 @@
   white-space: nowrap;
 }
 
-// A tab's short label replaces its long one on phones. Two spans, not a hidden suffix: an inline-flex
+// A tab's short label replaces its long one on narrow screens. Two spans, not a hidden suffix: an inline-flex
 // tab trims the space at the start of a span, so "Reverse" + " codegen" would read "Reversecodegen".
 .bar__short {
   display: none;
@@ -56,6 +56,34 @@
 .bar__tab[aria-current="page"] {
   color: var(--text);
   border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+// The diagnostic codes are a reference, not a playground: a divider sets the link apart from the tabs.
+.bar__reference {
+  display: inline-flex;
+  align-self: stretch;
+  align-items: center;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 14px;
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+
+.bar__reference::before {
+  content: "";
+  height: 16px;
+  margin-right: 14px;
+  border-left: 1px solid var(--border);
+}
+
+.bar__reference:hover,
+.bar__reference[aria-current] {
+  color: var(--text);
+}
+
+.bar__reference[aria-current] {
   font-weight: 600;
 }
 
@@ -87,18 +115,16 @@
   border-radius: 50%;
 }
 
-@media (max-width: 560px) {
-  .bar {
-    gap: 4px 10px;
-    padding: 0 10px;
-  }
-
+// The whole bar needs up to 870px (the reverse codegen page, whose current tab is bold), and the breakpoint leaves
+// room for a slightly wider font. Below it the icons stand alone first (each keeps its name for screen readers),
+// then the logo (it keeps its label) and the reverse codegen tab, which reads "Reverse".
+@media (max-width: 890px) {
   .bar__label {
     display: none;
   }
+}
 
-  // Three tabs need the room: the logo alone links home (it keeps its label), and the reverse
-  // codegen tab reads "Reverse".
+@media (max-width: 740px) {
   .bar__name,
   .bar__long {
     display: none;
@@ -106,6 +132,18 @@
 
   .bar__short {
     display: inline;
+  }
+}
+
+// On phones the three tabs fill the bar: the home page and the footer link the diagnostics there.
+@media (max-width: 560px) {
+  .bar {
+    gap: 4px 10px;
+    padding: 0 10px;
+  }
+
+  .bar__reference {
+    display: none;
   }
 
   .bar__tabs {
@@ -125,8 +163,15 @@
   text-align: center;
 }
 
+// The lines are as tall as the links' tap targets, so when the footer wraps no link covers the one above it.
 .footer p {
   margin: 4px 0;
+  line-height: 25px;
+}
+
+// A 24px tap target: padding does not change an inline link's line.
+.footer a {
+  padding-block: 5px;
 }
 
 .footer__group {

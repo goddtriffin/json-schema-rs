@@ -76,6 +76,7 @@ body:not(:has(.pg)) {
   // Wrap rather than scroll: a sample line is wider than a phone.
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  font-family: var(--mono);
   font-size: 13px;
 }
 

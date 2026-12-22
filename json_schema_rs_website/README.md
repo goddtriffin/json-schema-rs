@@ -37,7 +37,7 @@ builds the production image.
 | `html/` | Handlebars pages and partials |
 | `static/script/` | TypeScript: `home.ts`, `playground.ts`, `codegen.ts` and `reverse.ts` (the pages), `lib/validator.ts` (their session with the core), `core-worker.ts` and `reverse-worker.ts` (the workers); `engine/` is vendored from the toddstack-frontend-engine crate |
 | `static/scss/` | Styles |
-| `tests/site.rs` | Routes, headers, the first view, the diagnostic pages, their redirects and the sitemap, through the router `main` serves |
+| `tests/site.rs` | Routes, headers, the first view, the diagnostic pages, their redirects and the sitemap, and that every diagnostic code shown links to its page, through the router `main` serves |
 | `tests/reverse_examples.rs` | The reverse codegen examples' schemas match what the derive generates, and what the page's reader generates |
 
 ## Configuration

@@ -1,8 +1,21 @@
 // The diagnostic codes index and each code's page.
+
+// A 24px tap target without moving the text: padding does not change the height of an inline link's line,
+// and the flex items give theirs back.
+.page-diagnostics a,
+.page-diagnostic a {
+  padding-block: 5px;
+}
+
+.diag-areas a,
+.diag-item__link {
+  margin-block: -5px;
+}
+
 .diag-areas {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 14px;
+  gap: 10px 14px;
   margin: 20px 0 8px;
   font-size: 14px;
 }
@@ -123,7 +136,9 @@
   color: var(--valid);
 }
 
+// Its links can wrap onto neighbouring lines: the line height keeps 24px of each one tappable.
 .diag-more {
   margin-top: 32px;
+  line-height: 25px;
   color: var(--muted);
 }

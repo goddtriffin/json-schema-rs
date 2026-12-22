@@ -4,7 +4,11 @@
 //! so a new or retired diagnostic needs no page of its own. Other spellings of a code or name
 //! redirect to its page ([`redirect`]).
 
-use json_schema_rs::diagnostics::{ALL, Area, Diagnostic, Example, Lifecycle, Severity};
+use json_schema_rs::JsonSchemaSettings;
+use json_schema_rs::diagnostics::{
+    ALL, Area, Diagnostic, Example, Lifecycle, Severity, UNKNOWN_KEYWORD,
+};
+use json_schema_rs::lint::{LintFinding, lint};
 use serde::Serialize;
 use webserver_base::axum::extract::{Path, State};
 use webserver_base::axum::http::StatusCode;
@@ -306,6 +310,41 @@ fn shorten(text: &str, max: usize) -> String {
     }
     let trimmed: &str = out.trim_end_matches([',', ';', ':', '.']);
     format!("{trimmed}…")
+}
+
+/// A lint finding in the parts `jsonschemars lint` prints
+/// (`<severity>[<code>] <name>: <message>`), so a page can link the code.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Finding {
+    severity: &'static str,
+    code: &'static str,
+    name: &'static str,
+    path: String,
+    /// The finding's location and message.
+    message: String,
+}
+
+/// What the linter reports for the registry's example of `unknown-keyword`: run, not written
+/// down, so the home page shows what the tool really says. `None` if it reports nothing.
+pub(crate) fn finding() -> Option<Finding> {
+    let Some(Example::Schema { failing, .. }) = UNKNOWN_KEYWORD.example else {
+        return None;
+    };
+    let schema: serde_json::Value = serde_json::from_str(failing).ok()?;
+    let findings: Vec<LintFinding> = lint(&schema, &JsonSchemaSettings::default(), &[]).ok()?;
+    let first: &LintFinding = findings.first()?;
+    let diagnostic: &Diagnostic = first.rule.diagnostic();
+    Some(Finding {
+        severity: diagnostic.severity.as_str(),
+        code: diagnostic.code,
+        name: diagnostic.name,
+        path: path(diagnostic),
+        message: format!(
+            "{}: {}",
+            first.location.display_root_or_path(),
+            first.message
+        ),
+    })
 }
 
 /// Adds the index and one page per registry entry to `pages`. Each is listed in the sitemap.

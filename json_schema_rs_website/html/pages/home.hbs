@@ -45,6 +45,13 @@
     <p class="mini__more"><a href="/playground/validate" id="mini-open">Open in the full playground</a> for several files, dialects and format settings, and share links. Or paste a schema into the <a href="/playground/codegen">codegen playground</a> to see the Rust types json-schema-rs generates for it, or see the <a href="/playground/reverse-codegen">schemas it generates from Rust types</a>.</p>
   </section>
 
+  <section class="home-section" aria-labelledby="diagnostics">
+    <h2 id="diagnostics">Every error explained</h2>
+    <p>Every error and warning has a permanent code, and each code has a page that says what it means and, where known, how to fix it. This is what a misspelled <code>minLength</code> gets:</p>
+    <p class="code">{{app.finding.severity}}<a href="{{app.finding.path}}">[{{app.finding.code}}] {{app.finding.name}}</a>: {{app.finding.message}}</p>
+    <p><a href="/diagnostics">See all {{app.diagnostics}} codes</a></p>
+  </section>
+
   <section class="home-section" aria-labelledby="compliance">
     <h2 id="compliance">Compliance</h2>
     <p>
