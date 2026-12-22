@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 /// The file whose helpers make the labels, so its own errors have none.
 const LABELS: &str = "json_schema_rs_reverse_core/src/codes.rs";
 
+/// The modules compiled only for tests, each declared as one in its crate.
+const TEST_FILES: [&str; 2] = [
+    "json_schema_rs_macro/src/expansion_golden.rs",
+    "json_schema_rs_reverse_core/src/source_tests.rs",
+];
+
 /// What may stand without a label, by file: `check_text`'s error is only ever the end of
 /// another, labelled message, and one function turns the errors into tokens, through `coded`.
 const EXPECTED: [&str; 2] = [
@@ -53,7 +59,7 @@ fn every_compile_error_is_labelled() {
                 .expect("a file of the workspace")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if file == LABELS || is_test_file(&path) {
+            if file == LABELS || TEST_FILES.contains(&file.as_str()) {
                 continue;
             }
             let text: String = std::fs::read_to_string(&path).expect("a source file");
@@ -111,12 +117,6 @@ fn rust_files(directory: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
-}
-
-/// Whether `path` is a module compiled only for tests, declared as one in its crate.
-fn is_test_file(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == "expansion_golden.rs" || name == "source_tests.rs")
 }
 
 /// Every place in `tokens`, outside `#[cfg(test)]` modules, that makes an error without a label or

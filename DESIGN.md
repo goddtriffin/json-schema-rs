@@ -5701,8 +5701,10 @@ Every error and warning the library, the CLI and the playground report has an en
   directory is not in the published package, and parsing it would cost every derive), a crate of codes shared
   by all three (one more crate to publish for a short table), and one code for every compile error.
 - **What syn raises gets the entry point's code.** Malformed Rust is `rust-syntax`, an attribute that does not
-  parse `invalid-attribute`, and malformed `json_schema_to_rust!` input `invalid-macro-input`. `codes::coded`
-  adds it to each error without a code and keeps the tokens it covers.
+  parse `invalid-attribute`, and malformed `json_schema_to_rust!` input `invalid-macro-input`. A narrower place
+  labels first where it knows more: inside a setting's value it is `invalid-macro-setting`, and an attribute
+  value of the wrong kind is `invalid-attribute-value`. `codes::coded` adds the code to each error without one
+  and keeps the tokens it covers.
 - **A compile error without a code fails a test.** `compile_error_codes.rs` reads the sources of the macro and
   the reader: every `syn::Error` they make takes its message from `label`, and only the one function that
   applies the fallback turns errors into tokens. The message is the only thing a `syn::Error` carries, so

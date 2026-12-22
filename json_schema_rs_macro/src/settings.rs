@@ -1,6 +1,6 @@
 //! The settings arguments of `json_schema_to_rust!`. Their syntax: the crate docs.
 
-use crate::codegen::label;
+use crate::codegen::{code, label};
 use json_schema_rs::diagnostics::{self, Diagnostic};
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, Discriminators, ExclusiveBounds,
@@ -9,6 +9,7 @@ use json_schema_rs::{
     SpecVersion, TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats,
     UnknownProperties, UnknownSchemaUri, Visibility,
 };
+use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::reader::one_of;
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
@@ -71,41 +72,48 @@ impl Parse for SettingArg {
     fn parse(input: ParseStream<'_>) -> SynResult<Self> {
         let name: Ident = input.parse()?;
         input.parse::<Token![=]>()?;
-        let braced: bool = input.peek(syn::token::Brace);
-        let value: SettingValue = if name == "convert" && braced {
-            parse_conversions(input)?
-        } else if name == "replace" && braced {
-            parse_replacements(input)?
-        } else if name == "crates" && input.peek(syn::token::Bracket) {
-            let content;
-            let bracket = syn::bracketed!(content in input);
-            let items: Punctuated<LitStr, Token![,]> = Punctuated::parse_terminated(&content)?;
-            SettingValue::Strings(bracket.span.join(), items.into_iter().collect())
-        } else if input.peek(LitBool) {
-            SettingValue::Bool(input.parse()?)
-        } else if input.peek(Ident) {
-            SettingValue::Ident(input.parse()?)
-        } else if input.peek(LitStr) {
-            SettingValue::Str(input.parse()?)
-        } else if input.peek(syn::token::Bracket) {
-            let content;
-            let bracket = syn::bracketed!(content in input);
-            let items: Punctuated<Meta, Token![,]> = Punctuated::parse_terminated(&content)?;
-            SettingValue::List(bracket.span.join(), items.into_iter().collect())
-        } else if input.peek(syn::token::Brace) {
-            let content;
-            let brace = syn::braced!(content in input);
-            let args: Punctuated<SettingArg, Token![,]> = Punctuated::parse_terminated(&content)?;
-            SettingValue::Group(brace.span.join(), args.into_iter().collect())
-        } else {
-            return Err(input.error(label(
-                diagnostics::INVALID_MACRO_SETTING,
-                "expected a setting value: `true`, `false`, a variant name, a string, `[..]` or \
-                 `{..}`",
-            )));
-        };
+        // What syn itself raises inside the value is about this setting, not the macro's input.
+        let value: SettingValue = parse_value(&name, input)
+            .map_err(|error| codes::coded(error, code(diagnostics::INVALID_MACRO_SETTING)))?;
         Ok(SettingArg { name, value })
     }
+}
+
+/// The value of the setting `name`.
+fn parse_value(name: &Ident, input: ParseStream<'_>) -> SynResult<SettingValue> {
+    let braced: bool = input.peek(syn::token::Brace);
+    Ok(if name == "convert" && braced {
+        parse_conversions(input)?
+    } else if name == "replace" && braced {
+        parse_replacements(input)?
+    } else if name == "crates" && input.peek(syn::token::Bracket) {
+        let content;
+        let bracket = syn::bracketed!(content in input);
+        let items: Punctuated<LitStr, Token![,]> = Punctuated::parse_terminated(&content)?;
+        SettingValue::Strings(bracket.span.join(), items.into_iter().collect())
+    } else if input.peek(LitBool) {
+        SettingValue::Bool(input.parse()?)
+    } else if input.peek(Ident) {
+        SettingValue::Ident(input.parse()?)
+    } else if input.peek(LitStr) {
+        SettingValue::Str(input.parse()?)
+    } else if input.peek(syn::token::Bracket) {
+        let content;
+        let bracket = syn::bracketed!(content in input);
+        let items: Punctuated<Meta, Token![,]> = Punctuated::parse_terminated(&content)?;
+        SettingValue::List(bracket.span.join(), items.into_iter().collect())
+    } else if input.peek(syn::token::Brace) {
+        let content;
+        let brace = syn::braced!(content in input);
+        let args: Punctuated<SettingArg, Token![,]> = Punctuated::parse_terminated(&content)?;
+        SettingValue::Group(brace.span.join(), args.into_iter().collect())
+    } else {
+        return Err(input.error(label(
+            diagnostics::INVALID_MACRO_SETTING,
+            "expected a setting value: `true`, `false`, a variant name, a string, `[..]` or \
+             `{..}`",
+        )));
+    })
 }
 
 /// `{ schema => path, .. }`: each schema JSON tokens or a string literal holding JSON.

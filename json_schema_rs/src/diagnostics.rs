@@ -1019,7 +1019,7 @@ registry! {
     RUST_RECURSION_LIMIT: "JSRS05028", "rust-recursion-limit", Error, Active,
         "Text, types or generic instantiation nest too deep to read.";
     INVALID_ATTRIBUTE: "JSRS05029", "invalid-attribute", Error, Active,
-        "A `serde` or `json_schema` attribute does not parse: a missing value, comma or parenthesis, or a value of another kind than the key takes.",
+        "A `serde` or `json_schema` attribute does not parse: a missing value, comma or parenthesis.",
         fix: "Write the attribute as `#[serde(key = \"value\")]` or `#[json_schema(key = value)]`, at the place the message points at.";
     INACTIVE_CFG_ATTR: "JSRS05030", "inactive-cfg-attr", Warning, Active,
         "A `cfg_attr`'s condition does not hold with nothing set, so what it holds is not read.";

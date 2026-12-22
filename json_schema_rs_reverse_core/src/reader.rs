@@ -24,7 +24,7 @@ use std::fmt::Display;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use syn::ext::IdentExt;
-use syn::parse::Parse;
+use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
     Attribute, DeriveInput, Error, Expr, Field, Fields, Ident, Lit, LitStr, Meta,
@@ -876,6 +876,25 @@ fn field_default(field: &Field) -> SynResult<Option<DefaultValue>> {
 struct SerdeArg {
     name: String,
     value: Option<String>,
+}
+
+/// The string literal of the serde argument `key = "..."`.
+///
+/// # Errors
+///
+/// A value of another kind, as an `invalid-attribute-value`; a missing or malformed one, as syn's own error,
+/// without a code (the attribute does not parse).
+#[inline]
+pub fn string_literal(meta: &syn::meta::ParseNestedMeta<'_>) -> SynResult<LitStr> {
+    let value: ParseStream<'_> = meta.value()?;
+    let written = value.fork();
+    value.parse().map_err(|error: Error| {
+        if written.parse::<Expr>().is_ok() {
+            codes::coded(error, codes::INVALID_ATTRIBUTE_VALUE)
+        } else {
+            error
+        }
+    })
 }
 
 /// The string of the serde argument `name = "..."`; any other value is an error at the value.

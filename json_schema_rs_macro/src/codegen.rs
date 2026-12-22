@@ -295,7 +295,8 @@ pub(crate) fn json_schema_to_rust_impl(
             Err(error) => {
                 let mut errors: Option<syn::Error> = None;
                 push_problems(&mut errors, Span::call_site(), &error, "codegen failed: ");
-                return Err(errors.expect("an error reports at least one problem"));
+                // A single error reports itself, and a list of them is an `ErrorList`.
+                return Err(errors.expect("a problem: an `ErrorList` is never empty"));
             }
         };
 
@@ -406,6 +407,58 @@ mod tests {
         )];
         let actual: Vec<(String, usize, usize)> =
             expansion_errors(r##"r#"{"type":"string"}"#, dedupe_mode = 3"##);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn wrong_kind_inside_a_setting_s_value_is_an_error_at_it() {
+        let error = |message: &str, column: usize| -> Vec<(String, usize, usize)> {
+            vec![(message.to_string(), 1, column)]
+        };
+        let expected: Vec<Vec<(String, usize, usize)>> = vec![
+            error(
+                "[JSRS03041] invalid-macro-setting: expected string literal",
+                16,
+            ),
+            error(
+                "[JSRS03041] invalid-macro-setting: expected one of: `for`, parentheses, `unsafe`, `fn`, `extern`, identifier, `::`, `<`, `dyn`, square brackets, `*`, `&`, `!`, `impl`, `_`, lifetime",
+                25,
+            ),
+            error("[JSRS03041] invalid-macro-setting: expected `=>`", 21),
+            error("[JSRS03041] invalid-macro-setting: expected identifier", 23),
+        ];
+        let actual: Vec<Vec<(String, usize, usize)>> = [
+            r#""{}", crates = [1]"#,
+            r#""{}", replace = { Root = 1 }"#,
+            r#""{}", convert = { {} 1 }"#,
+            r#""{}", extra_derives = [1]"#,
+        ]
+        .iter()
+        .map(|source: &&str| expansion_errors(source))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The value's own code stays, at any depth; outside a value there is none here, so the entry point
+    /// gives `invalid-macro-input`.
+    #[test]
+    fn only_errors_without_a_code_inside_a_value_become_invalid_macro_setting() {
+        let expected: Vec<String> = vec![
+            "[JSRS03041] invalid-macro-setting: expected a setting value: `true`, `false`, a variant name, a string, `[..]` or `{..}`".to_string(),
+            "[JSRS03012] invalid-conversion-schema: conversion schema is not JSON: expected ident at line 1 column 2".to_string(),
+            "expected `=`".to_string(),
+            "expected `,`".to_string(),
+        ];
+        let actual: Vec<String> = [
+            r#""{}", patch = { Root = { rename = 1 } }"#,
+            r#""{}", convert = { nope => u8 }"#,
+            r#""{}", dedupe_mode Full"#,
+            r#""{}", dedupe_mode = Full 1"#,
+        ]
+        .iter()
+        .flat_map(|source: &&str| expansion_errors(source))
+        .map(|(message, _, _): (String, usize, usize)| message)
+        .collect();
         assert_eq!(expected, actual);
     }
 

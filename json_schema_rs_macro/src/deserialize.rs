@@ -9,6 +9,7 @@
 
 use crate::rename_rule::{RenameRule, rename_rule_from_lit};
 use json_schema_rs_reverse_core::codes;
+use json_schema_rs_reverse_core::reader::string_literal;
 use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree, token_stream};
 use quote::{ToTokens, format_ident, quote};
 use syn::ext::IdentExt;
@@ -64,13 +65,13 @@ fn container_spec(input: &DeriveInput, errors: &mut Option<Error>) -> ContainerS
                 spec.deny = true;
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
-                let lit: LitStr = meta.value()?.parse()?;
+                let lit: LitStr = string_literal(&meta)?;
                 spec.rule = Some(rename_rule_from_lit(&lit)?);
                 Ok(())
             } else if meta.path.is_ident("rename") {
                 if meta.input.peek(syn::token::Paren) {
                     meta.parse_nested_meta(|inner| {
-                        let lit: LitStr = inner.value()?.parse()?;
+                        let lit: LitStr = string_literal(&inner)?;
                         if inner.path.is_ident("deserialize") {
                             spec.rename = Some(lit.value());
                             Ok(())
@@ -84,7 +85,7 @@ fn container_spec(input: &DeriveInput, errors: &mut Option<Error>) -> ContainerS
                         }
                     })
                 } else {
-                    let lit: LitStr = meta.value()?.parse()?;
+                    let lit: LitStr = string_literal(&meta)?;
                     spec.rename = Some(lit.value());
                     Ok(())
                 }
@@ -118,7 +119,7 @@ fn field_spec(field: &syn::Field, errors: &mut Option<Error>) -> FieldSpec {
     for attr in field.attrs.iter().filter(|a| a.path().is_ident("serde")) {
         let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename") {
-                let lit: LitStr = meta.value()?.parse()?;
+                let lit: LitStr = string_literal(&meta)?;
                 spec.key = lit.value();
                 spec.renamed = true;
             } else if meta.path.is_ident("default") {
@@ -130,7 +131,7 @@ fn field_spec(field: &syn::Field, errors: &mut Option<Error>) -> FieldSpec {
                 }
                 spec.default = true;
             } else if meta.path.is_ident("deserialize_with") {
-                let lit: LitStr = meta.value()?.parse()?;
+                let lit: LitStr = string_literal(&meta)?;
                 spec.with = Some(lit.parse().map_err(|error: Error| {
                     codes::coded(error, codes::MALFORMED_ATTRIBUTE_STRING)
                 })?);
@@ -138,7 +139,7 @@ fn field_spec(field: &syn::Field, errors: &mut Option<Error>) -> FieldSpec {
                 spec.flatten = true;
             } else if meta.path.is_ident("skip_serializing_if") {
                 // Serialization only.
-                let _: LitStr = meta.value()?.parse()?;
+                let _: LitStr = string_literal(&meta)?;
             } else {
                 return Err(meta.error(
                     codes::UNSUPPORTED_SERDE_ATTRIBUTE.label("unsupported serde field attribute"),
@@ -313,7 +314,7 @@ fn expand_string_enum(
         for attr in variant.attrs.iter().filter(|a| a.path().is_ident("serde")) {
             let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("rename") {
-                    let lit: LitStr = meta.value()?.parse()?;
+                    let lit: LitStr = string_literal(&meta)?;
                     serde_name = Some(lit.value());
                     Ok(())
                 } else {
@@ -812,6 +813,58 @@ mod tests {
         )];
         let actual: Vec<(String, usize, usize)> =
             derive_errors(r#"#[serde(rename_all = "Title")] struct S { a: u8 }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn values_that_are_not_strings_are_errors_at_the_value() {
+        let sources: [&str; 7] = [
+            "#[serde(rename = 1)] struct S { a: u8 }",
+            "#[serde(rename(deserialize = 1))] struct S { a: u8 }",
+            "#[serde(rename_all = 1)] struct S { a: u8 }",
+            "struct S { #[serde(rename = 1)] a: u8 }",
+            "struct S { #[serde(deserialize_with = 1)] a: u8 }",
+            "struct S { #[serde(skip_serializing_if = 1)] a: u8 }",
+            "enum E { #[serde(rename = 1)] A }",
+        ];
+        let expected: Vec<Vec<(String, usize, usize)>> = sources
+            .iter()
+            .map(|source: &&str| {
+                vec![(
+                    "[JSRS05034] invalid-attribute-value: expected string literal".to_string(),
+                    1,
+                    source.find('1').expect("a value"),
+                )]
+            })
+            .collect();
+        let actual: Vec<Vec<(String, usize, usize)>> = sources
+            .iter()
+            .map(|source: &&str| derive_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Without a code here, the entry point gives them `invalid-attribute`.
+    #[test]
+    fn missing_values_keep_the_error_syn_raised() {
+        let expected: Vec<Vec<String>> = vec![
+            vec!["expected `=`".to_string()],
+            vec!["unexpected end of input, expected string literal".to_string()],
+            vec!["expected string literal".to_string()],
+        ];
+        let actual: Vec<Vec<String>> = [
+            "struct S { #[serde(rename)] a: u8 }",
+            "struct S { #[serde(rename = )] a: u8 }",
+            "struct S { #[serde(rename = , default)] a: u8 }",
+        ]
+        .iter()
+        .map(|source: &&str| {
+            derive_errors(source)
+                .into_iter()
+                .map(|(message, _, _): (String, usize, usize)| message)
+                .collect()
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 
