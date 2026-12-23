@@ -520,20 +520,23 @@ pub(crate) fn mark_remembered(schema: &mut CompiledSchema) -> bool {
     let inside = |node: usize, edge: &Edge| component[edge.target] == component[node];
     let mut cyclic: Vec<bool> = vec![false; count];
     let mut repeats: Vec<bool> = vec![false; count];
-    // The nodes a cycle leads to from a value it goes round on.
+    for node in 0..count {
+        let mut within = graph.of(node).iter().filter(|edge| inside(node, edge));
+        if let Some(first) = within.next() {
+            cyclic[component[node]] = true;
+            repeats[component[node]] |= within.any(|edge| edge.group != first.group);
+        }
+    }
+    // The nodes a cycle leads to from a value it goes round on. Where there are two ways round, any
+    // edge out may be one: while a dynamic reference or an `else` leaves the cycle, another
+    // subschema of a node above goes round.
     let mut beyond: Vec<usize> = Vec::new();
     for node in 0..count {
         let edges: &[Edge] = graph.of(node);
         let Some(first) = edges.iter().find(|edge| inside(node, edge)) else {
             continue;
         };
-        cyclic[component[node]] = true;
-        let two_ways: bool = edges
-            .iter()
-            .any(|edge| inside(node, edge) && edge.group != first.group);
-        if two_ways {
-            repeats[component[node]] = true;
-        }
+        let two_ways: bool = repeats[component[node]];
         beyond.extend(
             edges
                 .iter()
@@ -1295,6 +1298,81 @@ mod tests {
             compile(&json!({"$ref": "#/$defs/A0", "$defs": definitions}));
         let instance: Value = chain(&json!({"value": 1}), DEEP);
         assert!(is_linear(|| assert!(compiled.is_valid(&instance))));
+    }
+
+    /// How many nodes `schema` evaluates in full to find [`DEEP`] levels of `{}` valid.
+    fn evaluations_of_a_chain(schema: &Value) -> usize {
+        let compiled: CompiledSchema = compile(schema);
+        let instance: Value = chain(&json!({}), DEEP);
+        evaluations(|| assert!(compiled.is_valid(&instance)))
+    }
+
+    #[test]
+    fn a_cycle_only_a_dynamic_reference_leads_to_is_linear() {
+        // `n` goes round by its member and by `t1`, and its reference resolves to `t2`, which
+        // does not lead back.
+        let actual: usize = evaluations_of_a_chain(&json!({
+            "$id": "https://example.com/root",
+            "$ref": "n",
+            "$defs": {
+                "t2": {"$dynamicAnchor": "a", "properties": {"child": {"$ref": "#/$defs/t2"}}},
+                "n": {
+                    "$id": "n",
+                    "$dynamicRef": "#a",
+                    "properties": {"child": {"$ref": "n"}},
+                    "$defs": {"t1": {"$dynamicAnchor": "a", "$ref": "n"}}
+                }
+            }
+        }));
+        assert!(actual < 2000, "{actual}");
+    }
+
+    #[test]
+    fn a_cycle_only_a_recursive_reference_leads_to_is_linear() {
+        // `n` is entered from within `t2`, so its reference resolves to `t2`, which does not lead
+        // back.
+        let actual: usize = evaluations_of_a_chain(&json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$id": "https://example.com/root",
+            "$ref": "t2#/$defs/entry",
+            "$defs": {
+                "t2": {
+                    "$id": "t2",
+                    "$recursiveAnchor": true,
+                    "properties": {"child": {"$ref": "#"}},
+                    "$defs": {"entry": {"$ref": "n"}}
+                },
+                "n": {
+                    "$id": "n",
+                    "$recursiveAnchor": true,
+                    "$recursiveRef": "#",
+                    "properties": {"child": {"$ref": "n"}}
+                }
+            }
+        }));
+        assert!(actual < 2000, "{actual}");
+    }
+
+    #[test]
+    fn a_cycle_only_an_else_or_a_member_leads_to_is_linear() {
+        let other: Value = json!({"properties": {"child": {"$ref": "#/$defs/other"}}});
+        for branch in [
+            json!({
+                "if": {"required": ["missing"]},
+                "then": {"$ref": "#"},
+                "else": {"$ref": "#/$defs/other"}
+            }),
+            json!({"properties": {
+                "missing": {"$ref": "#"},
+                "child": {"$ref": "#/$defs/other"}
+            }}),
+        ] {
+            let actual: usize = evaluations_of_a_chain(&json!({
+                "allOf": [branch, with_child(&json!({}))],
+                "$defs": {"other": other}
+            }));
+            assert!(actual < 2000, "{branch}: {actual}");
+        }
     }
 
     #[test]
