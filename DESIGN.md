@@ -2998,21 +2998,43 @@ When two subschemas of one object both lead back to the schema (the branches of 
 `allOf` branches that read the same member), each evaluates the nested value, so without help the evaluations
 double at every level: a chain of 40 objects would never finish. The evaluator remembers the verdict of a
 (node, instance address, dynamic scope) triple within one validation (`validator/recursion.rs`), which bounds
-the evaluations by nodes times locations.
+the evaluations by nodes times locations times the dynamic scopes they are entered in.
 
 - **Only where it can matter.** Compiling finds the cycles of the node graph in which some node has two edges
-  that stay in the cycle and can apply to one value, and marks the nodes those cycles enter at a member or an
-  item. Linked lists, trees and nullable references have one way round and are not marked. Other schemas pay
-  a flag test per node evaluated in full.
-- **Only once it repeats.** The first 1,024 evaluations of marked nodes only count, so an ordinary document
-  allocates no table and hashes nothing.
+  that stay in the cycle and can apply to one value, and the cycles such a cycle, or one that goes on beside
+  the edge, leads to. It marks the nodes those cycles enter at a member or an item. Linked lists, trees and
+  nullable references have one way round and are not marked. Other schemas pay a flag test per node evaluated
+  in full. In the graph all targets of one `$dynamicAnchor` name (and of `$recursiveRef`) hang off one stand-in
+  node, so compiling stays linear in references plus anchors.
+- **Only once there is work.** Work is counted in nodes evaluated plus the members and items of their values.
+  The first 1,024 units only count, so an ordinary document allocates no table and hashes nothing. After that
+  only verdicts that took at least 16 units are kept, so the many small values of a document are not.
+- **Only while it pays.** After 256 lookups that saved less work than there were lookups, everything is
+  forgotten and remembering pauses for sixteen times the work done meanwhile; each such trial has twice as many
+  lookups as the one before. A large document that repeats nothing thus spends a small share of its time on
+  them (about a tenth at worst, where nearly every value is an object of a marked schema). One that
+  repeats itself late, or a few values among thousands that do not, is still caught, because the trials grow
+  until one spans the repeats. Rejected: a trial of fixed length judged by its hit rate. A level with more
+  values that do not repeat than a trial has lookups then never remembers, and stays exponential.
 - **What makes a remembered verdict the true one:** only evaluations that enter a member or an item are
   remembered, where the loop guard and the annotations start afresh; the key holds the anchor-declaring
   resources of the dynamic scope; an entry keeps how many levels its evaluation needed and is used only where
-  they fit below the depth limit; and nothing a crash guard cut short is kept. The collect modes use only
-  passing verdicts, as a failure has errors to build.
+  they fit below the depth limit; and nothing a crash guard cut short, or that began before a pause, is
+  kept.
+  The collect modes use only passing verdicts, as a failure has errors to build.
 - **Union choices recorded for generated types** are kept when a closed object undoes its walk, if the schema
   remembers: a remembered verdict would not record them again.
+- **Past the depth limit.** A closed object with an unknown member is invalid whatever its other members say,
+  so it undoes the depth guard they make fire, and the next branch goes down again. Once that has happened,
+  closed objects look for unknown members before they evaluate any. Only the objects already entered can then
+  undo another guard, so the work is at most about the square of the depth limit. Stopping at the first guard
+  instead would change verdicts: the unknown member decides, not the depth.
+- **What is not remembered:** a schema without a cycle that spells out many levels, each with two ways to the
+  next, doubles its evaluations per level it spells out. The schema's size bounds that, not the instance's
+  depth, and telling it from the many schemas that reach one definition by different members would need an
+  analysis of paths rather than of cycles. Work inside one string (a slow pattern) is not counted, so it may
+  repeat until the threshold is reached. A schema whose nesting enters exponentially many different dynamic
+  scopes evaluates a value once per scope.
 - **What still grows exponentially**, on an invalid instance whose failure sits deep in such a schema: the
   errors. A failing `anyOf` / `oneOf` lists each branch's errors as its `causes`, and those hold the nested
   union's, so the list itself doubles per level (`allOf` branches repeat their errors likewise). `validate`,

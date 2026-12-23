@@ -15,6 +15,8 @@
 //! - The depth guard must still fire where it would have: an entry holds how deep its evaluation
 //!   went, and is used only where that still fits below the limit (see [`Verdicts::recall`]).
 //! - An evaluation a crash guard cut short is not remembered.
+//! - Two values never share an address in a way that matters: an instance is borrowed throughout,
+//!   and values of a type without a size, which may share one, have nothing to differ by.
 
 use super::compiled::{CompiledSchema, IntHasher, Keyword, Node, NodeId};
 use super::eval::DEPTH_LIMIT;
@@ -22,10 +24,27 @@ use crate::json_schema::Scope;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-/// How many evaluations of marked nodes one validation makes before it remembers any. Real
+/// How much work one validation does (see [`Verdict::work`]) before it remembers verdicts. Real
 /// recursive documents are mostly smaller and never repeat an evaluation, so they only count; a
 /// validation that repeats itself passes the threshold in microseconds.
-pub(crate) const REMEMBER_AFTER: u32 = 1024;
+pub(crate) const REMEMBER_AFTER: u64 = 1024;
+
+/// The least work worth remembering. Repeating less costs little more than looking it up, and most
+/// values of a document are that small, so the table stays much smaller than the document. It
+/// hides no repeats: what a recalled verdict saved counts as work, so where the evaluations double
+/// per level, the next level up is soon worth it.
+const WORTH_KEEPING: u64 = 16;
+
+/// The lookups after which remembering first has to have paid (see [`Verdicts::pause`]).
+const FIRST_TRIAL: u64 = 256;
+
+/// The work done between two trials, as a multiple of the work done in the one that failed.
+const PAUSE: u64 = 16;
+
+/// The most work one remembered verdict stands for. Where the evaluations double per level it
+/// exceeds any integer; this much more than pays for its lookups, and no validation recalls
+/// enough verdicts to overflow a sum of it.
+const MOST_WORK: u64 = 1 << 32;
 
 /// The most levels below the deepest node entered in full that a leaf check may still read (see
 /// [`Node::leaf_levels`]): those are not in [`Verdict::levels`].
@@ -56,9 +75,9 @@ impl Hasher for AddressHasher {
 }
 
 /// What a verdict is remembered by: the instance's address (the instance is borrowed for the whole
-/// validation), the node, and the dynamic scope as its position in [`Verdicts::scopes`].
+/// validation), the node, and the dynamic scope by its number in [`Verdicts::scopes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Key {
+struct Key {
     instance: usize,
     node: NodeId,
     scope: u32,
@@ -66,72 +85,151 @@ pub(crate) struct Key {
 
 /// A remembered verdict.
 #[derive(Debug, Clone, Copy)]
-struct Verdict {
-    valid: bool,
+pub(crate) struct Verdict {
+    pub(crate) valid: bool,
     /// The depth it was found at.
-    depth: usize,
+    pub(crate) depth: usize,
     /// How many levels deeper its evaluation entered a node.
-    levels: usize,
+    pub(crate) levels: usize,
+    /// How much work its evaluation takes when nothing is remembered: the nodes evaluated and
+    /// the members and items of the values they were evaluated on.
+    pub(crate) work: u64,
+}
+
+impl Verdict {
+    pub(crate) fn is_worth_keeping(&self) -> bool {
+        self.work >= WORTH_KEEPING
+    }
 }
 
 /// The verdicts one validation remembers.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Verdicts {
     found: HashMap<Key, Verdict, BuildHasherDefault<AddressHasher>>,
-    /// Each distinct sequence of anchor-declaring resources met in the dynamic scope, outermost
-    /// first: what decides where a dynamic reference resolves.
-    scopes: Vec<Vec<Scope>>,
+    /// A number for each distinct sequence of anchor-declaring resources a verdict was found
+    /// under, outermost first: what decides where a dynamic reference resolves.
+    scopes: HashMap<Box<[Scope]>, u32>,
+    /// The sequence in force, set by the caller before it looks up or remembers.
+    pub(crate) scope: Vec<Scope>,
+    /// How many times everything was forgotten.
+    pub(crate) round: u32,
+    /// The values marked nodes were entered at since the last trial ended, and the work they saved.
+    lookups: u64,
+    saved: u64,
+    /// The lookups with which the trial under way ends.
+    trial: u64,
+    /// The work done when it began.
+    began: u64,
+}
+
+impl Default for Verdicts {
+    fn default() -> Self {
+        Verdicts {
+            found: HashMap::default(),
+            scopes: HashMap::new(),
+            scope: Vec::new(),
+            round: 0,
+            lookups: 0,
+            saved: 0,
+            trial: FIRST_TRIAL,
+            began: REMEMBER_AFTER,
+        }
+    }
 }
 
 impl Verdicts {
-    /// The key of `node` at the instance of address `instance`, under the anchor-declaring
-    /// resources `scope`.
-    pub(crate) fn key(&mut self, node: NodeId, instance: usize, scope: Vec<Scope>) -> Key {
-        let position: usize = self
-            .scopes
-            .iter()
-            .position(|known| *known == scope)
-            .unwrap_or_else(|| {
-                self.scopes.push(scope);
-                self.scopes.len() - 1
-            });
-        Key {
+    /// Counts a value that a marked node is entered at, with `work` done so far. When that ends a
+    /// trial that saved less work than it made lookups: forgets everything and gives the work
+    /// after which to remember again.
+    ///
+    /// A document that repeats nothing so spends a fixed small share of its time on trials. One
+    /// that repeats itself late, or only after a long way down, is still caught: each trial is
+    /// twice as long as the one before, so one soon spans the repeats, and the pauses before it
+    /// add up to a fixed multiple of the work the trials did.
+    pub(crate) fn pause(&mut self, work: u64) -> Option<u64> {
+        self.lookups += 1;
+        if self.lookups <= self.trial {
+            return None;
+        }
+        let paid: bool = self.saved >= self.lookups;
+        let done: u64 = work.saturating_sub(self.began);
+        self.lookups = 0;
+        self.saved = 0;
+        self.began = work;
+        if paid {
+            return None;
+        }
+        self.found = HashMap::default();
+        self.scopes = HashMap::new();
+        self.round += 1;
+        self.trial *= 2;
+        self.began = work.saturating_add(done.saturating_mul(PAUSE));
+        Some(self.began)
+    }
+
+    /// The verdict remembered for `node` at the instance of address `instance`, when evaluating
+    /// it at `depth` could not reach the depth guard: at no greater depth than it was found at,
+    /// or with every level it reads below the limit. Otherwise it is evaluated again and
+    /// remembered at the greater depth, so at most once per level of the limit. With
+    /// `passing`, only a passing verdict.
+    pub(crate) fn recall(
+        &mut self,
+        node: NodeId,
+        instance: usize,
+        depth: usize,
+        passing: bool,
+    ) -> Option<Verdict> {
+        let key: Key = Key {
             instance,
             node,
-            scope: u32::try_from(position).unwrap_or(u32::MAX),
+            scope: self.scope_number()?,
+        };
+        let verdict: Verdict = *self.found.get(&key)?;
+        let fits: bool =
+            depth <= verdict.depth || depth + verdict.levels + LEAF_LEVELS <= DEPTH_LIMIT;
+        if !fits || passing && !verdict.valid {
+            return None;
         }
+        self.saved = self.saved.saturating_add(verdict.work);
+        Some(verdict)
     }
 
-    /// The verdict remembered for `key` and the levels its evaluation needs, when evaluating it
-    /// at `depth` could not reach the depth guard: at no greater depth than it was found at, or
-    /// with every level it reads below the limit. Otherwise it is evaluated again, and remembered
-    /// at the greater depth; near the limit that happens a few times at most before the guard
-    /// fires.
-    pub(crate) fn recall(&self, key: Key, depth: usize) -> Option<(bool, usize)> {
-        self.found
-            .get(&key)
-            .filter(|verdict| {
-                depth <= verdict.depth || depth + verdict.levels + LEAF_LEVELS <= DEPTH_LIMIT
-            })
-            .map(|verdict| (verdict.valid, verdict.levels))
-    }
-
-    pub(crate) fn remember(&mut self, key: Key, valid: bool, depth: usize, levels: usize) {
+    /// Remembers `verdict` for `node` at the instance of address `instance`.
+    pub(crate) fn remember(&mut self, node: NodeId, instance: usize, verdict: Verdict) {
+        let scope: u32 = self.scope_number().unwrap_or_else(|| {
+            let number: u32 = u32::try_from(self.scopes.len() + 1).unwrap_or(u32::MAX);
+            self.scopes.insert(self.scope.as_slice().into(), number);
+            number
+        });
+        let verdict: Verdict = Verdict {
+            work: verdict.work.min(MOST_WORK),
+            ..verdict
+        };
         self.found.insert(
-            key,
-            Verdict {
-                valid,
-                depth,
-                levels,
+            Key {
+                instance,
+                node,
+                scope,
             },
+            verdict,
         );
+    }
+
+    /// The number of the sequence in force: 0 when it is empty, `None` when nothing is remembered
+    /// under it.
+    fn scope_number(&self) -> Option<u32> {
+        if self.scope.is_empty() {
+            return Some(0);
+        }
+        self.scopes.get(self.scope.as_slice()).copied()
     }
 }
 
 /// A subschema a node applies.
 #[derive(Debug, Clone, Copy)]
 struct Edge {
-    target: NodeId,
+    /// A node's index, or a hub's.
+    target: usize,
     /// Edges of one node in one group never apply to the same value twice: the names of a
     /// `properties` list, `items` and `additionalProperties`, `then` and `else`.
     group: u32,
@@ -149,9 +247,9 @@ const CHILDREN: u32 = 0;
     clippy::too_many_lines,
     reason = "one arm per keyword, so a new applicator cannot be forgotten"
 )]
-fn push_edges(schema: &CompiledSchema, node: &Node, edges: &mut Vec<Edge>) {
+fn push_edges(schema: &CompiledSchema, node: &Node, hubs: &Hubs<'_>, edges: &mut Vec<Edge>) {
     let mut group: u32 = CHILDREN;
-    let mut push = |target: NodeId, group: u32, child: bool| {
+    let mut push = |target: usize, group: u32, child: bool| {
         edges.push(Edge {
             target,
             group,
@@ -161,72 +259,68 @@ fn push_edges(schema: &CompiledSchema, node: &Node, edges: &mut Vec<Edge>) {
     for keyword in &node.keywords {
         group += 1;
         match keyword {
-            Keyword::Ref { target, .. } => push(*target, group, false),
+            Keyword::Ref { target, .. } => push(target.index(), group, false),
             Keyword::DynamicRef(reference) => {
-                push(reference.fallback, group, false);
-                for (name, target) in schema.dynamic_anchors.values().flatten() {
-                    if *name == reference.anchor {
-                        push(*target, group, false);
-                    }
+                push(reference.fallback.index(), group, false);
+                if let Some(hub) = hubs.dynamic.get(&*reference.anchor) {
+                    push(*hub, group, false);
                 }
             }
             Keyword::RecursiveRef { fallback, .. } => {
-                push(*fallback, group, false);
-                for target in schema.recursive_anchors.values() {
-                    push(*target, group, false);
-                }
+                push(fallback.index(), group, false);
+                push(hubs.recursive, group, false);
             }
             Keyword::Properties(id) | Keyword::ClosedProperties(id) => {
                 for (_, target) in schema.property_table(*id).iter() {
-                    push(target, CHILDREN, true);
+                    push(target.index(), CHILDREN, true);
                 }
             }
             Keyword::AdditionalProperties { node, .. } | Keyword::Items { node, .. } => {
-                push(*node, CHILDREN, true);
+                push(node.index(), CHILDREN, true);
             }
             Keyword::PatternProperties(patterns) => {
                 for (_, target) in patterns {
                     group += 1;
-                    push(*target, group, true);
+                    push(target.index(), group, true);
                 }
             }
             Keyword::PrefixItems(items) => {
                 for target in items.prefix.iter().chain(&items.rest) {
-                    push(*target, CHILDREN, true);
+                    push(target.index(), CHILDREN, true);
                 }
             }
-            Keyword::Contains(contains) => push(contains.node, group, true),
+            Keyword::Contains(contains) => push(contains.node.index(), group, true),
             Keyword::UnevaluatedProperties(node) | Keyword::UnevaluatedItems(node) => {
-                push(*node, group, true);
+                push(node.index(), group, true);
             }
             Keyword::DependentSchemas { dependencies, .. } => {
                 for (_, target) in dependencies {
                     group += 1;
-                    push(*target, group, false);
+                    push(target.index(), group, false);
                 }
             }
             Keyword::AllOf(nodes) => {
                 for target in nodes {
                     group += 1;
-                    push(*target, group, false);
+                    push(target.index(), group, false);
                 }
             }
             Keyword::AnyOf(union) | Keyword::OneOf(union) => {
                 for target in &union.nodes {
                     group += 1;
-                    push(*target, group, false);
+                    push(target.index(), group, false);
                 }
             }
-            Keyword::Not(node) => push(*node, group, false),
+            Keyword::Not(node) => push(node.index(), group, false),
             Keyword::IfThenElse {
                 condition,
                 then,
                 otherwise,
             } => {
-                push(*condition, group, false);
+                push(condition.index(), group, false);
                 group += 1;
                 for target in then.iter().chain(otherwise) {
-                    push(*target, group, false);
+                    push(target.index(), group, false);
                 }
             }
             Keyword::PropertyNames(_)
@@ -258,7 +352,45 @@ fn push_edges(schema: &CompiledSchema, node: &Node, edges: &mut Vec<Edge>) {
     }
 }
 
-/// The edges of every node, end to end: node `i`'s are `edges[starts[i]..starts[i + 1]]`.
+/// Stand-ins for the targets a dynamic reference can resolve to, numbered after the schema's nodes:
+/// one per `$dynamicAnchor` name and one for every `$recursiveAnchor`. Each reference has one
+/// edge to its hub, which has one to each target, so the graph grows with their sum and not their
+/// product.
+struct Hubs<'a> {
+    dynamic: HashMap<&'a str, usize>,
+    recursive: usize,
+    /// The targets of each, by its index past the nodes.
+    targets: Vec<Vec<usize>>,
+}
+
+impl<'a> Hubs<'a> {
+    fn new(schema: &'a CompiledSchema) -> Hubs<'a> {
+        let recursive: usize = schema.nodes.len();
+        let mut dynamic: HashMap<&str, usize> = HashMap::new();
+        let mut targets: Vec<Vec<usize>> = vec![
+            schema
+                .recursive_anchors
+                .values()
+                .map(|target| target.index())
+                .collect(),
+        ];
+        for (name, target) in schema.dynamic_anchors.values().flatten() {
+            let hub: usize = *dynamic.entry(name).or_insert_with(|| {
+                targets.push(Vec::new());
+                recursive + targets.len() - 1
+            });
+            targets[hub - recursive].push(target.index());
+        }
+        Hubs {
+            dynamic,
+            recursive,
+            targets,
+        }
+    }
+}
+
+/// The edges of every node and then of every hub, end to end: `i`'s are
+/// `edges[starts[i]..starts[i + 1]]`.
 struct Graph {
     edges: Vec<Edge>,
     starts: Vec<usize>,
@@ -266,11 +398,22 @@ struct Graph {
 
 impl Graph {
     fn new(schema: &CompiledSchema) -> Graph {
+        let hubs: Hubs<'_> = Hubs::new(schema);
         let mut edges: Vec<Edge> = Vec::with_capacity(schema.nodes.len());
-        let mut starts: Vec<usize> = Vec::with_capacity(schema.nodes.len() + 1);
+        let mut starts: Vec<usize> =
+            Vec::with_capacity(schema.nodes.len() + hubs.targets.len() + 1);
         for node in &schema.nodes {
             starts.push(edges.len());
-            push_edges(schema, node, &mut edges);
+            push_edges(schema, node, &hubs, &mut edges);
+        }
+        for targets in &hubs.targets {
+            starts.push(edges.len());
+            // One group: a reference resolves to one of them.
+            edges.extend(targets.iter().map(|target| Edge {
+                target: *target,
+                group: 0,
+                child: false,
+            }));
         }
         starts.push(edges.len());
         Graph { edges, starts }
@@ -279,8 +422,7 @@ impl Graph {
     /// Whether some node may lead back to itself: every cycle has an edge to a node numbered no
     /// later than its source.
     fn may_have_cycles(&self) -> bool {
-        (0..self.starts.len() - 1)
-            .any(|node| self.of(node).iter().any(|edge| edge.target.index() <= node))
+        (0..self.starts.len() - 1).any(|node| self.of(node).iter().any(|edge| edge.target <= node))
     }
 
     fn of(&self, node: usize) -> &[Edge] {
@@ -313,7 +455,7 @@ impl Graph {
                     open.push(node);
                 }
                 if *next < self.starts[node + 1] {
-                    let target: usize = self.edges[*next].target.index();
+                    let target: usize = self.edges[*next].target;
                     *next += 1;
                     if order[target] == UNSEEN {
                         path.push((target, self.starts[target]));
@@ -343,12 +485,20 @@ impl Graph {
 /// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and returns whether
 /// there is any.
 ///
-/// A location is evaluated a number of times that grows with its depth only when some node of a
-/// cycle has two edges that stay in the cycle and can apply to the same value: then there are two
-/// ways round for each level. Such a cycle enters a member or an item at every turn that goes
-/// deeper, so remembering the nodes entered there bounds the evaluations by nodes times locations.
-/// A cycle with one way round (a linked list, a tree's `children`, a nullable reference)
-/// evaluates each location once and is left alone.
+/// Two shapes of cycle evaluate a location more often the deeper it is:
+/// - Some node of the cycle has two edges that stay in it and can apply to the same value. Then
+///   there are two ways round for each level, and the evaluations double.
+/// - A cycle leads to another one, by an edge that can apply to a value the first cycle goes
+///   round on too. Each level then starts the second cycle again, so a location is evaluated once
+///   per level above it, and once more per level for each further cycle.
+///
+/// Such a cycle enters a member or an item at every turn that goes deeper, so remembering the
+/// nodes entered there bounds the evaluations by nodes times locations. A cycle with one way
+/// round (a linked list, a tree's `children`, a nullable reference) evaluates each location once
+/// and is left alone. So is a schema without a cycle, though one that gives two ways through each
+/// of many levels it spells out doubles its evaluations too: at most as often as it has levels,
+/// and telling it from the many that reach a definition by different members takes more than it
+/// is worth.
 pub(crate) fn mark_remembered(schema: &mut CompiledSchema) -> bool {
     // Only a reference can close a cycle.
     if !schema.nodes.iter().any(|node| {
@@ -367,23 +517,42 @@ pub(crate) fn mark_remembered(schema: &mut CompiledSchema) -> bool {
     }
     let component: Vec<usize> = graph.components();
     let count: usize = component.len();
+    let inside = |node: usize, edge: &Edge| component[edge.target] == component[node];
+    let mut cyclic: Vec<bool> = vec![false; count];
     let mut repeats: Vec<bool> = vec![false; count];
+    // The nodes a cycle leads to from a value it goes round on.
+    let mut beyond: Vec<usize> = Vec::new();
     for node in 0..count {
-        let mut inside = graph
-            .of(node)
+        let edges: &[Edge] = graph.of(node);
+        let Some(first) = edges.iter().find(|edge| inside(node, edge)) else {
+            continue;
+        };
+        cyclic[component[node]] = true;
+        let two_ways: bool = edges
             .iter()
-            .filter(|edge| component[edge.target.index()] == component[node]);
-        if let Some(first) = inside.next()
-            && inside.any(|edge| edge.group != first.group)
-        {
+            .any(|edge| inside(node, edge) && edge.group != first.group);
+        if two_ways {
             repeats[component[node]] = true;
         }
+        beyond.extend(
+            edges
+                .iter()
+                .filter(|edge| !inside(node, edge) && (two_ways || edge.group != first.group))
+                .map(|edge| edge.target),
+        );
+    }
+    let mut reached: Vec<bool> = vec![false; count];
+    while let Some(node) = beyond.pop() {
+        if std::mem::replace(&mut reached[node], true) {
+            continue;
+        }
+        repeats[component[node]] |= cyclic[component[node]];
+        beyond.extend(graph.of(node).iter().map(|edge| edge.target));
     }
     let mut any: bool = false;
     for edge in graph.edges.iter().filter(|edge| edge.child) {
-        let target: usize = edge.target.index();
-        if repeats[component[target]] {
-            schema.nodes[target].remembers = true;
+        if repeats[component[edge.target]] {
+            schema.nodes[edge.target].remembers = true;
             any = true;
         }
     }
@@ -395,7 +564,8 @@ mod tests {
     use super::super::ValidationError;
     use super::super::compiled::{CompiledSchema, Keyword};
     use super::super::eval::{NODES, choice_key};
-    use crate::json_schema::{Registry, Schema};
+    use super::{Graph, REMEMBER_AFTER, Verdict, Verdicts};
+    use crate::json_schema::{Registry, Schema, Scope};
     use serde_json::{Value, json};
 
     /// Levels no exponential evaluation ever finishes, below the debug depth limit.
@@ -723,6 +893,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_of_the_depth_guard_is_not_remembered() {
+        // The first branch reaches the limit below `child`, then its unknown member undoes that.
+        // The second enters the same `child` less deep, where it fits.
+        let schema: Value = json!({
+            "allOf": [
+                {"properties": {"start": {"items": {"type": "integer"}}}},
+                {"properties": {"value": {"$ref": "#/$defs/value"}}}
+            ],
+            "$defs": {"value": {"anyOf": [
+                {"allOf": [{"allOf": [{"allOf": [{
+                    "properties": {"child": {"$ref": "#/$defs/value"}, "and": true},
+                    "additionalProperties": false
+                }]}]}]},
+                {"properties": {"child": {"$ref": "#/$defs/value"}}}
+            ]}}
+        });
+        let instance: Value = json!({
+            "start": vec![1; 2000],
+            "value": chain(&json!({"or": 1}), 12)
+        });
+        for max_depth in 10..80 {
+            let mut compiled: CompiledSchema = compile(&schema);
+            compiled.max_depth = max_depth;
+            same_without_remembering(compiled, &instance);
+        }
+    }
+
+    #[test]
     fn failures_after_remembering_starts_give_the_same_errors() {
         // The valid chain takes the evaluation past the threshold before the invalid one.
         let bad: Value = json!({"or": 1, "child": {"or": 1.5, "child": {"or": 0.5}}});
@@ -770,8 +968,16 @@ mod tests {
                 "strict": entry("strict", json!({"value": {"type": "integer"}}))
             }
         }));
-        let mut children: Vec<Value> = vec![json!({"node": {"value": 1}}); 1500];
-        children.push(json!({"node": {"value": "text"}}));
+        // Large enough to be worth remembering.
+        let child = |value: Value| {
+            let mut node: Value = json!({"value": value});
+            for index in 0..20 {
+                node[format!("other{index}")] = json!(index);
+            }
+            json!({"node": node})
+        };
+        let mut children: Vec<Value> = vec![child(json!(1)); 100];
+        children.push(child(json!("text")));
         assert_same_without_remembering(compiled, &json!({"children": children}));
     }
 
@@ -823,5 +1029,308 @@ mod tests {
             value = at.get("child");
         }
         assert_eq!(expected, actual);
+    }
+
+    /// How many nodes `check` evaluates in full.
+    fn evaluations(check: impl FnOnce()) -> usize {
+        let before: usize = NODES.with(std::cell::Cell::get);
+        check();
+        NODES.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn a_verdict_is_not_shared_when_only_an_inner_resource_differs() {
+        // `outer` is outermost both times and declares only `other`. `node` is up to the resource
+        // entered second, `loose` or `strict`.
+        let entry = |name: &str, extra: Value| {
+            json!({
+                "$id": format!("https://example.com/{name}"),
+                "$dynamicAnchor": "node",
+                "$ref": "tree",
+                "properties": extra
+            })
+        };
+        let compiled: CompiledSchema = compile(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/outer",
+            "allOf": [{"$ref": "loose"}, {"$ref": "strict"}],
+            "properties": {"unused": {"$dynamicRef": "#other"}},
+            "$defs": {
+                "other": {"$dynamicAnchor": "other"},
+                "tree": {
+                    "$id": "https://example.com/tree",
+                    "$dynamicAnchor": "node",
+                    "allOf": [
+                        {"properties": {"child": {"$ref": "#/$defs/link"}}},
+                        {"properties": {"child": {"$ref": "#/$defs/link"}}}
+                    ],
+                    "$defs": {"link": {"$dynamicRef": "#node"}}
+                },
+                "loose": entry("loose", json!({})),
+                "strict": entry("strict", json!({"value": {"type": "integer"}}))
+            }
+        }));
+        let mut instance: Value = chain(&json!({"value": 1}), 12);
+        instance["child"]["child"]["child"]["value"] = json!("text");
+        assert_same_without_remembering(compiled, &instance);
+    }
+
+    #[test]
+    fn many_dynamic_scopes_are_told_apart() {
+        // Comparing each scope with every other would take hours.
+        let resources: Vec<Value> = (0..36)
+            .map(|index| json!({"$id": index.to_string(), "$dynamicAnchor": "node", "items": {"$dynamicRef": "#node"}}))
+            .collect();
+        let compiled: CompiledSchema = compile(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/root",
+            "allOf": resources
+        }));
+        let mut resources: Vec<Scope> = compiled.dynamic_anchors.keys().copied().collect();
+        resources.sort_unstable();
+        assert_eq!(36, resources.len());
+        let count: usize = 200_000;
+        let mut verdicts: Verdicts = Verdicts::default();
+        let verdict = |index: usize| Verdict {
+            valid: index % 2 == 0,
+            depth: 1,
+            levels: 1,
+            work: 100,
+        };
+        let scope = |index: usize| -> Vec<Scope> {
+            (0..18)
+                .map(|bit| resources[2 * bit + ((index >> bit) & 1)])
+                .collect()
+        };
+        for index in 0..count {
+            verdicts.scope = scope(index);
+            verdicts.remember(compiled.root, 8, verdict(index));
+        }
+        let expected: Vec<Option<bool>> = (0..count).map(|index| Some(index % 2 == 0)).collect();
+        let actual: Vec<Option<bool>> = (0..count)
+            .map(|index| {
+                verdicts.scope = scope(index);
+                verdicts
+                    .recall(compiled.root, 8, 1, false)
+                    .map(|found| found.valid)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unions_deeper_than_the_depth_limit_are_not_exponential() {
+        for union in ["anyOf", "oneOf"] {
+            let mut compiled: CompiledSchema = compile(&closed_objects(union));
+            compiled.max_depth = 60;
+            let instance: Value = chain(&json!({"or": 1}), 127);
+            assert!(is_linear(|| assert!(!compiled.is_valid(&instance))));
+            assert!(is_linear(|| assert!(compiled.validate(&instance).is_err())));
+        }
+    }
+
+    /// `count` values that repeat nothing, each worth a few lookups.
+    fn siblings(count: usize) -> Value {
+        Value::Array(vec![json!({"or": 1, "child": {"or": 1}}); count])
+    }
+
+    /// A union with two ways round whose values can hold `siblings`.
+    fn union_with_siblings() -> Value {
+        let branch = |or: Value| {
+            json!({"properties": {
+                "before": {"items": {"$ref": "#/$defs/plain"}},
+                "child": {"$ref": "#"},
+                "later": {"items": {"$ref": "#/$defs/plain"}},
+                "or": or
+            }})
+        };
+        json!({
+            "anyOf": [branch(json!({"const": 2})), branch(json!(true))],
+            // In a cycle with two ways round of its own, but always done by the first.
+            "$defs": {"plain": {"anyOf": [
+                {"properties": {"child": {"$ref": "#/$defs/plain"}}},
+                {"properties": {"child": {"$ref": "#/$defs/plain"}}}
+            ]}}
+        })
+    }
+
+    #[test]
+    fn repeats_that_start_after_remembering_was_given_up_are_linear() {
+        let compiled: CompiledSchema = compile(&union_with_siblings());
+        let mut instance: Value = chain(&json!({"or": 1}), 40);
+        instance["before"] = siblings(5000);
+        let actual: usize = evaluations(|| assert!(compiled.is_valid(&instance)));
+        assert!(actual < 200_000, "{actual}");
+    }
+
+    #[test]
+    fn repeats_among_many_values_that_do_not_repeat_are_linear() {
+        // More of them per level than the first trial has lookups.
+        for member in ["before", "later"] {
+            let compiled: CompiledSchema = compile(&union_with_siblings());
+            let instance: Value = chain(&json!({"or": 1, member: siblings(200)}), 12);
+            let actual: usize = evaluations(|| assert!(compiled.is_valid(&instance)));
+            assert!(actual < 1_000_000, "{member}: {actual}");
+        }
+    }
+
+    #[test]
+    fn a_document_that_repeats_nothing_is_not_remembered() {
+        let mut verdicts: Verdicts = Verdicts::default();
+        let node = compile(&json!({})).root;
+        let mut work: u64 = REMEMBER_AFTER;
+        let mut lookups: u64 = 0;
+        for address in 0..1_000_000 {
+            work += 1;
+            if let Some(resume) = verdicts.pause(work) {
+                work = resume;
+                assert!(lookups <= work / 16, "{lookups} lookups for {work} work");
+            }
+            lookups += 1;
+            assert!(verdicts.recall(node, address, 1, false).is_none());
+        }
+        assert!(verdicts.round > 8);
+    }
+
+    #[test]
+    fn an_evaluation_that_spans_a_pause_is_not_remembered() {
+        // Remembering is given up in `before`, so nothing notes how deep `deep` goes, and `later`
+        // is work enough for it to start again. The second reference to `value` is entered deeper, where some depth
+        // limits still fit all but `deep`.
+        let schema: Value = json!({
+            "allOf": [
+                {"properties": {"start": {"items": {"type": "integer"}}}},
+                {"$ref": "#/$defs/holder"},
+                {"allOf": [{"allOf": [{"allOf": [{"$ref": "#/$defs/holder"}]}]}]}
+            ],
+            "$defs": {
+                "holder": {"properties": {"value": {"$ref": "#/$defs/value"}}},
+                "value": {"allOf": [
+                    {"properties": {"before": {"items": {"$ref": "#/$defs/plain"}}}},
+                    {"properties": {"deep": {"$ref": "#/$defs/list"}}},
+                    {"properties": {"later": {"items": {"type": "integer"}}}},
+                    {"$ref": "#/$defs/holder"},
+                    {"$ref": "#/$defs/holder"}
+                ]},
+                "list": {"properties": {"child": {"$ref": "#/$defs/list"}}},
+                "plain": {"anyOf": [
+                    {"properties": {"child": {"$ref": "#/$defs/plain"}}},
+                    {"properties": {"child": {"$ref": "#/$defs/plain"}}}
+                ]}
+            }
+        });
+        let instance: Value = json!({"start": vec![1; 2000], "value": {
+            "before": siblings(400),
+            "deep": chain(&json!({}), 40),
+            "later": vec![1; 200_000]
+        }});
+        // The first reference fits from 87 levels on and the second from 91.
+        for max_depth in 84..94 {
+            let mut compiled: CompiledSchema = compile(&schema);
+            compiled.max_depth = max_depth;
+            same_without_remembering(compiled, &instance);
+        }
+    }
+
+    #[test]
+    fn a_leaf_below_a_remembered_value_counts_towards_the_depth_limit() {
+        // The items are checked without entering a node, two levels below the array's owner.
+        let branch = |or: Value| {
+            json!({"properties": {
+                "child": {"$ref": "#"},
+                "list": {"items": {"items": {"type": "integer"}}},
+                "or": or
+            }})
+        };
+        let schema: Value = json!({"anyOf": [
+            branch(json!({"const": 2})),
+            {"allOf": [{"allOf": [branch(json!(true))]}]}
+        ]});
+        let list: Value = json!([[1, 2, 3], [4, 5, 6]]);
+        let mut instance: Value = json!({"or": 1, "list": list});
+        for _ in 0..11 {
+            instance = json!({"or": 1, "child": instance});
+        }
+        let saved: usize = (20..70)
+            .map(|max_depth| {
+                let mut compiled: CompiledSchema = compile(&schema);
+                compiled.max_depth = max_depth;
+                same_without_remembering(compiled, &instance)
+            })
+            .sum();
+        assert!(saved > 0);
+    }
+
+    #[test]
+    fn a_large_array_below_a_few_levels_is_checked_once() {
+        let branch = |name: &str| {
+            json!({
+                "properties": {
+                    "child": {"$ref": "#"},
+                    "list": {"type": "array", "items": {"type": "integer"}},
+                    name: true
+                },
+                "additionalProperties": false
+            })
+        };
+        let compiled: CompiledSchema = compile(&json!({"anyOf": [branch("and"), branch("or")]}));
+        let mut instance: Value = json!({"or": 1, "list": vec![1; 5000]});
+        for _ in 0..8 {
+            instance = json!({"or": 1, "child": instance});
+        }
+        let actual: usize = evaluations(|| assert!(compiled.is_valid(&instance)));
+        assert!(actual < 100, "{actual}");
+    }
+
+    #[test]
+    fn cycles_that_lead_to_one_another_are_linear() {
+        let mut definitions: Value = json!({"A4": {}});
+        for index in 0..4 {
+            definitions[format!("A{index}")] = json!({
+                "properties": {"child": {"$ref": format!("#/$defs/A{index}")}},
+                "allOf": [{"$ref": format!("#/$defs/A{}", index + 1)}]
+            });
+        }
+        let compiled: CompiledSchema =
+            compile(&json!({"$ref": "#/$defs/A0", "$defs": definitions}));
+        let instance: Value = chain(&json!({"value": 1}), DEEP);
+        assert!(is_linear(|| assert!(compiled.is_valid(&instance))));
+    }
+
+    #[test]
+    fn edges_grow_with_dynamic_anchors_plus_references() {
+        let edges = |count: usize, dialect: &str, reference: &Value| -> usize {
+            let mut definitions: Value = json!({});
+            for index in 0..count {
+                let mut resource: Value = reference.clone();
+                resource["$id"] = json!(format!("https://example.com/{index}"));
+                definitions[format!("d{index}")] = resource;
+            }
+            let compiled: CompiledSchema = compile(&json!({
+                "$schema": dialect,
+                "$id": "https://example.com/root",
+                "properties": (0..count)
+                    .map(|index| (index.to_string(), json!({"$ref": index.to_string()})))
+                    .collect::<serde_json::Map<String, Value>>(),
+                "$defs": definitions
+            }));
+            Graph::new(&compiled).edges.len()
+        };
+        let dialects: [(&str, Value); 2] = [
+            (
+                "https://json-schema.org/draft/2020-12/schema",
+                json!({"$dynamicAnchor": "node", "properties": {"child": {"$dynamicRef": "#node"}}}),
+            ),
+            (
+                "https://json-schema.org/draft/2019-09/schema",
+                json!({"$recursiveAnchor": true, "properties": {"child": {"$recursiveRef": "#"}}}),
+            ),
+        ];
+        for (dialect, reference) in dialects {
+            let few: usize = edges(50, dialect, &reference);
+            let many: usize = edges(100, dialect, &reference);
+            assert!(few >= 150, "{dialect}: {few}");
+            assert!(many <= 2 * few, "{dialect}: {few} edges, then {many}");
+        }
     }
 }

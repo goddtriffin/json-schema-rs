@@ -29,12 +29,13 @@ use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
 use super::instance::{Instance, InstanceObject, InstanceRef, display_value, type_name};
 use super::name_index::{Property, PropertyTable};
-use super::recursion::{Key, REMEMBER_AFTER, Verdicts};
+use super::recursion::{self, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{JsonType, Scope, TypeSet};
 use crate::number::{self, JsonEqKey};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -353,15 +354,23 @@ struct Context {
     stopped: bool,
     /// The member positions of the last large object `properties` checked under annotations.
     positions: Option<Box<MemberPositions>>,
-    /// The greatest depth reached since the innermost remembered evaluation began. Kept only
-    /// once verdicts are remembered.
+    /// The work done under a schema that remembers, in the unit of
+    /// [`REMEMBER_AFTER`]: each node evaluated and each member or item of the value it was
+    /// evaluated on. What a remembered verdict saves counts as done. A cell, so that the leaf
+    /// checks, which only read the context, can count too.
+    work: Cell<u64>,
+    /// The work after which verdicts are remembered.
+    remember_from: u64,
+    /// The greatest depth reached since the innermost evaluation that looked for a remembered
+    /// verdict began. Kept only while verdicts are remembered.
     deepest: usize,
-    /// How many evaluations of nodes that remember there were, up to [`REMEMBER_AFTER`], when
-    /// remembering starts.
-    repeatable: u32,
     /// Set by [`CompiledSchema::eval_remembering`] as it calls [`CompiledSchema::eval`] back to
     /// evaluate the node. With one caller of the hot path, the compiler still inlines it.
     entering: bool,
+    /// Whether a closed object undid a crash guard: from then on closed objects look for
+    /// unknown members first, so no further guard needs undoing (see
+    /// [`CompiledSchema::closed_properties`]).
+    guard_undone: bool,
     /// The verdicts remembered (see [`recursion`](super::recursion)), once there are any.
     verdicts: Option<Box<Verdicts>>,
 }
@@ -1091,6 +1100,7 @@ impl CompiledSchema {
         EVALUATIONS.with(|count| count.set(count.get() + 1));
         Context {
             depth: DEPTH_LIMIT - self.max_depth,
+            remember_from: REMEMBER_AFTER,
             ..Context::default()
         }
     }
@@ -1384,7 +1394,7 @@ impl CompiledSchema {
         // that fails is evaluated again below in collect mode, which builds its errors. The
         // trace records every keyword that passes, so it evaluates each.
         if node.leaf && !M::TRACE {
-            if self.leaf_valid(&node.keywords, instance) {
+            if self.leaf_valid(&node.keywords, instance, cx) {
                 return true;
             }
             if !M::ALL {
@@ -1392,8 +1402,8 @@ impl CompiledSchema {
             }
         }
         if self.remembers && !M::TRACE {
-            if cx.repeatable < REMEMBER_AFTER {
-                cx.repeatable += u32::from(node.remembers);
+            if cx.work.get() < cx.remember_from {
+                Self::count(1 + size(instance), cx);
             } else if !std::mem::take(&mut cx.entering) {
                 // Out of line and cold: in `eval_node` it cost every schema 5 to 9% more instructions.
                 return self.eval_remembering::<M, _>(id, instance, location, cx, evaluated);
@@ -1430,83 +1440,78 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
-        let key: Option<Key> = if self.node(id).remembers {
-            self.verdict_key(id, instance, location, cx)
-        } else {
-            None
-        };
-        let Some(key) = key else {
+        let before: u64 = cx.work.get();
+        let size: u64 = size(instance);
+        // Only what enters a member or an item is remembered.
+        let mut repeatable: bool =
+            self.node(id).remembers && matches!(location.step, Step::Key(..) | Step::Index(..));
+        let verdicts: &mut Verdicts = cx.verdicts.get_or_insert_default();
+        if repeatable {
+            if let Some(resume) = verdicts.pause(before) {
+                cx.remember_from = resume;
+                return self.eval::<M, _>(id, instance, location, cx, evaluated);
+            }
+            // Nor what holds nothing to come back to.
+            repeatable = size != 0;
+        }
+        if !repeatable {
+            Self::count(1 + size, cx);
             cx.deepest = cx.deepest.max(cx.depth + 1);
             cx.entering = true;
             return self.eval::<M, _>(id, instance, location, cx, evaluated);
-        };
-        if let Some(valid) = Self::recall::<M>(key, cx) {
-            return valid;
         }
+        let address: usize = std::ptr::from_ref(instance).addr();
+        self.anchor_scope(&cx.dynamic_scope, &mut verdicts.scope);
+        // In the modes that collect errors only a passing verdict will do: a failing evaluation
+        // has errors to give.
+        if let Some(found) = verdicts.recall(id, address, cx.depth, M::ALL) {
+            Self::count(found.work, cx);
+            cx.deepest = cx.deepest.max(cx.depth + found.levels);
+            return found.valid;
+        }
+        let round: u32 = verdicts.round;
+        Self::count(1 + size, cx);
         let deepest: usize = std::mem::replace(&mut cx.deepest, cx.depth + 1);
         cx.entering = true;
         let valid: bool = self.eval::<M, _>(id, instance, location, cx, evaluated);
-        Self::remember::<M>(key, valid, deepest, cx);
+        let found: recursion::Verdict = recursion::Verdict {
+            valid,
+            depth: cx.depth,
+            levels: cx.deepest - cx.depth,
+            work: cx.work.get() - before,
+        };
+        cx.deepest = cx.deepest.max(deepest);
+        // Not when a crash guard cut it short, nor after a pause, which kept no `deepest`. A
+        // failure only from the verdict mode: the others go on past the first failure, so deeper
+        // than the verdict needs, or end early at their limit.
+        if found.is_worth_keeping()
+            && cx.guard.is_none()
+            && (valid || !M::ALL)
+            && let Some(verdicts) = cx.verdicts.as_mut()
+            && verdicts.round == round
+        {
+            self.anchor_scope(&cx.dynamic_scope, &mut verdicts.scope);
+            verdicts.remember(id, address, found);
+        }
         valid
     }
 
-    /// The key to remember node `id`'s verdict on `instance` by; `None` when it is not remembered:
-    /// evaluated in place, or on a scalar (which holds nothing to come back to).
-    #[inline(never)]
-    fn verdict_key<I: Instance>(
-        &self,
-        id: NodeId,
-        instance: &I,
-        location: &Location<'_>,
-        cx: &mut Context,
-    ) -> Option<Key> {
-        // Values of zero size share addresses.
-        if size_of::<I>() == 0
-            || !matches!(location.step, Step::Key(..) | Step::Index(..))
-            || !matches!(
-                instance.view(),
-                InstanceRef::Object(_) | InstanceRef::Array(_)
-            )
-        {
-            return None;
-        }
-        let mut scope: Vec<Scope> = Vec::new();
+    /// Adds `work` to [`Context::work`].
+    #[inline]
+    fn count(work: u64, cx: &Context) {
+        cx.work.set(cx.work.get().saturating_add(work));
+    }
+
+    /// Puts the distinct anchor-declaring resources of `dynamic_scope` in `scope`, outermost
+    /// first: all that evaluation reads of it.
+    fn anchor_scope(&self, dynamic_scope: &[Scope], scope: &mut Vec<Scope>) {
+        scope.clear();
         if self.uses_dynamic_scope {
-            for resource in &cx.dynamic_scope {
+            for resource in dynamic_scope {
                 if self.declares_anchor(*resource) && !scope.contains(resource) {
                     scope.push(*resource);
                 }
             }
-        }
-        let address: usize = std::ptr::from_ref(instance).addr();
-        Some(cx.verdicts.get_or_insert_default().key(id, address, scope))
-    }
-
-    /// The verdict remembered for `key`, when it can stand for an evaluation here. In the modes
-    /// that collect errors only a passing one can: a failing one has errors to give.
-    #[inline(never)]
-    fn recall<M: Mode>(key: Key, cx: &mut Context) -> Option<bool> {
-        let (valid, levels): (bool, usize) = cx.verdicts.as_ref()?.recall(key, cx.depth)?;
-        if M::ALL && !valid {
-            return None;
-        }
-        cx.deepest = cx.deepest.max(cx.depth + levels);
-        Some(valid)
-    }
-
-    /// Remembers the verdict of the evaluation of `key` that just ended, unless a crash guard cut
-    /// it short. `deepest` is [`Context::deepest`] from before it. A failure is remembered only
-    /// from the verdict mode: the others go on past the first failure, so deeper than the verdict
-    /// needs, or end early at their limit.
-    #[inline(never)]
-    fn remember<M: Mode>(key: Key, valid: bool, deepest: usize, cx: &mut Context) {
-        let levels: usize = cx.deepest - cx.depth;
-        cx.deepest = cx.deepest.max(deepest);
-        if cx.guard.is_none()
-            && (valid || !M::ALL)
-            && let Some(verdicts) = cx.verdicts.as_mut()
-        {
-            verdicts.remember(key, valid, cx.depth, levels);
         }
     }
 
@@ -1531,7 +1536,7 @@ impl CompiledSchema {
             && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
             .then(|| match node.only_type {
                 Some((types, integer_semantics)) => types.matches(instance, integer_semantics),
-                None => self.leaf_valid(&node.keywords, instance),
+                None => self.leaf_valid(&node.keywords, instance, cx),
             })
     }
 
@@ -1551,16 +1556,16 @@ impl CompiledSchema {
         (node.leaf_levels != 0
             && cx.guard.is_none()
             && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
-            .then(|| self.leaf_valid_all(&node.keywords, instances))
+            .then(|| self.leaf_valid_all(&node.keywords, instances, cx))
     }
 
     /// Whether `instance` passes every keyword of a leaf node (see [`Node::leaf`]): the same
     /// verdicts as [`CompiledSchema::keyword`], without its dispatch or error reporting.
     #[inline(never)]
-    fn leaf_valid<I: Instance>(&self, keywords: &[Keyword], instance: &I) -> bool {
+    fn leaf_valid<I: Instance>(&self, keywords: &[Keyword], instance: &I, cx: &Context) -> bool {
         keywords
             .iter()
-            .all(|keyword| self.leaf_keyword(keyword, std::iter::once(instance)))
+            .all(|keyword| self.leaf_keyword(keyword, std::iter::once(instance), cx))
     }
 
     /// Whether every one of `instances` passes every keyword of a leaf node: [`leaf_valid`] on
@@ -1570,10 +1575,15 @@ impl CompiledSchema {
     ///
     /// [`leaf_valid`]: CompiledSchema::leaf_valid
     #[inline(never)]
-    fn leaf_valid_all<I: Instance>(&self, keywords: &[Keyword], instances: &[I]) -> bool {
+    fn leaf_valid_all<I: Instance>(
+        &self,
+        keywords: &[Keyword],
+        instances: &[I],
+        cx: &Context,
+    ) -> bool {
         keywords
             .iter()
-            .all(|keyword| self.leaf_keyword(keyword, instances.iter()))
+            .all(|keyword| self.leaf_keyword(keyword, instances.iter(), cx))
     }
 
     /// Whether each of `instances` passes `keyword`, one of a leaf node's.
@@ -1582,6 +1592,7 @@ impl CompiledSchema {
         &self,
         keyword: &Keyword,
         mut instances: impl Iterator<Item = &'v I>,
+        cx: &Context,
     ) -> bool {
         match keyword {
             Keyword::False => instances.next().is_none(),
@@ -1660,7 +1671,10 @@ impl CompiledSchema {
             Keyword::Items { node, .. } => {
                 let keywords: &[Keyword] = &self.node(*node).keywords;
                 instances.all(|instance| match instance.view() {
-                    InstanceRef::Array(items) => self.leaf_valid_all(keywords, items),
+                    InstanceRef::Array(items) => {
+                        Self::count(items.len() as u64, cx);
+                        self.leaf_valid_all(keywords, items, cx)
+                    }
                     _ => true,
                 })
             }
@@ -3077,6 +3091,12 @@ impl CompiledSchema {
         if !M::ALL && <I::Object as InstanceObject<I>>::UNIQUE_NAMES && object.len() > table.len() {
             return false;
         }
+        // An unknown member undoes the guard its other members make fire. When every nested
+        // closed object does so and the next branch then goes down again, the work doubles per
+        // level, so after the first time the unknown member is found first.
+        if !M::ALL && cx.guard_undone && object.iter().any(|(key, _)| !table.contains(key)) {
+            return false;
+        }
         let errors: usize = cx.errors.len();
         let choices: usize = cx.choices.as_ref().map_or(0, |choices| choices.0.len());
         let guarded: bool = cx.guard.is_some();
@@ -3205,8 +3225,8 @@ impl CompiledSchema {
                 .map(|(key, _)| key)
                 .any(|key| !table.contains(key))
         {
-            if !guarded {
-                cx.guard = None;
+            if !guarded && cx.guard.take().is_some() {
+                cx.guard_undone = true;
             }
             // A remembered verdict records no choice again, so those of a value it was found on
             // stay: each is its union's verdict on that value, whoever asked.
@@ -3844,6 +3864,16 @@ impl CompiledSchema {
             }
             None => true,
         }
+    }
+}
+
+/// How many members or items `instance` holds.
+#[inline]
+fn size<I: Instance>(instance: &I) -> u64 {
+    match instance.view() {
+        InstanceRef::Array(items) => items.len() as u64,
+        InstanceRef::Object(object) => object.len() as u64,
+        _ => 0,
     }
 }
 
