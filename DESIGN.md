@@ -1192,7 +1192,8 @@ returns it unchanged.
 
 - **Local rewrites, children first**, each only where the schema's dialect defines the keyword and its
   vocabulary is active, so a subschema a rewrite empties becomes `true` before its parent is looked at. Bounds
-  are compared exactly or not at all (integers as `i128`, decimals only when `f64` holds them exactly).
+  are compared exactly or not at all (integers as `i128`, decimals only when `f64` holds them exactly); with
+  `arbitrary-precision`, always, in the validator's own order.
 - **Positions are kept.** No rewrite moves, merges or removes a subschema, so every JSON Pointer into the
   document (a `$ref`, an error's keyword location) still reaches the same schema, and references stay as
   written; removing them is `dereference`'s job, and the two compose. This rules out flattening nested
@@ -1209,9 +1210,11 @@ returns it unchanged.
   included). Of equal values the shortest spelling is kept, then the first by JSON text, so the result does
   not depend on the order they are written in.
 - **Whole numbers are written as integers** (`2.0`, `2e0` as `2`; `-0.0` as `0`) in `const` and `enum`, nested
-  values included, and in the numeric and count keywords, which all read a number by value. A number that may
-  not be held exactly is left alone, since the integer could differ from the one written: in the default build
-  a decimal from 2^53 up, because `9007199254740993.0` reads as the same `f64` as `9007199254740992.0`. With
+  values included, and in the numeric and count keywords, which all read a number by value. In the default build
+  a decimal from 2^53 up is left alone: it may be a rounded neighbour (`9007199254740993.0` reads as the same
+  `f64` as `9007199254740992.0`). A fraction that `f64` rounds to a whole number is lost at any size when the
+  JSON is parsed, so `0.99999999999999999999` is written `1` and `1e-400` `0`; the validator reads them so
+  too. With
   `arbitrary-precision` every digit is known, and the limit is `i128`, the integers of the
   [number model](#number-model): writing out `1e100000000000` would exhaust memory. Past the limit, equal
   numbers can keep different spellings.

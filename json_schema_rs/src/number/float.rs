@@ -165,10 +165,11 @@ pub(crate) fn non_negative_integer(n: &Number) -> Option<u64> {
     }
 }
 
-/// `n` written as an integer, when it is an `f64` known to be a whole number. `None` when it is an
+/// `n` written as an integer, when it is an `f64` that holds a whole number. `None` when it is an
 /// integer already, has a fraction, or is 2^53 or more in magnitude: there the `f64` may be the
-/// rounding of another number (`9007199254740993.0` reads as 2^53), so the integer it holds need
-/// not be the one written.
+/// rounding of another whole number (`9007199254740993.0` reads as 2^53). Below that only a
+/// fraction can be lost, and the parser has rounded it away already (`0.99999999999999999999`
+/// reads as `1.0`).
 #[must_use]
 pub(crate) fn as_integer(n: &Number) -> Option<Number> {
     const ROUNDS_FROM: f64 = 9_007_199_254_740_992.0;

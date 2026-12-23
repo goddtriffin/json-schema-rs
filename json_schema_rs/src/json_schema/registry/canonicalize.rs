@@ -4,7 +4,7 @@ use super::bundle::rewrite_refs;
 use super::dereference::{at_mut, subschema_paths};
 use super::{Registry, Scope};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, VocabularyKind};
-use crate::number::{JsonEqKey, as_integer};
+use crate::number::{JsonEqKey, as_integer, cmp_num};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -52,9 +52,11 @@ impl Registry<'_> {
     /// - `type`: an array is deduplicated and sorted, `integer` beside `number` is dropped
     ///   (every integer is a number), and one type is written as a string.
     /// - A whole number in `const`, `enum` (nested values included), a bound, `multipleOf` or a
-    ///   count keyword is written as an integer (`2.0` and `2e0` as `2`, `-0.0` as `0`). One that
-    ///   may not be held exactly is kept: a decimal of 2^53 or more in magnitude, or, with the
-    ///   `arbitrary-precision` feature, one beyond `i128`.
+    ///   count keyword is written as an integer (`2.0` and `2e0` as `2`, `-0.0` as `0`). A
+    ///   decimal is taken as `f64` reads it, so one that rounds to a whole number is written as
+    ///   that number (`0.99999999999999999999` as `1`), and one that reads as 2^53 or more in magnitude is
+    ///   kept, since it may be a rounded neighbour. With the `arbitrary-precision` feature every
+    ///   digit counts, and only whole numbers beyond `i128` are kept.
     /// - `enum` is deduplicated by JSON Schema equality (`1` equals `1.0`; of equal values the
     ///   shortest spelling is kept) and sorted; an `enum` of one value becomes `const` (from
     ///   draft 6). `required` and the lists of `dependentRequired` and of the array form of
@@ -374,8 +376,11 @@ fn drop_looser_bound(
 
 /// The exact order of two JSON numbers, or `None` when it cannot be decided exactly (a
 /// decimal that `f64` does not hold exactly, or an integer beyond `f64`'s exact range next to
-/// a decimal).
+/// a decimal). With `arbitrary-precision` it is always the order the validator uses.
 fn compare(a: &Number, b: &Number) -> Option<Ordering> {
+    if cfg!(feature = "arbitrary-precision") {
+        return Some(cmp_num(a, b));
+    }
     match (integer(a), integer(b)) {
         (Some(a), Some(b)) => Some(a.cmp(&b)),
         _ => exact_f64(a)?.partial_cmp(&exact_f64(b)?),
@@ -1251,6 +1256,28 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Every number keeps its digits, so one of two bounds is always dropped.
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn looser_bound_of_any_size_is_dropped_with_arbitrary_precision() {
+        let expected: Vec<&str> = vec![
+            r#"{"minimum":100000000000000000000}"#,
+            r#"{"exclusiveMinimum":100000000000000000000}"#,
+            r#"{"exclusiveMaximum":2.5}"#,
+            r#"{"exclusiveMinimum":0.10000000000000000001}"#,
+            r#"{"minimum":1e+100000000000}"#,
+        ];
+        let actual: Vec<String> = canonical_texts(&[
+            r#"{"minimum":1e20,"exclusiveMinimum":2}"#,
+            r#"{"minimum":1e20,"exclusiveMinimum":1e20}"#,
+            r#"{"maximum":1e16,"exclusiveMaximum":2.5}"#,
+            r#"{"minimum":0.1,"exclusiveMinimum":0.10000000000000000001}"#,
+            r#"{"minimum":1e+100000000000,"exclusiveMinimum":1e-100000000000}"#,
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(not(feature = "arbitrary-precision"))]
     #[test]
     fn integer_beyond_exact_f64_range_beside_a_decimal_keeps_both_bounds() {
         let expected: Value =
@@ -1265,7 +1292,7 @@ mod tests {
             Some(Ordering::Less),
             Some(Ordering::Equal),
             Some(Ordering::Greater),
-            None,
+            cfg!(feature = "arbitrary-precision").then_some(Ordering::Greater),
         ];
         let actual: Vec<Option<Ordering>> = vec![
             compare(&Number::from(-1), &Number::from(u64::MAX)),
