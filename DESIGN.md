@@ -582,12 +582,12 @@ validation and codegen then see only JSON Schema.
   value) in it back into the root as written (`api.yaml#/components/schemas/Pet`, or an operation schema's
   `api.yaml#/paths/...` under `openapi_operation_schemas = Included`) moves to where the converted root holds
   that schema (`api.yaml#/definitions/Pet`), through the origins the root recorded; the part before `#` stays as
-  written. This applies to every `$ref` in the file the registry may compile, not only under
-  `components/schemas`: a `$ref` entering the file's `components` or `paths` makes the registry discover every
-  schema there by content (parameters, responses, headers), so those `$ref`s move too (outside a schema's data
-  keywords, which the registry never enters; the entries of `properties` and the other subschema maps are
-  schemas whatever their names, so a property named `type` or `enum` is walked). The root's URI is the
-  registry's base URI. A `$ref` into a part of
+  written. Under the file's `components/schemas` parsing moves it. Everywhere else only the registry knows
+  which objects are schemas ([Schemas inside unknown keywords](#schemas-inside-unknown-keywords)), so it moves
+  a `$ref` when it resolves it, and data spelled like one stays as written unless a `$ref` enters it. A bundle and the documents generated
+  code embeds hold the moved spelling, since their root is plain JSON Schema. Rejected: a second walk at parse
+  time that guesses which objects are schemas, which rewrites data and misses schemas whenever it disagrees with
+  the registry. The root's URI is the registry's base URI. A `$ref` into a part of
   the root the conversion dropped (`api.yaml#/components/parameters/...`) stays as written and does not
   resolve, while one into the loaded file's own `#/components/parameters/...` resolves in place. Not covered: a CLI
   `--resource` (parsed before the root, as JSON Schema) and operation schemas of a loaded file (only its
@@ -1104,7 +1104,8 @@ reach, each embedded whole under the root's `$defs` (`definitions` before 2019-0
 its root URI. It reads the built registry instead of re-resolving, so the bundle is exactly the set of
 documents the validator uses.
 
-- **References stay as written** (§9.3.1), except a lenient one (see *Lenient `$ref` spelling*) and one rewrite: a
+- **References stay as written** (§9.3.1), except a lenient one (see *Lenient `$ref` spelling*), one from a
+  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*) and one rewrite: a
   reference by retrieval URI to a document whose root `$id` names it otherwise becomes that `$id`, since the
   bundle has no resource at the retrieval URI. The rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
   touches only the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09,
@@ -1113,10 +1114,17 @@ documents the validator uses.
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
   it) and of each value of a data keyword a `$ref` names, and only there are references rewritten. The walk
-  follows those pointers as a tree, so it stays linear, and skips every other unknown keyword. Values of `enum`,
-  `const`, `default` and `examples` are kept even where a `$ref` names one: they are instances, and rewriting
-  one would change what it accepts or documents. Rejected: keeping the pointer of every reference found, which
-  grows with each schema in a large `components/schemas`.
+  follows those pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`,
+  `const`, `default` and `examples` values are kept even where a `$ref` names one: they are instances, and
+  rewriting one would change what it accepts or documents. The cost is that such a `$ref` may not resolve in the
+  bundle. Rejected: keeping the pointer of every reference found, which grows with each schema in a large
+  `components/schemas`.
+- **A map whose entries have keyword names holds no instances.** Under an unknown keyword the content rule reads
+  `{"default": {"$ref": ...}, "enum": {"$ref": ...}}` as a schema, but it is as likely a map of schemas (an
+  OpenAPI `responses` has a `default` entry). It is taken for a map when no `$ref` names the object itself and
+  every keyword in it has an object or boolean value; the entries a `$ref` names are then rewritten as schemas
+  and the rest is kept. Any other keyword value (`"type": "object"`), or a `$ref` to the object, makes it a
+  schema. The same rule reads each entry, so a schema named `default` keeps its own `enum` values.
 - **Relative ids.** An embedded `$id` is written relative to the root's base when they share scheme and
   authority, so a bundle of local files names no absolute path and reads the same wherever it moves. Cost: a
   root without `$id` takes its base from wherever the bundle is read, so a reference from an embedded document

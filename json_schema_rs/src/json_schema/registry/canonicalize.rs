@@ -102,7 +102,13 @@ impl Registry<'_> {
         let mut documents: Vec<Option<Value>> = vec![None; self.documents.len()];
         let mut output: Value = self.document_value(&mut documents, 0)?.clone();
         if self.documents[0].lenient_refs {
-            rewrite_refs(self, &mut output, self.root_scope(), &HashMap::new());
+            rewrite_refs(
+                self,
+                &mut output,
+                self.root_scope(),
+                Some(&HashMap::new()),
+                &self.reference_targets(),
+            );
         }
         let mut stack: Vec<Step> = vec![Step::Enter(Vec::new(), self.root_scope())];
         while let Some(step) = stack.pop() {

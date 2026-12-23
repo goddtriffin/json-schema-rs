@@ -22,8 +22,8 @@ use super::embedded_prune::prune;
 use super::type_graph::{TargetSources, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget};
 use super::{CodeGenError, CodeGenResult};
 use crate::json_schema::{
-    DialectSettings, JsonSchema, JsonSchemaSettings, Registry, RegistryDocumentKind, SchemaRef,
-    Scope,
+    DialectSettings, JsonSchema, JsonSchemaSettings, ReferenceTargets, Registry,
+    RegistryDocumentKind, SchemaRef, Scope,
 };
 use crate::validator::{
     CompiledEntries, CompiledSchema, EmbeddedDocument, EmbeddedDocumentKind, NodeId,
@@ -123,19 +123,17 @@ pub(crate) fn embedded_sets(
     registries
         .iter()
         .map(|registry| {
+            let targets: ReferenceTargets<'_> = registry.reference_targets();
             let documents: Vec<OwnedDocument> = registry
                 .embeddable_documents()
                 .into_iter()
                 .map(|document| {
-                    let serialized: Result<String, serde_json::Error> = match document.schema {
-                        SchemaRef::Bool(b) => Ok(b.to_string()),
-                        SchemaRef::Object(o) => serde_json::to_string(o),
-                    };
-                    let json: String =
-                        serialized.map_err(|e| CodeGenError::EmbedSerialization {
+                    let json: String = registry.document_json(&document, &targets).map_err(|e| {
+                        CodeGenError::EmbedSerialization {
                             uri: document.uri.to_string(),
                             reason: e.to_string(),
-                        })?;
+                        }
+                    })?;
                     let kind: EmbeddedDocumentKind = match document.kind {
                         RegistryDocumentKind::Root | RegistryDocumentKind::Parsed => {
                             EmbeddedDocumentKind::Parsed(
@@ -787,7 +785,7 @@ fn dialect_settings_tokens(rt: &str, settings: Option<DialectSettings>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::{EmbeddedSet, FileRebase, compile, embedded_sets, embedding};
-    use crate::json_schema::{JsonSchemaSettings, Registry, Schema};
+    use crate::json_schema::{InputFormat, JsonSchemaSettings, Registry, Schema};
     use crate::validator::CompiledEntries;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -1114,6 +1112,39 @@ mod tests {
             ],
             vec![vec!["#".to_string()]],
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_from_a_loaded_openapi_document_to_the_root_embed_where_the_root_holds_the_schema()
+    {
+        // The embedded root is JSON Schema, with `T<a>` under `$defs`; a default response is under
+        // no schema position, and the data of `A` is spelled like a reference.
+        let root: &str = r#"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"$ref":"common.json#/components/responses/default/schema"},"T<a>":{"type":"string"}}}}"#;
+        let common: &str = r#"{"openapi":"3.1.0","components":{"responses":{"default":{"schema":{"$ref":"my api.json#/components/schemas/T<a>","enum":[{"$ref":"my api.json#/components/schemas/T<a>"}]}}}}}"#;
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .lenient_refs(true)
+            .build();
+        let documents: Vec<(String, String)> = embedded(
+            &set_with(
+                &[
+                    ("https://example.com/my%20api.json", root),
+                    ("https://example.com/common.json", common),
+                ],
+                &settings,
+            ),
+            &[&["https://example.com/common.json#/components/responses/default/schema"]],
+        )
+        .0;
+        let expected: Option<&str> = Some(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","components":{"responses":{"default":{"schema":{"$ref":"my api.json#/$defs/T%3Ca%3E","enum":[{"$ref":"my api.json#/components/schemas/T<a>"}]}}}}}"#,
+        );
+        let actual: Option<&str> = documents
+            .iter()
+            .find(|(uri, _)| uri.ends_with("common.json"))
+            .map(|(_, json)| json.as_str());
         assert_eq!(expected, actual);
     }
 }

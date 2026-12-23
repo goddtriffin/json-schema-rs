@@ -2,8 +2,9 @@
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
 use super::{
-    Entered, Node, Registry, Resource, Scope, Segment, Uri, encoded_spelling, is_schema_content,
-    raw_entries_mut, raw_get, resolve_ref, resolve_uri, without_fragment,
+    Document, Entered, Node, ReferenceTargets, Registry, Resource, Scope, Segment, Uri,
+    encoded_spelling, is_schema_content, raw_entries_mut, raw_get, resolve_ref, resolve_uri,
+    without_fragment,
 };
 use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
@@ -38,12 +39,18 @@ impl Registry<'_> {
     /// - An embedded document's `$id` is its URI written relative to the root's base URI
     ///   (`types/address.json`) when they share a scheme and authority, or else absolute, so a
     ///   bundle of local files names no absolute path and reads the same wherever it is moved.
-    /// - References are kept as written, as §9.3.1 requires, with two exceptions: a reference
+    /// - References are kept as written, as §9.3.1 requires, with three exceptions: a reference
     ///   to a document by the URI it was retrieved from, when its root `$id` names it otherwise,
-    ///   is rewritten to that `$id` (the bundle has no resource at the retrieval URI), and one
-    ///   read under [`JsonSchemaSettings::lenient_refs`](crate::JsonSchemaSettings::lenient_refs)
+    ///   is rewritten to that `$id` (the bundle has no resource at the retrieval URI); one from
+    ///   a loaded `OpenAPI` document back into an `OpenAPI` root names where the bundle holds the
+    ///   schema (`api.json#/definitions/Pet`); and one read under
+    ///   [`JsonSchemaSettings::lenient_refs`](crate::JsonSchemaSettings::lenient_refs)
     ///   is percent-encoded as it was read (`#/$defs/A<B>` as `#/$defs/A%3CB%3E`), so the bundle
     ///   needs no setting.
+    /// - Data spelled like a reference is kept, so a reference to a schema inside a schema's
+    ///   `default`, `const`, `enum` or `examples` may not resolve in the bundle. Nor may one to
+    ///   an entry of those names in a map under an unknown keyword, when a keyword beside it
+    ///   makes the map read as a schema (`{"$comment": "shared", "default": {"$ref": ...}}`).
     /// - Every `$id` and rewritten reference the bundle writes is a strict URI reference: each
     ///   non-ASCII character is percent-encoded as its UTF-8 bytes (`%C3%BC.json` for a
     ///   document at `ü.json` or `%c3%bc.json`), in the host and query too.
@@ -107,6 +114,7 @@ impl Registry<'_> {
                 (retrieval != part.canonical).then(|| (retrieval, part.canonical.clone()))
             })
             .collect();
+        let targets: ReferenceTargets<'_> = self.reference_targets();
         let root: &Part = &parts[0];
         let mut values: Vec<Value> = Vec::with_capacity(parts.len());
         for part in &parts {
@@ -115,9 +123,9 @@ impl Registry<'_> {
                 SchemaRef::Object(schema) => serde_json::to_value(schema)?,
             };
             restore_draft4_bounds(&mut value, part.dialect);
-            if !renamed.is_empty() || self.documents[part.document].lenient_refs {
-                let scope: Scope = self.documents[part.document].scope;
-                rewrite_refs(self, &mut value, scope, &renamed);
+            let document: &Document<'_> = &self.documents[part.document];
+            if !renamed.is_empty() || document.lenient_refs || document.loaded_openapi {
+                rewrite_refs(self, &mut value, document.scope, Some(&renamed), &targets);
             }
             values.push(value);
         }
@@ -434,53 +442,62 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
     Some(&text[start..])
 }
 
-/// Rewrites the references in `value` (a document of `registry` entered from `scope`) that a
-/// strict reader of the output could not resolve as the registry did: one whose URI without
-/// fragment is a key of `renamed` to the URI it maps to, written relative to the base the
-/// reference is resolved against, and one read leniently ([`encoded_spelling`]) to its encoded
-/// spelling. Each schema is read in its own resource's dialect, so only the references that
-/// dialect defines are rewritten (`$ref` everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in
-/// 2020-12); any other is an unknown keyword, kept as written (2020-12 core §9.3.1).
+/// Rewrites the references in `value`, a document of `registry` entered from `scope`, that a
+/// reader of the output could not resolve as the registry did ([`rewrite_reference`]); `targets`
+/// is [`Registry::reference_targets`]. Each schema is read in its own resource's dialect, so only
+/// the references that dialect defines are rewritten (`$ref` everywhere, `$recursiveRef` in
+/// 2019-09, `$dynamicRef` in 2020-12); any other is an unknown keyword, kept as written (2020-12
+/// core §9.3.1).
 ///
 /// Outside the schema positions, only what a `$ref` entered is a schema ([`Entered`]): under an
 /// unknown keyword it entered, each object whose content says so ([`is_schema_content`]), as
 /// discovery found them; in the value of any other keyword, the object it names. A value no
-/// `$ref` entered stays as written, even where it is spelled like a reference elsewhere, and so
-/// does every value of a keyword that holds instances ([`INSTANCE_KEYWORDS`]). Iterative.
+/// `$ref` entered stays as written, even where it is spelled like a reference elsewhere.
+///
+/// The value of a keyword that holds instances ([`INSTANCE_KEYWORDS`]) stays as written even
+/// where a `$ref` names it: rewriting it would change the instance. An object under an unknown
+/// keyword that reads as a schema only because its entries have the names of keywords is a map of
+/// schemas instead ([`is_schema_map`]), and holds none. The content decides this on the way to an
+/// object a `$ref` names too, where the registry read no schema: those references stay as written.
+/// Iterative.
 pub(super) fn rewrite_refs(
     registry: &Registry<'_>,
     value: &mut Value,
     scope: Scope,
-    renamed: &HashMap<Uri, Uri>,
+    renamed: Option<&HashMap<Uri, Uri>>,
+    targets: &ReferenceTargets<'_>,
 ) {
     let document: usize = registry.resources[scope.0].document;
-    let entered: EnteredValues = EnteredValues::new(&registry.documents[document].entered, value);
+    let entered: EnteredValues = EnteredValues::new(registry, document, value, targets);
     let mut stack: Vec<Visit<'_>> = vec![Visit {
         node: value,
         parent: scope,
         schema_position: true,
+        read: true,
         typed: true,
-        entry: entered.root(),
+        entry: EnteredValues::root(),
     }];
     while let Some(visit) = stack.pop() {
         let Visit {
             node,
             parent,
             schema_position,
+            read,
             typed,
             entry,
         } = visit;
+        let named: bool = entered.is_schema(entry);
+        let read: bool = read || named;
         // An array among the schemas of a list or map is a container, as discovery reads it.
+        let known_schema: bool = schema_position || named;
         let schema: bool = !node.is_array()
-            && (schema_position
-                || entered.is_schema(entry)
-                || (entry.in_unknown
-                    && node.as_object().is_some_and(|object| {
-                        is_schema_content(object, registry.dialect(parent))
-                    })));
+            && (known_schema
+                || node
+                    .as_object()
+                    .is_some_and(|object| is_schema_content(object, registry.dialect(parent))));
         if !schema {
             for (segment, child) in raw_entries_mut(node) {
-                push_entered(&mut stack, child, parent, entered.below(entry, segment));
+                entered.push(&mut stack, child, parent, entered.below(entry, segment));
             }
             continue;
         }
@@ -489,31 +506,24 @@ pub(super) fn rewrite_refs(
         };
         // The base is the URI of the resource the schema is in, as the registry opened it: by
         // the enclosing resource's id keyword, unless a draft 4–7 `$ref` sibling makes it
-        // ignored (2020-12 core §9.3), so a draft-4 `$id` moves no base.
-        let scope: Scope = registry.enter_raw(parent, object);
-        let resource: &Resource = &registry.resources[scope.0];
-        let lenient: bool = registry.lenient_refs(scope);
-        let dialect: Dialect = resource.dialect;
+        // ignored (2020-12 core §9.3), so a draft-4 `$id` moves no base. A schema the registry
+        // did not read opened none.
+        let scope: Scope = if read {
+            registry.enter_raw(parent, object)
+        } else {
+            parent
+        };
+        let dialect: Dialect = registry.dialect(scope);
+        let map: bool =
+            !known_schema && !entered.is_target(entry) && is_schema_map(object, dialect);
         for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
-            if keyword != "$ref" && dialect.keyword(keyword).is_none() {
+            if !read || (keyword != "$ref" && dialect.keyword(keyword).is_none()) {
                 continue;
             }
             let Some(Value::String(reference)) = object.get_mut(keyword) else {
                 continue;
             };
-            let Ok(resolved) = resolve_ref(&resource.uri, reference, lenient) else {
-                continue;
-            };
-            if let Some(target) = renamed.get(&without_fragment(&resolved)) {
-                let mut rewritten: String = relative_uri(&without_fragment(&resource.uri), target);
-                if let Some(fragment) = resolved.fragment() {
-                    rewritten.push('#');
-                    rewritten.push_str(fragment.as_str());
-                }
-                *reference = strict_reference(rewritten);
-            } else if let Some(encoded) = encoded_spelling(reference) {
-                *reference = strict_reference(encoded);
-            }
+            rewrite_reference(registry, scope, reference, renamed);
         }
         for (key, child) in object.iter_mut() {
             let entry: Entry = entered.below(entry, Segment::Key(key));
@@ -521,12 +531,12 @@ pub(super) fn rewrite_refs(
             let position: SubschemaPosition = match dialect.keyword(key) {
                 Some(keyword) => {
                     let Some(position) = keyword.subschemas else {
-                        if !INSTANCE_KEYWORDS.contains(&key.as_str()) {
+                        if map || !INSTANCE_KEYWORDS.contains(&key.as_str()) {
                             let entry: Entry = Entry {
                                 in_unknown: false,
                                 ..entry
                             };
-                            push_entered(&mut stack, child, scope, entry);
+                            entered.push(&mut stack, child, scope, entry);
                         }
                         continue;
                     };
@@ -535,7 +545,7 @@ pub(super) fn rewrite_refs(
                 // The model reads `$defs` as schemas in every draft, so discovery does too.
                 None if typed => SubschemaPosition::Map,
                 None => {
-                    push_entered(&mut stack, child, scope, entry);
+                    entered.push(&mut stack, child, scope, entry);
                     continue;
                 }
             };
@@ -544,15 +554,58 @@ pub(super) fn rewrite_refs(
                 if segment.is_none() && child.is_array() {
                     return;
                 }
-                stack.push(Visit {
-                    node: child,
-                    parent: scope,
-                    schema_position: true,
-                    typed,
-                    entry: segment.map_or(entry, |segment| entered.below(entry, segment)),
-                });
+                let entry: Entry = segment.map_or(entry, |segment| entered.below(entry, segment));
+                if read || entered.is_entered(entry) {
+                    stack.push(Visit {
+                        node: child,
+                        parent: scope,
+                        schema_position: true,
+                        read,
+                        typed,
+                        entry,
+                    });
+                }
             });
         }
+    }
+}
+
+/// Rewrites `reference`, of a schema in `scope`: one from a loaded `OpenAPI` document back into
+/// the root as written, to where the converted root holds the schema
+/// ([`Registry::converted_reference`]). With `renamed`, for a strict reader, also one whose URI
+/// without fragment is a key of it to the URI it maps to, written relative to the base the
+/// reference is resolved against, and one read leniently ([`encoded_spelling`]) to its encoded
+/// spelling.
+fn rewrite_reference(
+    registry: &Registry<'_>,
+    scope: Scope,
+    reference: &mut String,
+    renamed: Option<&HashMap<Uri, Uri>>,
+) {
+    let base: &Uri = &registry.resources[scope.0].uri;
+    let lenient: bool = registry.lenient_refs(scope);
+    let Ok(mut resolved) = resolve_ref(base, reference, lenient) else {
+        return;
+    };
+    if let Some(converted) = registry.converted_reference(scope, reference, &resolved) {
+        *reference = converted;
+        let Ok(moved) = resolve_ref(base, reference, lenient) else {
+            return;
+        };
+        resolved = moved;
+    }
+    let Some(renamed) = renamed else {
+        return;
+    };
+    if let Some(target) = renamed.get(&without_fragment(&resolved)) {
+        let mut rewritten: String = relative_uri(&without_fragment(base), target);
+        if let Some(fragment) = resolved.fragment() {
+            rewritten.push('#');
+            rewritten.push_str(fragment.as_str());
+        }
+        *reference = strict_reference(rewritten);
+    } else if let Some(encoded) = encoded_spelling(reference) {
+        *reference = strict_reference(encoded);
     }
 }
 
@@ -563,72 +616,117 @@ struct Visit<'v> {
     parent: Scope,
     /// Whether the value is at a schema position.
     schema_position: bool,
+    /// Whether the registry read the schemas here, so their references were resolved.
+    read: bool,
     /// Whether the value is a schema the model holds typed (see [`is_typed_field`]).
     typed: bool,
     entry: Entry,
 }
 
-/// The keywords whose values are instances, or hold them. A `$ref` may name one as a schema, but
-/// rewriting it would change the instance.
+/// The keywords whose values are instances, or hold them.
 const INSTANCE_KEYWORDS: [&str; 4] = ["enum", "const", "default", "examples"];
+
+/// Whether `object`, a schema by its content alone ([`is_schema_content`]) that no `$ref` names,
+/// is rather a map whose entries have the names of keywords (`{"default": {"$ref": ...}}`): each
+/// value under one could be a schema.
+fn is_schema_map(object: &Map<String, Value>, dialect: Dialect) -> bool {
+    object.iter().all(|(key, value)| {
+        dialect.keyword(key).is_none() || value.is_object() || value.is_boolean()
+    })
+}
 
 /// Where a value lies relative to what the `$ref`s entered.
 #[derive(Clone, Copy)]
 struct Entry {
     /// Whether it is in the value of an unknown keyword a `$ref` entered.
     in_unknown: bool,
-    /// Its node in [`EnteredValues`], when it is or holds an entered value listed there.
+    /// Its node in [`EnteredValues`], when one is or lies below it.
     node: Option<usize>,
 }
 
-/// The [`Entered`] values of one document as a tree of JSON Pointer segments, so a walk from the
-/// root finds them without building the pointer of each value. The nodes are indexes into one
-/// list, the root first.
+/// The [`Entered`] values of one document and the targets of the references into it, as a tree of
+/// JSON Pointer segments, so a walk from the root finds them without building the pointer of each
+/// value. The nodes are indexes into one list, the root first.
 struct EnteredValues(Vec<EnteredNode>);
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one value"
+)]
 struct EnteredNode {
     /// Whether an [`Entered::Unknown`] value is here.
     unknown: bool,
     /// Whether an [`Entered::Data`] value is here.
     schema: bool,
+    /// Whether a reference names the value here.
+    target: bool,
+    /// Whether an [`Entered`] value is here or below.
+    entered: bool,
     below: HashMap<String, usize>,
 }
 
 impl EnteredValues {
-    /// The tree of `entered`, values of `document`. An array index is kept as its number is
-    /// written, since a `$ref` may spell it with leading zeros (`allOf/01`).
-    fn new(entered: &[Entered], document: &Value) -> Self {
-        let mut nodes: Vec<EnteredNode> = vec![EnteredNode::default()];
-        for entered in entered {
+    /// The tree of the document at index `document` of `registry`, whose JSON is `value` and
+    /// whose references' targets are among `targets`.
+    fn new(
+        registry: &Registry<'_>,
+        document: usize,
+        value: &Value,
+        targets: &ReferenceTargets<'_>,
+    ) -> Self {
+        let mut tree: EnteredValues = EnteredValues(vec![EnteredNode::default()]);
+        let mut unknown: bool = false;
+        for entered in &registry.documents[document].entered {
             let (Entered::Unknown(pointer) | Entered::Data(pointer)) = entered;
-            let mut at: usize = 0;
-            let mut value: Option<&Value> = Some(document);
-            for segment in pointer {
-                let key: String = match (value, segment.parse::<usize>()) {
-                    (Some(Value::Array(_)), Ok(index)) => index.to_string(),
-                    _ => segment.clone(),
-                };
-                value = value.and_then(|value| raw_get(value, segment));
-                let new: usize = nodes.len();
-                at = *nodes[at].below.entry(key).or_insert(new);
-                if at == new {
-                    nodes.push(EnteredNode::default());
-                }
-            }
+            let at: usize = tree.insert(pointer, value, true);
             match entered {
-                Entered::Unknown(_) => nodes[at].unknown = true,
-                Entered::Data(_) => nodes[at].schema = true,
+                Entered::Unknown(_) => {
+                    tree.0[at].unknown = true;
+                    unknown = true;
+                }
+                Entered::Data(_) => tree.0[at].schema = true,
             }
         }
-        EnteredValues(nodes)
+        // Outside the unknown keywords, a value a reference names is an entered one already.
+        if unknown {
+            for pointer in targets.get(&document).into_iter().flatten() {
+                let at: usize = tree.insert(pointer, value, false);
+                tree.0[at].target = true;
+            }
+        }
+        tree
+    }
+
+    /// The node at `pointer` of `document`, added if missing; with `entered`, marks it and the
+    /// nodes above it as holding an entered value. An array index is kept as its number is
+    /// written, since a `$ref` may spell it with leading zeros (`allOf/01`).
+    fn insert(&mut self, pointer: &[String], document: &Value, entered: bool) -> usize {
+        let nodes: &mut Vec<EnteredNode> = &mut self.0;
+        let mut at: usize = 0;
+        nodes[at].entered |= entered;
+        let mut value: Option<&Value> = Some(document);
+        for segment in pointer {
+            let key: String = match (value, segment.parse::<usize>()) {
+                (Some(Value::Array(_)), Ok(index)) => index.to_string(),
+                _ => segment.clone(),
+            };
+            value = value.and_then(|value| raw_get(value, segment));
+            let new: usize = nodes.len();
+            at = *nodes[at].below.entry(key).or_insert(new);
+            if at == new {
+                nodes.push(EnteredNode::default());
+            }
+            nodes[at].entered |= entered;
+        }
+        at
     }
 
     /// The entry of the document's root.
-    fn root(&self) -> Entry {
+    fn root() -> Entry {
         Entry {
             in_unknown: false,
-            node: (!self.0[0].below.is_empty()).then_some(0),
+            node: Some(0),
         }
     }
 
@@ -652,19 +750,36 @@ impl EnteredValues {
     fn is_schema(&self, entry: Entry) -> bool {
         entry.node.is_some_and(|at| self.0[at].schema)
     }
-}
 
-/// Pushes `node`, a value outside the schema positions, unless no `$ref` entered it or anything
-/// in it.
-fn push_entered<'v>(stack: &mut Vec<Visit<'v>>, node: &'v mut Value, parent: Scope, entry: Entry) {
-    if entry.in_unknown || entry.node.is_some() {
-        stack.push(Visit {
-            node,
-            parent,
-            schema_position: false,
-            typed: false,
-            entry,
-        });
+    /// Whether a reference names the value at `entry`.
+    fn is_target(&self, entry: Entry) -> bool {
+        entry.node.is_some_and(|at| self.0[at].target)
+    }
+
+    /// Whether a `$ref` entered the value at `entry` or anything in it.
+    fn is_entered(&self, entry: Entry) -> bool {
+        entry.in_unknown || entry.node.is_some_and(|at| self.0[at].entered)
+    }
+
+    /// Pushes `node`, a value outside the schema positions, unless no `$ref` entered it or
+    /// anything in it.
+    fn push<'v>(
+        &self,
+        stack: &mut Vec<Visit<'v>>,
+        node: &'v mut Value,
+        parent: Scope,
+        entry: Entry,
+    ) {
+        if self.is_entered(entry) {
+            stack.push(Visit {
+                node,
+                parent,
+                schema_position: false,
+                read: entry.in_unknown,
+                typed: false,
+                entry,
+            });
+        }
     }
 }
 
@@ -749,9 +864,9 @@ mod tests {
     use crate::json_pointer::push_uri_fragment;
     use crate::json_schema::json_schema::Schema;
     use crate::json_schema::registry::{OfflineRetriever, Registry, RegistryError, Uri, parse_uri};
-    use crate::json_schema::settings::JsonSchemaSettings;
+    use crate::json_schema::settings::{InputFormat, JsonSchemaSettings};
     use crate::validator::CompiledSchema;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
     const ROOT_URI: &str = "https://example.com/schemas/root.json";
 
@@ -3365,6 +3480,161 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// `{"$schema": schema, ...}` with a `$ref` to each of `names` in the map `x-defs`, whose
+    /// entries under those names, and `beside`, are a `$ref` to `reference`.
+    fn map_named_like_data(schema: &str, names: &[&str], reference: &str, beside: &str) -> Value {
+        let entries: Map<String, Value> = names
+            .iter()
+            .map(|name| (name.to_string(), json!({"$ref": reference})))
+            .chain([("title".to_string(), json!({"$ref": beside}))])
+            .collect();
+        let properties: Map<String, Value> = names
+            .iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    json!({"$ref": format!("#/x-defs/{name}")}),
+                )
+            })
+            .collect();
+        json!({"$schema": schema, "properties": properties, "x-defs": entries})
+    }
+
+    #[test]
+    fn schemas_a_reference_names_in_a_map_under_the_names_of_data_keywords_are_rewritten() {
+        // `title`, which no `$ref` names, makes the map read as a schema and is no reference.
+        const NAMES: [&str; 4] = ["default", "const", "enum", "examples"];
+        let drafts: [(&str, &[&str]); 6] = [
+            // `const` and `examples` are unknown keywords before draft 6.
+            (
+                "http://json-schema.org/draft-03/schema#",
+                &["default", "enum"],
+            ),
+            (
+                "http://json-schema.org/draft-04/schema#",
+                &["default", "enum"],
+            ),
+            ("http://json-schema.org/draft-06/schema#", &NAMES),
+            ("http://json-schema.org/draft-07/schema#", &NAMES),
+            ("https://json-schema.org/draft/2019-09/schema", &NAMES),
+            ("https://json-schema.org/draft/2020-12/schema", &NAMES),
+        ];
+        let expected: Vec<Rewritten> = drafts
+            .iter()
+            .map(|(schema, names)| {
+                same_verdicts(
+                    map_named_like_data(schema, names, "ids/other", "other.json"),
+                    &[true, false, false],
+                )
+            })
+            .collect();
+        let actual: Vec<Rewritten> = drafts
+            .iter()
+            .map(|(schema, names)| {
+                rewritten(
+                    &map_named_like_data(schema, names, "other.json", "other.json"),
+                    &[
+                        json!({"default": "s", "enum": "s"}),
+                        json!({"default": 1}),
+                        json!({"enum": 1}),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schema_a_reference_names_below_a_data_keyword_name_in_a_map_is_rewritten() {
+        let root = |reference: &str| {
+            json!({
+                "properties": {"a": {"$ref": "#/x-responses/default/content/schema"}},
+                "x-responses": {
+                    "default": {
+                        "content": {"schema": {"$ref": reference}},
+                        "data": {"$ref": "other.json"}
+                    },
+                    "x-note": "text"
+                }
+            })
+        };
+        let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false]);
+        let actual: Rewritten =
+            rewritten(&root("other.json"), &[json!({"a": "s"}), json!({"a": 1})]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schema_a_reference_names_in_a_schema_the_registry_did_not_read_is_rewritten() {
+        // The `$id` beside `items` opened no resource, so the base stays the root's.
+        let root = |reference: &str| {
+            json!({
+                "properties": {"a": {"$ref": "#/x-defs/default/items"}},
+                "x-defs": {"default": {
+                    "$id": "https://example.com/unread/schema",
+                    "items": {"$ref": reference},
+                    "not": {"$ref": "other.json"}
+                }}
+            })
+        };
+        let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false]);
+        let actual: Rewritten =
+            rewritten(&root("other.json"), &[json!({"a": "s"}), json!({"a": 1})]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The bundle of `root` with a renamed `other.json`, as [`rewritten`] gives it.
+    fn rewritten_bundle(root: &Value) -> Value {
+        rewritten(root, &[]).0
+    }
+
+    #[test]
+    fn data_of_a_schema_is_kept_where_a_reference_names_it_too() {
+        // `default` is an instance in a schema at a schema position, in one a `$ref` names (the
+        // map `x-defs`, `allOf/01`) and in one whose own keywords say it is no map of schemas.
+        let roots: [Value; 6] = [
+            json!({
+                "properties": {
+                    "a": {"$ref": "#/properties/b/default"},
+                    "b": {"default": {"$ref": "other.json"}}
+                }
+            }),
+            json!({
+                "properties": {
+                    "a": {"$ref": "#/x-defs/default"},
+                    "b": {"$ref": "#/x-defs"}
+                },
+                "x-defs": {"default": {"$ref": "other.json"}}
+            }),
+            json!({
+                "properties": {
+                    "a": {"$ref": "#/x-defs/A/01/default"},
+                    "b": {"$ref": "#/x-defs/A/01"}
+                },
+                "x-defs": {"A": [true, {"default": {"$ref": "other.json"}}]}
+            }),
+            json!({
+                "properties": {"a": {"$ref": "#/x-defs/A/default"}},
+                "x-defs": {"A": {"type": "object", "default": {"$ref": "other.json"}}}
+            }),
+            // The schema is itself an entry with the name of a data keyword.
+            json!({
+                "properties": {"a": {"$ref": "#/x-defs/default/enum/0"}},
+                "x-defs": {"default": {"type": "object", "enum": [{"$ref": "other.json"}]}}
+            }),
+            json!({
+                "properties": {"a": {"$ref": "#/x-defs/default/properties/b/default"}},
+                "x-defs": {"default": {
+                    "$ref": "other.json",
+                    "properties": {"b": {"default": {"$ref": "other.json"}}}
+                }}
+            }),
+        ];
+        let expected: Vec<Value> = roots.to_vec();
+        let actual: Vec<Value> = roots.iter().map(rewritten_bundle).collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn references_in_an_array_among_the_schemas_of_an_entered_map_are_rewritten() {
         // `properties` makes the map read as a schema, and its `list` is no schema but holds one.
@@ -3555,6 +3825,171 @@ mod tests {
             }),
             &[],
         );
+        assert_eq!(expected, actual);
+    }
+
+    // --- OpenAPI documents a `$ref` loads ---
+
+    /// The bundled `common.json` of the `OpenAPI` root `root`, whose schema is its component
+    /// `Pet`, read from `https://example.com/api.json`.
+    fn bundled_openapi_common(root: &Value, common: Value) -> Value {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .build();
+        let schema: Schema = Schema::new_from_serde_value(root, &settings).expect("parse root");
+        let bundle: Value = Registry::builder()
+            .base_uri("https://example.com/api.json")
+            .settings(settings)
+            .document("https://example.com/common.json", common)
+            .build(&schema)
+            .expect("build registry")
+            .bundle()
+            .expect("bundle");
+        ["definitions", "$defs"]
+            .iter()
+            .find_map(|container| bundle.get(container)?.get("common.json"))
+            .cloned()
+            .expect("common.json is embedded")
+    }
+
+    #[test]
+    fn data_spelled_like_a_reference_to_the_openapi_root_is_kept_unless_a_reference_enters_it() {
+        // The root's `$ref` enters `components`, an unknown keyword, where `example` and `x-data`
+        // are unknown keywords too and `default` and `enum` hold data.
+        let written: &str = "api.json#/components/schemas/Tag";
+        let versions: [(&str, &str); 2] = [
+            ("3.0.3", "api.json#/definitions/Tag"),
+            ("3.1.0", "api.json#/$defs/Tag"),
+        ];
+        let tag = || json!({"$ref": written});
+        let common = |version: &str, entered: &str| {
+            json!({
+                "openapi": version,
+                "x-data": tag(),
+                "paths": {"/a": {"get": {"responses": {"200": {
+                    "content": {"application/json": {"example": tag()}}
+                }}}}},
+                "components": {"schemas": {
+                    "A": {
+                        "type": "string",
+                        "default": tag(),
+                        "enum": ["a", tag()],
+                        "example": {"$ref": entered},
+                        "x-data": [{"$ref": entered}]
+                    }
+                }}
+            })
+        };
+        let data = |document: &Value| -> Vec<Value> {
+            [
+                "/x-data",
+                "/paths/~1a/get/responses/200/content/application~1json/example",
+                "/components/schemas/A/default",
+                "/components/schemas/A/enum/1",
+                "/components/schemas/A/example",
+                "/components/schemas/A/x-data/0",
+            ]
+            .iter()
+            .map(|pointer| document.pointer(pointer).cloned().unwrap_or_default())
+            .collect()
+        };
+        let expected: Vec<Vec<Value>> = versions
+            .iter()
+            .map(|(version, moved)| data(&common(version, moved)))
+            .collect();
+        let actual: Vec<Vec<Value>> = versions
+            .iter()
+            .map(|(version, _)| {
+                let root: Value = json!({"openapi": version, "components": {"schemas": {
+                    "Pet": {"$ref": "common.json#/components/schemas/A"},
+                    "Tag": {"type": "string"}
+                }}});
+                data(&bundled_openapi_common(&root, common(version, written)))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn data_of_a_schema_in_a_default_response_is_kept_where_a_reference_names_it() {
+        let versions: [&str; 2] = ["3.0.3", "3.1.0"];
+        let written: Value = json!({"$ref": "api.json#/components/schemas/Tag"});
+        let expected: Vec<Vec<Option<Value>>> = vec![vec![Some(written.clone()); 2]; 2];
+        let actual: Vec<Vec<Option<Value>>> = versions
+            .iter()
+            .map(|version| {
+                ["default", "200"]
+                    .iter()
+                    .map(|status| {
+                        let pointer: String =
+                            format!("/components/responses/{status}/content/j/schema/default");
+                        let root: Value = json!({"openapi": version, "components": {"schemas": {
+                            "Pet": {"$ref": format!("common.json#{pointer}")},
+                            "Tag": {"type": "string"}
+                        }}});
+                        let response: Value = json!({"description": "d", "content": {"j": {
+                            "schema": {"type": "object", "default": written.clone()}
+                        }}});
+                        let common: Value = json!({
+                            "openapi": version,
+                            "components": {"responses": {*status: response}}
+                        });
+                        bundled_openapi_common(&root, common)
+                            .pointer(&pointer)
+                            .cloned()
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_to_the_openapi_root_are_bundled_where_the_registry_read_them() {
+        // `components` is entered, `paths` is not.
+        let tag = |reference: &str| json!({"schema": {"$ref": reference}});
+        let written: &str = "api.json#/components/schemas/Tag";
+        let versions: [(&str, &str); 2] = [
+            ("3.0.3", "api.json#/definitions/Tag"),
+            ("3.1.0", "api.json#/$defs/Tag"),
+        ];
+        let common = |version: &str, reference: &str| {
+            json!({
+                "openapi": version,
+                "paths": {"/a": {"parameters": [tag(written)]}},
+                "components": {
+                    "parameters": {"P": tag(reference)},
+                    "responses": {
+                        "default": {"content": {"a": tag(reference), "b": tag(written)}}
+                    },
+                    "schemas": {"A": {"x-schemas": {"B": tag(reference)}}}
+                }
+            })
+        };
+        let expected: Vec<Value> = versions
+            .iter()
+            .map(|(version, moved)| common(version, moved))
+            .collect();
+        let actual: Vec<Value> = versions
+            .iter()
+            .map(|(version, _)| {
+                let root: Value = json!({"openapi": version, "components": {"schemas": {
+                    "Pet": {"properties": {
+                        "a": {"$ref": "common.json#/components/schemas/A"},
+                        "d": {"$ref": "common.json#/components/responses/default/content/a/schema"}
+                    }},
+                    "Tag": {"type": "string"}
+                }}});
+                let mut document: Value = bundled_openapi_common(&root, common(version, written));
+                if let Value::Object(document) = &mut document {
+                    for keyword in ["$schema", "$id", "id"] {
+                        document.remove(keyword);
+                    }
+                }
+                document
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 }
