@@ -36,7 +36,10 @@ pub use json_schema::{
 };
 pub(crate) use keyword_value::ValueShape;
 pub use openapi::OpenApiSource;
-pub(crate) use openapi::{OpenApiKeywords, SchemaObjects, schema_objects};
+pub(crate) use openapi::{
+    OpenApiKeywords, SchemaObjects, enum_allows_null, is_reference_schema, schema_objects,
+    type_and_enum_allow_null,
+};
 #[cfg(feature = "async")]
 pub use registry::{AsyncRetrieve, RetrieveFuture};
 pub use registry::{

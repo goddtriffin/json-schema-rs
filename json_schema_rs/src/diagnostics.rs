@@ -494,8 +494,8 @@ registry! {
             fixed: r#"{"type": "string"}"#,
         };
     IGNORED_REF_SIBLING: "JSRS02009", "ignored-ref-sibling", Warning, Active,
-        "A keyword beside a `$ref` in drafts 4 to 7, which ignore everything beside a `$ref`, or a `nullable: true` beside one in OpenAPI 3.0.",
-        fix: "Put the `$ref` in an `allOf` to apply both, or remove the keyword. From draft 2019-09 on, the keywords beside a `$ref` apply. For `nullable`, set it on the schema the `$ref` names, or set `openapi_nullable_ref` to `AllowsNull`.",
+        "A keyword beside a `$ref` in drafts 4 to 7, which ignore everything beside a `$ref`, or a `nullable: true` beside one in OpenAPI 3.0 when the schema it names rejects `null`.",
+        fix: "Put the `$ref` in an `allOf` to apply both, or remove the keyword. From draft 2019-09 on, the keywords beside a `$ref` apply. For `nullable`, write `{\"anyOf\": [{\"$ref\": ...}, {\"enum\": [null]}]}`, or set `openapi_nullable_ref` to `AllowsNull` (no help where that schema's own `type` already allows `null`, but its `allOf` does not).",
         example: Example::Schema {
             failing: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"$ref": "#/definitions/text", "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,
             fixed: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"allOf": [{"$ref": "#/definitions/text"}], "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,

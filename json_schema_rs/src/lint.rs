@@ -59,7 +59,8 @@ use crate::json_schema::json_schema::opens_embedded_resource;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use crate::json_schema::{
     DEFAULT_BASE_URI, InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, OpenApiKeywords,
-    SchemaObjects, SpecVersion, schema_objects,
+    SchemaObjects, SpecVersion, enum_allows_null, is_reference_schema, schema_objects,
+    type_and_enum_allow_null,
 };
 use crate::number::json_equal;
 use crate::shown::shown_key;
@@ -96,8 +97,8 @@ pub enum LintRule {
     /// A keyword beside a `$ref` whose siblings are ignored: drafts 4 to 7, unless
     /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
     /// a keyword a reference points into and one that only restates the target's are not reported.
-    /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` is reported too, unless
-    /// [`JsonSchemaSettings::openapi_nullable_ref`] applies it.
+    /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` whose target rejects `null` is reported
+    /// too, unless [`JsonSchemaSettings::openapi_nullable_ref`] applies it.
     IgnoredRefSibling,
     /// A property `dependentRequired` (or an array in `dependencies`) names that
     /// `additionalProperties: false` forbids, as in [`LintRule::RequiredUndeclared`].
@@ -261,8 +262,8 @@ impl fmt::Display for LintFinding {
 /// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
 /// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
 /// is an entry point, so `unreachable-definition` does not run. In 3.0, `ignored-ref-sibling`
-/// reports `nullable: true` beside a `$ref` unless [`JsonSchemaSettings::openapi_nullable_ref`]
-/// applies it. Other settings do not apply.
+/// reports `nullable: true` beside a `$ref` to a schema that rejects `null`, unless
+/// [`JsonSchemaSettings::openapi_nullable_ref`] applies it. Other settings do not apply.
 ///
 /// Only `document` is read: the documents its `$ref`s name are neither loaded nor linted, so
 /// lint each of them, too.
@@ -372,6 +373,8 @@ struct Surroundings<'a> {
     named: HashMap<String, Option<&'a Value>>,
     /// [`Surroundings::end_of_ref`] of each schema object it went through, by address.
     ends: HashMap<*const Map<String, Value>, RefEnd<'a>>,
+    /// [`Surroundings::rejects_null`] of each schema object it went through, by address.
+    null_rejections: HashMap<*const Map<String, Value>, bool>,
     patterns: Patterns<'a>,
 }
 
@@ -382,6 +385,24 @@ enum RefEnd<'a> {
     /// To another document, to nothing, or round in a circle.
     Nowhere,
     Unsure,
+}
+
+/// What [`Surroundings::rejects_null`] still has to look at.
+enum NullStep<'a> {
+    /// A schema, and the nearest known schema object it is in or was named from.
+    Schema(&'a Value, &'a SchemaNode<'a>),
+    /// The branches of an `anyOf` or `oneOf`, which rejects `null` when each of them does.
+    Branches(&'a [Value], &'a SchemaNode<'a>),
+}
+
+/// A schema or list of branches whose parts [`Surroundings::rejects_null`] is looking at.
+struct NullFrame<'a> {
+    /// The schema object, unless this is a list of branches.
+    map: Option<&'a Map<String, Value>>,
+    /// The answer that one part with the same answer gives: a schema rejects `null` when one part
+    /// does, and a list of branches does not when one branch does not.
+    settled_by: bool,
+    steps: Vec<NullStep<'a>>,
 }
 
 impl<'a> Surroundings<'a> {
@@ -402,6 +423,7 @@ impl<'a> Surroundings<'a> {
             }),
             named: named_schemas(schemas),
             ends: HashMap::new(),
+            null_rejections: HashMap::new(),
             patterns: Patterns(HashMap::new()),
         }
     }
@@ -488,6 +510,114 @@ impl<'a> Surroundings<'a> {
         }
         end
     }
+
+    /// Whether `schema`, which `named_from` leads to in an `OpenAPI` 3.0 document, surely rejects
+    /// `null`: by its `type` or `enum`, or by an `allOf` branch or every `anyOf` or `oneOf` branch
+    /// that does. Each may be behind `$ref`s. `false` when unsure: another keyword may reject
+    /// `null`, too, and a schema that leads back to itself adds nothing. Iterative; each schema
+    /// object is looked at once.
+    fn rejects_null(&mut self, schema: &'a Value, named_from: &'a SchemaNode<'a>) -> bool {
+        let mut open: Vec<NullFrame<'a>> = Vec::new();
+        let mut step: NullStep<'a> = NullStep::Schema(schema, named_from);
+        loop {
+            let mut answer: Option<bool> = None;
+            match step {
+                NullStep::Branches(branches, node) => open.push(NullFrame {
+                    map: None,
+                    settled_by: false,
+                    steps: branches
+                        .iter()
+                        .map(|branch: &'a Value| NullStep::Schema(branch, node))
+                        .collect(),
+                }),
+                NullStep::Schema(Value::Object(map), _)
+                    if let Some(known) = self.null_rejections.get(&std::ptr::from_ref(map)) =>
+                {
+                    answer = Some(*known);
+                }
+                NullStep::Schema(value @ Value::Object(map), near) => {
+                    let node: &'a SchemaNode<'a> = self.schemas.node(value).unwrap_or(near);
+                    // Until the answer is known, so a circle ends here.
+                    self.null_rejections.insert(map, false);
+                    open.push(NullFrame {
+                        map: Some(map),
+                        settled_by: true,
+                        steps: self.null_steps(map, node),
+                    });
+                    if !map.contains_key("$ref") && type_or_enum_rejects_null(map) {
+                        answer = Some(true);
+                    }
+                }
+                NullStep::Schema(..) => answer = Some(false),
+            }
+            // The next step, after closing each frame whose answer is known.
+            step = loop {
+                let Some(frame) = open.last_mut() else {
+                    return answer.unwrap_or(false);
+                };
+                if answer != Some(frame.settled_by) {
+                    if let Some(next) = frame.steps.pop() {
+                        break next;
+                    }
+                    answer = Some(!frame.settled_by);
+                }
+                if let (Some(map), Some(answer)) = (frame.map, answer) {
+                    self.null_rejections.insert(map, answer);
+                }
+                open.pop();
+            };
+        }
+    }
+
+    /// The parts of the schema object `map` that each reject `null` for the whole of it: what its
+    /// `$ref`, which makes the rest ignored, ends at, or its `allOf` branches, `anyOf` and `oneOf`.
+    /// `node` is `map`'s own, or the nearest known one.
+    fn null_steps(
+        &mut self,
+        map: &'a Map<String, Value>,
+        node: &'a SchemaNode<'a>,
+    ) -> Vec<NullStep<'a>> {
+        if map.contains_key("$ref") {
+            if !std::ptr::eq(map, node.map) || !node.ignores_ref_siblings() {
+                return Vec::new();
+            }
+            return match self.end_of_ref(node) {
+                RefEnd::Schema(end) => vec![NullStep::Schema(end, node)],
+                RefEnd::Nowhere | RefEnd::Unsure => Vec::new(),
+            };
+        }
+        let list = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_array)
+                .filter(|branches: &&'a Vec<Value>| !branches.is_empty())
+        };
+        let mut steps: Vec<NullStep<'a>> = Vec::new();
+        for branch in list("allOf").into_iter().flatten() {
+            steps.push(NullStep::Schema(branch, node));
+        }
+        for branches in ["anyOf", "oneOf"].into_iter().filter_map(list) {
+            steps.push(NullStep::Branches(branches, node));
+        }
+        steps
+    }
+}
+
+/// Whether the `type` or `enum` of the `OpenAPI` 3.0 schema object `map` surely rejects `null`:
+/// `nullable: true` adds it to a `type` beside it, never to an `enum`.
+fn type_or_enum_rejects_null(map: &Map<String, Value>) -> bool {
+    let excludes_null = |name: &Value| {
+        matches!(
+            name.as_str(),
+            Some("array" | "boolean" | "integer" | "number" | "object" | "string")
+        )
+    };
+    let nullable: bool = map.get("nullable") == Some(&Value::Bool(true));
+    let type_rejects: bool = match map.get("type") {
+        Some(Value::Array(names)) => !names.is_empty() && names.iter().all(excludes_null),
+        Some(name) => excludes_null(name),
+        None => false,
+    };
+    (type_rejects && !nullable) || !enum_allows_null(map)
 }
 
 /// [`Surroundings::named`] of `schemas`: the resources by URI, and the anchors (`$anchor` and
@@ -910,7 +1040,8 @@ fn keyword_findings(
 /// and a root names itself with `$schema` and `$id`), definitions, and a keyword a reference
 /// points into, which all do their work whatever the validator ignores. Nor is a keyword that
 /// only restates what the schema the `$ref` ends at says (`"type": "object"` beside a `$ref` to
-/// an object), as nothing is lost, or one that might ([`RefEnd::Unsure`]).
+/// an object), as nothing is lost, or one that might ([`RefEnd::Unsure`]). `nullable` is reported
+/// only where that schema surely rejects `null` ([`Surroundings::rejects_null`]).
 fn ignored_ref_siblings<'a>(
     node: &'a SchemaNode<'a>,
     surroundings: &mut Surroundings<'a>,
@@ -921,16 +1052,17 @@ fn ignored_ref_siblings<'a>(
     }
     let end: RefEnd<'a> = surroundings.end_of_ref(node);
     for (key, value) in node.map {
-        let is_restated: bool = match end {
+        let is_nullable: bool =
+            node.ignores_nullable_ref && key == "nullable" && *value == Value::Bool(true);
+        let loses_nothing: bool = match end {
+            RefEnd::Schema(schema) if is_nullable => !surroundings.rejects_null(schema, node),
             RefEnd::Schema(schema) => schema
                 .get(key)
                 .is_some_and(|stated: &Value| json_equal(stated, value)),
             RefEnd::Nowhere => false,
             RefEnd::Unsure => true,
         };
-        let is_nullable: bool =
-            node.ignores_nullable_ref && key == "nullable" && *value == Value::Bool(true);
-        if is_restated
+        if loses_nothing
             || key == "$ref"
             || (node.dialect.keyword(key).is_none() && !is_nullable)
             || NON_ASSERTING.contains(&key.as_str())
@@ -943,8 +1075,7 @@ fn ignored_ref_siblings<'a>(
             rule: LintRule::IgnoredRefSibling,
             location: node.at.push(key),
             message: if is_nullable {
-                // Not an `allOf`: a `nullable` without a `type` beside it adds nothing either.
-                "\"nullable\" beside \"$ref\" is ignored; to allow null, set \"nullable\" on the schema the \"$ref\" names, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"".to_string()
+                ignored_nullable_message(end)
             } else {
                 format!(
                     "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\""
@@ -952,6 +1083,25 @@ fn ignored_ref_siblings<'a>(
             },
         });
     }
+}
+
+/// The message for a `nullable` beside a `$ref` that ends at `end`. The rewrite it gives allows
+/// `null` whatever the `$ref` names. `nullable` on that schema would not: it needs a `type` beside
+/// it, and leaves `enum`, `allOf`, `anyOf` and `oneOf` as they are. The setting is left out where
+/// it may not help: it takes a schema whose `type` and `enum` allow `null`, or a reference to one,
+/// to allow it already.
+fn ignored_nullable_message(end: RefEnd<'_>) -> String {
+    let setting: &'static str = match end {
+        RefEnd::Schema(Value::Object(map))
+            if type_and_enum_allow_null(map) || is_reference_schema(map) =>
+        {
+            ""
+        }
+        _ => ", or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"",
+    };
+    format!(
+        "\"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {{\"enum\": [null]}}{setting}"
+    )
 }
 
 /// What `dialect` writes in place of `key`, another draft's keyword, when it has one.
@@ -1863,8 +2013,10 @@ mod tests {
     use crate::diagnostics::Severity;
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{
-        InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, RefSiblings, SpecVersion,
+        InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, RefSiblings, Schema,
+        SpecVersion,
     };
+    use crate::validator::validate;
 
     const DRAFT4: &str = "http://json-schema.org/draft-04/schema#";
     const DRAFT6: &str = "http://json-schema.org/draft-06/schema#";
@@ -2424,36 +2576,234 @@ mod tests {
         })
     }
 
+    /// The messages `lint` gives for `document`, read as `OpenAPI`.
+    fn openapi_messages(document: &serde_json::Value) -> Vec<String> {
+        lint(document, &openapi(), &[])
+            .expect("an OpenAPI 3.0 document")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
     #[test]
     fn an_ignored_nullable_ref_says_how_to_allow_null() {
         let expected: Vec<String> = vec![
-            "/components/schemas/Pet/nullable: \"nullable\" beside \"$ref\" is ignored; to allow null, set \"nullable\" on the schema the \"$ref\" names, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\" [ignored-ref-sibling]".to_string(),
+            "/components/schemas/Pet/nullable: \"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {\"enum\": [null]}, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\" [ignored-ref-sibling]".to_string(),
         ];
-        let actual: Vec<String> = lint(
-            &nullable_ref_document(&json!({"type": "string"}), true),
+        let actual: Vec<String> =
+            openapi_messages(&nullable_ref_document(&json!({"type": "string"}), true));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_false_nullable_beside_a_ref_is_not_reported() {
+        let expected: Found = Vec::new();
+        let actual: Found = found_with(
+            &nullable_ref_document(&json!({"type": "string"}), false),
             &openapi(),
-            &[],
-        )
-        .expect("an OpenAPI 3.0 document")
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Schemas a `nullable` `$ref` may name, each with whether the lint reports the `nullable`.
+    fn nullable_ref_targets() -> Vec<(serde_json::Value, bool)> {
+        let text: &str = "#/components/schemas/Text";
+        let nullable_text: &str = "#/components/schemas/NullableText";
+        vec![
+            (json!({"type": "string"}), true),
+            (json!({"type": "string", "nullable": false}), true),
+            (json!({"type": "string", "enum": ["a"]}), true),
+            (
+                json!({"type": "string", "enum": ["a"], "nullable": true}),
+                true,
+            ),
+            (json!({"type": "string", "enum": ["a", null]}), true),
+            (json!({"enum": ["a"]}), true),
+            (json!({"enum": ["a"], "nullable": true}), true),
+            (json!({"allOf": [{"type": "string"}]}), true),
+            (
+                json!({"allOf": [{"type": "string"}], "nullable": true}),
+                true,
+            ),
+            (json!({"allOf": [{}, {"$ref": text}]}), true),
+            (json!({"allOf": [{"$ref": text}], "nullable": true}), true),
+            (json!({"allOf": [{"$ref": text, "nullable": true}]}), true),
+            (
+                json!({"type": "string", "nullable": true, "allOf": [{"type": "string"}]}),
+                true,
+            ),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+                true,
+            ),
+            (
+                json!({"oneOf": [{"type": "string"}, {"$ref": text}], "nullable": true}),
+                true,
+            ),
+            (
+                json!({"oneOf": [{"allOf": [{"anyOf": [{"type": "object"}]}]}]}),
+                true,
+            ),
+            (json!({"$ref": text}), true),
+            (json!({"$ref": text, "nullable": true}), true),
+            (json!({}), false),
+            (json!({"nullable": true}), false),
+            (json!({"properties": {"a": {"type": "string"}}}), false),
+            (json!({"enum": ["a", null]}), false),
+            (json!({"type": "string", "nullable": true}), false),
+            (
+                json!({"type": "string", "enum": ["a", null], "nullable": true}),
+                false,
+            ),
+            (
+                json!({"allOf": [{"type": "string", "nullable": true}, {}]}),
+                false,
+            ),
+            (json!({"allOf": [{"$ref": nullable_text}]}), false),
+            (
+                json!({"anyOf": [{"type": "string"}, {"enum": [null]}]}),
+                false,
+            ),
+            (
+                json!({"oneOf": [{"type": "string"}, {"$ref": nullable_text}]}),
+                false,
+            ),
+            (json!({"$ref": nullable_text}), false),
+            (json!({"$ref": nullable_text, "nullable": true}), false),
+            // Rejects null, but in a way the lint does not look for.
+            (json!({"not": {"enum": [null]}}), false),
+            (json!({"oneOf": [{}, {}]}), false),
+        ]
+    }
+
+    /// A document whose `Pet` is `pet`, with `target` as `Name`.
+    fn target_document(target: &serde_json::Value, pet: &serde_json::Value) -> serde_json::Value {
+        json!({
+            "openapi": "3.0.3",
+            "paths": {},
+            "components": {"schemas": {
+                "Text": {"type": "string"},
+                "NullableText": {"type": "string", "nullable": true},
+                "Name": target,
+                "Pet": pet
+            }}
+        })
+    }
+
+    /// Whether `Pet` of `document` accepts `null`.
+    fn pet_accepts_null(document: &serde_json::Value, nullable_ref: NullableRef) -> bool {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .openapi_nullable_ref(nullable_ref)
+            .build();
+        let schema: Schema =
+            Schema::new_from_str(&document.to_string(), &settings).expect("a readable document");
+        validate(&schema, &Value::Null).is_ok()
+    }
+
+    /// The message about `Pet`'s `nullable` when it names `target`.
+    fn nullable_message(target: &serde_json::Value) -> Option<String> {
+        let pet = json!({"$ref": "#/components/schemas/Name", "nullable": true});
+        openapi_messages(&target_document(target, &pet))
+            .into_iter()
+            .find(|message: &String| message.starts_with("/components/schemas/Pet/nullable:"))
+    }
+
+    #[test]
+    fn a_nullable_ref_is_reported_where_the_target_surely_rejects_null() {
+        let expected: Vec<(serde_json::Value, bool)> = nullable_ref_targets();
+        let actual: Vec<(serde_json::Value, bool)> = nullable_ref_targets()
+            .into_iter()
+            .map(|(target, _)| {
+                let is_reported: bool = nullable_message(&target).is_some();
+                (target, is_reported)
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn a_nullable_ref_that_loses_nothing_is_not_reported() {
-        let documents: [serde_json::Value; 2] = [
-            nullable_ref_document(&json!({"type": "string"}), false),
-            nullable_ref_document(&json!({"type": "string", "nullable": true}), true),
+    fn a_reported_nullable_ref_rejects_null() {
+        let pet = json!({"$ref": "#/components/schemas/Name", "nullable": true});
+        let expected: Vec<serde_json::Value> = Vec::new();
+        let actual: Vec<serde_json::Value> = nullable_ref_targets()
+            .into_iter()
+            .map(|(target, _)| target)
+            .filter(|target: &serde_json::Value| {
+                nullable_message(target).is_some()
+                    && pet_accepts_null(&target_document(target, &pet), NullableRef::Ignored)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_rewrite_for_a_nullable_ref_allows_null() {
+        let pet = json!({"anyOf": [{"$ref": "#/components/schemas/Name"}, {"enum": [null]}]});
+        let expected: Vec<serde_json::Value> = Vec::new();
+        let actual: Vec<serde_json::Value> = nullable_ref_targets()
+            .into_iter()
+            .map(|(target, _)| target)
+            .filter(|target: &serde_json::Value| {
+                !pet_accepts_null(&target_document(target, &pet), NullableRef::Ignored)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_setting_named_for_a_nullable_ref_allows_null() {
+        let pet = json!({"$ref": "#/components/schemas/Name", "nullable": true});
+        let expected: Vec<serde_json::Value> = Vec::new();
+        let actual: Vec<serde_json::Value> = nullable_ref_targets()
+            .into_iter()
+            .map(|(target, _)| target)
+            .filter(|target: &serde_json::Value| {
+                nullable_message(target).is_some_and(|m: String| m.contains("AllowsNull"))
+                    && !pet_accepts_null(&target_document(target, &pet), NullableRef::AllowsNull)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_setting_is_not_named_where_it_does_not_allow_null() {
+        let expected: Option<String> = Some("/components/schemas/Pet/nullable: \"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {\"enum\": [null]} [ignored-ref-sibling]".to_string());
+        let actual: Option<String> = nullable_message(
+            &json!({"type": "string", "nullable": true, "allOf": [{"type": "string"}]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nullable_ref_to_a_schema_in_a_circle_is_not_reported() {
+        let name: &str = "#/components/schemas/Name";
+        let expected: [Option<String>; 2] = [None, None];
+        let actual: [Option<String>; 2] = [
+            nullable_message(&json!({"allOf": [{"$ref": name}]})),
+            nullable_message(&json!({"anyOf": [{"type": "string"}, {"oneOf": [{"$ref": name}]}]})),
         ];
-        let expected: [Found; 2] = [Vec::new(), Vec::new()];
-        let actual: [Found; 2] = documents.map(|document| found_with(&document, &openapi()));
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn a_nullable_ref_that_a_setting_applies_is_not_reported() {
+    fn a_nullable_ref_to_nothing_is_reported() {
+        let document = json!({
+            "openapi": "3.0.3",
+            "paths": {},
+            "components": {"schemas": {
+                "Pet": {"$ref": "#/components/schemas/Missing", "nullable": true}
+            }}
+        });
+        let expected: Found = pairs(&[("/components/schemas/Pet/nullable", "ignored-ref-sibling")]);
+        let actual: Found = found_with(&document, &openapi());
+        assert_eq!(expected, actual);
+    }
+
+    /// Evaluated siblings include `nullable`, though without a `type` it still adds nothing.
+    #[test]
+    fn a_nullable_ref_is_not_reported_under_a_setting_for_it_or_for_siblings() {
         let document: serde_json::Value = nullable_ref_document(&json!({"type": "string"}), true);
         let settings: [JsonSchemaSettings; 2] = [
             JsonSchemaSettings::builder()

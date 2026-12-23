@@ -3,7 +3,7 @@
 
 use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
-use super::json_schema::Schema;
+use super::json_schema::{JsonSchema, Schema};
 use super::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
 use super::spec_version::SpecVersion;
@@ -104,6 +104,16 @@ impl Copies {
     fn holder<'a>(&'a self, name: &'a String) -> &'a String {
         self.first.get(name).unwrap_or(name)
     }
+
+    /// Adds each copy to `definitions`, which hold every schema to copy
+    /// ([`Converted::definitions_to_copy`]).
+    pub(crate) fn add_to(&self, definitions: &mut BTreeMap<String, Schema>) {
+        for (name, first) in &self.first {
+            if let Some(copy) = definitions.get(first).cloned() {
+                definitions.insert(name.clone(), copy);
+            }
+        }
+    }
 }
 
 /// An `OpenAPI` document read as JSON Schema ([`to_json_schema`]).
@@ -113,8 +123,9 @@ pub(crate) struct Converted {
     pub(crate) document: Value,
     /// The definitions [`Converted::document`] lacks, which add as much as the document's size
     /// for each operation. They are added to the parsed model
-    /// ([`Converted::add_copies_to_schema`]), or, for a document with errors, before it is
-    /// parsed ([`Converted::add_copies_to_document`]) so that each is reported at each use.
+    /// ([`Converted::definitions_to_copy`]), or, when that is not possible or the document has
+    /// errors (each is reported at each use), before it is parsed again
+    /// ([`Converted::add_copies_to_document`]).
     pub(crate) copies: Copies,
     /// The names of all definitions in their order, when there are copies.
     names: Vec<String>,
@@ -129,26 +140,26 @@ pub(crate) struct Converted {
 }
 
 impl Converted {
-    /// Adds the definitions of [`Converted::copies`] to `schema`, parsed from
-    /// [`Converted::document`].
-    pub(crate) fn add_copies_to_schema(&self, schema: &mut Schema) {
-        let Some(object) = schema.as_object_mut() else {
-            return;
-        };
-        let definitions: Option<&mut BTreeMap<String, Schema>> =
+    /// The definitions of `schema`, parsed from [`Converted::document`], when
+    /// [`Copies::add_to`] can add each copy to them. `None` when one of the schemas to copy is
+    /// not there: in a draft without the container's keyword, a definition that is no schema
+    /// (`null`) leaves the whole container unparsed.
+    pub(crate) fn definitions_to_copy<'a>(
+        &self,
+        schema: &'a mut Schema,
+    ) -> Option<&'a mut BTreeMap<String, Schema>> {
+        let object: &mut JsonSchema = schema.as_object_mut()?;
+        let definitions: &mut BTreeMap<String, Schema> =
             if self.locations.container == SchemaObject::Draft04.container() {
-                object.definitions.as_mut()
+                object.definitions.as_mut()?
             } else {
-                object.defs.as_mut()
+                object.defs.as_mut()?
             };
-        let Some(definitions) = definitions else {
-            return;
-        };
-        for (name, first) in &self.copies.first {
-            if let Some(copy) = definitions.get(first).cloned() {
-                definitions.insert(name.clone(), copy);
-            }
-        }
+        self.copies
+            .last_use
+            .keys()
+            .all(|first| definitions.contains_key(first))
+            .then_some(definitions)
     }
 
     /// Adds the definitions of [`Converted::copies`] to [`Converted::document`].
@@ -158,6 +169,10 @@ impl Converted {
         }
         let Some(Value::Object(definitions)) = self.document.get_mut(self.locations.container)
         else {
+            debug_assert!(
+                false,
+                "the definition each copy is made from is in the document"
+            );
             return;
         };
         let mut all: Map<String, Value> = Map::new();
@@ -166,6 +181,7 @@ impl Converted {
                 Some(first) => all.get(first).cloned(),
                 None => definitions.remove(&name),
             };
+            debug_assert!(definition.is_some(), "no definition named {name:?}");
             if let Some(definition) = definition {
                 all.insert(name, definition);
             }
@@ -1924,9 +1940,7 @@ impl Rewrite {
                     continue;
                 }
                 let nullable: bool = map.get("nullable") == Some(&Value::Bool(true));
-                let allows_null: bool = ((type_includes_null(map)
-                    || (nullable && map.contains_key("type")))
-                    && enum_allows_null(map))
+                let allows_null: bool = type_and_enum_allow_null(map)
                     || (nullable && is_reference_schema(map))
                     || (is_reference_schema(map)
                         && self.references(map, self.document_uri.as_ref(), &found));
@@ -2056,8 +2070,16 @@ fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
     }
 }
 
+/// Whether the `OpenAPI` 3.0 `schema` has a `type` that includes `"null"` or has `nullable: true`
+/// beside it, and no `enum` that lacks `null`. Its other keywords may still reject `null`.
+pub(crate) fn type_and_enum_allow_null(schema: &Map<String, Value>) -> bool {
+    let nullable: bool = schema.get("nullable") == Some(&Value::Bool(true));
+    (type_includes_null(schema) || (nullable && schema.contains_key("type")))
+        && enum_allows_null(schema)
+}
+
 /// Whether `schema`'s `enum`, if it has one, lists `null` (`nullable` leaves `enum` as written).
-fn enum_allows_null(schema: &Map<String, Value>) -> bool {
+pub(crate) fn enum_allows_null(schema: &Map<String, Value>) -> bool {
     match schema.get("enum") {
         Some(Value::Array(values)) => values.contains(&Value::Null),
         _ => true,
@@ -2075,7 +2097,7 @@ fn type_includes_null(schema: &Map<String, Value>) -> bool {
 
 /// Whether `schema` stands for a referenced schema: it has a `$ref`, or an `allOf` of exactly
 /// one schema object whose only keyword is `$ref` (`allOf: [{$ref: ...}]`).
-fn is_reference_schema(schema: &Map<String, Value>) -> bool {
+pub(crate) fn is_reference_schema(schema: &Map<String, Value>) -> bool {
     if schema.contains_key("$ref") {
         return true;
     }

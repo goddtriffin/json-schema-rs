@@ -6504,6 +6504,39 @@ fn cli_bundle_rejects_both_schema_forms() {
 
 // --- dereference ---
 
+/// A 3.1 document read as draft 7, where `$defs` is not a keyword, whose two operations share a
+/// response, beside a component that is not a schema.
+const SHARED_RESPONSE_DRAFT_7: &str = r##"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Bad":null},"responses":{"R":{"content":{"a/b":{"schema":{"type":"string"}}}}}},"paths":{"/a":{"get":{"operationId":"a","responses":{"200":{"$ref":"#/components/responses/R"}}}},"/b":{"get":{"operationId":"b","responses":{"200":{"$ref":"#/components/responses/R"}}}}}}"##;
+
+#[test]
+fn cli_transforms_keep_each_use_of_a_shared_response_beside_a_non_schema() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("api.json", SHARED_RESPONSE_DRAFT_7)]);
+    let args: [&str; 5] = [
+        "api.json",
+        "--jss-input-format",
+        "openapi",
+        "--jss-openapi-operation-schemas",
+        "included",
+    ];
+    let written: serde_json::Value = serde_json::json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$defs": {"AResponse200": {"type": "string"}, "BResponse200": {"type": "string"}, "Bad": null},
+    });
+    let expected: [(i32, serde_json::Value, String); 3] =
+        std::array::from_fn(|_| (0, written.clone(), String::new()));
+    let actual: [(i32, serde_json::Value, String); 3] = [
+        cli_bundle_from(&path, &args),
+        cli_canonicalize_from(&path, &args),
+        cli_dereference_from(&path, &args),
+    ]
+    .map(|(code, stdout, stderr)| {
+        let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
+        (code, printed, stderr)
+    });
+    assert_eq!(expected, actual);
+}
+
 /// Runs `jsonschemars dereference <args>` from `cwd`; returns its exit code, stdout and stderr.
 fn cli_dereference_from(cwd: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(jsonschemars_bin())
