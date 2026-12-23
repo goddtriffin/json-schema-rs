@@ -22,6 +22,7 @@ mod messages;
 mod mutate;
 mod name_index;
 mod output;
+mod recursion;
 mod simple_pattern;
 #[cfg(test)]
 mod tests_instance;
