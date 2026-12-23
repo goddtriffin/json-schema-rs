@@ -1192,8 +1192,9 @@ returns it unchanged.
 
 - **Local rewrites, children first**, each only where the schema's dialect defines the keyword and its
   vocabulary is active, so a subschema a rewrite empties becomes `true` before its parent is looked at. Bounds
-  are compared exactly or not at all (integers as `i128`, decimals only when `f64` holds them exactly); with
-  `arbitrary-precision`, always, in the validator's own order.
+  are compared exactly or not at all: integers as `i128`, decimals as the `f64` the parser read, and an integer
+  beyond 2^53 is not compared with a decimal. With `arbitrary-precision` they always are, in the validator's
+  own order.
 - **Positions are kept.** No rewrite moves, merges or removes a subschema, so every JSON Pointer into the
   document (a `$ref`, an error's keyword location) still reaches the same schema, and references stay as
   written; removing them is `dereference`'s job, and the two compose. This rules out flattening nested

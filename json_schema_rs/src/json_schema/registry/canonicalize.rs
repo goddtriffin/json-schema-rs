@@ -374,9 +374,10 @@ fn drop_looser_bound(
     }
 }
 
-/// The exact order of two JSON numbers, or `None` when it cannot be decided exactly (a
-/// decimal that `f64` does not hold exactly, or an integer beyond `f64`'s exact range next to
-/// a decimal). With `arbitrary-precision` it is always the order the validator uses.
+/// The exact order of two JSON numbers as parsed, or `None` when it cannot be decided exactly:
+/// an integer beyond `f64`'s exact range next to a decimal, or a decimal whose text `f64` does
+/// not hold (see [`exact_f64`]). With `arbitrary-precision` it is always the order the
+/// validator uses.
 fn compare(a: &Number, b: &Number) -> Option<Ordering> {
     if cfg!(feature = "arbitrary-precision") {
         return Some(cmp_num(a, b));
@@ -406,8 +407,9 @@ fn exact_f64(n: &Number) -> Option<f64> {
         return (i.abs() <= EXACT_INTEGERS).then_some(i as f64);
     }
     let f: f64 = n.as_f64()?;
-    // `f64` displays the shortest text that reads back as itself, so a decimal held exactly
-    // displays as written; any other text was rounded.
+    // The parser has usually rounded a decimal to `f64` already, and this always holds. When
+    // another crate turns on `serde_json/arbitrary_precision`, `n` is the text as written, and
+    // only a decimal written the way `f64` displays it is compared.
     (Number::from_f64(f)?.to_string() == n.to_string()).then_some(f)
 }
 
