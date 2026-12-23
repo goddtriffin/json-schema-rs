@@ -66,7 +66,7 @@ function output(): string | null {
   return generated ? results.querySelector("pre.code")?.textContent ?? null : null;
 }
 
-/** Shown above the output until the first change (why a share link could not be opened or made). */
+/** Shown over the output until the first change (why a share link could not be opened or made). */
 let notice: Notice | null = null;
 
 const core: Validator = startValidator({
@@ -203,7 +203,7 @@ function drawSpans(): void {
   editor.setSpans(spans);
 }
 
-/** What the pane shows: the core's HTML and the notice above it; null when it shows neither. */
+/** What the pane shows: the core's HTML and the notice over it; null when it shows neither. */
 let drawn: { html: string; notice: Notice | null } | null = null;
 
 function draw(view: ReportView): void {

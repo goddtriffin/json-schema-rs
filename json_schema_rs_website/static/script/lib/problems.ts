@@ -25,7 +25,7 @@ export const LINK_TOO_LARGE: Problem = { code: "JSRS09006", name: "share-link-to
 /** A share link does not hold what a page reads. */
 export const LINK_DAMAGED: Problem = { code: "JSRS09007", name: "share-link-damaged" };
 
-/** A problem and what to say about it, shown above the results until the next change. */
+/** A problem and what to say about it, shown over the results until the next change. */
 export interface Notice {
   problem: Problem;
   detail: string;
@@ -73,7 +73,11 @@ export function problemSection(problem: Problem, title: string, detail: string):
   return section;
 }
 
-/** Show `notice` at the top of `results`, in place of the one there. */
+/**
+ * Show `notice` over the bottom edge of `results`, in place of the one there. It comes after what the pane shows, so
+ * scrolling reaches what it covers. The stylesheet takes its height (`--notice`, kept up to date here) back out of the
+ * pane's, so nothing on screen moves.
+ */
 export function showNotice(results: HTMLElement, notice: Notice): void {
   results.querySelector(":scope > [data-notice]")?.remove();
   const note: HTMLParagraphElement = document.createElement("p");
@@ -81,7 +85,15 @@ export function showNotice(results: HTMLElement, notice: Notice): void {
   note.dataset.notice = "";
   note.setAttribute("role", "status");
   describe(note, notice.problem, notice.detail);
-  results.prepend(note);
+  results.append(note);
+  const fit = (): void => {
+    const height: number = note.getBoundingClientRect().height;
+    // Zero while the pane is hidden (or the notice is gone): the last height still holds.
+    if (height > 0) results.style.setProperty("--notice", `${height}px`);
+  };
+  // At once, so that no frame shows the pane grown; then whenever the notice wraps differently, or its pane shows again.
+  fit();
+  new ResizeObserver(fit).observe(note);
 }
 
 /** Why a share link that did not open did not. */

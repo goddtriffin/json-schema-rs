@@ -30,6 +30,9 @@
   align-self: stretch;
   gap: 4px;
   min-width: 0;
+  // Where the tabs do not fit (larger text), they scroll inside their own box, never under the icons.
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .bar__tab {
@@ -41,6 +44,11 @@
   font-size: 14px;
   border-bottom: 2px solid transparent;
   white-space: nowrap;
+}
+
+// The tabs' box clips an outline outside a tab.
+.bar__tab:focus-visible {
+  outline-offset: -2px;
 }
 
 // A tab's short label replaces its long one on narrow screens. Two spans, not a hidden suffix: an inline-flex
@@ -57,6 +65,7 @@
   color: var(--text);
   border-bottom-color: var(--accent);
   font-weight: 600;
+  scroll-initial-target: nearest;
 }
 
 // The diagnostic codes are a reference, not a playground: a divider sets the link apart from the tabs.
@@ -87,14 +96,11 @@
   font-weight: 600;
 }
 
-.bar__space {
-  flex: 1;
-}
-
 .bar__link,
 .bar__maintainer {
   display: inline-flex;
   align-self: stretch;
+  flex: none;
   justify-content: center;
   min-width: 32px;
   align-items: center;
@@ -103,6 +109,11 @@
   text-decoration: none;
   font-size: 13px;
   white-space: nowrap;
+}
+
+// The free room goes before the icons, without a spacer, whose extra gap a phone cannot spare.
+.bar__link {
+  margin-left: auto;
 }
 
 .bar__link:hover,
@@ -138,7 +149,7 @@
 // On phones the three tabs fill the bar: the home page and the footer link the diagnostics there.
 @media (max-width: 560px) {
   .bar {
-    gap: 4px 10px;
+    gap: 4px 8px;
     padding: 0 10px;
   }
 
@@ -152,6 +163,23 @@
 
   .bar__tab {
     padding: 0 5px;
+  }
+}
+
+// The smallest phones (320px): the same bar, closer together.
+@media (max-width: 359px) {
+  .bar {
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .bar__tab {
+    padding: 0 3px;
+  }
+
+  .bar__link,
+  .bar__maintainer {
+    min-width: 26px;
   }
 }
 

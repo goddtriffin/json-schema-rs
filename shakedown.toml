@@ -17,6 +17,8 @@ themes = ["light", "dark"]
 routes = [
   "/",
   "/playground/validate",
+  # A damaged share link: its notice must not move the page.
+  "/playground/validate#v1=damaged",
   "/playground/codegen",
   "/playground/reverse-codegen",
   # The reverse page's error state: a share link to a source with two unsupported constructs.

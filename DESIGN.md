@@ -5903,7 +5903,8 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   change without breaking old links. A link's fragment is at most 64 KiB (longer links break in chat apps,
   mail clients and shorteners; the page says the state is too large instead), and a link that inflates past
   10 MB is refused unread. A link's settings must be ones the page offers; any other becomes the default,
-  and a boot the core cannot read shows that error instead of results.
+  and a boot the core cannot read shows that error instead of results. Why a link did not open is known only
+  after the server's example is on screen, so the notice lies over the bottom edge of the results and moves nothing.
   The browser Sentry SDK sends the page's URL with every event (request URL, navigation breadcrumbs, span
   data), so the playground registers an event processor (`lib/reports.ts`) that cuts every `#v1=` fragment
   out of each string an event holds before it is sent.

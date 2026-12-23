@@ -19,7 +19,14 @@ Deno.test("a link that did not open says which problem it has", (): void => {
 /** The little of an element that building a problem uses. `html` keeps only the links: they are what is tested. */
 class StubElement {
   readonly dataset: Record<string, string> = {};
+  readonly styles: Record<string, string> = {};
+  readonly style = {
+    setProperty: (name: string, value: string): void => {
+      this.styles[name] = value;
+    },
+  };
   href = "";
+  height = 0;
   readonly #tag: string;
   #children: (StubElement | string)[] = [];
 
@@ -35,8 +42,8 @@ class StubElement {
     this.#children.push(...children);
   }
 
-  prepend(...children: (StubElement | string)[]): void {
-    this.#children.unshift(...children);
+  getBoundingClientRect(): { height: number } {
+    return { height: this.height };
   }
 
   querySelector(): null {
@@ -52,14 +59,33 @@ class StubElement {
   }
 }
 
-/** What `build` returns when `document` makes stub elements. */
-function withStubDocument(build: () => StubElement): string {
-  const document = { createElement: (tag: string): StubElement => new StubElement(tag) };
+/** The last element observed for its size, and what to call when that changes. */
+let observed: { element: StubElement; resized: () => void } | null = null;
+
+class StubResizeObserver {
+  readonly #resized: () => void;
+
+  constructor(resized: () => void) {
+    this.#resized = resized;
+  }
+
+  observe(element: StubElement): void {
+    observed = { element, resized: this.#resized };
+  }
+}
+
+/** What `build` returns when `document` makes stub elements, each `height` tall. */
+function withStubDocument(build: () => StubElement, height: number = 0): string {
+  const document = {
+    createElement: (tag: string): StubElement => Object.assign(new StubElement(tag), { height }),
+  };
   Object.defineProperty(globalThis, "document", { value: document, configurable: true });
+  Object.defineProperty(globalThis, "ResizeObserver", { value: StubResizeObserver, configurable: true });
   try {
     return build().html();
   } finally {
     Reflect.deleteProperty(globalThis, "document");
+    Reflect.deleteProperty(globalThis, "ResizeObserver");
   }
 }
 
@@ -73,6 +99,31 @@ Deno.test("a notice links its code to the code's page", (): void => {
     return results;
   });
   assertEquals(actual, `${TIMEOUT_LINK}: Too slow.`);
+});
+
+Deno.test("a notice comes after the results", (): void => {
+  const results = new StubElement("div");
+  results.append("results ");
+  const actual: string = withStubDocument((): StubElement => {
+    showNotice(results as unknown as HTMLElement, { problem: TIMEOUT, detail: "Too slow." });
+    return results;
+  });
+  assertEquals(actual, `results ${TIMEOUT_LINK}: Too slow.`);
+});
+
+Deno.test("the results know the notice's height, and keep the last one while it is hidden", (): void => {
+  const results = new StubElement("div");
+  withStubDocument((): StubElement => {
+    showNotice(results as unknown as HTMLElement, { problem: TIMEOUT, detail: "Too slow." });
+    return results;
+  }, 56);
+  const actual: (string | undefined)[] = [results.styles["--notice"]];
+  for (const height of [76, 0]) {
+    observed!.element.height = height;
+    observed!.resized();
+    actual.push(results.styles["--notice"]);
+  }
+  assertEquals(actual, ["56px", "76px", "76px"]);
 });
 
 Deno.test("a problem in place of the results links its code to the code's page", (): void => {

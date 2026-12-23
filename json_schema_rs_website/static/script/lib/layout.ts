@@ -5,6 +5,8 @@
  * @module
  */
 
+import { afterPress } from "./press.ts";
+
 /** Which input pane shows on a phone held upright. */
 export type Pane = "schema" | "instance";
 
@@ -128,12 +130,25 @@ export function setUpLayout(root: HTMLElement): Layout {
     if (!on) root.classList.remove("is-expanded");
     summary.setAttribute("aria-expanded", String(!on || root.classList.contains("is-expanded")));
   };
+  // Leaving an editor by a press waits for the press to end: growing the results at once would move the control
+  // from under the finger, and the click would miss it.
+  const settle: (then: () => void) => void = afterPress(window);
+  let left: boolean = false;
   root.addEventListener("focusin", (event: FocusEvent): void => {
-    if (phonePortrait.matches && (event.target as HTMLElement).matches("textarea")) typing(true);
+    if (!(event.target as HTMLElement).matches("textarea")) return;
+    // A jump from the results into an editor comes back before they settled: they close over it all the same.
+    if (left) root.classList.remove("is-expanded");
+    left = false;
+    if (phonePortrait.matches) typing(true);
   });
   root.addEventListener("focusout", (event: FocusEvent): void => {
     const next: Element | null = event.relatedTarget as Element | null;
-    if (!next || !root.contains(next) || !next.matches("textarea, #summary")) typing(false);
+    if (!next || !root.contains(next) || !next.matches("textarea, #summary")) {
+      left = true;
+      settle((): void => {
+        if (left) typing(false);
+      });
+    }
   });
   summary.addEventListener("pointerdown", (event: PointerEvent): void => {
     // Keep the editor focused (and the keyboard up) while the results expand.
