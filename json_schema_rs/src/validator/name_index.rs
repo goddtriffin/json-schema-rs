@@ -8,7 +8,8 @@
 //! one multiply and, nearly always, one probe whose head comparison decides without reading the
 //! name. A short list skips the index: its heads are compared in turn.
 
-use super::compiled::NodeId;
+use super::compiled::{NodeId, Required};
+use std::sync::Arc;
 
 /// The first and last eight bytes of a name and its length: equal heads mean equal names for
 /// names of up to sixteen bytes, and longer names compare only the bytes in between.
@@ -153,8 +154,19 @@ impl NameIndex {
 #[derive(Debug, PartialEq)]
 pub(crate) struct PropertyTable {
     names: Box<[Box<str>]>,
-    nodes: Box<[NodeId]>,
+    nodes: Box<[Property]>,
     index: NameIndex,
+    /// The node's `required` list, when the walk over the members checks it too (see
+    /// [`Required::in_walk`]).
+    required: Option<Arc<Required>>,
+}
+
+/// What a [`PropertyTable`] holds for a name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Property {
+    pub(crate) node: NodeId,
+    /// Whether [`PropertyTable::required`] lists the name.
+    pub(crate) required: bool,
 }
 
 impl PropertyTable {
@@ -165,8 +177,31 @@ impl PropertyTable {
         PropertyTable {
             index: NameIndex::new(names.iter().map(|name| Some(&**name))),
             names: names.into_boxed_slice(),
-            nodes: nodes.into_boxed_slice(),
+            nodes: nodes
+                .into_iter()
+                .map(|node| Property {
+                    node,
+                    required: false,
+                })
+                .collect(),
+            required: None,
         }
+    }
+
+    /// Has the walk over an object's members check `required` too, whose names the table must
+    /// all list.
+    pub(crate) fn require(&mut self, required: Arc<Required>) {
+        for name in &required.sorted {
+            if let Some(position) = self.find(name) {
+                self.nodes[position].required = true;
+            }
+        }
+        self.required = Some(required);
+    }
+
+    /// The names the walk over an object's members also checks to be present.
+    pub(crate) fn required(&self) -> Option<&Required> {
+        self.required.as_deref()
     }
 
     #[inline]
@@ -183,6 +218,12 @@ impl PropertyTable {
     /// The schema of `name`, if the table lists it.
     #[inline]
     pub(crate) fn get(&self, name: &str) -> Option<NodeId> {
+        self.property(name).map(|property| property.node)
+    }
+
+    /// The schema of `name` and whether the walk requires it, if the table lists it.
+    #[inline]
+    pub(crate) fn property(&self, name: &str) -> Option<Property> {
         self.find(name).map(|position| self.nodes[position])
     }
 
@@ -196,7 +237,7 @@ impl PropertyTable {
         self.names
             .iter()
             .map(|name| &**name)
-            .zip(self.nodes.iter().copied())
+            .zip(self.nodes.iter().map(|property| property.node))
     }
 }
 

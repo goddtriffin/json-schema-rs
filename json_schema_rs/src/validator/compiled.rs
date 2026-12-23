@@ -491,6 +491,22 @@ pub(crate) struct Node {
     /// decided only where they stay below the depth limit. [`CompiledSchema::eval`] takes only
     /// a plain leaf, since there `items` may have to annotate the items it evaluated.
     pub(crate) leaf_levels: u8,
+    /// The node's `type`, when that is its only keyword: a caller deciding the node as a leaf
+    /// tests it in place, without a call or a walk over the keywords.
+    pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
+}
+
+impl Node {
+    /// Whether deciding the node takes constant time on any instance: a lone `type`, unless it has
+    /// to read a number's digits, of which `arbitrary-precision` keeps as many as were written.
+    #[inline]
+    pub(crate) fn is_constant_time(&self) -> bool {
+        self.only_type.is_some_and(|(types, _)| {
+            !cfg!(feature = "arbitrary-precision")
+                || types.contains(JsonType::Number)
+                || !types.contains(JsonType::Integer)
+        })
+    }
 }
 
 /// How a property or item applicator sees an object's members: the names `properties` lists
@@ -512,6 +528,10 @@ pub(crate) struct Required {
     pub(crate) names: Box<[Box<str>]>,
     /// Sorted and deduplicated, to check against an object's sorted keys in one pass.
     pub(crate) sorted: Box<[Box<str>]>,
+    /// Whether the node's [`Keyword::ClosedProperties`] comes next, lists every name and at most
+    /// [`WALK_LIMIT`] in all, so its walk over the members counts the required ones (see
+    /// [`CompiledSchema::required_in_walk`]).
+    pub(crate) in_walk: bool,
 }
 
 /// A `$dynamicRef` whose initial target declares the matching `$dynamicAnchor`.
@@ -773,7 +793,7 @@ pub(crate) enum Keyword {
     MinItems(u64),
     MaxItems(u64),
     UniqueItems,
-    Required(Box<Required>),
+    Required(Arc<Required>),
     MinProperties(u64),
     MaxProperties(u64),
     /// `dependentRequired` and the array form of `dependencies` (`keyword` says which):
@@ -866,6 +886,11 @@ impl Keyword {
         )
     }
 }
+
+/// The most names a closed `properties` may list for its walk to check `required` too. In the
+/// verdict mode an object with more members is rejected before the walk, so a missing name costs
+/// at most this many lookups and `type` checks more than `required` on its own.
+const WALK_LIMIT: usize = 64;
 
 /// Marks each node that is a leaf through an array of leaves (see [`Node::leaf_levels`]): its
 /// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain
@@ -2430,6 +2455,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 has_unevaluated: false,
                 leaf: !b,
                 leaf_levels: u8::from(!b),
+                only_type: None,
             };
         }
         let dialect: Dialect = self.registry.dialect(scope);
@@ -2479,12 +2505,22 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     && !matches!(keyword, Keyword::Pattern(id)
                         if self.patterns[id.0 as usize].may_exceed_limit())
             });
+        let only_type: Option<(TypeSet, IntegerSemantics)> = match keywords.as_slice() {
+            [
+                Keyword::Type {
+                    types,
+                    integer_semantics,
+                },
+            ] => Some((*types, *integer_semantics)),
+            _ => None,
+        };
         Node {
             keywords: keywords.into_boxed_slice(),
             scope,
             has_unevaluated,
             leaf,
             leaf_levels: u8::from(leaf),
+            only_type,
         }
     }
 
@@ -3095,9 +3131,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
             let mut sorted: Vec<&str> = parts.required.clone();
             sorted.sort_unstable();
             sorted.dedup();
-            out.push(Keyword::Required(Box::new(Required {
+            out.push(Keyword::Required(Arc::new(Required {
                 names: parts.required.iter().map(|n| Box::from(*n)).collect(),
                 sorted: sorted.into_iter().map(Box::from).collect(),
+                in_walk: false,
             })));
         }
         out.extend(parts.min_properties.map(Keyword::MinProperties));
@@ -3198,6 +3235,16 @@ impl<'r, 'a> Compiler<'r, 'a> {
         });
         match (parts.additional_properties, properties) {
             (Some(Source::Bool(false)), Some(id)) if known_patterns.is_empty() => {
+                if let Some(Keyword::Required(required)) = out.last_mut() {
+                    let table: &mut PropertyTable = &mut self.properties[id.0 as usize];
+                    if table.len() <= WALK_LIMIT
+                        && required.sorted.iter().all(|name| table.contains(name))
+                        && let Some(list) = Arc::get_mut(required)
+                    {
+                        list.in_walk = true;
+                        table.require(Arc::clone(required));
+                    }
+                }
                 out.push(Keyword::ClosedProperties(id));
             }
             (Some(Source::Bool(false)), _) => {

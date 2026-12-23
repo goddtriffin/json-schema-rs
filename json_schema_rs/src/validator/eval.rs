@@ -28,7 +28,7 @@ use super::content::{Content, ContentFailure};
 use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
 use super::instance::{Instance, InstanceObject, InstanceRef, display_value, type_name};
-use super::name_index::PropertyTable;
+use super::name_index::{Property, PropertyTable};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{JsonType, Scope, TypeSet};
 use crate::number::{self, JsonEqKey};
@@ -1010,8 +1010,8 @@ impl CompiledSchema {
         if valid && cx.errors.is_empty() {
             return Ok(());
         }
-        // `additionalProperties` errors are put ahead of the `properties` ones after the walk
-        // (see `closed_properties_failed`), so the list can run past the limit.
+        // `required` and `additionalProperties` errors are put ahead of the `properties` ones
+        // after the walk (see `closed_properties_failed`), so the list can run past the limit.
         cx.errors.truncate(limit);
         Err(cx.errors)
     }
@@ -1413,7 +1413,10 @@ impl CompiledSchema {
         (node.leaf_levels != 0
             && cx.guard.is_none()
             && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
-            .then(|| self.leaf_valid(&node.keywords, instance))
+            .then(|| match node.only_type {
+                Some((types, integer_semantics)) => types.matches(instance, integer_semantics),
+                None => self.leaf_valid(&node.keywords, instance),
+            })
     }
 
     /// [`CompiledSchema::leaf_verdict`] on each of `instances`: whether all of them pass, when
@@ -1469,7 +1472,7 @@ impl CompiledSchema {
             Keyword::Type {
                 types,
                 integer_semantics,
-            } => instances.all(|instance| types.matches(instance, *integer_semantics)),
+            } => instances.all(|instance| types.matches_in_loop(instance, *integer_semantics)),
             Keyword::Const(expected) => {
                 instances.all(|instance| number::json_equal(instance, &expected.value))
             }
@@ -2724,6 +2727,18 @@ impl CompiledSchema {
         }
     }
 
+    /// Whether the walk of [`Keyword::ClosedProperties`] checks the `required` list marked
+    /// [`Required::in_walk`]. It counts the required members it meets, so no name may repeat. The
+    /// trace records each keyword on its own. The limited mode may be done after a missing name,
+    /// and a member's evaluation is refused at the depth limit, so both check the names first.
+    #[inline]
+    fn required_in_walk<M: Mode, I: Instance>(cx: &Context) -> bool {
+        !M::TRACE
+            && !M::LIMITED
+            && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
+            && cx.depth < DEPTH_LIMIT
+    }
+
     /// `required`: decided against the object's sorted keys in one pass when the maps are
     /// sorted and the object is not much larger than the list; errors are built in schema order,
     /// by looking each name up.
@@ -2734,7 +2749,21 @@ impl CompiledSchema {
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
-        let Required { names, sorted } = required;
+        if required.in_walk && Self::required_in_walk::<M, I>(cx) {
+            return M::ALL || object.len() >= required.sorted.len();
+        }
+        self.required_names::<M, _>(required, object, at, cx)
+    }
+
+    /// [`CompiledSchema::required`] apart from the closed-object walk.
+    fn required_names<M: Mode, I: Instance>(
+        &self,
+        required: &Required,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        let Required { names, sorted, .. } = required;
         if self.sorted_maps && <I::Object as InstanceObject<I>>::SORTED_KEYS {
             // More distinct names than members: some name is missing.
             let decided: Option<bool> = if sorted.len() > object.len() {
@@ -2910,6 +2939,11 @@ impl CompiledSchema {
     /// any member, what evaluating them left behind (the depth guard's error, recorded union
     /// choices) is undone. An unknown member is only noted, not a reason to stop (DESIGN.md,
     /// *Fast paths*).
+    ///
+    /// When the table carries the node's `required` list, the walk counts the required members it
+    /// meets, and a short count fails as that keyword before both would. In the verdict mode a
+    /// missing name fails the object before any member that may take longer than a lone `type` is
+    /// evaluated, so checking `required` in the walk never costs an evaluation it would have saved.
     fn closed_properties<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,
@@ -2927,14 +2961,35 @@ impl CompiledSchema {
         let guarded: bool = cx.guard.is_some();
         let via: Via<'_> = Via::Member(Kw::Properties);
         let mut unknown: bool = false;
+        let mut present: usize = 0;
+        // The `required` list while the walk still has to check it.
+        let mut required: Option<&Required> = if Self::required_in_walk::<M, I>(cx) {
+            table.required()
+        } else {
+            None
+        };
         let valid: bool = each!(
             M,
             object.iter().enumerate().filter_map(|(i, (key, value))| {
-                let node: Option<NodeId> = table.get(key);
-                unknown |= node.is_none();
-                node.map(|node| (i, key, value, node))
+                let property: Option<Property> = table.property(key);
+                unknown |= property.is_none();
+                property.map(|property| {
+                    present += usize::from(property.required);
+                    (i, key, value, property.node)
+                })
             }),
             |(i, key, value, node)| {
+                // A missing name fails the object before a member that may take longer than a
+                // lone `type` is evaluated: in a recursive union, evaluating nested members only
+                // to find a name missing takes exponential time.
+                if !M::ALL
+                    && required.is_some()
+                    && !self.node(node).is_constant_time()
+                    && let Some(required) = required.take()
+                    && !self.required_names::<M, _>(required, object, at, cx)
+                {
+                    return false;
+                }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
                 }
@@ -2944,22 +2999,25 @@ impl CompiledSchema {
                     _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
                 }
             }
-        ) && !unknown;
+        );
+        let absent: bool = required.is_some_and(|required| present != required.sorted.len());
+        let valid: bool = valid && !unknown && !absent;
         if !valid {
             self.closed_properties_failed::<M, _>(
                 table,
                 object,
                 at,
                 cx,
-                (unknown, errors, choices, guarded),
+                (unknown, absent, errors, choices, guarded),
             );
         }
         valid
     }
 
     /// Puts a failed [`CompiledSchema::closed_properties`] walk in the state the two keywords
-    /// would have left. `start` holds whether the walk met an unknown member, then the number of
-    /// errors and of recorded choices before the walk, and whether the depth guard had fired.
+    /// (three, with `required`) would have left. `start` holds whether the walk met an unknown
+    /// member and whether it met too few required ones, then the number of errors and of recorded
+    /// choices before the walk, and whether the depth guard had fired.
     #[cold]
     #[inline(never)]
     fn closed_properties_failed<M: Mode, I: Instance>(
@@ -2968,17 +3026,31 @@ impl CompiledSchema {
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
-        start: (bool, usize, usize, bool),
+        start: (bool, bool, usize, usize, bool),
     ) {
-        let (unknown, errors, choices, guarded) = start;
+        let (unknown, absent, errors, choices, guarded) = start;
+        let required: Option<&Required> = table.required().filter(|_| absent);
+        let missing = |name: &str| -> bool { !object.contains_key(name) };
         if M::ALL {
-            if unknown {
-                // The verbose trace keeps every unit where it was made; the error list puts the unknown
-                // members first, as `additionalProperties` evaluated before `properties`.
+            if unknown || absent {
+                // The verbose trace keeps every unit where it was made; the error list puts the missing
+                // names and the unknown members first, as `required` and `additionalProperties`
+                // evaluated before `properties`.
                 let properties: Vec<ValidationError> = cx.errors.split_off(errors);
                 // They precede the `properties` errors, so the limited mode builds them even
                 // when those reached its limit.
                 cx.stopped = M::LIMITED && cx.errors.len() >= cx.limit;
+                for name in required
+                    .iter()
+                    .flat_map(|required| &required.names)
+                    .filter(|name| missing(name))
+                {
+                    self.report::<M>(cx, at.location, Some(Kw::Required), || {
+                        ValidationErrorKind::MissingRequired {
+                            property: name.to_string(),
+                        }
+                    });
+                }
                 for key in object
                     .iter()
                     .map(|(key, _)| key)
@@ -2998,7 +3070,14 @@ impl CompiledSchema {
             }
             return;
         }
-        // The walk stopped at its first failure; an unknown member may lie past it.
+        // Nothing was left behind.
+        if cx.guard.is_some() == guarded
+            && cx.choices.as_ref().map_or(0, |choices| choices.0.len()) == choices
+        {
+            return;
+        }
+        // The walk stopped at its first failure; an unknown member may lie past it. No required
+        // name is missing: the walk checks them before it evaluates a member.
         if unknown
             || object
                 .iter()

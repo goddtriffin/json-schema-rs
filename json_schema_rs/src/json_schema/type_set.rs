@@ -171,6 +171,28 @@ impl TypeSet {
     /// is an integer under `integer_semantics` and the set holds [`JsonType::Integer`].
     #[must_use]
     pub fn matches<I: Instance>(self, instance: &I, integer_semantics: IntegerSemantics) -> bool {
+        // One bit test decides every instance but a number the set accepts only as an integer. The
+        // type is read on its own, a table lookup, and the number viewed only when it decides.
+        let ty: JsonType = match instance.view() {
+            InstanceRef::Null => JsonType::Null,
+            InstanceRef::Bool(_) => JsonType::Boolean,
+            InstanceRef::Number(_) => JsonType::Number,
+            InstanceRef::String(_) => JsonType::String,
+            InstanceRef::Array(_) => JsonType::Array,
+            InstanceRef::Object(_) => JsonType::Object,
+        };
+        self.contains(ty)
+            || (self.contains(JsonType::Integer) && is_integer(instance, integer_semantics))
+    }
+
+    /// [`TypeSet::matches`] with the integer check compiled in place: for a loop over many
+    /// instances, where a call per integer costs more than the code it saves.
+    #[inline]
+    pub(crate) fn matches_in_loop<I: Instance>(
+        self,
+        instance: &I,
+        integer_semantics: IntegerSemantics,
+    ) -> bool {
         // One bit test decides every instance but a number the set accepts only as an integer.
         let view: InstanceRef<'_, I> = instance.view();
         let ty: JsonType = match &view {
@@ -188,6 +210,16 @@ impl TypeSet {
                 }
                 _ => false,
             }
+    }
+}
+
+/// Whether `instance` is an integer under `semantics`. Out of line, so the evaluator's member
+/// walks, which decide a `type` in place, keep only the bit test.
+#[inline(never)]
+fn is_integer<I: Instance>(instance: &I, semantics: IntegerSemantics) -> bool {
+    match instance.view() {
+        InstanceRef::Number(n) => number::is_integer(&n, semantics),
+        _ => false,
     }
 }
 
