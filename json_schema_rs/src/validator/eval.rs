@@ -353,10 +353,15 @@ struct Context {
     stopped: bool,
     /// The member positions of the last large object `properties` checked under annotations.
     positions: Option<Box<MemberPositions>>,
-    /// The greatest depth reached since the innermost remembered evaluation began.
+    /// The greatest depth reached since the innermost remembered evaluation began. Kept only
+    /// once verdicts are remembered.
     deepest: usize,
-    /// How many evaluations could have been remembered, up to [`REMEMBER_AFTER`].
+    /// How many evaluations of nodes that remember there were, up to [`REMEMBER_AFTER`], when
+    /// remembering starts.
     repeatable: u32,
+    /// Set by [`CompiledSchema::eval_remembering`] as it calls [`CompiledSchema::eval`] back to
+    /// evaluate the node. With one caller of the hot path, the compiler still inlines it.
+    entering: bool,
     /// The verdicts remembered (see [`recursion`](super::recursion)), once there are any.
     verdicts: Option<Box<Verdicts>>,
 }
@@ -1386,24 +1391,17 @@ impl CompiledSchema {
                 return false;
             }
         }
-        let remembered: Option<(Key, usize)> = if node.remembers && !M::TRACE {
-            let key: Option<Key> = self.verdict_key(id, instance, location, cx);
-            if let Some(key) = key
-                && let Some(valid) = Self::recall::<M>(key, cx)
-            {
-                return valid;
+        if self.remembers && !M::TRACE {
+            if cx.repeatable < REMEMBER_AFTER {
+                cx.repeatable += u32::from(node.remembers);
+            } else if !std::mem::take(&mut cx.entering) {
+                // Out of line and cold: in `eval_node` it cost every schema 5 to 9% more instructions.
+                return self.eval_remembering::<M, _>(id, instance, location, cx, evaluated);
             }
-            key.map(|key| (key, std::mem::replace(&mut cx.deepest, cx.depth)))
-        } else {
-            None
-        };
+        }
         #[cfg(test)]
         NODES.with(|count| count.set(count.get() + 1));
         cx.depth += 1;
-        // Not `max`: the untaken branch measured faster than a store per node.
-        if cx.depth > cx.deepest {
-            cx.deepest = cx.depth;
-        }
         let entered: bool = self.uses_dynamic_scope && cx.dynamic_scope.last() != Some(&node.scope);
         if entered {
             cx.dynamic_scope.push(node.scope);
@@ -1418,15 +1416,42 @@ impl CompiledSchema {
             cx.dynamic_scope.pop();
         }
         cx.depth -= 1;
-        if let Some((key, deepest)) = remembered {
-            Self::remember::<M>(key, valid, deepest, cx);
+        valid
+    }
+
+    /// The rest of [`CompiledSchema::eval_node`] once verdicts are remembered.
+    #[cold]
+    #[inline(never)]
+    fn eval_remembering<M: Mode, I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        location: &Location<'_>,
+        cx: &mut Context,
+        evaluated: Option<&mut Evaluated>,
+    ) -> bool {
+        let key: Option<Key> = if self.node(id).remembers {
+            self.verdict_key(id, instance, location, cx)
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            cx.deepest = cx.deepest.max(cx.depth + 1);
+            cx.entering = true;
+            return self.eval::<M, _>(id, instance, location, cx, evaluated);
+        };
+        if let Some(valid) = Self::recall::<M>(key, cx) {
+            return valid;
         }
+        let deepest: usize = std::mem::replace(&mut cx.deepest, cx.depth + 1);
+        cx.entering = true;
+        let valid: bool = self.eval::<M, _>(id, instance, location, cx, evaluated);
+        Self::remember::<M>(key, valid, deepest, cx);
         valid
     }
 
     /// The key to remember node `id`'s verdict on `instance` by; `None` when it is not remembered:
-    /// evaluated in place, on a scalar (which holds nothing to come back to), or before
-    /// [`REMEMBER_AFTER`] such evaluations.
+    /// evaluated in place, or on a scalar (which holds nothing to come back to).
     #[inline(never)]
     fn verdict_key<I: Instance>(
         &self,
@@ -1443,10 +1468,6 @@ impl CompiledSchema {
                 InstanceRef::Object(_) | InstanceRef::Array(_)
             )
         {
-            return None;
-        }
-        if cx.repeatable < REMEMBER_AFTER {
-            cx.repeatable += 1;
             return None;
         }
         let mut scope: Vec<Scope> = Vec::new();
