@@ -458,11 +458,11 @@ impl fmt::Display for TypeValidationError {
                     if index > 0 {
                         writeln!(f)?;
                     }
-                    let location: &str = error.instance_location.as_str();
+                    let location: &str = error.instance_location().as_str();
                     if location.is_empty() {
-                        write!(f, "{}", error.kind)?;
+                        write!(f, "{}", error.kind())?;
                     } else {
-                        write!(f, "{}: {}", escaped(location), error.kind)?;
+                        write!(f, "{}: {}", escaped(location), error.kind())?;
                     }
                 }
                 Ok(())
@@ -1616,11 +1616,11 @@ impl crate::diagnostics::HasDiagnostic for TypeValidationError {
             TypeValidationError::Invalid(errors) => errors
                 .iter()
                 .map(|error: &ValidationError| {
-                    let location: &str = error.instance_location.as_str();
+                    let location: &str = error.instance_location().as_str();
                     let message: String = if location.is_empty() {
-                        error.kind.to_string()
+                        error.kind().to_string()
                     } else {
-                        format!("{location}: {}", error.kind)
+                        format!("{location}: {}", error.kind())
                     };
                     (error.diagnostic(), message)
                 })

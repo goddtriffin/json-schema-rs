@@ -429,10 +429,10 @@ fn tree(locator: &Locator<'_>, include: impl Fn(usize) -> bool, condense: bool) 
 fn error_unit(error: &ValidationError) -> OutputUnit {
     OutputUnit {
         valid: false,
-        keyword_location: error.keyword_location.to_string(),
-        absolute_keyword_location: error.absolute_keyword_location.clone(),
-        instance_location: error.instance_location.to_string(),
-        error: Some(error.kind.to_string()),
+        keyword_location: error.keyword_location().to_string(),
+        absolute_keyword_location: error.absolute_keyword_location().map(str::to_string),
+        instance_location: error.instance_location().to_string(),
+        error: Some(error.kind().to_string()),
         code: Some(error.diagnostic().code),
         name: Some(error.diagnostic().name),
         annotation: None,
@@ -443,7 +443,7 @@ fn error_unit(error: &ValidationError) -> OutputUnit {
 
 /// The causes of `error`, when it is a combinator failure that has them.
 fn causes(error: &ValidationError) -> &[ValidationError] {
-    match &error.kind {
+    match error.kind() {
         ValidationErrorKind::NoSubschemaMatched { causes, .. } => causes,
         _ => &[],
     }
@@ -500,8 +500,8 @@ fn applies(keyword: &str, next: Option<&str>) -> Applies {
 /// The subschemas an error's path enters before its own keyword: for each, how many segments
 /// of the keyword location and of the instance location lead to it.
 fn subschemas(error: &ValidationError) -> Vec<(usize, usize)> {
-    let keyword: Vec<&str> = error.keyword_location.segments().collect();
-    let instance_len: usize = error.instance_location.len();
+    let keyword: Vec<&str> = error.keyword_location().segments().collect();
+    let instance_len: usize = error.instance_location().len();
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut i: usize = 0;
     let mut instance: usize = 0;
@@ -528,8 +528,8 @@ fn subschemas(error: &ValidationError) -> Vec<(usize, usize)> {
 /// location: known when the error's absolute location is and no reference lies between that
 /// subschema and the error's keyword.
 fn branch_absolute(error: &ValidationError, keyword_len: usize) -> Option<String> {
-    let absolute: &str = error.absolute_keyword_location.as_deref()?;
-    let segments: Vec<&str> = error.keyword_location.segments().collect();
+    let absolute: &str = error.absolute_keyword_location()?;
+    let segments: Vec<&str> = error.keyword_location().segments().collect();
     let last_ref: usize = segments
         .iter()
         .rposition(|s| matches!(*s, "$ref" | "$dynamicRef" | "$recursiveRef"))?;
@@ -569,9 +569,10 @@ fn detailed(errors: &[ValidationError]) -> OutputUnit {
     while let Some((parent, error, skip)) = pending.pop() {
         let mut current: usize = parent;
         for (keyword_len, instance_len) in subschemas(error).into_iter().skip(skip) {
-            let keyword_location: String = error.keyword_location.truncate(keyword_len).to_string();
+            let keyword_location: String =
+                error.keyword_location().truncate(keyword_len).to_string();
             let instance_location: String =
-                error.instance_location.truncate(instance_len).to_string();
+                error.instance_location().truncate(instance_len).to_string();
             let key: (usize, String, String) = (current, keyword_location, instance_location);
             current = if let Some(child) = branches.get(&key) {
                 *child

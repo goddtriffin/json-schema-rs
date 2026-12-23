@@ -324,9 +324,9 @@ impl Locations {
                     path: self.restore(&path),
                 }
             }
-            JsonSchemaParseError::Metaschema(mut failure) => {
-                failure.instance_location = self.restore(&failure.instance_location);
-                JsonSchemaParseError::Metaschema(failure)
+            JsonSchemaParseError::Metaschema(failure) => {
+                let restored: JsonPointer = self.restore(failure.instance_location());
+                JsonSchemaParseError::Metaschema(Box::new(failure.with_instance_location(restored)))
             }
             other => other,
         })

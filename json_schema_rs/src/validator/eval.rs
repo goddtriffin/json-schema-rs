@@ -27,11 +27,12 @@ use super::compiled::{
 use super::content::{Content, ContentFailure};
 use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
-use super::instance::{Instance, InstanceObject, InstanceRef, display_value, type_name};
+use super::instance::{Instance, InstanceObject, InstanceRef, push_display_value, type_name};
 use super::name_index::{Property, PropertyTable};
+use super::packed::{Details, PackedKind, Packer, SchemaPath};
 use super::recursion::{self, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
-use crate::json_schema::{JsonType, Scope, TypeSet};
+use crate::json_schema::{Scope, TypeSet};
 use crate::number::{self, JsonEqKey};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
@@ -142,6 +143,7 @@ impl<'a> Location<'a> {
         }
     }
 
+    #[cfg(test)]
     fn pointer(&self) -> JsonPointer {
         let mut segments: Vec<Cow<'_, str>> = Vec::with_capacity(8);
         let mut cursor: Option<&Location<'_>> = Some(self);
@@ -592,7 +594,7 @@ impl<I: Instance> Iterator for ErrorIter<'_, I> {
                     .and_then(|errors| errors.into_iter().next());
                 self.state = match &first {
                     Some(error) => ErrorIterState::First {
-                        depth: error.kind.is_guard(),
+                        depth: error.is_guard(),
                     },
                     None => ErrorIterState::Rest(Vec::new().into_iter()),
                 };
@@ -613,7 +615,7 @@ impl<I: Instance> Iterator for ErrorIter<'_, I> {
                     && rest
                         .as_slice()
                         .first()
-                        .is_some_and(|error| error.kind.is_guard());
+                        .is_some_and(ValidationError::is_guard);
                 if !guard_alone {
                     rest.next();
                 }
@@ -687,7 +689,7 @@ pub(crate) enum AnnotationSource {
     Applicator(Kw, Value),
 }
 
-/// Where a unit sits: the locations of its keyword (or of its subschema).
+/// Where a trace's unit or an error sits: the locations of its keyword (or of its subschema).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_field_names,
@@ -727,11 +729,7 @@ impl<'a> Locator<'a> {
             TraceKind::Pass(name) => (Some(schema.keyword_name(*name)), *parent),
             TraceKind::Annotation(source) => (Some(schema.annotation(source).0), *parent),
             TraceKind::Error(error) => {
-                return UnitLocations {
-                    instance_location: error.instance_location.clone(),
-                    keyword_location: error.keyword_location.clone(),
-                    absolute_keyword_location: error.absolute_keyword_location.clone(),
-                };
+                return error.locations().clone();
             }
         };
         let text = |segment: Segment| -> Cow<'a, str> {
@@ -789,22 +787,6 @@ fn names_at<I: Instance>(object: &I::Object, at: impl Fn(usize) -> bool) -> Valu
     )
 }
 
-/// The error for an instance that `type` rejects: the single-type variant for a set of one,
-/// [`ValidationErrorKind::ExpectedType`] otherwise.
-fn type_mismatch<I: Instance>(expected: TypeSet, instance: &I) -> ValidationErrorKind {
-    let got: String = type_name(instance).to_string();
-    match expected.single() {
-        Some(JsonType::Object) => ValidationErrorKind::ExpectedObject { got },
-        Some(JsonType::String) => ValidationErrorKind::ExpectedString { got },
-        Some(JsonType::Integer) => ValidationErrorKind::ExpectedInteger { got },
-        Some(JsonType::Number) => ValidationErrorKind::ExpectedNumber { got },
-        Some(JsonType::Array) => ValidationErrorKind::ExpectedArray { got },
-        Some(JsonType::Boolean) => ValidationErrorKind::ExpectedBoolean { got },
-        Some(JsonType::Null) => ValidationErrorKind::ExpectedNull { got },
-        None => ValidationErrorKind::ExpectedType { expected, got },
-    }
-}
-
 /// Arrays up to this length are checked pairwise for `uniqueItems`; longer ones through a hash
 /// set (the pairwise scan does no hashing or allocation, which wins on short arrays; jsonschema-rs
 /// switches at the same size).
@@ -851,7 +833,18 @@ fn contains_all_names<I: Instance>(object: &I::Object, names: &[Box<str>]) -> bo
 macro_rules! fail {
     ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $kind:expr) => {{
         if $mode::ALL {
-            $this.report::<$mode>($cx, $location, Some($keyword), || $kind);
+            $this.report::<$mode>($cx, $location, Some($keyword), |_| Details::from($kind));
+        }
+        false
+    }};
+}
+
+/// [`fail!`] for a kind that is rendered when it is read: `$make` appends the text the kind
+/// quotes to the packed error.
+macro_rules! fail_packed {
+    ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $make:expr) => {{
+        if $mode::ALL {
+            $this.report::<$mode>($cx, $location, Some($keyword), $make);
         }
         false
     }};
@@ -872,6 +865,14 @@ macro_rules! each {
         }
         valid
     }};
+}
+
+/// The keyword an error is of.
+#[derive(Clone, Copy)]
+enum KeywordRef<'a> {
+    Kw(Kw),
+    /// A custom keyword, by name.
+    Custom(&'a str),
 }
 
 /// The shared inputs of a keyword check.
@@ -1132,12 +1133,12 @@ impl CompiledSchema {
         cx: &mut Context,
         location: &Location<'_>,
         keyword: Option<Kw>,
-        make: impl FnOnce() -> ValidationErrorKind,
+        make: impl FnOnce(&mut String) -> Details,
     ) {
         if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
             return;
         }
-        let error: ValidationError = self.error_at(location, keyword, make());
+        let error: ValidationError = self.pack(location, keyword.map(KeywordRef::Kw), make);
         cx.record::<M>(error);
     }
 
@@ -1149,31 +1150,82 @@ impl CompiledSchema {
         keyword: Option<Kw>,
         kind: ValidationErrorKind,
     ) -> ValidationError {
-        self.error_at_keyword(location, keyword.map(Kw::as_str), kind)
+        self.pack(location, keyword.map(KeywordRef::Kw), |_| kind.into())
     }
 
-    /// [`error_at`](Self::error_at) for a keyword named by its string (a custom keyword).
-    fn error_at_keyword(
+    /// The error of `keyword` evaluated at `location`, its steps copied into one buffer; `make`
+    /// appends the text its kind quotes.
+    fn pack(
         &self,
         location: &Location<'_>,
-        keyword: Option<&str>,
-        kind: ValidationErrorKind,
+        keyword: Option<KeywordRef<'_>>,
+        make: impl FnOnce(&mut String) -> Details,
     ) -> ValidationError {
-        let UnitLocations {
-            instance_location,
-            keyword_location,
-            absolute_keyword_location,
-        } = self.locations(location, keyword);
-        ValidationError {
-            instance_location,
-            keyword_location,
-            absolute_keyword_location,
-            kind,
+        // Room for each step's tags, numbers and name, and for a short text.
+        let mut room: usize = 40;
+        let mut cursor: Option<&Location<'_>> = Some(location);
+        while let Some(frame) = cursor {
+            room += match frame.step {
+                Step::Key(key, _) => 8 + key.len(),
+                _ => 8,
+            };
+            cursor = frame.parent;
+        }
+        let mut steps: Packer = Packer::with_capacity(room);
+        match keyword {
+            None => {}
+            Some(KeywordRef::Kw(keyword)) => steps.in_place(SchemaPath::Keyword(keyword)),
+            Some(KeywordRef::Custom(name)) => steps.custom(name),
+        }
+        let mut nearest: Option<NodeId> = None;
+        let mut cursor: Option<&Location<'_>> = Some(location);
+        while let Some(frame) = cursor {
+            match frame.step {
+                Step::Root => {}
+                Step::Key(key, via) => steps.member(key, self.schema_path(via)),
+                Step::Index(index, via) => steps.item(index, self.schema_path(via)),
+                Step::InPlace(via) => steps.in_place(self.schema_path(via)),
+                Step::Ref {
+                    target, keyword, ..
+                } => {
+                    nearest.get_or_insert(target);
+                    steps.reference(keyword);
+                }
+            }
+            cursor = frame.parent;
+        }
+        let base: Option<Arc<str>> =
+            nearest.and_then(|target| self.target_uris.get(&target).cloned());
+        let (packed, details) = steps.finish(base, make);
+        #[cfg(test)]
+        assert_eq!(
+            self.locations(
+                location,
+                keyword.map(|keyword| match keyword {
+                    KeywordRef::Kw(keyword) => keyword.as_str(),
+                    KeywordRef::Custom(name) => name,
+                })
+            ),
+            packed.locations(),
+            "a packed error renders other locations"
+        );
+        ValidationError::from_packed(packed, details)
+    }
+
+    fn schema_path<'s>(&'s self, via: Via<'s>) -> SchemaPath<'s> {
+        match via {
+            Via::None => SchemaPath::None,
+            Via::Keyword(keyword) => SchemaPath::Keyword(keyword),
+            Via::Member(keyword) => SchemaPath::Member(keyword),
+            Via::Index(keyword, index) => SchemaPath::Index(keyword, index),
+            Via::Name(keyword, name) => SchemaPath::Name(keyword, name),
+            Via::Pattern(id) => SchemaPath::Name(Kw::PatternProperties, &self.pattern(id).source),
         }
     }
 
     /// The locations of `keyword` (or of the subschema itself, for `None`) evaluated at
     /// `location`.
+    #[cfg(test)]
     pub(crate) fn locations(
         &self,
         location: &Location<'_>,
@@ -1222,6 +1274,7 @@ impl CompiledSchema {
 
     /// Pushes the schema segments of `via`, last first; `member` is the member name or item
     /// index of the step.
+    #[cfg(test)]
     fn push_via<'s>(
         &'s self,
         via: Via<'s>,
@@ -2287,7 +2340,10 @@ impl CompiledSchema {
             keyword: custom.name.to_string(),
             message,
         };
-        let error: ValidationError = self.error_at_keyword(location, Some(&custom.name), kind);
+        let error: ValidationError =
+            self.pack(location, Some(KeywordRef::Custom(&custom.name)), |_| {
+                kind.into()
+            });
         cx.record::<M>(error);
     }
 
@@ -2427,7 +2483,7 @@ impl CompiledSchema {
 
     fn false_schema<M: Mode, I: Instance>(&self, at: At<'_, '_, I>, cx: &mut Context) -> bool {
         if M::ALL {
-            self.report::<M>(cx, at.location, None, || ValidationErrorKind::FalseSchema);
+            self.report::<M>(cx, at.location, None, |_| PackedKind::FalseSchema.into());
         }
         false
     }
@@ -2438,14 +2494,12 @@ impl CompiledSchema {
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
-        fail!(
-            M,
-            self,
-            cx,
-            at.location,
-            Kw::Type,
-            type_mismatch(types, at.instance)
-        )
+        fail_packed!(M, self, cx, at.location, Kw::Type, |_| {
+            Details::from(PackedKind::Type {
+                expected: types,
+                got: type_name(at.instance),
+            })
+        })
     }
 
     fn const_check<M: Mode, I: Instance>(
@@ -2455,17 +2509,10 @@ impl CompiledSchema {
         cx: &mut Context,
     ) -> bool {
         number::json_equal(at.instance, &expected.value)
-            || fail!(
-                M,
-                self,
-                cx,
-                at.location,
-                Kw::Const,
-                ValidationErrorKind::NotConst {
-                    expected: Arc::clone(expected.display()),
-                    actual: display_value(at.instance),
-                }
-            )
+            || fail_packed!(M, self, cx, at.location, Kw::Const, |text| {
+                push_display_value(at.instance, text);
+                Details::from(PackedKind::Const(Arc::clone(expected.display())))
+            })
     }
 
     fn enum_check<M: Mode, I: Instance>(
@@ -2475,17 +2522,10 @@ impl CompiledSchema {
         cx: &mut Context,
     ) -> bool {
         self.enum_list(id).contains(at.instance)
-            || fail!(
-                M,
-                self,
-                cx,
-                at.location,
-                Kw::Enum,
-                ValidationErrorKind::NotInEnum {
-                    invalid_value: display_value(at.instance),
-                    allowed: Arc::clone(self.enum_display(id)),
-                }
-            )
+            || fail_packed!(M, self, cx, at.location, Kw::Enum, |text| {
+                push_display_value(at.instance, text);
+                Details::from(PackedKind::Enum(Arc::clone(self.enum_display(id))))
+            })
     }
 
     fn numeric<M: Mode, I: Instance>(
@@ -2623,31 +2663,15 @@ impl CompiledSchema {
                     return false;
                 };
                 matched
-                    || fail!(
-                        M,
-                        self,
-                        cx,
-                        at.location,
-                        Kw::Pattern,
-                        ValidationErrorKind::PatternMismatch {
-                            pattern: Arc::clone(&pattern.source),
-                            value: s.to_string(),
-                        }
-                    )
+                    || fail_packed!(M, self, cx, at.location, Kw::Pattern, |text| {
+                        Details::quoting(PackedKind::Pattern(Arc::clone(&pattern.source)), s, text)
+                    })
             }
             Keyword::Format(format) => {
                 format.is_valid(s)
-                    || fail!(
-                        M,
-                        self,
-                        cx,
-                        at.location,
-                        Kw::Format,
-                        ValidationErrorKind::InvalidFormat {
-                            format: format.name().to_string(),
-                            value: Value::String(s.to_string()),
-                        }
-                    )
+                    || fail_packed!(M, self, cx, at.location, Kw::Format, |text| {
+                        Details::quoting(PackedKind::Format(format.name()), s, text)
+                    })
             }
             Keyword::Content(content) => self.content::<M, _>(content, s, at, cx),
             _ => true,
@@ -2729,16 +2753,12 @@ impl CompiledSchema {
             }
             Keyword::UniqueItems => match first_duplicate(items) {
                 None => true,
-                Some(duplicate) => fail!(
-                    M,
-                    self,
-                    cx,
-                    at.location,
-                    Kw::UniqueItems,
-                    ValidationErrorKind::DuplicateArrayItems {
-                        duplicate_value: display_value(duplicate),
-                    }
-                ),
+                Some(duplicate) => {
+                    fail_packed!(M, self, cx, at.location, Kw::UniqueItems, |text| {
+                        push_display_value(duplicate, text);
+                        Details::from(PackedKind::DuplicateItems)
+                    })
+                }
             },
             _ => true,
         }
@@ -2834,14 +2854,14 @@ impl CompiledSchema {
                     |key| match self.is_known(known, key) {
                         Ok(known) => {
                             known
-                                || fail!(
+                                || fail_packed!(
                                     M,
                                     self,
                                     cx,
                                     &at.location.key(key, Via::None),
                                     Kw::AdditionalProperties,
-                                    ValidationErrorKind::DisallowedAdditionalProperty {
-                                        property: key.to_string(),
+                                    |text| {
+                                        Details::quoting(PackedKind::AdditionalProperty, key, text)
                                     }
                                 )
                         }
@@ -2915,15 +2935,13 @@ impl CompiledSchema {
             }
         }
         each!(M, names.iter(), |name| object.contains_key(name)
-            || fail!(
+            || fail_packed!(
                 M,
                 self,
                 cx,
                 at.location,
                 Kw::Required,
-                ValidationErrorKind::MissingRequired {
-                    property: name.to_string(),
-                }
+                |text| { Details::quoting(PackedKind::MissingRequired, name, text) }
             ))
     }
 
@@ -3186,10 +3204,8 @@ impl CompiledSchema {
                     .flat_map(|required| &required.names)
                     .filter(|name| missing(name))
                 {
-                    self.report::<M>(cx, at.location, Some(Kw::Required), || {
-                        ValidationErrorKind::MissingRequired {
-                            property: name.to_string(),
-                        }
+                    self.report::<M>(cx, at.location, Some(Kw::Required), |text| {
+                        Details::quoting(PackedKind::MissingRequired, name, text)
                     });
                 }
                 for key in object
@@ -3201,9 +3217,7 @@ impl CompiledSchema {
                         cx,
                         &at.location.key(key, Via::None),
                         Some(Kw::AdditionalProperties),
-                        || ValidationErrorKind::DisallowedAdditionalProperty {
-                            property: key.to_string(),
-                        },
+                        |text| Details::quoting(PackedKind::AdditionalProperty, key, text),
                     );
                 }
                 cx.errors.extend(properties);
@@ -3392,15 +3406,13 @@ impl CompiledSchema {
                 .filter(|(i, _)| !seen.is_some_and(|e| e.contains(*i))),
             |(_, (key, value))| {
                 if reject {
-                    fail!(
+                    fail_packed!(
                         M,
                         self,
                         cx,
                         &at.location.key(key, Via::None),
                         Kw::UnevaluatedProperties,
-                        ValidationErrorKind::DisallowedUnevaluatedProperty {
-                            property: key.to_string(),
-                        }
+                        |text| { Details::quoting(PackedKind::UnevaluatedProperty, key, text) }
                     )
                 } else {
                     let child: Location<'_> = at
@@ -3791,11 +3803,11 @@ impl CompiledSchema {
             return;
         }
         if M::TRACE {
-            self.report::<M>(cx, at.location, Some(keyword), || {
-                ValidationErrorKind::NoSubschemaMatched {
+            self.report::<M>(cx, at.location, Some(keyword), |_| {
+                Details::from(ValidationErrorKind::NoSubschemaMatched {
                     subschema_count: nodes.len(),
                     causes: traced,
-                }
+                })
             });
             return;
         }
@@ -3805,11 +3817,11 @@ impl CompiledSchema {
             self.eval::<Collect, _>(*node, at.instance, &branch, cx, None);
         }
         let causes: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
-        self.report::<M>(cx, at.location, Some(keyword), || {
-            ValidationErrorKind::NoSubschemaMatched {
+        self.report::<M>(cx, at.location, Some(keyword), |_| {
+            Details::from(ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: nodes.len(),
                 causes,
-            }
+            })
         });
     }
 

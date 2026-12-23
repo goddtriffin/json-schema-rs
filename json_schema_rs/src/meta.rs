@@ -73,16 +73,17 @@ pub(crate) fn validate_resources(
     let mut errors: Vec<ValidationError> = Vec::new();
     for resource in resources(document, dialect, check_root, settings) {
         if let Err(found) = metaschema(resource.version).validate(resource.value.as_ref()) {
-            errors.extend(found.into_iter().map(|mut error: ValidationError| {
-                if !resource.at.is_empty() {
-                    error.instance_location = JsonPointer::from_segments(
-                        resource
-                            .at
-                            .segments()
-                            .chain(error.instance_location.segments()),
-                    );
+            errors.extend(found.into_iter().map(|error: ValidationError| {
+                if resource.at.is_empty() {
+                    return error;
                 }
-                error
+                let location: JsonPointer = JsonPointer::from_segments(
+                    resource
+                        .at
+                        .segments()
+                        .chain(error.instance_location().segments()),
+                );
+                error.with_instance_location(location)
             }));
         }
     }
@@ -366,9 +367,9 @@ mod tests {
                     .iter()
                     .map(|e: &ValidationError| {
                         (
-                            e.instance_location.to_string(),
-                            e.keyword_location.to_string(),
-                            e.absolute_keyword_location.clone(),
+                            e.instance_location().to_string(),
+                            e.keyword_location().to_string(),
+                            e.absolute_keyword_location().map(str::to_string),
                         )
                     })
                     .collect()

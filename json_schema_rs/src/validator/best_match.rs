@@ -53,7 +53,7 @@ use std::cmp::{Ordering, Reverse};
 pub fn best_match(errors: &[ValidationError]) -> Option<&ValidationError> {
     let mut best: &ValidationError = most_relevant(errors)?;
     // One step per nested `anyOf` / `oneOf`: bounded by the errors' own nesting.
-    while let ValidationErrorKind::NoSubschemaMatched { causes, .. } = &best.kind {
+    while let ValidationErrorKind::NoSubschemaMatched { causes, .. } = best.kind() {
         let Some(branch) = closest_branch(best, causes) else {
             break;
         };
@@ -70,9 +70,9 @@ pub fn best_match(errors: &[ValidationError]) -> Option<&ValidationError> {
 fn most_relevant(errors: &[ValidationError]) -> Option<&ValidationError> {
     let key = |error: &ValidationError| -> (Reverse<usize>, bool) {
         (
-            Reverse(error.instance_location.len()),
+            Reverse(error.instance_location().len()),
             !matches!(
-                error.kind,
+                error.kind(),
                 ValidationErrorKind::NoSubschemaMatched { .. }
                     | ValidationErrorKind::MultipleSubschemasMatched { .. }
             ),
@@ -99,19 +99,19 @@ fn closest_branch<'e>(
 ) -> Option<&'e [ValidationError]> {
     // A cause's keyword location continues the combinator's with its branch index, and the
     // causes come in branch order, so each branch is one run.
-    let index_at: usize = combinator.keyword_location.len();
+    let index_at: usize = combinator.keyword_location().len();
     let mut best: Option<(&'e [ValidationError], BranchRank)> = None;
     let mut tied: bool = false;
     let mut start: usize = 0;
     while start < causes.len() {
-        let index: Option<&str> = causes[start].keyword_location.segment_at(index_at);
+        let index: Option<&str> = causes[start].keyword_location().segment_at(index_at);
         let len: usize = causes[start..]
             .iter()
-            .take_while(|cause| cause.keyword_location.segment_at(index_at) == index)
+            .take_while(|cause| cause.keyword_location().segment_at(index_at) == index)
             .count();
         let branch: &'e [ValidationError] = &causes[start..start + len];
         start += len;
-        let rank: BranchRank = BranchRank::of(branch, &combinator.instance_location);
+        let rank: BranchRank = BranchRank::of(branch, combinator.instance_location());
         match best.as_ref().map(|(_, best_rank)| rank.cmp(best_rank)) {
             None | Some(Ordering::Greater) => {
                 best = Some((branch, rank));
@@ -146,7 +146,7 @@ impl BranchRank {
             same_kind: !branch.iter().any(|error| rejects_kind(error, at)),
             depth: branch
                 .iter()
-                .map(|error| error.instance_location.len())
+                .map(|error| error.instance_location().len())
                 .max()
                 .unwrap_or(0),
             count: Reverse(branch.len()),
@@ -158,8 +158,8 @@ impl BranchRank {
 /// kind of value the branch describes: the value's type rejected, the schema `false`, or a tag
 /// (a `const` or a single-value `enum`) failing on the value or on one of its members.
 fn rejects_kind(error: &ValidationError, at: &JsonPointer) -> bool {
-    let location: &JsonPointer = &error.instance_location;
-    match &error.kind {
+    let location: &JsonPointer = error.instance_location();
+    match error.kind() {
         ValidationErrorKind::ExpectedObject { .. }
         | ValidationErrorKind::ExpectedString { .. }
         | ValidationErrorKind::ExpectedInteger { .. }
@@ -206,7 +206,7 @@ mod tests {
     }
 
     fn described(error: Option<&ValidationError>) -> Option<String> {
-        error.map(|error| format!("{} {}", error.keyword_location, error))
+        error.map(|error| format!("{} {}", error.keyword_location(), error))
     }
 
     fn ptr(pointer: &str) -> JsonPointer {

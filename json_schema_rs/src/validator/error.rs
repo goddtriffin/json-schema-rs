@@ -1,10 +1,13 @@
 use super::compiled::CompileErrors;
+use super::eval::UnitLocations;
+use super::packed::{Details, Packed};
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{RegistryErrors, TypeSet};
 use crate::shown::shown_key;
 use serde_json::{Number, Value};
+use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The result of validating an instance: `Ok`, or the errors found.
 pub type ValidationResult = Result<(), Vec<ValidationError>>;
@@ -103,21 +106,27 @@ impl From<CompileErrors> for SchemaError {
 /// (`/properties/width/$ref/minimum`); `absolute_keyword_location` is the same keyword as a full
 /// URI with a JSON Pointer fragment, after the last reference followed
 /// (`https://example.com/schemas/common#/$defs/count/minimum`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The locations and the kind are built when one of them is first read and then kept, so errors
+/// nobody reads cost little; printing an error keeps nothing. [`into_parts`](Self::into_parts)
+/// takes them out of the error without copying.
+#[derive(Clone)]
 pub struct ValidationError {
-    /// JSON Pointer to the instance value that failed.
+    /// Where the evaluator was. The root when the error was made from its locations.
+    packed: Packed,
+    details: Details,
+}
+
+/// The parts of a [`ValidationError`], owned (see [`ValidationError::into_parts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationErrorParts {
+    /// See [`ValidationError::instance_location`].
     pub instance_location: JsonPointer,
-    /// JSON Pointer to the failing keyword through the schema as evaluated, including every
-    /// `$ref`, `$dynamicRef` and `$recursiveRef` crossed (2020-12 core §12.3.1,
-    /// `keywordLocation`). For a boolean schema `false` it is the location of that subschema.
+    /// See [`ValidationError::keyword_location`].
     pub keyword_location: JsonPointer,
-    /// The failing keyword as an absolute URI with a JSON Pointer fragment: the canonical URI of
-    /// the last reference target crossed, followed by the path from it (2020-12 core §12.3.2,
-    /// `absoluteKeywordLocation`). `None` when evaluation crossed no reference, or when that
-    /// target's resource has no absolute URI of its own (no `$id` and no base URI set on the
-    /// registry), the two cases the specification allows to omit it.
+    /// See [`ValidationError::absolute_keyword_location`].
     pub absolute_keyword_location: Option<String>,
-    /// What was wrong.
+    /// See [`ValidationError::kind`].
     pub kind: ValidationErrorKind,
 }
 
@@ -130,19 +139,189 @@ impl ValidationError {
         instance_location: JsonPointer,
         keyword_location: JsonPointer,
     ) -> ValidationError {
+        ValidationError::from_locations(
+            UnitLocations {
+                instance_location,
+                keyword_location,
+                absolute_keyword_location: None,
+            },
+            Box::new(kind),
+        )
+    }
+
+    fn from_locations(locations: UnitLocations, kind: Box<ValidationErrorKind>) -> ValidationError {
         ValidationError {
-            instance_location,
-            keyword_location,
-            absolute_keyword_location: None,
-            kind,
+            packed: Packed::default(),
+            details: Details::Kind(kind, OnceLock::from(Box::new(locations))),
         }
+    }
+
+    pub(super) fn from_packed(packed: Packed, details: Details) -> ValidationError {
+        ValidationError { packed, details }
     }
 
     /// The same error with `absolute_keyword_location` set.
     #[must_use]
-    pub fn with_absolute_keyword_location(mut self, uri: impl Into<String>) -> ValidationError {
-        self.absolute_keyword_location = Some(uri.into());
-        self
+    pub fn with_absolute_keyword_location(self, uri: impl Into<String>) -> ValidationError {
+        self.with_locations(|locations| locations.absolute_keyword_location = Some(uri.into()))
+    }
+
+    /// The same error with `instance_location` set.
+    #[must_use]
+    pub fn with_instance_location(self, location: JsonPointer) -> ValidationError {
+        self.with_locations(|locations| locations.instance_location = location)
+    }
+
+    fn with_locations(self, change: impl FnOnce(&mut UnitLocations)) -> ValidationError {
+        let (mut locations, kind): (UnitLocations, Box<ValidationErrorKind>) = self.into_details();
+        change(&mut locations);
+        ValidationError::from_locations(locations, kind)
+    }
+
+    fn into_details(self) -> (UnitLocations, Box<ValidationErrorKind>) {
+        let packed: Packed = self.packed;
+        match self.details {
+            Details::Kind(kind, locations) => (
+                locations
+                    .into_inner()
+                    .map_or_else(|| packed.locations(), |locations| *locations),
+                kind,
+            ),
+            Details::Packed(kind, details) => {
+                let (locations, kind): (UnitLocations, ValidationErrorKind) = details
+                    .into_inner()
+                    .map_or_else(|| packed.details(&kind), |details| *details);
+                (locations, Box::new(kind))
+            }
+        }
+    }
+
+    pub(super) fn locations(&self) -> &UnitLocations {
+        match &self.details {
+            Details::Kind(_, locations) => {
+                locations.get_or_init(|| Box::new(self.packed.locations()))
+            }
+            Details::Packed(kind, details) => {
+                &details
+                    .get_or_init(|| Box::new(self.packed.details(kind)))
+                    .0
+            }
+        }
+    }
+
+    /// The instance location and the kind, for printing: built without keeping them when they
+    /// were not read yet.
+    pub(super) fn peek(&self) -> (Cow<'_, JsonPointer>, Cow<'_, ValidationErrorKind>) {
+        let (location, kind): (Option<&JsonPointer>, Cow<'_, ValidationErrorKind>) =
+            match &self.details {
+                Details::Kind(kind, locations) => (
+                    locations.get().map(|read| &read.instance_location),
+                    Cow::Borrowed(kind),
+                ),
+                Details::Packed(kind, details) => match details.get().map(AsRef::as_ref) {
+                    Some((locations, kind)) => {
+                        (Some(&locations.instance_location), Cow::Borrowed(kind))
+                    }
+                    None => (None, Cow::Owned(kind.build(self.packed.text()))),
+                },
+            };
+        let location: Cow<'_, JsonPointer> = match location {
+            Some(location) => Cow::Borrowed(location),
+            None => Cow::Owned(self.packed.instance_location()),
+        };
+        (location, kind)
+    }
+
+    /// The error's locations and kind, moved out of it.
+    #[must_use]
+    pub fn into_parts(self) -> ValidationErrorParts {
+        let (locations, kind): (UnitLocations, Box<ValidationErrorKind>) = self.into_details();
+        ValidationErrorParts {
+            instance_location: locations.instance_location,
+            keyword_location: locations.keyword_location,
+            absolute_keyword_location: locations.absolute_keyword_location,
+            kind: *kind,
+        }
+    }
+
+    /// JSON Pointer to the instance value that failed.
+    #[must_use]
+    pub fn instance_location(&self) -> &JsonPointer {
+        &self.locations().instance_location
+    }
+
+    /// JSON Pointer to the failing keyword through the schema as evaluated, including every
+    /// `$ref`, `$dynamicRef` and `$recursiveRef` crossed (2020-12 core §12.3.1,
+    /// `keywordLocation`). For a boolean schema `false` it is the location of that subschema.
+    #[must_use]
+    pub fn keyword_location(&self) -> &JsonPointer {
+        &self.locations().keyword_location
+    }
+
+    /// The failing keyword as an absolute URI with a JSON Pointer fragment: the canonical URI of
+    /// the last reference target crossed, followed by the path from it (2020-12 core §12.3.2,
+    /// `absoluteKeywordLocation`). `None` when evaluation crossed no reference, or when that
+    /// target's resource has no absolute URI of its own (no `$id` and no base URI set on the
+    /// registry), the two cases the specification allows to omit it.
+    #[must_use]
+    pub fn absolute_keyword_location(&self) -> Option<&str> {
+        self.locations().absolute_keyword_location.as_deref()
+    }
+
+    /// What was wrong.
+    #[must_use]
+    pub fn kind(&self) -> &ValidationErrorKind {
+        match &self.details {
+            Details::Kind(kind, _) => kind,
+            Details::Packed(kind, details) => {
+                &details
+                    .get_or_init(|| Box::new(self.packed.details(kind)))
+                    .1
+            }
+        }
+    }
+
+    /// Whether a detail was read, and so built and kept.
+    #[cfg(test)]
+    pub(super) fn is_read(&self) -> bool {
+        match &self.details {
+            Details::Kind(_, locations) => locations.get().is_some(),
+            Details::Packed(_, details) => details.get().is_some(),
+        }
+    }
+
+    /// Whether the kind is built from the text in the error's buffer.
+    #[cfg(test)]
+    pub(super) fn quotes_from_buffer(&self) -> bool {
+        matches!(self.details, Details::Packed(..))
+    }
+
+    /// Whether the error is a crash guard's.
+    pub(crate) fn is_guard(&self) -> bool {
+        matches!(&self.details, Details::Kind(kind, _) if kind.is_guard())
+    }
+}
+
+impl PartialEq for ValidationError {
+    fn eq(&self, other: &ValidationError) -> bool {
+        self.locations() == other.locations() && self.kind() == other.kind()
+    }
+}
+
+impl Eq for ValidationError {}
+
+impl fmt::Debug for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let locations: &UnitLocations = self.locations();
+        f.debug_struct("ValidationError")
+            .field("instance_location", &locations.instance_location)
+            .field("keyword_location", &locations.keyword_location)
+            .field(
+                "absolute_keyword_location",
+                &locations.absolute_keyword_location,
+            )
+            .field("kind", self.kind())
+            .finish()
     }
 }
 
@@ -151,12 +330,8 @@ impl std::error::Error for ValidationError {}
 /// One line: the instance location and the message (`/age: value 15 is above maximum 10`).
 impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: {}",
-            self.instance_location.display_root_or_path(),
-            self.kind
-        )
+        let (location, kind) = self.peek();
+        write!(f, "{}: {kind}", location.display_root_or_path())
     }
 }
 
@@ -178,12 +353,8 @@ pub struct MaskedValidationError<'a>(&'a ValidationError);
 
 impl fmt::Display for MaskedValidationError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: {}",
-            self.0.instance_location.display_root_or_path(),
-            self.0.kind.masked()
-        )
+        let (location, kind) = self.0.peek();
+        write!(f, "{}: {}", location.display_root_or_path(), kind.masked())
     }
 }
 
@@ -847,8 +1018,8 @@ impl crate::diagnostics::HasDiagnostic for SchemaError {
 /// `contains` and `minContains`, report one kind each, told apart by the keyword's location.
 impl crate::diagnostics::HasDiagnostic for ValidationError {
     fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
-        let last: Option<&str> = self.keyword_location.segments().last();
-        match &self.kind {
+        let last: Option<&str> = self.keyword_location().segments().last();
+        match self.kind() {
             ValidationErrorKind::ExpectedObject { .. }
             | ValidationErrorKind::ExpectedString { .. }
             | ValidationErrorKind::ExpectedInteger { .. }
@@ -857,7 +1028,7 @@ impl crate::diagnostics::HasDiagnostic for ValidationError {
             | ValidationErrorKind::ExpectedBoolean { .. }
             | ValidationErrorKind::ExpectedNull { .. }
             | ValidationErrorKind::ExpectedType { .. } => crate::diagnostics::TYPE,
-            ValidationErrorKind::FalseSchema => false_schema_diagnostic(&self.keyword_location),
+            ValidationErrorKind::FalseSchema => false_schema_diagnostic(self.keyword_location()),
             ValidationErrorKind::DuplicateArrayItems { .. } => crate::diagnostics::UNIQUE_ITEMS,
             ValidationErrorKind::TooFewItems { .. } => crate::diagnostics::MIN_ITEMS,
             ValidationErrorKind::TooManyItems { .. } => crate::diagnostics::MAX_ITEMS,
@@ -965,3 +1136,9 @@ impl crate::diagnostics::HasDiagnostic for MaskedValidationError<'_> {
         self.0.diagnostic()
     }
 }
+
+/// Errors cross threads: checked when compiling.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ValidationError>();
+};

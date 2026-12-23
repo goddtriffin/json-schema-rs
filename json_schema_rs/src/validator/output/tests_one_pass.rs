@@ -437,7 +437,7 @@ fn the_trace_depth_guard_does_not_change_the_verdict() {
                 errors
                     .iter()
                     .map(|error| {
-                        matches!(error.kind, ValidationErrorKind::DepthLimitExceeded { .. })
+                        matches!(error.kind(), ValidationErrorKind::DepthLimitExceeded { .. })
                     })
                     .collect::<Vec<bool>>()
             }),

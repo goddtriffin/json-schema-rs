@@ -2657,9 +2657,9 @@ fn library_errors(instance: &serde_json::Value) -> String {
             // As a generated type prints them: no location for the value itself.
             errors
                 .iter()
-                .map(|error| match error.instance_location.as_str() {
-                    "" => error.kind.to_string(),
-                    location => format!("{location}: {}", error.kind),
+                .map(|error| match error.instance_location().as_str() {
+                    "" => error.kind().to_string(),
+                    location => format!("{location}: {}", error.kind()),
                 })
                 .collect::<Vec<String>>()
                 .join("\n")

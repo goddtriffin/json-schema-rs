@@ -2696,13 +2696,30 @@ Spec: [2020-12 core §12.3](https://json-schema.org/draft/2020-12/draft-bhutton-
   value failing at every level of a deep instance otherwise wrote its whole subtree at each level
   (quadratic in size). Shorter values read as before (`serde_json`'s compact form). Allowed sets, expected
   values and lengths are never cut. Display is the instance location, then the message.
-- **Locations cost nothing until an error is built.** The location frames the evaluator already keeps on
-  the native stack also record the schema step, and the pointers are read from them only in the cold error
-  builder (see [Evaluator](#evaluator)). Building an error stays cheap because a failing combinator can
-  report hundreds of causes: frame segments are borrowed until both pointers are built, a `JsonPointer` is
-  a fixed number of allocations whatever its depth, each reference target's canonical URI is computed at
-  compile time, and each `enum` list's display strings are serialized once, at the first error that
-  reports them.
+- **Locations cost nothing until an error is found.** The location frames the evaluator already keeps on
+  the native stack also record the schema step, and they are read only in the cold error builder (see
+  [Evaluator](#evaluator)).
+- **An error's details are built when they are read.** A failing document can have thousands of errors, and a
+  failing combinator hundreds of causes, of which a caller often reads a few or only the count. So the
+  builder copies what the stack frames hold (steps, names, the quoted text) into one small buffer, and the
+  first call of `instance_location()`, `keyword_location()`, `absolute_keyword_location()` or `kind()`
+  builds all four and keeps them.
+  - The API is methods, not public fields, because a field cannot build itself. `into_parts()` moves the four
+    values out; `new` and the `with_…` methods make an error from values.
+  - The error owns its buffer and shares only `Arc`s with the schema, so it has no lifetime and stays
+    `Send + Sync`: it outlives the instance and the schema, and threads may read one error at once.
+  - Printing an unread error (`Display`, `masked`, `with_messages`) keeps nothing, so writing a long list
+    to a log does not grow it. `==` and `Debug` read, and so keep.
+  - Kinds that are only numbers, or that hold causes, are built with the error: that costs no more than
+    packing them. So is a kind quoting more than 1,024 bytes of text, which reading would otherwise hold twice.
+  - What it costs: a caller who reads every detail pays for the copy and the later build, some tens of
+    nanoseconds per error, and the buffer stays beside the details.
+  - Rejected: building at once (the time went into details nobody read); an error borrowing the schema and the
+    instance (a lifetime in every signature, and no error could outlive its instance); dropping the buffer
+    after the first read (needs a lock on every read).
+- **Building the details stays cheap:** a `JsonPointer` is a fixed number of allocations whatever its depth,
+  each reference target's canonical URI is computed at compile time, and each `enum` list's display strings
+  are serialized once, at the first error that reports them.
 
 #### URI encoding
 
@@ -3202,7 +3219,7 @@ opt-in setting refuses such an instance (Todd, 2026-12-22, #814):
 
 `ErrorMessages` (CLI `--messages FILE`) replaces the messages of chosen error kinds with templates, for
 custom wording or another language. `error.with_messages(&messages)` displays `<location>: <message>`, and
-`error.kind.with_messages(&messages)` the message alone. A kind with no template keeps its default message.
+`error.kind().with_messages(&messages)` the message alone. A kind with no template keeps its default message.
 
 | | Template (`{"AboveMaximum": ...}`) | Display of `{"maximum":10}` on `/age` = 15 |
 |---|---|---|
@@ -5824,7 +5841,7 @@ Every error and warning the library, the CLI and the playground report has an en
 - **Messages show keys escaped and cut.** A schema or an instance may come from anyone, so a key in a message
   has its control characters, line separators and text-direction marks written as JSON escapes (`\u001b`), and
   is cut after 128 characters (`...`), the limit quoted values have. A location (a JSON Pointer) in a message
-  is escaped but never cut, since a cut one leads nowhere. The errors' fields and the JSON output's locations
+  is escaped but never cut, since a cut one leads nowhere. The errors' values and the JSON output's locations
   hold the text as it is.
 - **Display stays the plain message.** The library's `Display` text is unchanged; output layers add the
   label. `Diagnostic::label` gives the rustc form, `error[JSRS04015] min-length: <message>`, and

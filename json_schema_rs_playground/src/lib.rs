@@ -629,10 +629,10 @@ fn place(
     Error {
         code: error.diagnostic().code.to_string(),
         name: error.diagnostic().name.to_string(),
-        message: error.kind.to_string(),
-        instance_location: error.instance_location.as_str().to_string(),
-        keyword_location: error.keyword_location.as_str().to_string(),
-        at: locate::locate(&instance.text, error.instance_location.as_str()),
+        message: error.kind().to_string(),
+        instance_location: error.instance_location().as_str().to_string(),
+        keyword_location: error.keyword_location().as_str().to_string(),
+        at: locate::locate(&instance.text, error.instance_location().as_str()),
         schema_document,
         schema_at,
     }
@@ -648,7 +648,7 @@ fn schema_place<'p, 'a>(
     parsed: &'p [Parsed<'a>],
     root_name: Option<&str>,
 ) -> Option<(&'p Parsed<'a>, Option<Position>)> {
-    if let Some(absolute) = error.absolute_keyword_location.as_deref() {
+    if let Some(absolute) = error.absolute_keyword_location() {
         let (base, fragment): (&str, &str) = absolute.split_once('#').unwrap_or((absolute, ""));
         let document: &Parsed<'_> = parsed.iter().find(|document: &&Parsed<'_>| {
             document.uri == base || document.id.as_deref() == Some(base)
@@ -661,7 +661,7 @@ fn schema_place<'p, 'a>(
         .find(|document: &&Parsed<'_>| Some(document.document.name.as_str()) == root_name)?;
     Some((
         root,
-        locate::locate(&root.document.text, error.keyword_location.as_str()),
+        locate::locate(&root.document.text, error.keyword_location().as_str()),
     ))
 }
 

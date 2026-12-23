@@ -484,7 +484,7 @@ fn not_in_enum_error_quotes_a_large_instance_cut_at_every_level() {
     let expected: Vec<bool> = vec![true; 51];
     let actual: Vec<bool> = errors
         .iter()
-        .filter_map(|error| match &error.kind {
+        .filter_map(|error| match error.kind() {
             ValidationErrorKind::NotInEnum { invalid_value, .. } => {
                 Some(invalid_value.chars().count() <= DISPLAY_LIMIT + 3)
             }
