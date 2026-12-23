@@ -584,7 +584,7 @@ validation and codegen then see only JSON Schema.
   that schema (`api.yaml#/definitions/Pet`), through the origins the root recorded; the part before `#` stays as
   written. Under the file's `components/schemas` parsing moves it. Everywhere else only the registry knows
   which objects are schemas ([Schemas inside unknown keywords](#schemas-inside-unknown-keywords)), so it moves
-  a `$ref` when it resolves it, and data spelled like one stays as written. A bundle and the documents generated
+  a `$ref` when it resolves it, and data spelled like one stays as written unless a `$ref` enters it. A bundle and the documents generated
   code embeds hold the moved spelling, since their root is plain JSON Schema. Rejected: a second walk at parse
   time that guesses which objects are schemas, which rewrites data and misses schemas whenever it disagrees with
   the registry. The root's URI is the registry's base URI. A `$ref` into a part of
@@ -1124,7 +1124,7 @@ documents the validator uses.
   OpenAPI `responses` has a `default` entry). It is taken for a map when no `$ref` names the object itself and
   every keyword in it has an object or boolean value; the entries a `$ref` names are then rewritten as schemas
   and the rest is kept. Any other keyword value (`"type": "object"`), or a `$ref` to the object, makes it a
-  schema.
+  schema. The same rule reads each entry, so a schema named `default` keeps its own `enum` values.
 - **Relative ids.** An embedded `$id` is written relative to the root's base when they share scheme and
   authority, so a bundle of local files names no absolute path and reads the same wherever it moves. Cost: a
   root without `$id` takes its base from wherever the bundle is read, so a reference from an embedded document
