@@ -25,7 +25,7 @@ export const LINK_TOO_LARGE: Problem = { code: "JSRS09006", name: "share-link-to
 /** A share link does not hold what a page reads. */
 export const LINK_DAMAGED: Problem = { code: "JSRS09007", name: "share-link-damaged" };
 
-/** A problem and what to say about it, shown above the results until the next change. */
+/** A problem and what to say about it, shown over the results until the next change. */
 export interface Notice {
   problem: Problem;
   detail: string;
@@ -73,15 +73,20 @@ export function problemSection(problem: Problem, title: string, detail: string):
   return section;
 }
 
-/** Show `notice` at the top of `results`, in place of the one there. */
+/**
+ * Show `notice` over the bottom edge of `results`, in place of the one there. It comes after what the pane shows, and
+ * the pane keeps its height (`--kept`; the stylesheet grows one too short for the notice), so nothing on screen moves.
+ * Scrolling reaches what the notice covers.
+ */
 export function showNotice(results: HTMLElement, notice: Notice): void {
   results.querySelector(":scope > [data-notice]")?.remove();
+  results.style.setProperty("--kept", `${results.getBoundingClientRect().height}px`);
   const note: HTMLParagraphElement = document.createElement("p");
   note.className = "note";
   note.dataset.notice = "";
   note.setAttribute("role", "status");
   describe(note, notice.problem, notice.detail);
-  results.prepend(note);
+  results.append(note);
 }
 
 /** Why a share link that did not open did not. */

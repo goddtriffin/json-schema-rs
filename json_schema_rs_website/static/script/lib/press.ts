@@ -1,0 +1,30 @@
+/**
+ * Waiting for a press to end, so that nothing moves between its start and its click.
+ * @module
+ */
+
+/**
+ * Watch the presses on `target`, and return a function that runs a callback once the press in progress has had its
+ * click, or at once when there is none. It watches the mouse events: a tap sends them too, after the finger lifts, and
+ * the focus moves between its `mousedown` and its `mouseup`. Only the last callback given during a press runs.
+ */
+export function afterPress(target: EventTarget): (then: () => void) => void {
+  let pressed: boolean = false;
+  let waiting: (() => void) | null = null;
+  target.addEventListener("mousedown", (): void => {
+    pressed = true;
+  }, { capture: true });
+  // The browser sends `click` right after `mouseup`, before any timer.
+  target.addEventListener("mouseup", (): void => {
+    setTimeout((): void => {
+      pressed = false;
+      const then: (() => void) | null = waiting;
+      waiting = null;
+      then?.();
+    });
+  }, { capture: true });
+  return (then: () => void): void => {
+    if (pressed) waiting = then;
+    else then();
+  };
+}

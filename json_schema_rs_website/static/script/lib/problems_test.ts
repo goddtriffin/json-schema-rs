@@ -19,6 +19,12 @@ Deno.test("a link that did not open says which problem it has", (): void => {
 /** The little of an element that building a problem uses. `html` keeps only the links: they are what is tested. */
 class StubElement {
   readonly dataset: Record<string, string> = {};
+  readonly styles: Record<string, string> = {};
+  readonly style = {
+    setProperty: (name: string, value: string): void => {
+      this.styles[name] = value;
+    },
+  };
   href = "";
   readonly #tag: string;
   #children: (StubElement | string)[] = [];
@@ -35,8 +41,9 @@ class StubElement {
     this.#children.push(...children);
   }
 
-  prepend(...children: (StubElement | string)[]): void {
-    this.#children.unshift(...children);
+  /** Taller with each child, as a pane that follows its content is. */
+  getBoundingClientRect(): { height: number } {
+    return { height: this.#children.length * 100 };
   }
 
   querySelector(): null {
@@ -73,6 +80,16 @@ Deno.test("a notice links its code to the code's page", (): void => {
     return results;
   });
   assertEquals(actual, `${TIMEOUT_LINK}: Too slow.`);
+});
+
+Deno.test("a notice comes after the results, whose height is kept", (): void => {
+  const results = new StubElement("div");
+  results.append("results ");
+  const actual: string = withStubDocument((): StubElement => {
+    showNotice(results as unknown as HTMLElement, { problem: TIMEOUT, detail: "Too slow." });
+    return results;
+  });
+  assertEquals([actual, results.styles], [`results ${TIMEOUT_LINK}: Too slow.`, { "--kept": "100px" }]);
 });
 
 Deno.test("a problem in place of the results links its code to the code's page", (): void => {

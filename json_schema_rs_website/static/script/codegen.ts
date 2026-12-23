@@ -89,7 +89,7 @@ let output: { code: string; file: string } | null = null;
   if (code !== undefined && downloadButton.dataset.file) output = { code, file: downloadButton.dataset.file };
 }
 
-/** Shown above the output until the first change (why a share link could not be opened or made). */
+/** Shown over the output until the first change (why a share link could not be opened or made). */
 let notice: Notice | null = null;
 
 const core: Validator = startValidator({

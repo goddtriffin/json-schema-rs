@@ -76,7 +76,7 @@ function docs(pane: Pane): Doc[] {
   return pane === "schema" ? state.schemas : state.instances;
 }
 
-/** Shown above the results until the first change (why a share link could not be opened or made). */
+/** Shown over the results until the first change (why a share link could not be opened or made). */
 let notice: Notice | null = null;
 
 const validator: Validator = startValidator({
