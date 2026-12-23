@@ -181,14 +181,15 @@ fn push_edges(schema: &CompiledSchema, node: &Node, edges: &mut Vec<Edge>) {
                     push(target, CHILDREN, true);
                 }
             }
-            Keyword::AdditionalProperties { node, .. } => push(*node, CHILDREN, true),
+            Keyword::AdditionalProperties { node, .. } | Keyword::Items { node, .. } => {
+                push(*node, CHILDREN, true);
+            }
             Keyword::PatternProperties(patterns) => {
                 for (_, target) in patterns {
                     group += 1;
                     push(*target, group, true);
                 }
             }
-            Keyword::Items { node, .. } => push(*node, CHILDREN, true),
             Keyword::PrefixItems(items) => {
                 for target in items.prefix.iter().chain(&items.rest) {
                     push(*target, CHILDREN, true);
