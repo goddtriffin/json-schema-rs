@@ -220,18 +220,20 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   nothing. When the target is not sure (two schemas claim its URI, or the chain reaches a draft that
   evaluates the siblings), no sibling is reported. The rules that judge a keyword's value skip the ignored
   ones; the typo and other-draft rules still read them. In `OpenAPI` 3.0 it also reports `nullable: true`
-  beside a `$ref`, which authors write to allow null (each of the 3 found in 648 `OpenAPI` 3.0 documents of
-  the harvested libraries meant that), but only when the target surely rejects null, as nothing is lost
-  otherwise. It does when a `type` or `enum` of it does (`nullable: true` adds null to a `type` beside it,
-  never to an `enum`), or an `allOf` branch, or every branch of an `anyOf` or `oneOf`; each is followed
-  through `$ref`s. Anything else that may reject null (`not`, a `oneOf` with two branches that match it, a
-  schema that leads back to itself) counts as unsure, so it is not reported. A `$ref` that does not resolve
-  is. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, which allows null whatever the
-  target is; `nullable` on the target would not (no `type` beside it, an `enum` without null, an `allOf`).
-  It names `openapi_nullable_ref` only where that surely helps: the setting skips a target whose own `type`
-  and `enum` allow null, though its `allOf` may not. The rule is silent under that setting, and when
-  `ref_siblings` evaluates the siblings: the author chose how to read them, though `nullable` still has no
-  effect without a `type` beside it. `nullable: false` is the default, so nothing is lost.
+  beside a `$ref`, which authors write to allow null (each of the 3 found in the more than 600 `OpenAPI` 3.0
+  documents of the harvested libraries meant that), but only when the target surely rejects null, as nothing
+  is lost otherwise. It does when a `type` or `enum` of it does (`nullable: true` adds null to a `type`
+  beside it, never to an `enum`), or an `allOf` branch, or every branch of an `anyOf` or `oneOf`; each is
+  followed through `$ref`s, and a schema that leads back to itself rejects null only if another part of it
+  does. Anything else that may reject null (`not`, a `oneOf` with two branches that match it) counts as
+  unsure, so it is not reported. Nor is a `$ref` that ends at no schema here: lint does not read other
+  documents, whose schema may allow null, a circle of `$ref`s names no schema, and a missing target has its
+  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, which allows null whatever
+  the target is; `nullable` on the target would not (no `type` beside it, an `enum` without null, an
+  `allOf`). It names `openapi_nullable_ref` only where that surely helps: the setting skips a target whose
+  own `type` and `enum` allow null, though its `allOf` may not. The rule is silent under that setting, and
+  when `ref_siblings` evaluates the siblings: the author chose how to read them, though `nullable` still has
+  no effect without a `type` beside it. `nullable: false` is the default, so nothing is lost.
 - **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
   evaluate. It looks through every keyword that applies in place (`allOf`, `anyOf`, `oneOf`, `if` / `then` /
   `else`, `dependentSchemas`) and through `$ref`s to a JSON Pointer in the document, counting a branch as

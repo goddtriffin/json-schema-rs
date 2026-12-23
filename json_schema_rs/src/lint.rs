@@ -97,8 +97,8 @@ pub enum LintRule {
     /// A keyword beside a `$ref` whose siblings are ignored: drafts 4 to 7, unless
     /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
     /// a keyword a reference points into and one that only restates the target's are not reported.
-    /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` whose target rejects `null` is reported
-    /// too, unless [`JsonSchemaSettings::openapi_nullable_ref`] applies it.
+    /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` whose target, in the same document, surely
+    /// rejects `null` is reported too, unless [`JsonSchemaSettings::openapi_nullable_ref`] applies it.
     IgnoredRefSibling,
     /// A property `dependentRequired` (or an array in `dependencies`) names that
     /// `additionalProperties: false` forbids, as in [`LintRule::RequiredUndeclared`].
@@ -262,8 +262,8 @@ impl fmt::Display for LintFinding {
 /// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
 /// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
 /// is an entry point, so `unreachable-definition` does not run. In 3.0, `ignored-ref-sibling`
-/// reports `nullable: true` beside a `$ref` to a schema that rejects `null`, unless
-/// [`JsonSchemaSettings::openapi_nullable_ref`] applies it. Other settings do not apply.
+/// reports `nullable: true` beside a `$ref` to a schema of `document` that surely rejects `null`,
+/// unless [`JsonSchemaSettings::openapi_nullable_ref`] applies it. Other settings do not apply.
 ///
 /// Only `document` is read: the documents its `$ref`s name are neither loaded nor linted, so
 /// lint each of them, too.
@@ -373,8 +373,10 @@ struct Surroundings<'a> {
     named: HashMap<String, Option<&'a Value>>,
     /// [`Surroundings::end_of_ref`] of each schema object it went through, by address.
     ends: HashMap<*const Map<String, Value>, RefEnd<'a>>,
-    /// [`Surroundings::rejects_null`] of each schema object it went through, by address.
-    null_rejections: HashMap<*const Map<String, Value>, bool>,
+    /// What [`Surroundings::rejects_null`] went through.
+    null_gates: Vec<NullGate>,
+    /// Index in `null_gates` by the schema object's address.
+    null_gate_of: HashMap<*const Map<String, Value>, usize>,
     patterns: Patterns<'a>,
 }
 
@@ -395,14 +397,13 @@ enum NullStep<'a> {
     Branches(&'a [Value], &'a SchemaNode<'a>),
 }
 
-/// A schema or list of branches whose parts [`Surroundings::rejects_null`] is looking at.
-struct NullFrame<'a> {
-    /// The schema object, unless this is a list of branches.
-    map: Option<&'a Map<String, Value>>,
-    /// The answer that one part with the same answer gives: a schema rejects `null` when one part
-    /// does, and a list of branches does not when one branch does not.
-    settled_by: bool,
-    steps: Vec<NullStep<'a>>,
+/// A schema object or list of branches [`Surroundings::rejects_null`] went through.
+struct NullGate {
+    /// How many more parts must surely reject `null` before this does: at first one for a schema
+    /// object, every branch for a list of branches.
+    waits_for: usize,
+    /// The gates this is a part of, as indexes.
+    part_of: Vec<usize>,
 }
 
 impl<'a> Surroundings<'a> {
@@ -423,7 +424,8 @@ impl<'a> Surroundings<'a> {
             }),
             named: named_schemas(schemas),
             ends: HashMap::new(),
-            null_rejections: HashMap::new(),
+            null_gates: Vec::new(),
+            null_gate_of: HashMap::new(),
             patterns: Patterns(HashMap::new()),
         }
     }
@@ -514,58 +516,81 @@ impl<'a> Surroundings<'a> {
     /// Whether `schema`, which `named_from` leads to in an `OpenAPI` 3.0 document, surely rejects
     /// `null`: by its `type` or `enum`, or by an `allOf` branch or every `anyOf` or `oneOf` branch
     /// that does. Each may be behind `$ref`s. `false` when unsure: another keyword may reject
-    /// `null`, too, and a schema that leads back to itself adds nothing. Iterative; each schema
-    /// object is looked at once.
+    /// `null`, too.
+    ///
+    /// Schemas may lead back to themselves, so this is the least fixed point: a gate rejects only
+    /// once enough of its parts do, whatever the order they are read in. Everything `schema` leads
+    /// to is read before answering, so a gate from an earlier call has its final answer.
+    /// Iterative; each schema object is read once.
     fn rejects_null(&mut self, schema: &'a Value, named_from: &'a SchemaNode<'a>) -> bool {
-        let mut open: Vec<NullFrame<'a>> = Vec::new();
-        let mut step: NullStep<'a> = NullStep::Schema(schema, named_from);
-        loop {
-            let mut answer: Option<bool> = None;
-            match step {
-                NullStep::Branches(branches, node) => open.push(NullFrame {
-                    map: None,
-                    settled_by: false,
-                    steps: branches
-                        .iter()
-                        .map(|branch: &'a Value| NullStep::Schema(branch, node))
-                        .collect(),
-                }),
-                NullStep::Schema(Value::Object(map), _)
-                    if let Some(known) = self.null_rejections.get(&std::ptr::from_ref(map)) =>
-                {
-                    answer = Some(*known);
+        // Each with the gate it is a part of.
+        let mut to_read: Vec<(NullStep<'a>, Option<usize>)> =
+            vec![(NullStep::Schema(schema, named_from), None)];
+        while let Some((step, whole)) = to_read.pop() {
+            let gate: usize = match step {
+                NullStep::Branches(branches, node) => {
+                    let gate: usize = self.new_null_gate(branches.len());
+                    to_read.extend(
+                        branches
+                            .iter()
+                            .map(|branch: &'a Value| (NullStep::Schema(branch, node), Some(gate))),
+                    );
+                    gate
                 }
                 NullStep::Schema(value @ Value::Object(map), near) => {
-                    let node: &'a SchemaNode<'a> = self.schemas.node(value).unwrap_or(near);
-                    // Until the answer is known, so a circle ends here.
-                    self.null_rejections.insert(map, false);
-                    open.push(NullFrame {
-                        map: Some(map),
-                        settled_by: true,
-                        steps: self.null_steps(map, node),
-                    });
-                    if !map.contains_key("$ref") && type_or_enum_rejects_null(map) {
-                        answer = Some(true);
+                    let address: *const Map<String, Value> = std::ptr::from_ref(map);
+                    if let Some(known) = self.null_gate_of.get(&address) {
+                        *known
+                    } else {
+                        let rejects: bool =
+                            !map.contains_key("$ref") && type_or_enum_rejects_null(map);
+                        let gate: usize = self.new_null_gate(usize::from(!rejects));
+                        self.null_gate_of.insert(address, gate);
+                        if !rejects {
+                            let node: &'a SchemaNode<'a> = self.schemas.node(value).unwrap_or(near);
+                            let parts: Vec<NullStep<'a>> = self.null_steps(map, node);
+                            to_read.extend(parts.into_iter().map(|part| (part, Some(gate))));
+                        }
+                        gate
                     }
                 }
-                NullStep::Schema(..) => answer = Some(false),
-            }
-            // The next step, after closing each frame whose answer is known.
-            step = loop {
-                let Some(frame) = open.last_mut() else {
-                    return answer.unwrap_or(false);
-                };
-                if answer != Some(frame.settled_by) {
-                    if let Some(next) = frame.steps.pop() {
-                        break next;
-                    }
-                    answer = Some(!frame.settled_by);
-                }
-                if let (Some(map), Some(answer)) = (frame.map, answer) {
-                    self.null_rejections.insert(map, answer);
-                }
-                open.pop();
+                NullStep::Schema(..) => continue,
             };
+            if let Some(whole) = whole {
+                if self.null_gates[gate].waits_for == 0 {
+                    self.null_part_rejects(whole);
+                } else {
+                    self.null_gates[gate].part_of.push(whole);
+                }
+            }
+        }
+        schema
+            .as_object()
+            .and_then(|map| self.null_gate_of.get(&std::ptr::from_ref(map)))
+            .is_some_and(|gate: &usize| self.null_gates[*gate].waits_for == 0)
+    }
+
+    /// Adds a gate that waits for `waits_for` parts, and returns its index.
+    fn new_null_gate(&mut self, waits_for: usize) -> usize {
+        self.null_gates.push(NullGate {
+            waits_for,
+            part_of: Vec::new(),
+        });
+        self.null_gates.len() - 1
+    }
+
+    /// Counts one more part of `gate` that rejects `null`. When that makes the gate reject it, so
+    /// does this for the gates it is a part of.
+    fn null_part_rejects(&mut self, gate: usize) {
+        let mut wholes: Vec<usize> = vec![gate];
+        while let Some(whole) = wholes.pop() {
+            let whole: &mut NullGate = &mut self.null_gates[whole];
+            if whole.waits_for > 0 {
+                whole.waits_for -= 1;
+                if whole.waits_for == 0 {
+                    wholes.append(&mut whole.part_of);
+                }
+            }
         }
     }
 
@@ -1041,7 +1066,8 @@ fn keyword_findings(
 /// points into, which all do their work whatever the validator ignores. Nor is a keyword that
 /// only restates what the schema the `$ref` ends at says (`"type": "object"` beside a `$ref` to
 /// an object), as nothing is lost, or one that might ([`RefEnd::Unsure`]). `nullable` is reported
-/// only where that schema surely rejects `null` ([`Surroundings::rejects_null`]).
+/// only where that schema surely rejects `null` ([`Surroundings::rejects_null`]), so not where the
+/// `$ref` ends nowhere in the document ([`RefEnd::Nowhere`]).
 fn ignored_ref_siblings<'a>(
     node: &'a SchemaNode<'a>,
     surroundings: &mut Surroundings<'a>,
@@ -1059,7 +1085,8 @@ fn ignored_ref_siblings<'a>(
             RefEnd::Schema(schema) => schema
                 .get(key)
                 .is_some_and(|stated: &Value| json_equal(stated, value)),
-            RefEnd::Nowhere => false,
+            // What the validator reads there, if anything, is not known here.
+            RefEnd::Nowhere => is_nullable,
             RefEnd::Unsure => true,
         };
         if loses_nothing
@@ -2690,11 +2717,11 @@ mod tests {
         })
     }
 
-    /// Whether `Pet` of `document` accepts `null`.
-    fn pet_accepts_null(document: &serde_json::Value, nullable_ref: NullableRef) -> bool {
+    /// Whether the component `name` of `document` accepts `null`.
+    fn accepts_null(document: &serde_json::Value, name: &str, nullable_ref: NullableRef) -> bool {
         let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
             .input_format(InputFormat::OpenApi)
-            .openapi_schema("Pet")
+            .openapi_schema(name)
             .openapi_nullable_ref(nullable_ref)
             .build();
         let schema: Schema =
@@ -2732,7 +2759,7 @@ mod tests {
             .map(|(target, _)| target)
             .filter(|target: &serde_json::Value| {
                 nullable_message(target).is_some()
-                    && pet_accepts_null(&target_document(target, &pet), NullableRef::Ignored)
+                    && accepts_null(&target_document(target, &pet), "Pet", NullableRef::Ignored)
             })
             .collect();
         assert_eq!(expected, actual);
@@ -2746,7 +2773,7 @@ mod tests {
             .into_iter()
             .map(|(target, _)| target)
             .filter(|target: &serde_json::Value| {
-                !pet_accepts_null(&target_document(target, &pet), NullableRef::Ignored)
+                !accepts_null(&target_document(target, &pet), "Pet", NullableRef::Ignored)
             })
             .collect();
         assert_eq!(expected, actual);
@@ -2761,7 +2788,11 @@ mod tests {
             .map(|(target, _)| target)
             .filter(|target: &serde_json::Value| {
                 nullable_message(target).is_some_and(|m: String| m.contains("AllowsNull"))
-                    && !pet_accepts_null(&target_document(target, &pet), NullableRef::AllowsNull)
+                    && !accepts_null(
+                        &target_document(target, &pet),
+                        "Pet",
+                        NullableRef::AllowsNull,
+                    )
             })
             .collect();
         assert_eq!(expected, actual);
@@ -2787,17 +2818,177 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// An `OpenAPI` 3.0 document with `schemas` as its components.
+    fn components(schemas: &serde_json::Value) -> serde_json::Value {
+        json!({"openapi": "3.0.3", "paths": {}, "components": {"schemas": schemas}})
+    }
+
     #[test]
-    fn a_nullable_ref_to_nothing_is_reported() {
-        let document = json!({
-            "openapi": "3.0.3",
-            "paths": {},
-            "components": {"schemas": {
-                "Pet": {"$ref": "#/components/schemas/Missing", "nullable": true}
-            }}
-        });
-        let expected: Found = pairs(&[("/components/schemas/Pet/nullable", "ignored-ref-sibling")]);
+    fn a_nullable_ref_that_ends_nowhere_is_not_reported() {
+        let a: &str = "#/components/schemas/A";
+        let b: &str = "#/components/schemas/B";
+        let documents: [serde_json::Value; 5] = [
+            json!({"Pet": {"$ref": "#/components/schemas/Missing", "nullable": true}}),
+            json!({"Pet": {"$ref": "common.json#/components/schemas/Name", "nullable": true}}),
+            json!({"A": {"$ref": "common.json#/components/schemas/Name"}, "Pet": {"$ref": a, "nullable": true}}),
+            json!({"A": {"$ref": a}, "Pet": {"$ref": a, "nullable": true}}),
+            json!({"A": {"$ref": b}, "B": {"$ref": a, "nullable": true}, "Pet": {"$ref": a, "nullable": true}}),
+        ];
+        let expected: [Found; 5] = std::array::from_fn(|_| Vec::new());
+        let actual: [Found; 5] =
+            documents.map(|schemas| found_with(&components(&schemas), &openapi()));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn another_keyword_beside_a_ref_that_ends_nowhere_is_reported() {
+        let document: serde_json::Value = components(&json!({
+            "Pet": {"$ref": "common.json#/components/schemas/Name", "minLength": 1, "nullable": true}
+        }));
+        let expected: Found =
+            pairs(&[("/components/schemas/Pet/minLength", "ignored-ref-sibling")]);
         let actual: Found = found_with(&document, &openapi());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schemas_in_a_circle_are_reported_whichever_is_asked_first() {
+        let schemas = |first: &str, second: &str| {
+            components(&json!({
+                "A": {"allOf": [{"type": "string"}, {"$ref": "#/components/schemas/B"}]},
+                "B": {"allOf": [{"$ref": "#/components/schemas/A"}]},
+                "P1": {"$ref": format!("#/components/schemas/{first}"), "nullable": true},
+                "P2": {"$ref": format!("#/components/schemas/{second}"), "nullable": true}
+            }))
+        };
+        let both: Found = pairs(&[
+            ("/components/schemas/P1/nullable", "ignored-ref-sibling"),
+            ("/components/schemas/P2/nullable", "ignored-ref-sibling"),
+        ]);
+        let expected: [Found; 2] = [both.clone(), both];
+        let actual: [Found; 2] =
+            [schemas("A", "B"), schemas("B", "A")].map(|d| found_with(&d, &openapi()));
+        assert_eq!(expected, actual);
+    }
+
+    /// A deterministic xorshift generator, so the property test is reproducible.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % n as u64).expect("less than n")
+        }
+    }
+
+    /// A schema that names the schemas `S0` to `S3` by `names`, with combinators nested up to
+    /// `depth` deep.
+    fn random_schema(random: &mut Random, names: [usize; 4], depth: usize) -> serde_json::Value {
+        match random.below(if depth == 0 { 7 } else { 13 }) {
+            0 => json!({"type": "string"}),
+            1 => json!({"type": "string", "nullable": true}),
+            2 => json!({"enum": ["a"]}),
+            3 => json!({}),
+            4..=6 => {
+                let name: usize = names[random.below(4)];
+                json!({"$ref": format!("#/components/schemas/S{name}")})
+            }
+            kind => {
+                let parts: Vec<serde_json::Value> = (0..=random.below(3))
+                    .map(|_| random_schema(random, names, depth - 1))
+                    .collect();
+                json!({["allOf", "allOf", "anyOf", "oneOf"][kind % 4]: parts})
+            }
+        }
+    }
+
+    /// A document of four random schemas, and a `nullable` `$ref` to each: the one made `i`th is
+    /// `S` and `P` with `names[i]`, so that `names` changes only their order.
+    fn random_document(seed: u64, names: [usize; 4]) -> serde_json::Value {
+        // Spreads consecutive seeds over all 64 bits.
+        let mut random: Random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut schemas: Map<String, Value> = Map::new();
+        for name in names {
+            let target: String = format!("#/components/schemas/S{name}");
+            schemas.insert(format!("S{name}"), random_schema(&mut random, names, 2));
+            schemas.insert(
+                format!("P{name}"),
+                json!({"$ref": target, "nullable": true}),
+            );
+        }
+        components(&Value::Object(schemas))
+    }
+
+    /// Whether the lint reports each `P` of [`random_document`], in the order they are made.
+    fn random_reports(document: &serde_json::Value, names: [usize; 4]) -> [bool; 4] {
+        let found: Found = found_with(document, &openapi());
+        names.map(|name: usize| {
+            let at: String = format!("/components/schemas/P{name}/nullable");
+            found.iter().any(|(location, _)| *location == at)
+        })
+    }
+
+    #[test]
+    fn reports_on_circular_schemas_do_not_depend_on_their_order() {
+        let orders: [[usize; 4]; 5] = [
+            [3, 2, 1, 0],
+            [1, 2, 3, 0],
+            [2, 3, 0, 1],
+            [1, 0, 3, 2],
+            [0, 3, 1, 2],
+        ];
+        let expected: Vec<u64> = Vec::new();
+        let actual: Vec<u64> = (1..=2000)
+            .filter(|seed: &u64| {
+                let first: [usize; 4] = [0, 1, 2, 3];
+                let reports: [bool; 4] = random_reports(&random_document(*seed, first), first);
+                orders.into_iter().any(|names: [usize; 4]| {
+                    random_reports(&random_document(*seed, names), names) != reports
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_report_on_circular_schemas_means_null_is_rejected() {
+        let names: [usize; 4] = [0, 1, 2, 3];
+        let expected: Vec<(u64, usize)> = Vec::new();
+        let mut actual: Vec<(u64, usize)> = Vec::new();
+        for seed in 1..=2000 {
+            let document: serde_json::Value = random_document(seed, names);
+            let reports: [bool; 4] = random_reports(&document, names);
+            actual.extend(
+                names
+                    .into_iter()
+                    .filter(|name: &usize| {
+                        reports[*name]
+                            && accepts_null(&document, &format!("P{name}"), NullableRef::Ignored)
+                    })
+                    .map(|name: usize| (seed, name)),
+            );
+        }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_deep_chain_to_a_schema_that_rejects_null_is_reported() {
+        let depth: usize = 20_000;
+        let mut schemas: Map<String, Value> = Map::new();
+        for i in 0..depth {
+            let next: String = format!("#/components/schemas/S{}", i + 1);
+            let key: &str = ["allOf", "anyOf"][i % 2];
+            schemas.insert(format!("S{i}"), json!({key: [{"$ref": next}]}));
+        }
+        schemas.insert(format!("S{depth}"), json!({"type": "string"}));
+        schemas.insert(
+            "Pet".to_string(),
+            json!({"$ref": "#/components/schemas/S0", "nullable": true}),
+        );
+        let expected: Found = pairs(&[("/components/schemas/Pet/nullable", "ignored-ref-sibling")]);
+        let actual: Found = found_with(&components(&Value::Object(schemas)), &openapi());
         assert_eq!(expected, actual);
     }
 
