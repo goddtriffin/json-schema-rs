@@ -165,6 +165,27 @@ pub(crate) fn non_negative_integer(n: &Number) -> Option<u64> {
     }
 }
 
+/// `n` written as an integer, when it is an `f64` known to be a whole number. `None` when it is an
+/// integer already, has a fraction, or is 2^53 or more in magnitude: there the `f64` may be the
+/// rounding of another number (`9007199254740993.0` reads as 2^53), so the integer it holds need
+/// not be the one written.
+#[must_use]
+pub(crate) fn as_integer(n: &Number) -> Option<Number> {
+    const ROUNDS_FROM: f64 = 9_007_199_254_740_992.0;
+    let Num::Float(f) = Num::from(n) else {
+        return None;
+    };
+    if f.fract() != 0.0 || f.abs() >= ROUNDS_FROM {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "f is a whole number below 2^53 in magnitude, so the cast is exact"
+    )]
+    let i: i64 = f as i64;
+    Some(Number::from(i))
+}
+
 /// Whether `n` is strictly greater than zero (the valid values of `multipleOf`).
 #[must_use]
 pub(crate) fn is_positive(n: &Number) -> bool {

@@ -355,6 +355,19 @@ pub(crate) fn integer_upper_bound(n: &Number, exclusive: bool) -> Option<i128> {
     within_bound_limit(bound)
 }
 
+/// `n` written as an integer, when it is a whole number within `i128` written otherwise (`2.0`,
+/// `1e2`, `-0`). `None` when it is an integer already, has a fraction, or is beyond `i128`: a
+/// short exponent may stand for more digits than memory holds (`1e100000000000`).
+#[must_use]
+pub(crate) fn as_integer(n: &Number) -> Option<Number> {
+    let i: i128 = match Num::of(n) {
+        Num::Int(i) => i,
+        Num::Decimal(d) => d.whole_i128()?,
+    };
+    let integer: Number = Number::from_i128(i)?;
+    (integer.as_str() != n.as_str()).then_some(integer)
+}
+
 /// The value of `n` as a `u64` when it is a non-negative integer by value (`2`, `2.0`, `2e0`,
 /// `-0`). The count keywords (`minLength`, `maxItems`, ...) read their value with it.
 #[must_use]

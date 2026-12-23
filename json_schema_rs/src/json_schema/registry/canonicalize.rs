@@ -4,7 +4,7 @@ use super::bundle::rewrite_refs;
 use super::dereference::{at_mut, subschema_paths};
 use super::{Registry, Scope};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, VocabularyKind};
-use crate::number::JsonEqKey;
+use crate::number::{JsonEqKey, as_integer};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,26 @@ const TYPE_ORDER: [&str; 7] = [
     "array", "boolean", "integer", "null", "number", "object", "string",
 ];
 
+/// The validation keywords whose value is a number or holds instance values, where a number
+/// counts by its value alone, not its spelling.
+const NUMBER_KEYWORDS: [&str; 15] = [
+    "const",
+    "enum",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
+    "maxContains",
+    "maxItems",
+    "maxLength",
+    "maxProperties",
+    "maximum",
+    "minContains",
+    "minItems",
+    "minLength",
+    "minProperties",
+    "minimum",
+    "multipleOf",
+];
+
 impl Registry<'_> {
     /// The root document rewritten into one normal form, so that schemas written differently
     /// but meaning the same compare equal more often, and tools read a simpler schema.
@@ -31,6 +51,10 @@ impl Registry<'_> {
     ///
     /// - `type`: an array is deduplicated and sorted, `integer` beside `number` is dropped
     ///   (every integer is a number), and one type is written as a string.
+    /// - A whole number in `const`, `enum` (nested values included), a bound, `multipleOf` or a
+    ///   count keyword is written as an integer (`2.0` and `2e0` as `2`, `-0.0` as `0`). One that
+    ///   may not be held exactly is kept: a decimal of 2^53 or more in magnitude, or, with the
+    ///   `arbitrary-precision` feature, one beyond `i128`.
     /// - `enum` is deduplicated by JSON Schema equality (`1` equals `1.0`; of equal values the
     ///   shortest spelling is kept) and sorted; an `enum` of one value becomes `const` (from
     ///   draft 6). `required` and the lists of `dependentRequired` and of the array form of
@@ -132,6 +156,13 @@ fn rewrite_assertions(object: &mut Map<String, Value>, dialect: Dialect) {
     let defines = |keyword: &str| dialect.keyword(keyword).is_some();
     if defines("type") {
         canonical_type(object);
+    }
+    for keyword in NUMBER_KEYWORDS {
+        if defines(keyword)
+            && let Some(value) = object.get_mut(keyword)
+        {
+            canonical_numbers(value);
+        }
     }
     if defines("enum")
         && let Some(Value::Array(values)) = object.get_mut("enum")
@@ -242,6 +273,23 @@ fn canonical_type(object: &mut Map<String, Value>) {
         Err(canonical) => Value::Array(canonical),
     };
     object.insert("type".to_string(), value);
+}
+
+/// Every whole number in `value`, however deep, written as an integer where [`as_integer`] can.
+fn canonical_numbers(value: &mut Value) {
+    let mut stack: Vec<&mut Value> = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Number(n) => {
+                if let Some(integer) = as_integer(n) {
+                    *n = integer;
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => stack.extend(map.values_mut()),
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+        }
+    }
 }
 
 /// `enum` values with each set of equal ones (JSON Schema equality, as the validator reads
@@ -553,15 +601,15 @@ mod tests {
     }
 
     #[test]
-    fn enum_lone_decimal_spelling_is_kept() {
-        let expected: Value = json!({"enum": [1.0, 2.5]});
-        let actual: Value = canonicalize(&expected);
+    fn enum_whole_decimals_become_integers() {
+        let expected: Value = json!({"enum": [1, 2.5]});
+        let actual: Value = canonicalize(&json!({"enum": [1.0, 2.5]}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn enum_unequal_numbers_stay_apart() {
-        let expected: Value = json!({"enum": [1, 1.5, [1, 2.0], [2, 1]]});
+        let expected: Value = json!({"enum": [1, 1.5, [1, 2], [2, 1]]});
         let actual: Value = canonicalize(&json!({"enum": [[2, 1], 1.5, [1, 2.0], 1]}));
         assert_eq!(expected, actual);
     }
@@ -605,6 +653,244 @@ mod tests {
     fn enum_canonical_form_is_idempotent() {
         let (expected, actual): (Value, Value) =
             twice(&json!({"enum": [1.0, [1.0], {"a": 1}, 1, [1], {"a": 1.0}, 2.5]}));
+        assert_eq!(expected, actual);
+    }
+
+    // --- whole numbers ---
+
+    /// `text` parsed, so that numbers keep the spelling `json!` would lose.
+    fn parse(text: &str) -> Value {
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    /// The canonical form of each schema text, as text.
+    fn canonical_texts(schemas: &[&str]) -> Vec<String> {
+        schemas
+            .iter()
+            .map(|text| canonicalize(&parse(text)).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn whole_decimals_in_const_become_integers() {
+        let expected: Vec<&str> = vec![
+            r#"{"const":2}"#,
+            r#"{"const":-2}"#,
+            r#"{"const":0}"#,
+            r#"{"const":0}"#,
+            r#"{"const":0}"#,
+            r#"{"const":100}"#,
+            r#"{"const":15}"#,
+            r#"{"const":3}"#,
+            r#"{"const":[1,{"a":[2,2.5]}]}"#,
+            r#"{"const":9007199254740991}"#,
+        ];
+        let actual: Vec<String> = canonical_texts(&[
+            r#"{"const":2.0}"#,
+            r#"{"const":-2.0}"#,
+            r#"{"const":0.0}"#,
+            r#"{"const":-0.0}"#,
+            r#"{"const":-0}"#,
+            r#"{"const":1e2}"#,
+            r#"{"const":1.5E+1}"#,
+            r#"{"const":300e-2}"#,
+            r#"{"const":[1.0,{"a":[2.0,2.5]}]}"#,
+            r#"{"const":9007199254740991.0}"#,
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn whole_decimals_of_every_number_keyword_become_integers() {
+        let expected: Vec<String> = NUMBER_KEYWORDS[2..]
+            .iter()
+            .map(|keyword| format!(r#"{{"not":{{"{keyword}":2}},"{keyword}":2}}"#))
+            .map(|text| canonicalize(&parse(&text)).to_string())
+            .collect();
+        let actual: Vec<String> = NUMBER_KEYWORDS[2..]
+            .iter()
+            .map(|keyword| format!(r#"{{"not":{{"{keyword}":2.0}},"{keyword}":2.0}}"#))
+            .map(|text| canonicalize(&parse(&text)).to_string())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_whole_decimals_become_integers() {
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "enum": [1, 2],
+            "exclusiveMinimum": true,
+            "minimum": 1,
+            "multipleOf": 1
+        });
+        let actual: Value = canonicalize(&json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "enum": [2.0, 1.0],
+            "exclusiveMinimum": true,
+            "minimum": 1.0,
+            "multipleOf": 1.0
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn decimals_with_a_fraction_are_kept() {
+        let expected: Value = json!({"const": [0.5, -1.5, 1e-7], "minimum": 2.5});
+        let actual: Value = canonicalize(&expected);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn numbers_in_annotations_and_unknown_keywords_are_left_as_written() {
+        let expected: &str = r#"{"contentSchema":{"const":2.0},"default":2.0,"examples":[2.0],"x-limit":{"minimum":2.0}}"#;
+        let actual: String = canonicalize(&parse(expected)).to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn whole_decimals_in_a_deep_const_become_integers() {
+        let nested = |number: Value| (0..100).fold(number, |value, _| json!([value]));
+        let expected: Value = json!({"const": nested(json!(1))});
+        let actual: Value = canonicalize(&json!({"const": nested(json!(1.0))}));
+        assert_eq!(expected, actual);
+    }
+
+    /// From 2^53 a decimal may have been rounded when it was read, so it is not rewritten.
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn whole_decimals_that_may_be_rounded_are_kept() {
+        let expected: Vec<Value> = vec![
+            json!({"const": 9_007_199_254_740_992.0}),
+            json!({"const": 9_007_199_254_740_992.0}),
+            json!({"minimum": -9_007_199_254_740_992.0}),
+            json!({"const": 1e20}),
+            json!({"const": 1e300}),
+        ];
+        let actual: Vec<Value> = [
+            r#"{"const":9007199254740993.0}"#,
+            r#"{"const":9007199254740992.0}"#,
+            r#"{"minimum":-9007199254740993.0}"#,
+            r#"{"const":100000000000000000000}"#,
+            r#"{"const":1e300}"#,
+        ]
+        .iter()
+        .map(|text| canonicalize(&parse(text)))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Every number keeps its digits, so any whole number within `i128` becomes an integer.
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn whole_decimals_within_i128_become_integers_with_arbitrary_precision() {
+        let expected: Vec<&str> = vec![
+            r#"{"const":9007199254740993}"#,
+            r#"{"minimum":-9007199254740993}"#,
+            r#"{"const":18446744073709551616}"#,
+            r#"{"const":100000000000000000000}"#,
+            r#"{"const":170141183460469231731687303715884105727}"#,
+            r#"{"const":-170141183460469231731687303715884105728}"#,
+        ];
+        let actual: Vec<String> = canonical_texts(&[
+            r#"{"const":9007199254740993.0}"#,
+            r#"{"minimum":-9007199254740993.0}"#,
+            r#"{"const":18446744073709551616.0}"#,
+            r#"{"const":1e20}"#,
+            r#"{"const":170141183460469231731687303715884105727.0}"#,
+            r#"{"const":-170141183460469231731687303715884105728.0}"#,
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn whole_decimals_beyond_i128_are_kept_with_arbitrary_precision() {
+        let expected: Vec<&str> = vec![
+            r#"{"const":170141183460469231731687303715884105728.0}"#,
+            r#"{"const":1e+100000000000}"#,
+        ];
+        let actual: Vec<String> = canonical_texts(&expected);
+        assert_eq!(expected, actual);
+    }
+
+    /// Two numbers one apart that `f64` cannot tell apart are two `enum` values.
+    #[test]
+    fn enum_neighbours_beyond_exact_f64_range_stay_apart() {
+        let expected: &str = if cfg!(feature = "arbitrary-precision") {
+            r#"{"enum":[9007199254740992,9007199254740993]}"#
+        } else {
+            r#"{"enum":[9007199254740992.0,9007199254740993]}"#
+        };
+        let actual: String =
+            canonicalize(&parse(r#"{"enum":[9007199254740993,9007199254740992.0]}"#)).to_string();
+        assert_eq!(expected, actual);
+    }
+
+    /// Numbers around every limit of the rewrite, in several spellings.
+    const NUMBERS: [&str; 18] = [
+        "0",
+        "-0.0",
+        "1",
+        "2.0",
+        "2.5",
+        "-2.0",
+        "1e2",
+        "100",
+        "9007199254740991.0",
+        "9007199254740992",
+        "9007199254740992.0",
+        "9007199254740993",
+        "9007199254740993.0",
+        "18446744073709551615",
+        "18446744073709551615.0",
+        "18446744073709551616.0",
+        "1e20",
+        "1e300",
+    ];
+
+    #[test]
+    fn whole_numbers_keep_their_verdicts() {
+        let instances: Vec<Value> = NUMBERS
+            .iter()
+            .flat_map(|n| [parse(n), parse(&format!("[{n}]"))])
+            .collect();
+        let schemas: Vec<Value> = NUMBERS
+            .iter()
+            .flat_map(|n| {
+                let mut texts: Vec<String> = vec![
+                    format!(r#"{{"const":{n}}}"#),
+                    format!(r#"{{"const":[{n}]}}"#),
+                    format!(r#"{{"enum":[{n},[{n}],1.0]}}"#),
+                    format!(r#"{{"minimum":{n}}}"#),
+                    format!(r#"{{"maximum":{n}}}"#),
+                    format!(r#"{{"minimum":{n},"exclusiveMinimum":2.0}}"#),
+                    format!(r#"{{"maximum":{n},"exclusiveMaximum":100.0}}"#),
+                ];
+                if !matches!(*n, "0" | "-0.0" | "-2.0") {
+                    texts.push(format!(r#"{{"multipleOf":{n}}}"#));
+                }
+                texts
+            })
+            .map(|text| parse(&text))
+            .collect();
+        let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) = schemas
+            .iter()
+            .map(|schema| verdicts(schema, &instances))
+            .unzip();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn whole_numbers_canonical_form_is_idempotent() {
+        let (expected, actual): (Vec<Value>, Vec<Value>) = NUMBERS
+            .iter()
+            .map(|n| {
+                twice(&parse(&format!(
+                    r#"{{"enum":[{n},[{n}],1.0,"a"],"minimum":{n},"exclusiveMinimum":2.0}}"#
+                )))
+            })
+            .unzip();
         assert_eq!(expected, actual);
     }
 
@@ -786,7 +1072,8 @@ mod tests {
                 "dependentSchemas": {},
                 "patternProperties": {},
                 "properties": {"x": true},
-                "title": "t"
+                "title": "t",
+                "unevaluatedProperties": {"title": "u"}
             }),
             &instances,
         );

@@ -1207,8 +1207,16 @@ returns it unchanged.
   (see *Lenient `$ref` spelling*): left as written, a strict reader would refuse the whole output.
 - **`enum` values are equal as the validator compares them** (`json_equal`: `1` equals `1.0`, nested values
   included). Of equal values the shortest spelling is kept, then the first by JSON text, so the result does
-  not depend on the order they are written in. A value with no equal neighbour keeps its spelling
-  (`{"enum": [1.0]}` stays `{"const": 1.0}`): normalising number spelling in `const` and `enum` is left out.
+  not depend on the order they are written in.
+- **Whole numbers are written as integers** (`2.0`, `2e0` as `2`; `-0.0` as `0`) in `const` and `enum`, nested
+  values included, and in the numeric and count keywords, which all read a number by value. A number that may
+  not be held exactly is left alone, since the integer could differ from the one written: in the default build
+  a decimal from 2^53 up, because `9007199254740993.0` reads as the same `f64` as `9007199254740992.0`. With
+  `arbitrary-precision` every digit is known, and the limit is `i128`, the integers of the
+  [number model](#number-model): writing out `1e100000000000` would exhaust memory. Past the limit, equal
+  numbers can keep different spellings.
+- **Numbers in annotations are left as written** (`default`, `examples`, unknown keywords): the value is the
+  annotation, as for `contentSchema`, and an unknown keyword's meaning is not known.
 - **Errors may name another keyword** (`const` for a one-value `enum`, `exclusiveMinimum` for a dropped
   `minimum`): the verdict is the contract, not the error text.
 - **Not offered: a value-set algebra** like jsonschema-rs's experimental `canonical` module (intersections,
