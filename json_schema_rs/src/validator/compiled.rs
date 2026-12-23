@@ -16,6 +16,7 @@ use super::instance::{Instance, InstanceObject, InstanceRef};
 use super::linear_regex;
 use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
 use super::name_index::{NameIndex, PropertyTable};
+use super::recursion;
 #[cfg(feature = "linear-regex")]
 use super::simple_pattern::SimplePattern;
 use crate::error_list::ErrorList;
@@ -494,6 +495,10 @@ pub(crate) struct Node {
     /// The node's `type`, when that is its only keyword: a caller deciding the node as a leaf
     /// tests it in place, without a call or a walk over the keywords.
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
+    /// Whether its verdict on a member or item is worth remembering: evaluation can come back to
+    /// the node at one location once per way through a recursive schema (see
+    /// [`recursion`]).
+    pub(crate) remembers: bool,
 }
 
 impl Node {
@@ -925,6 +930,10 @@ fn mark_array_leaves(nodes: &mut [Node]) {
 /// any number of instances with [`CompiledSchema::validate`] or [`CompiledSchema::is_valid`].
 /// It owns everything it needs: the registry it was compiled from can be dropped.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent fact about the schema"
+)]
 pub struct CompiledSchema {
     pub(crate) nodes: Box<[Node]>,
     pub(crate) root: NodeId,
@@ -957,6 +966,8 @@ pub struct CompiledSchema {
     /// Whether any node has an `anyOf` / `oneOf`: without one there is no union choice to
     /// record.
     pub(crate) has_unions: bool,
+    /// Whether any node [`remembers`](Node::remembers) its verdicts.
+    pub(crate) remembers: bool,
     /// How deep evaluation may nest (see [`CompiledSchemaBuilder::max_depth`]).
     pub(crate) max_depth: usize,
     /// The most errors `validate` collects (see [`CompiledSchemaBuilder::max_errors`]).
@@ -2304,6 +2315,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             user_formats: self.user_formats.into_boxed_slice(),
             custom_keywords: self.custom_keywords.into_boxed_slice(),
             has_unions: !unions.is_empty(),
+            remembers: false,
             max_depth: self.max_depth,
             max_errors: self.max_errors,
             annotations: self.annotations,
@@ -2311,6 +2323,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             mutations: Mutations::default(),
         };
         compiled.add_discriminators(&unions);
+        compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }
 
@@ -2456,6 +2469,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 leaf: !b,
                 leaf_levels: u8::from(!b),
                 only_type: None,
+                remembers: false,
             };
         }
         let dialect: Dialect = self.registry.dialect(scope);
@@ -2521,6 +2535,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             leaf,
             leaf_levels: u8::from(leaf),
             only_type,
+            remembers: false,
         }
     }
 

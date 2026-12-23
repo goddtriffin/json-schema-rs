@@ -2910,8 +2910,8 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   - **The early check**: in the verdict mode the count is only relied on while the members met have a lone
     `type`. Before the first other member, the walk checks every required name and stops if one is missing. Why:
     a missing name is what tells the branches of most unions apart, and it must reject the object before a
-    member's value is evaluated. Found only after the walk, it makes a recursive union evaluate each nested
-    object once per branch, which is exponential in the depth, and makes a wrong branch read a large member in full.
+    member's value is evaluated. Found only after the walk, it makes a union evaluate each nested object
+    once per branch, and makes a wrong branch read a large member in full.
     Even a leaf (a `pattern`, an array of numbers) can take time linear in its value, so only `type` goes
     before the check.
   - **Long lists keep the separate check** (`WALK_LIMIT`), so what the walk does before it finds a name missing
@@ -2991,6 +2991,38 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
   along a path and is finite, so every loop still ends.
 - Productive recursion (a tree schema against a nested instance) is unaffected: each step moves to a child
   location.
+
+#### Remembered verdicts
+
+When two subschemas of one object both lead back to the schema (the branches of a recursive `anyOf`, two
+`allOf` branches that read the same member), each evaluates the nested value, so without help the evaluations
+double at every level: a chain of 40 objects would never finish. The evaluator remembers the verdict of a
+(node, instance address, dynamic scope) triple within one validation (`validator/recursion.rs`), which bounds
+the evaluations by nodes times locations.
+
+- **Only where it can matter.** Compiling finds the cycles of the node graph in which some node has two edges
+  that stay in the cycle and can apply to one value, and marks the nodes those cycles enter at a member or an
+  item. Linked lists, trees and nullable references have one way round and are not marked. Other schemas pay
+  a flag test per node evaluated in full.
+- **Only once it repeats.** The first 1,024 evaluations of marked nodes only count, so an ordinary document
+  allocates no table and hashes nothing.
+- **What makes a remembered verdict the true one:** only evaluations that enter a member or an item are
+  remembered, where the loop guard and the annotations start afresh; the key holds the anchor-declaring
+  resources of the dynamic scope; an entry keeps how many levels its evaluation needed and is used only where
+  they fit below the depth limit; and nothing a crash guard cut short is kept. The collect modes use only
+  passing verdicts, as a failure has errors to build.
+- **Union choices recorded for generated types** are kept when a closed object undoes its walk, if the schema
+  remembers: a remembered verdict would not record them again.
+- **What still grows exponentially**, on an invalid instance whose failure sits deep in such a schema: the
+  errors. A failing `anyOf` / `oneOf` lists each branch's errors as its `causes`, and those hold the nested
+  union's, so the list itself doubles per level (`allOf` branches repeat their errors likewise). `validate`,
+  `max_errors` and the first error of `iter_errors` build it; `is_valid` does not. Annotations and the output
+  formats also evaluate every branch in full, on valid instances too. For untrusted input to such a schema,
+  check `is_valid` first or lower `max_depth`.
+- Rejected: only moving the cheap failures (an unknown member, `const` on a later member) ahead of nested
+  members. It costs the valid path a second look at each object, and cannot help when both branches must read
+  the nested value to decide. Also rejected: remembering from the first evaluation, which made small
+  recursive documents about 30% slower.
 
 ### Error limits, the lazy error iterator and masked errors
 

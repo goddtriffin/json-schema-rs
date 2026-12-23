@@ -29,6 +29,7 @@ use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
 use super::instance::{Instance, InstanceObject, InstanceRef, display_value, type_name};
 use super::name_index::{Property, PropertyTable};
+use super::recursion::{Key, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{JsonType, Scope, TypeSet};
 use crate::number::{self, JsonEqKey};
@@ -46,6 +47,9 @@ thread_local! {
     /// How many member indexes (see [`MemberPositions`]) were built on this thread, so tests can
     /// tell when `properties` looks names up instead of walking.
     pub(crate) static MEMBER_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes were evaluated in full on this thread, so tests can tell that the work
+    /// grows with the instance and not with the ways through a recursive schema.
+    pub(crate) static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How deeply schemas may nest during one evaluation (each subschema entered, in place or at a
@@ -349,6 +353,12 @@ struct Context {
     stopped: bool,
     /// The member positions of the last large object `properties` checked under annotations.
     positions: Option<Box<MemberPositions>>,
+    /// The greatest depth reached since the innermost remembered evaluation began.
+    deepest: usize,
+    /// How many evaluations could have been remembered, up to [`REMEMBER_AFTER`].
+    repeatable: u32,
+    /// The verdicts remembered (see [`recursion`](super::recursion)), once there are any.
+    verdicts: Option<Box<Verdicts>>,
 }
 
 impl Context {
@@ -1376,7 +1386,24 @@ impl CompiledSchema {
                 return false;
             }
         }
+        let remembered: Option<(Key, usize)> = if node.remembers && !M::TRACE {
+            let key: Option<Key> = self.verdict_key(id, instance, location, cx);
+            if let Some(key) = key
+                && let Some(valid) = Self::recall::<M>(key, cx)
+            {
+                return valid;
+            }
+            key.map(|key| (key, std::mem::replace(&mut cx.deepest, cx.depth)))
+        } else {
+            None
+        };
+        #[cfg(test)]
+        NODES.with(|count| count.set(count.get() + 1));
         cx.depth += 1;
+        // Not `max`: the untaken branch measured faster than a store per node.
+        if cx.depth > cx.deepest {
+            cx.deepest = cx.depth;
+        }
         let entered: bool = self.uses_dynamic_scope && cx.dynamic_scope.last() != Some(&node.scope);
         if entered {
             cx.dynamic_scope.push(node.scope);
@@ -1391,7 +1418,75 @@ impl CompiledSchema {
             cx.dynamic_scope.pop();
         }
         cx.depth -= 1;
+        if let Some((key, deepest)) = remembered {
+            Self::remember::<M>(key, valid, deepest, cx);
+        }
         valid
+    }
+
+    /// The key to remember node `id`'s verdict on `instance` by; `None` when it is not remembered:
+    /// evaluated in place, on a scalar (which holds nothing to come back to), or before
+    /// [`REMEMBER_AFTER`] such evaluations.
+    #[inline(never)]
+    fn verdict_key<I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        location: &Location<'_>,
+        cx: &mut Context,
+    ) -> Option<Key> {
+        // Values of zero size share addresses.
+        if size_of::<I>() == 0
+            || !matches!(location.step, Step::Key(..) | Step::Index(..))
+            || !matches!(
+                instance.view(),
+                InstanceRef::Object(_) | InstanceRef::Array(_)
+            )
+        {
+            return None;
+        }
+        if cx.repeatable < REMEMBER_AFTER {
+            cx.repeatable += 1;
+            return None;
+        }
+        let mut scope: Vec<Scope> = Vec::new();
+        if self.uses_dynamic_scope {
+            for resource in &cx.dynamic_scope {
+                if self.declares_anchor(*resource) && !scope.contains(resource) {
+                    scope.push(*resource);
+                }
+            }
+        }
+        let address: usize = std::ptr::from_ref(instance).addr();
+        Some(cx.verdicts.get_or_insert_default().key(id, address, scope))
+    }
+
+    /// The verdict remembered for `key`, when it can stand for an evaluation here. In the modes
+    /// that collect errors only a passing one can: a failing one has errors to give.
+    #[inline(never)]
+    fn recall<M: Mode>(key: Key, cx: &mut Context) -> Option<bool> {
+        let (valid, levels): (bool, usize) = cx.verdicts.as_ref()?.recall(key, cx.depth)?;
+        if M::ALL && !valid {
+            return None;
+        }
+        cx.deepest = cx.deepest.max(cx.depth + levels);
+        Some(valid)
+    }
+
+    /// Remembers the verdict of the evaluation of `key` that just ended, unless a crash guard cut
+    /// it short. `deepest` is [`Context::deepest`] from before it. A failure is remembered only
+    /// from the verdict mode: the others go on past the first failure, so deeper than the verdict
+    /// needs, or end early at their limit.
+    #[inline(never)]
+    fn remember<M: Mode>(key: Key, valid: bool, deepest: usize, cx: &mut Context) {
+        let levels: usize = cx.deepest - cx.depth;
+        cx.deepest = cx.deepest.max(deepest);
+        if cx.guard.is_none()
+            && (valid || !M::ALL)
+            && let Some(verdicts) = cx.verdicts.as_mut()
+        {
+            verdicts.remember(key, valid, cx.depth, levels);
+        }
     }
 
     /// The verdict of node `id` on `instance` when it is a leaf, decided where
@@ -2264,14 +2359,19 @@ impl CompiledSchema {
         if !self.uses_dynamic_scope {
             return 0;
         }
-        let declares = |scope: &Scope| {
-            self.dynamic_anchors.contains_key(scope) || self.recursive_anchors.contains_key(scope)
-        };
         cx.dynamic_scope
             .iter()
             .enumerate()
-            .filter(|(i, scope)| declares(scope) && !cx.dynamic_scope[..*i].contains(scope))
+            .filter(|(i, scope)| {
+                self.declares_anchor(**scope) && !cx.dynamic_scope[..*i].contains(scope)
+            })
             .count()
+    }
+
+    /// Whether `resource` declares a dynamic anchor a dynamic reference can resolve to.
+    fn declares_anchor(&self, resource: Scope) -> bool {
+        self.dynamic_anchors.contains_key(&resource)
+            || self.recursive_anchors.contains_key(&resource)
     }
 
     /// The target of a dynamic `$dynamicRef`: the outermost resource in the dynamic scope that
@@ -3087,7 +3187,11 @@ impl CompiledSchema {
             if !guarded {
                 cx.guard = None;
             }
-            if let Some(recorded) = cx.choices.as_mut() {
+            // A remembered verdict records no choice again, so those of a value it was found on
+            // stay: each is its union's verdict on that value, whoever asked.
+            if !self.remembers
+                && let Some(recorded) = cx.choices.as_mut()
+            {
                 recorded.0.truncate(choices);
             }
         }
