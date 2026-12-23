@@ -15,13 +15,17 @@ mod float;
 #[cfg(feature = "arbitrary-precision")]
 use exact::hash_number;
 #[cfg(feature = "arbitrary-precision")]
-pub(crate) use exact::{cmp_num, is_integer, is_multiple_of, is_positive, non_negative_integer};
+pub(crate) use exact::{
+    as_integer, cmp_num, is_integer, is_multiple_of, is_positive, non_negative_integer,
+};
 #[cfg(all(feature = "arbitrary-precision", feature = "codegen"))]
 pub(crate) use exact::{integer_lower_bound, integer_upper_bound};
 #[cfg(not(feature = "arbitrary-precision"))]
 use float::hash_number;
 #[cfg(not(feature = "arbitrary-precision"))]
-pub(crate) use float::{cmp_num, is_integer, is_multiple_of, is_positive, non_negative_integer};
+pub(crate) use float::{
+    as_integer, cmp_num, is_integer, is_multiple_of, is_positive, non_negative_integer,
+};
 #[cfg(all(not(feature = "arbitrary-precision"), feature = "codegen"))]
 pub(crate) use float::{integer_lower_bound, integer_upper_bound};
 

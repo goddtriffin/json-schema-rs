@@ -727,7 +727,7 @@ pub fn run() {
         )
         .subcommand(
             Command::new("canonicalize")
-                .about("Write the schema in one normal form (sorted keywords, deduplicated `type`, `enum`, `required` and `dependentRequired`, no assertions that accept everything, `{}` as `true`), keeping its verdicts, annotations and references")
+                .about("Write the schema in one normal form (sorted keywords, deduplicated `type`, `enum`, `required` and `dependentRequired`, whole numbers as integers, no assertions that accept everything, `{}` as `true`), keeping its verdicts, annotations and references")
                 .defer(|command: Command| {
                     transform_args(command, "Write the canonical schema to this file (default: stdout)")
                 }),
