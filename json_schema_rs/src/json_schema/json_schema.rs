@@ -1820,28 +1820,50 @@ fn parse_value(
             Err(JsonSchemaParseError::OpenApi(OpenApiError::OperationSchemasWithoutOpenApi).into())
         }
         (InputFormat::OpenApi, _, _, _) => {
-            let converted: openapi::Converted =
+            let mut converted: openapi::Converted =
                 openapi::to_json_schema(value.into_owned(), settings)
                     .map_err(JsonSchemaParseError::OpenApi)?;
             let resolved: ResolvedDialect =
                 resolve_dialect_for_value(&converted.document, &converted.settings)?;
-            let mut schema: Schema = parse_value_with_keywords(
-                Cow::Owned(converted.document),
+            if !converted.copies.is_empty() {
+                let parsed: JsonSchemaParseResult<Schema> = parse_value_with_keywords(
+                    Cow::Borrowed(&converted.document),
+                    &resolved,
+                    &converted.settings,
+                    converted.keywords,
+                    false,
+                );
+                match parsed {
+                    Ok(mut schema) => {
+                        converted.document = Value::Null;
+                        converted.add_copies_to_schema(&mut schema);
+                        return Ok(from_openapi(schema, converted));
+                    }
+                    Err(_) => converted.add_copies_to_document(),
+                }
+            }
+            let schema: Schema = parse_value_with_keywords(
+                Cow::Owned(std::mem::take(&mut converted.document)),
                 &resolved,
                 &converted.settings,
                 converted.keywords,
                 false,
             )
             .map_err(|errors| converted.locations.restore_errors(errors))?;
-            if let Some(object) = schema.as_object_mut() {
-                object.openapi = Some(OpenApiSource {
-                    locations: Arc::new(converted.locations),
-                    nullable_ref: converted.nullable_ref,
-                });
-            }
-            Ok(schema)
+            Ok(from_openapi(schema, converted))
         }
     }
+}
+
+/// `schema`, parsed from `converted`, with what a root read from `OpenAPI` keeps of its document.
+fn from_openapi(mut schema: Schema, converted: openapi::Converted) -> Schema {
+    if let Some(object) = schema.as_object_mut() {
+        object.openapi = Some(OpenApiSource {
+            locations: Arc::new(converted.locations),
+            nullable_ref: converted.nullable_ref,
+        });
+    }
+    schema
 }
 
 /// Resolves the dialect of a document held as a [`Value`] from its `$schema` and `settings`.
@@ -8792,6 +8814,45 @@ mod openapi_input_tests {
         expected.sort();
         let mut actual: Vec<String> = errors_of(BOGUS_30, &settings);
         actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    /// A 3.0 document whose two operations share a response with `schema`.
+    fn shared_response_30(schema: &str) -> String {
+        format!(
+            r##"{{"openapi":"3.0.3","components":{{"responses":{{"R":{{"content":{{"a/b":{{"schema":{schema}}}}}}}}}}},"paths":{{"/a":{{"get":{{"operationId":"a","responses":{{"200":{{"$ref":"#/components/responses/R"}}}}}}}},"/b":{{"get":{{"operationId":"b","responses":{{"200":{{"$ref":"#/components/responses/R"}}}}}}}}}}}}"##
+        )
+    }
+
+    #[test]
+    fn a_strict_error_in_a_shared_response_is_reported_for_each_use() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .disallow_unknown_fields(true)
+            .build();
+        let expected: Vec<String> = vec![
+            "unknown keyword \"bogus\" at /components/responses/R/content/a~1b/schema".to_string();
+            2
+        ];
+        let actual: Vec<String> = errors_of(&shared_response_30(r#"{"bogus":1}"#), &settings);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_shared_response_gives_each_use_a_definition() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .build();
+        let schema: Schema =
+            Schema::new_from_str(&shared_response_30(r#"{"type":"string"}"#), &settings)
+                .expect("parse");
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "definitions": {"AResponse200": {"type": "string"}, "BResponse200": {"type": "string"}},
+        });
+        let actual: Value = serde_json::to_value(&schema).expect("serialize");
         assert_eq!(expected, actual);
     }
 

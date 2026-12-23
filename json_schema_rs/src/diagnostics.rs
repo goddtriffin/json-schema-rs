@@ -494,8 +494,8 @@ registry! {
             fixed: r#"{"type": "string"}"#,
         };
     IGNORED_REF_SIBLING: "JSRS02009", "ignored-ref-sibling", Warning, Active,
-        "A keyword beside a `$ref` in drafts 4 to 7, which ignore everything beside a `$ref`.",
-        fix: "Put the `$ref` in an `allOf` to apply both, or remove the keyword. From draft 2019-09 on, the keywords beside a `$ref` apply.",
+        "A keyword beside a `$ref` in drafts 4 to 7, which ignore everything beside a `$ref`, or a `nullable: true` beside one in OpenAPI 3.0.",
+        fix: "Put the `$ref` in an `allOf` to apply both, or remove the keyword. From draft 2019-09 on, the keywords beside a `$ref` apply. For `nullable`, set it on the schema the `$ref` names, or set `openapi_nullable_ref` to `AllowsNull`.",
         example: Example::Schema {
             failing: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"$ref": "#/definitions/text", "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,
             fixed: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"allOf": [{"$ref": "#/definitions/text"}], "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,

@@ -3,12 +3,13 @@
 
 use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
+use super::json_schema::Schema;
 use super::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// `$schema` of a document converted from `OpenAPI` 3.0.
@@ -84,11 +85,39 @@ impl OpenApiKeywords {
     }
 }
 
+/// The definitions that hold the same schema as another, a response's that several operations
+/// share.
+#[derive(Debug, Default)]
+pub(crate) struct Copies {
+    /// Each one's name, and the name of the definition that holds the schema.
+    first: BTreeMap<String, String>,
+    /// Each definition that has copies, and the index of its last one among all definitions.
+    last_use: HashMap<String, usize>,
+}
+
+impl Copies {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_empty()
+    }
+
+    /// The definition that holds the schema of definition `name`: another one if it is a copy.
+    fn holder<'a>(&'a self, name: &'a String) -> &'a String {
+        self.first.get(name).unwrap_or(name)
+    }
+}
+
 /// An `OpenAPI` document read as JSON Schema ([`to_json_schema`]).
 #[derive(Debug)]
 pub(crate) struct Converted {
-    /// The JSON Schema document.
+    /// The JSON Schema document, without [`Converted::copies`].
     pub(crate) document: Value,
+    /// The definitions [`Converted::document`] lacks, which add as much as the document's size
+    /// for each operation. They are added to the parsed model
+    /// ([`Converted::add_copies_to_schema`]), or, for a document with errors, before it is
+    /// parsed ([`Converted::add_copies_to_document`]) so that each is reported at each use.
+    pub(crate) copies: Copies,
+    /// The names of all definitions in their order, when there are copies.
+    names: Vec<String>,
     /// The settings to parse [`Converted::document`] with: JSON Schema input.
     pub(crate) settings: JsonSchemaSettings,
     /// The `OpenAPI` keywords strict parsing accepts in [`Converted::document`].
@@ -97,6 +126,53 @@ pub(crate) struct Converted {
     pub(crate) locations: Locations,
     /// The root's [`JsonSchemaSettings::openapi_nullable_ref`].
     pub(crate) nullable_ref: NullableRef,
+}
+
+impl Converted {
+    /// Adds the definitions of [`Converted::copies`] to `schema`, parsed from
+    /// [`Converted::document`].
+    pub(crate) fn add_copies_to_schema(&self, schema: &mut Schema) {
+        let Some(object) = schema.as_object_mut() else {
+            return;
+        };
+        let definitions: Option<&mut BTreeMap<String, Schema>> =
+            if self.locations.container == SchemaObject::Draft04.container() {
+                object.definitions.as_mut()
+            } else {
+                object.defs.as_mut()
+            };
+        let Some(definitions) = definitions else {
+            return;
+        };
+        for (name, first) in &self.copies.first {
+            if let Some(copy) = definitions.get(first).cloned() {
+                definitions.insert(name.clone(), copy);
+            }
+        }
+    }
+
+    /// Adds the definitions of [`Converted::copies`] to [`Converted::document`].
+    pub(crate) fn add_copies_to_document(&mut self) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let Some(Value::Object(definitions)) = self.document.get_mut(self.locations.container)
+        else {
+            return;
+        };
+        let mut all: Map<String, Value> = Map::new();
+        for name in std::mem::take(&mut self.names) {
+            let definition: Option<Value> = match self.copies.first.get(&name) {
+                Some(first) => all.get(first).cloned(),
+                None => definitions.remove(&name),
+            };
+            if let Some(definition) = definition {
+                all.insert(name, definition);
+            }
+        }
+        *definitions = all;
+        self.copies = Copies::default();
+    }
 }
 
 /// Where each definition of a converted document was in the `OpenAPI` document
@@ -372,14 +448,15 @@ pub(crate) fn to_json_schema(
     if rewrite.nullable_ref == NullableRef::AllowsNull {
         rewrite.null_components = rewrite.null_components(&schemas);
     }
+    let mut copies: Copies = Copies::default();
     if let Some(written) = &written {
         let references: References<'_> = References {
             document: written,
             rewrite: &rewrite,
         };
-        hoist_operation_schemas(&references, &mut schemas, &mut locations)?;
+        copies = hoist_operation_schemas(&references, &mut schemas, &mut locations)?;
     }
-    rewrite.schemas(&mut schemas)?;
+    rewrite.schemas(&mut schemas, &copies)?;
     let mut root: Map<String, Value> = Map::new();
     root.insert("$schema".to_string(), Value::String(schema_uri));
     if let Some(name) = &settings.openapi_schema {
@@ -397,6 +474,11 @@ pub(crate) fn to_json_schema(
             Value::Array(vec![Value::Object(target)]),
         );
     }
+    let mut names: Vec<String> = Vec::new();
+    if !copies.is_empty() {
+        names = schemas.keys().cloned().collect();
+        schemas.retain(|name, _| !copies.first.contains_key(name));
+    }
     if !schemas.is_empty() {
         root.insert(container.to_string(), Value::Object(schemas));
     }
@@ -412,6 +494,8 @@ pub(crate) fn to_json_schema(
     }
     Ok(Converted {
         document: Value::Object(root),
+        copies,
+        names,
         settings,
         keywords,
         locations,
@@ -486,7 +570,7 @@ pub(crate) fn schema_objects(
         .collect();
     let mut found: Found<'_> = Found {
         schemas: Vec::new(),
-        once: Some(Once::default()),
+        uses: Uses::Once(Once::default()),
     };
     document_operation_schemas(&references, &mut found)?;
     locations.extend(
@@ -579,7 +663,7 @@ pub(crate) fn convert_loaded(
                 if rewrite.nullable_ref == NullableRef::AllowsNull {
                     rewrite.null_components = rewrite.null_components(schemas);
                 }
-                rewrite.schemas(schemas)?;
+                rewrite.schemas(schemas, &Copies::default())?;
             }
             Some(_) => return Err(OpenApiError::InvalidComponents),
         },
@@ -631,35 +715,56 @@ fn take_schemas(document: &mut Map<String, Value>) -> Result<Map<String, Value>,
 /// Copies every inline schema of an operation (under the document's `paths` and, `OpenAPI` 3.1
 /// and 3.2, `webhooks`) into `schemas` under a unique name, recording where each came from;
 /// components keep their names. A schema that is only a `$ref` already has a type, so it is
-/// skipped.
+/// skipped. A schema that several operations share is copied under the first of its names in
+/// `schemas`; the others hold `null` there and are the [`Copies`] returned.
 fn hoist_operation_schemas(
     references: &References<'_>,
     schemas: &mut Map<String, Value>,
     locations: &mut Locations,
-) -> Result<(), OpenApiError> {
+) -> Result<Copies, OpenApiError> {
     let mut found: Found<'_> = Found {
         schemas: Vec::new(),
-        once: None,
+        uses: Uses::Each(HashMap::new()),
     };
     document_operation_schemas(references, &mut found)?;
-    let mut names: Names = Names::new(
-        schemas
-            .keys()
-            .flat_map(|name| [name.clone(), pascal_case(name)])
-            .collect(),
-    );
+    let mut names: Names = Names::of(schemas);
+    // Each found schema's place holds its index until the loop below.
+    let mut hoisted: Vec<&Value> = Vec::with_capacity(found.schemas.len());
     for found in found.schemas {
-        if let Value::Object(map) = found.schema
-            && map.len() == 1
-            && map.contains_key("$ref")
-        {
-            continue;
-        }
         let name: String = names.unique(&found.words);
         locations.insert(name.clone(), found.origin);
-        schemas.insert(name, found.schema.clone());
+        schemas.insert(name, Value::from(hoisted.len()));
+        hoisted.push(found.schema);
     }
-    Ok(())
+    // In the order of `schemas`, so that a rewrite that names what it finds in this order
+    // ([`Rewrite::schemas`]) gives the same names as with every schema in place.
+    let mut first: HashMap<*const Value, &String> = HashMap::new();
+    let mut copies: Copies = Copies::default();
+    for (index, (name, place)) in schemas.iter_mut().enumerate() {
+        if references.rewrite.names.contains(name) {
+            continue;
+        }
+        let Some(&schema) = place
+            .as_u64()
+            .and_then(|found| usize::try_from(found).ok())
+            .and_then(|found| hoisted.get(found))
+        else {
+            continue;
+        };
+        if let Some(&first) = first.get(&std::ptr::from_ref(schema)) {
+            *place = Value::Null;
+            copies.first.insert(name.clone(), first.clone());
+            if let Some(last_use) = copies.last_use.get_mut(first) {
+                *last_use = index;
+            } else {
+                copies.last_use.insert(first.clone(), index);
+            }
+        } else {
+            first.insert(schema, name);
+            *place = schema.clone();
+        }
+    }
+    Ok(copies)
 }
 
 /// Adds the schemas of the operations under the document's `paths` and, `OpenAPI` 3.1 and 3.2,
@@ -700,9 +805,30 @@ struct OperationSchema<'a> {
 /// What [`operation_schemas`] found.
 struct Found<'a> {
     schemas: Vec<OperationSchema<'a>>,
-    /// Set to find each schema once, however many operations share it. Unset, each use of a
-    /// shared component adds its schemas again, under that use's words.
-    once: Option<Once>,
+    uses: Uses<'a>,
+}
+
+/// What a part of the document that several operations share adds to [`Found::schemas`].
+enum Uses<'a> {
+    /// Each schema once, however many operations share it.
+    Once(Once),
+    /// The schemas of each use again, under that use's words, but not one that is only a `$ref`.
+    /// Holds what each shared part adds, its words without the use's, by how the part is read and
+    /// the segments of its pointer.
+    Each(HashMap<(Part, Vec<String>), Vec<OperationSchema<'a>>>),
+}
+
+/// How a shared part of the document is read ([`Uses::Each`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Operation,
+    /// The `parameters` of a path item, by the pointers of its operations and its own.
+    PathParameters,
+    Response,
+    /// A request body ([`content_schemas`]).
+    Content,
+    /// A parameter or header ([`schema_or_content`]).
+    SchemaOrContent,
 }
 
 /// The parts of the document already read, by address.
@@ -715,29 +841,87 @@ struct Once {
     values: HashSet<*const Value>,
 }
 
-impl Found<'_> {
+impl<'a> Found<'a> {
     /// Whether to read the path item of `fields`.
     fn enters_path_item(&mut self, fields: &BTreeMap<&str, Located<'_>>) -> bool {
-        self.once.as_mut().is_none_or(|once: &mut Once| {
-            once.path_items.insert(
-                fields
-                    .iter()
-                    .filter(|(field, _)| {
-                        METHODS.contains(field)
-                            || ["additionalOperations", "parameters"].contains(field)
-                    })
-                    .map(|(_, (value, _))| std::ptr::from_ref::<Value>(value))
-                    .collect(),
-            )
-        })
+        let Uses::Once(once) = &mut self.uses else {
+            return true;
+        };
+        once.path_items.insert(
+            fields
+                .iter()
+                .filter(|(field, _)| {
+                    METHODS.contains(field)
+                        || ["additionalOperations", "parameters"].contains(field)
+                })
+                .map(|(_, (value, _))| std::ptr::from_ref::<Value>(value))
+                .collect(),
+        )
     }
 
-    /// Whether to read `value`, a schema or a `content` or `headers` object.
+    /// Whether to read `value`, a `content` or `headers` object.
     fn enters(&mut self, value: &Value) -> bool {
-        self.once
-            .as_mut()
-            .is_none_or(|once: &mut Once| once.values.insert(std::ptr::from_ref(value)))
+        match &mut self.uses {
+            Uses::Once(once) => once.values.insert(std::ptr::from_ref(value)),
+            Uses::Each(_) => true,
+        }
     }
+
+    /// Whether to add `schema`.
+    fn adds(&mut self, schema: &Value) -> bool {
+        match &mut self.uses {
+            Uses::Once(once) => once.values.insert(std::ptr::from_ref(schema)),
+            Uses::Each(_) => !is_only_a_reference(schema),
+        }
+    }
+
+    /// Adds what `read` adds for the `part` at `origin`, each schema's words starting with
+    /// `words`. Under [`Uses::Each`], a `shared` part (one a reference leads to) is read once and
+    /// its schemas are added again for each further use.
+    fn read_shared(
+        &mut self,
+        part: Part,
+        words: &str,
+        origin: &[String],
+        shared: bool,
+        read: impl FnOnce(&mut Self) -> Result<(), OpenApiError>,
+    ) -> Result<(), OpenApiError> {
+        let Uses::Each(parts) = &self.uses else {
+            return read(self);
+        };
+        if !shared {
+            return read(self);
+        }
+        let key: (Part, Vec<String>) = (part, origin.to_vec());
+        if let Some(schemas) = parts.get(&key) {
+            self.schemas
+                .extend(schemas.iter().map(|schema| OperationSchema {
+                    words: format!("{words}{}", schema.words),
+                    origin: schema.origin.clone(),
+                    schema: schema.schema,
+                }));
+            return Ok(());
+        }
+        let first: usize = self.schemas.len();
+        read(self)?;
+        let schemas: Vec<OperationSchema<'a>> = self.schemas[first..]
+            .iter()
+            .map(|schema| OperationSchema {
+                words: schema.words[words.len()..].to_string(),
+                origin: schema.origin.clone(),
+                schema: schema.schema,
+            })
+            .collect();
+        if let Uses::Each(parts) = &mut self.uses {
+            parts.insert(key, schemas);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `schema` holds a `$ref` and nothing else.
+fn is_only_a_reference(schema: &Value) -> bool {
+    matches!(schema, Value::Object(map) if map.len() == 1 && map.contains_key("$ref"))
 }
 
 /// A Path Item Object to read ([`operation_schemas`]), its `$ref` followed.
@@ -837,18 +1021,27 @@ fn path_item_schemas<'a>(
             operations.push((method, operation, origin));
         }
     }
+    let shared: bool = !ancestors.is_empty();
     if let Some((Value::Array(parameters), at)) = fields.get("parameters") {
-        let overridden: Vec<BTreeSet<(String, String)>> = operations
-            .iter()
-            .map(|(_, operation, _)| references.parameter_keys(operation.get("parameters")))
-            .collect();
-        // Each with its index, so the others' origins stay right when one is skipped.
-        let used = parameters.iter().enumerate().filter(|(_, parameter)| {
-            references.parameter_key(parameter).is_none_or(|key| {
-                overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
-            })
-        });
-        parameter_schemas(&path, used, at, references, found)?;
+        // Which parameters count depends on the operations beside them.
+        let mut read_from: Vec<String> = Vec::new();
+        for origin in operations.iter().map(|(_, _, origin)| origin).chain([at]) {
+            read_from.push(origin.len().to_string());
+            read_from.extend_from_slice(origin);
+        }
+        found.read_shared(Part::PathParameters, &path, &read_from, shared, |found| {
+            let overridden: Vec<BTreeSet<(String, String)>> = operations
+                .iter()
+                .map(|(_, operation, _)| references.parameter_keys(operation.get("parameters")))
+                .collect();
+            // Each with its index, so the others' origins stay right when one is skipped.
+            let used = parameters.iter().enumerate().filter(|(_, parameter)| {
+                references.parameter_key(parameter).is_none_or(|key| {
+                    overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
+                })
+            });
+            parameter_schemas(&path, used, at, references, found)
+        })?;
     }
     let mut callbacks: Vec<PathItem<'a>> = Vec::new();
     for (method, operation, origin) in operations {
@@ -856,55 +1049,83 @@ fn path_item_schemas<'a>(
             Some(Value::String(id)) if !id.is_empty() => id.clone(),
             _ => format!("{path} {method}"),
         };
-        if let Some(Value::Array(parameters)) = operation.get("parameters") {
-            parameter_schemas(
+        // A callback of an operation read before adds nothing: `read_callbacks` has it.
+        found.read_shared(Part::Operation, &name, &origin, shared, |found| {
+            let read: Vec<PathItem<'a>> = one_operation_schemas(
                 &name,
-                parameters.iter().enumerate(),
+                operation,
                 &origin,
+                &ancestors,
                 references,
+                read_callbacks,
                 found,
             )?;
+            callbacks.extend(read);
+            Ok(())
+        })?;
+    }
+    Ok(callbacks)
+}
+
+/// Adds the schemas of `operation` (at `origin`), whose words start with `name`, to `found` and
+/// returns the path items of its callbacks, as [`path_item_schemas`] does for each operation.
+/// `ancestors` are its path item's ([`PathItem::ancestors`]).
+fn one_operation_schemas<'a>(
+    name: &str,
+    operation: &'a Map<String, Value>,
+    origin: &[String],
+    ancestors: &[String],
+    references: &References<'a>,
+    read_callbacks: &mut BTreeSet<Vec<String>>,
+    found: &mut Found<'a>,
+) -> Result<Vec<PathItem<'a>>, OpenApiError> {
+    let mut callbacks: Vec<PathItem<'a>> = Vec::new();
+    if let Some(Value::Array(parameters)) = operation.get("parameters") {
+        parameter_schemas(
+            name,
+            parameters.iter().enumerate(),
+            origin,
+            references,
+            found,
+        )?;
+    }
+    if let Some(body) = operation.get("requestBody") {
+        let at: Vec<String> = [origin, &["requestBody".to_string()]].concat();
+        let shared: bool = is_reference(body);
+        if let Some((Value::Object(body), at)) = references.resolve(body, at)? {
+            let words: String = format!("{name} Request");
+            found.read_shared(Part::Content, &words, &at, shared, |found| {
+                content_schemas(&words, body.get("content"), &at, references, found)
+            })?;
         }
-        if let Some(body) = operation.get("requestBody") {
-            let at: Vec<String> = [origin.as_slice(), &["requestBody".to_string()]].concat();
-            if let Some((Value::Object(body), at)) = references.resolve(body, at)? {
-                let words: String = format!("{name} Request");
-                content_schemas(&words, body.get("content"), &at, references, found)?;
+    }
+    if let Some(Value::Object(responses)) = operation.get("responses") {
+        for (status, response) in sorted(responses) {
+            let at: Vec<String> = [origin, &["responses".to_string(), status.clone()]].concat();
+            let shared: bool = is_reference(response);
+            if let Some((Value::Object(response), at)) = references.resolve(response, at)? {
+                let words: String = format!("{name} Response {status}");
+                found.read_shared(Part::Response, &words, &at, shared, |found| {
+                    response_schemas(&words, response, &at, references, found)
+                })?;
             }
         }
-        if let Some(Value::Object(responses)) = operation.get("responses") {
-            for (status, response) in sorted(responses) {
-                let at: Vec<String> = [
-                    origin.as_slice(),
-                    &["responses".to_string(), status.clone()],
-                ]
-                .concat();
-                if let Some((Value::Object(response), at)) = references.resolve(response, at)? {
-                    let words: String = format!("{name} Response {status}");
-                    response_schemas(&words, response, &at, references, found)?;
-                }
+    }
+    if let Some(Value::Object(operation_callbacks)) = operation.get("callbacks") {
+        for (callback, value) in sorted(operation_callbacks) {
+            let at: Vec<String> = [origin, &["callbacks".to_string(), callback.clone()]].concat();
+            if !read_callbacks.insert(at.clone()) {
+                continue;
             }
-        }
-        if let Some(Value::Object(operation_callbacks)) = operation.get("callbacks") {
-            for (callback, value) in sorted(operation_callbacks) {
-                let at: Vec<String> = [
-                    origin.as_slice(),
-                    &["callbacks".to_string(), callback.clone()],
-                ]
-                .concat();
-                if !read_callbacks.insert(at.clone()) {
-                    continue;
-                }
-                let mut chain: Vec<String> = ancestors.clone();
-                let Some((expressions, at)) = references.callback(value, at, &mut chain)? else {
-                    continue;
-                };
-                for (expression, item) in sorted(expressions) {
-                    let words: String = format!("{name} {callback} {expression}");
-                    let origin: Vec<String> =
-                        [at.as_slice(), std::slice::from_ref(expression)].concat();
-                    callbacks.push(references.path_item(words, item, origin, &chain)?);
-                }
+            let mut chain: Vec<String> = ancestors.to_vec();
+            let Some((expressions, at)) = references.callback(value, at, &mut chain)? else {
+                continue;
+            };
+            for (expression, item) in sorted(expressions) {
+                let words: String = format!("{name} {callback} {expression}");
+                let origin: Vec<String> =
+                    [at.as_slice(), std::slice::from_ref(expression)].concat();
+                callbacks.push(references.path_item(words, item, origin, &chain)?);
             }
         }
     }
@@ -914,6 +1135,11 @@ fn path_item_schemas<'a>(
 /// `map`'s entries in sorted key order, whatever order `map` keeps them in.
 fn sorted(map: &Map<String, Value>) -> BTreeMap<&String, &Value> {
     map.iter().collect()
+}
+
+/// Whether `value` is a Reference Object, so other places may share what it names.
+fn is_reference(value: &Value) -> bool {
+    value.get("$ref").is_some_and(Value::is_string)
 }
 
 /// The `(name, in)` pair that identifies a Parameter Object, if it has both.
@@ -937,6 +1163,7 @@ fn parameter_schemas<'a>(
 ) -> Result<(), OpenApiError> {
     for (index, parameter) in parameters {
         let at: Vec<String> = [origin, &["parameters".to_string(), index.to_string()]].concat();
+        let shared: bool = is_reference(parameter);
         let Some((Value::Object(parameter), at)) = references.resolve(parameter, at)? else {
             continue;
         };
@@ -946,7 +1173,9 @@ fn parameter_schemas<'a>(
             continue;
         };
         let words: String = format!("{owner} {location} {name}");
-        schema_or_content(words, parameter, &at, references, found)?;
+        found.read_shared(Part::SchemaOrContent, &words, &at, shared, |found| {
+            schema_or_content(&words, parameter, &at, references, found)
+        })?;
     }
     Ok(())
 }
@@ -973,9 +1202,12 @@ fn response_schemas<'a>(
             continue;
         }
         let at: Vec<String> = [origin, &["headers".to_string(), header.clone()]].concat();
+        let shared: bool = is_reference(value);
         if let Some((Value::Object(object), at)) = references.resolve(value, at)? {
             let words: String = format!("{words} header {header}");
-            schema_or_content(words, object, &at, references, found)?;
+            found.read_shared(Part::SchemaOrContent, &words, &at, shared, |found| {
+                schema_or_content(&words, object, &at, references, found)
+            })?;
         }
     }
     Ok(())
@@ -984,7 +1216,7 @@ fn response_schemas<'a>(
 /// The schema of a Parameter or Header Object at `origin`: its `schema`, or the one in its
 /// `content` ([`content_schemas`]).
 fn schema_or_content<'a>(
-    words: String,
+    words: &str,
     object: &'a Map<String, Value>,
     origin: &[String],
     references: &References<'a>,
@@ -992,14 +1224,14 @@ fn schema_or_content<'a>(
 ) -> Result<(), OpenApiError> {
     if let Some(schema) = object.get("schema") {
         push_schema(
-            words,
+            words.to_string(),
             [origin, &["schema".to_string()]].concat(),
             schema,
             found,
         );
         return Ok(());
     }
-    content_schemas(&words, object.get("content"), origin, references, found)
+    content_schemas(words, object.get("content"), origin, references, found)
 }
 
 /// The schema of each media type in `content` (of the Request Body, Response, Parameter or
@@ -1042,7 +1274,7 @@ fn content_schemas<'a>(
 
 /// Adds `schema` to `found`.
 fn push_schema<'a>(words: String, origin: Vec<String>, schema: &'a Value, found: &mut Found<'a>) {
-    if found.enters(schema) {
+    if found.adds(schema) {
         found.schemas.push(OperationSchema {
             words,
             origin,
@@ -1276,6 +1508,16 @@ impl Names {
         }
     }
 
+    /// With the names of `schemas` and their [`pascal_case`] forms taken.
+    fn of(schemas: &Map<String, Value>) -> Self {
+        Self::new(
+            schemas
+                .keys()
+                .flat_map(|name| [name.clone(), pascal_case(name)])
+                .collect(),
+        )
+    }
+
     /// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
     /// `<name>3`, ... not taken, which it is added to. A component keeps its own name.
     fn unique(&mut self, words: &str) -> String {
@@ -1383,22 +1625,43 @@ impl Rewrite {
     /// its own (`E/enum/0` becomes `EEnum0`) and each `$ref` to the value names that component
     /// instead. Under a nested `$id` the copy would resolve its refs against another base, so
     /// the value and its refs stay as written there.
-    fn schemas(&self, schemas: &mut Map<String, Value>) -> Result<(), OpenApiError> {
+    ///
+    /// Each name of `copies` holds `null` in `schemas`: what applies to the schema it copies
+    /// applies to it.
+    fn schemas(
+        &self,
+        schemas: &mut Map<String, Value>,
+        copies: &Copies,
+    ) -> Result<(), OpenApiError> {
         let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
         // The base URIs met so far (each nested `$id` adds one); each node carries its index.
         let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
         let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
         // The fragments the `$ref`s name in `components/schemas`, as written.
         let mut named: Vec<String> = Vec::new();
-        let stack: Vec<(&mut Value, Option<usize>)> =
-            schemas.values_mut().map(|schema| (schema, start)).collect();
-        self.rewrite_schemas(stack, dialect, &mut bases, &mut named)?;
-        let mut taken: Names = Names::new(
-            schemas
-                .keys()
-                .flat_map(|name| [name.clone(), pascal_case(name)])
-                .collect(),
-        );
+        // Last use first, so the first error is the one every use written out would give, and then
+        // the fragments by first use, last first, for the same names below.
+        let mut uses: Vec<(usize, usize, &mut Value)> = schemas
+            .iter_mut()
+            .enumerate()
+            // A `null` (a copy's place) has nothing to rewrite.
+            .filter(|(_, (_, schema))| !schema.is_null())
+            .map(|(index, (name, schema))| {
+                let last: usize = copies.last_use.get(name).copied().unwrap_or(index);
+                (last, index, schema)
+            })
+            .collect();
+        uses.sort_unstable_by_key(|(last, _, _)| std::cmp::Reverse(*last));
+        let mut named_by: Vec<(usize, Vec<String>)> = Vec::new();
+        for (_, first, schema) in uses {
+            let mut fragments: Vec<String> = Vec::new();
+            self.rewrite_schemas(vec![(schema, start)], dialect, &mut bases, &mut fragments)?;
+            named_by.push((first, fragments));
+        }
+        named_by.sort_unstable_by_key(|(first, _)| std::cmp::Reverse(*first));
+        named.extend(named_by.into_iter().flat_map(|(_, fragments)| fragments));
+        // Built for the first copy: most documents have none.
+        let mut taken: Option<Names> = None;
         // Each `$ref` to a value with a rewritten copy (as rewritten above), and the copy's.
         let mut hoisted: BTreeMap<String, String> = BTreeMap::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -1407,12 +1670,12 @@ impl Rewrite {
                 continue;
             }
             let Some((name, pointer, base)) =
-                self.named_value(schemas, dialect, &fragment, &mut bases, start)
+                self.named_value(schemas, copies, dialect, &fragment, &mut bases, start)
             else {
                 continue;
             };
             let Some(value) = schemas
-                .get(&name)
+                .get(copies.holder(&name))
                 .and_then(|schema: &Value| schema.pointer(pointer.as_str()))
             else {
                 continue;
@@ -1425,6 +1688,7 @@ impl Rewrite {
             if copy == *value {
                 continue;
             }
+            let taken: &mut Names = taken.get_or_insert_with(|| Names::of(schemas));
             let component: String = taken.unique(&format!(
                 "{name} {}",
                 pointer.segments().collect::<Vec<&str>>().join(" ")
@@ -1473,6 +1737,7 @@ impl Rewrite {
     fn named_value(
         &self,
         schemas: &Map<String, Value>,
+        copies: &Copies,
         dialect: Dialect,
         fragment: &str,
         bases: &mut Vec<Uri>,
@@ -1489,7 +1754,7 @@ impl Rewrite {
             .collect::<Result<Vec<String>, _>>()
             .ok()?;
         let (name, rest) = tokens.split_first()?;
-        let mut node: &Value = schemas.get(name)?;
+        let mut node: &Value = schemas.get(copies.holder(name))?;
         let mut base: Option<usize> = start;
         let mut at: usize = 0;
         while at < rest.len() {
@@ -1826,8 +2091,9 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 mod tests {
     use super::{
         Converted, Found, LoadedOpenApi, Located, Locations, Names, Once, OpenApiKeywords,
-        OpenApiSource, convert_loaded, is_openapi_dialect, is_openapi_document,
-        is_openapi_object_field, pascal_case, schema_objects, to_json_schema,
+        OpenApiSource, Part, References, Rewrite, SchemaObject, Uses, convert_loaded,
+        document_operation_schemas, is_openapi_dialect, is_openapi_document,
+        is_openapi_object_field, pascal_case, push_schema, schema_objects, to_json_schema,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
@@ -1837,7 +2103,7 @@ mod tests {
         InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
     };
     use serde_json::{Map, Value, json};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
 
     fn openapi() -> JsonSchemaSettings {
@@ -1930,7 +2196,7 @@ mod tests {
         let get: &Value = &documents[0]["get"];
         let mut found: Found<'_> = Found {
             schemas: Vec::new(),
-            once: Some(Once::default()),
+            uses: Uses::Once(Once::default()),
         };
         let expected: [bool; 3] = [true, false, true];
         let actual: [bool; 3] = documents.each_ref().map(|item: &Value| {
@@ -3167,10 +3433,7 @@ mod tests {
 
     /// The definitions (or `$defs`) of `document` converted under [`included`].
     fn operation_definitions(document: Value, container: &str) -> Value {
-        to_json_schema(document, &included())
-            .expect("convert")
-            .document[container]
-            .clone()
+        definitions_and_origins(document, container, &included()).0
     }
 
     /// A 3.0 document whose `paths` hold the `/pets` operations below.
@@ -3203,7 +3466,8 @@ mod tests {
         container: &str,
         settings: &JsonSchemaSettings,
     ) -> (Value, BTreeMap<String, String>) {
-        let converted: Converted = to_json_schema(document, settings).expect("convert");
+        let mut converted: Converted = to_json_schema(document, settings).expect("convert");
+        converted.add_copies_to_document();
         let origins: BTreeMap<String, String> = converted
             .locations
             .origins
@@ -4415,6 +4679,206 @@ mod tests {
                 },
             }),
             "$defs",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Three operations whose `200` is `R`, a response whose schema is `schema`, around an
+    /// operation `getB2` whose request body is `body`.
+    fn shared_response(schema: &Value, body: &Value) -> Value {
+        let get = |id: &str| {
+            json!({"get": {
+                "operationId": id,
+                "responses": {"200": {"$ref": "#/components/responses/R"}},
+            }})
+        };
+        pets_30_with(
+            &json!({"responses": {"R": {"content": {"application/json": {"schema": schema}}}}}),
+            &json!({
+                "/a": get("getA"),
+                "/b": get("getB"),
+                "/b2": {"get": {
+                    "operationId": "getB2",
+                    "requestBody": {"content": {"application/json": {"schema": body}}},
+                }},
+                "/c": get("getC"),
+            }),
+        )
+    }
+
+    #[test]
+    fn a_schema_operations_share_is_converted_once() {
+        let expected: (Value, BTreeMap<String, String>) = (
+            json!({
+                "Pet": {"type": "object"},
+                "GetAResponse200": {"type": ["string", "null"]},
+                "GetB2Request": {"type": "integer"},
+            }),
+            ["GetBResponse200", "GetCResponse200"]
+                .map(|name| (name.to_string(), "GetAResponse200".to_string()))
+                .into(),
+        );
+        let converted: Converted = to_json_schema(
+            shared_response(
+                &json!({"type": "string", "nullable": true}),
+                &json!({"type": "integer"}),
+            ),
+            &included(),
+        )
+        .expect("convert");
+        let actual: (Value, BTreeMap<String, String>) = (
+            converted.document["definitions"].clone(),
+            converted.copies.first,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_component_that_is_a_number_stays_as_written() {
+        let mut document: Value =
+            shared_response(&json!({"type": "string"}), &json!({"type": "integer"}));
+        document["components"]["schemas"]["Pet"] = json!(0);
+        let expected: Value = json!(0);
+        let (definitions, _): (Value, BTreeMap<String, String>) =
+            definitions_and_origins(document, "definitions", &included());
+        let actual: Value = definitions["Pet"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_shared_part_is_read_once_and_added_for_each_use() {
+        let schema: Value = json!({"type": "string"});
+        let origin: Vec<String> = vec!["components".to_string(), "R".to_string()];
+        let mut found: Found<'_> = Found {
+            schemas: Vec::new(),
+            uses: Uses::Each(HashMap::new()),
+        };
+        let mut reads: usize = 0;
+        for words in ["a", "b", "c"] {
+            found
+                .read_shared(Part::Response, words, &origin, true, |found| {
+                    reads += 1;
+                    push_schema(format!("{words} x"), origin.clone(), &schema, found);
+                    Ok(())
+                })
+                .expect("read");
+        }
+        let expected: (usize, Vec<String>) = (1, ["a x", "b x", "c x"].map(str::to_string).into());
+        let actual: (usize, Vec<String>) = (
+            reads,
+            found
+                .schemas
+                .into_iter()
+                .map(|schema| schema.words)
+                .collect(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn every_kind_of_shared_part_is_read_once() {
+        let content = json!({"a/b": {"schema": {"type": "string"}}});
+        let operation = json!({
+            "parameters": [{"$ref": "#/components/parameters/P"}],
+            "requestBody": {"$ref": "#/components/requestBodies/B"},
+            "responses": {"200": {"$ref": "#/components/responses/R"}},
+        });
+        let document: Value = json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/a": {"$ref": "#/components/pathItems/I"},
+                "/b": {"$ref": "#/components/pathItems/I"},
+            },
+            "components": {
+                "pathItems": {"I": {"parameters": [], "get": operation, "put": operation}},
+                "parameters": {"P": {"name": "p", "in": "query", "schema": {"type": "string"}}},
+                "requestBodies": {"B": {"content": content}},
+                "responses": {"R": {"headers": {"H": {"$ref": "#/components/headers/H"}}}},
+                "headers": {"H": {"schema": {"type": "string"}}},
+            }
+        });
+        let Value::Object(map) = &document else {
+            unreachable!("an object");
+        };
+        let rewrite: Rewrite = Rewrite {
+            schema_object: SchemaObject::of(map).expect("3.1"),
+            container: "$defs",
+            names: BTreeSet::new(),
+            document_uri: None,
+            root: None,
+            nullable_ref: NullableRef::Ignored,
+            lenient_refs: false,
+            null_components: BTreeSet::new(),
+        };
+        let references: References<'_> = References {
+            document: &document,
+            rewrite: &rewrite,
+        };
+        let mut found: Found<'_> = Found {
+            schemas: Vec::new(),
+            uses: Uses::Each(HashMap::new()),
+        };
+        document_operation_schemas(&references, &mut found).expect("read");
+        let Uses::Each(parts) = &found.uses else {
+            unreachable!("made as `Each`");
+        };
+        let mut actual: Vec<String> = parts
+            .iter()
+            .map(|((part, at), schemas)| {
+                format!(
+                    "{part:?} {} {}",
+                    at.last().expect("a pointer"),
+                    schemas.len()
+                )
+            })
+            .collect();
+        actual.sort();
+        let expected: Vec<String> = [
+            "Content B 1",
+            "Operation get 3",
+            "Operation put 3",
+            "PathParameters I 0",
+            "Response R 1",
+            "SchemaOrContent H 1",
+            "SchemaOrContent P 1",
+        ]
+        .map(str::to_string)
+        .into();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_first_unsupported_reference_is_the_one_of_the_last_use() {
+        // `getC`'s copy of the shared schema comes after `getB2`'s, so its reference is reported.
+        let expected: OpenApiError = OpenApiError::UnsupportedReference {
+            reference: "#/components/headers/Shared".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            shared_response(
+                &json!({"$ref": "#/components/headers/Shared", "description": "d"}),
+                &json!({"$ref": "#/components/headers/Own", "description": "d"}),
+            ),
+            &included(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_into_a_copy_names_the_value_in_the_shared_schema() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "GetAResponse200": {"enum": [{"type": "string", "nullable": true}]},
+            "GetBResponse200": {"enum": [{"type": "string", "nullable": true}]},
+            "GetCResponse200": {"enum": [{"type": "string", "nullable": true}]},
+            "GetB2Request": {"items": {"$ref": "#/definitions/GetCResponse200Enum0"}},
+            "GetCResponse200Enum0": {"type": ["string", "null"]},
+        });
+        let actual: Value = operation_definitions(
+            shared_response(
+                &json!({"enum": [{"type": "string", "nullable": true}]}),
+                &json!({"items": {"$ref": "#/components/schemas/GetCResponse200/enum/0"}}),
+            ),
+            "definitions",
         );
         assert_eq!(expected, actual);
     }

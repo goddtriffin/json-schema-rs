@@ -219,7 +219,10 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   as JSON Schema does (`1` equals `1.0`). A target in another document, or that does not resolve, restates
   nothing. When the target is not sure (two schemas claim its URI, or the chain reaches a draft that
   evaluates the siblings), no sibling is reported. The rules that judge a keyword's value skip the ignored
-  ones; the typo and other-draft rules still read them.
+  ones; the typo and other-draft rules still read them. In `OpenAPI` 3.0 it also reports `nullable: true`
+  beside a `$ref`, which authors write to allow null (each of the 3 found in 648 `OpenAPI` 3.0 documents of
+  the harvested libraries meant that). It stays silent when `openapi_nullable_ref = AllowsNull` applies it or
+  the target has it too. `nullable: false` is the default, so nothing is lost.
 - **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
   evaluate. It looks through every keyword that applies in place (`allOf`, `anyOf`, `oneOf`, `if` / `then` /
   `else`, `dependentSchemas`) and through `$ref`s to a JSON Pointer in the document, counting a branch as
@@ -649,6 +652,13 @@ validation and codegen then see only JSON Schema.
   through another `$ref`, the callback adds nothing the second time. Callbacks that fan out to the same
   path item (`a` and `b` both naming `P1`, whose callbacks name `P2`, ...) are then read in time
   polynomial in the document's size, not exponential in its depth.
+
+  A part that a `$ref` leads to (operation, path-level parameters, request body, response, parameter,
+  header) is read once: each further use adds what the first read found, under its own words. A schema that
+  several uses share is converted and parsed once, under the first of its names in the converted
+  document, and the parsed model is cloned under the others, so the output is the same as reading each use. The
+  model still holds one copy per use, so memory grows with uses times schema size. A document with an
+  error in a schema is parsed again with every copy in place, so that each use reports it.
 
   A `paths` that is not an object is `OpenApiError::InvalidPaths`, a `webhooks` that is not an object
   `OpenApiError::InvalidWebhooks`; naming the setting under JSON Schema input is

@@ -15,7 +15,7 @@
 //! | `JSRS02006` | `items-array` | error | `{"items": [{}, {}]}` (2020-12) | 2020-12 writes a tuple as `prefixItems`. |
 //! | `JSRS02007` | `enum-with-const` | warning | `{"enum": [1, 2], "const": 1}` | `const` alone decides; `enum` is redundant or contradicts it. |
 //! | `JSRS02008` | `empty-combinator` | error | `{"anyOf": []}` | No draft allows an empty `allOf`, `anyOf` or `oneOf`. |
-//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 4 to 7 ignore the keywords beside a `$ref`. |
+//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 4 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
 //! | `JSRS02010` | `dependent-required-undeclared` | warning | `{"dependentRequired": {"a": ["b"]}, "properties": {"a": {}}, "additionalProperties": false}` | An object with `a` needs `b`, which is forbidden. |
 //! | `JSRS02011` | `required-unevaluated` | error | `{"required": ["b"], "unevaluatedProperties": false}` | The property is required, and nothing evaluates it, so it is forbidden: no object is valid. |
 //! | `JSRS02012` | `inapplicable-format` | warning | `{"type": "integer", "format": "email"}` | The format describes a type that `type` excludes, so it never applies. |
@@ -58,7 +58,7 @@ use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::opens_embedded_resource;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use crate::json_schema::{
-    DEFAULT_BASE_URI, InputFormat, JsonSchemaSettings, OpenApiError, OpenApiKeywords,
+    DEFAULT_BASE_URI, InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, OpenApiKeywords,
     SchemaObjects, SpecVersion, schema_objects,
 };
 use crate::number::json_equal;
@@ -96,6 +96,8 @@ pub enum LintRule {
     /// A keyword beside a `$ref` whose siblings are ignored: drafts 4 to 7, unless
     /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
     /// a keyword a reference points into and one that only restates the target's are not reported.
+    /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` is reported too, unless
+    /// [`JsonSchemaSettings::openapi_nullable_ref`] applies it.
     IgnoredRefSibling,
     /// A property `dependentRequired` (or an array in `dependencies`) names that
     /// `additionalProperties: false` forbids, as in [`LintRule::RequiredUndeclared`].
@@ -258,7 +260,9 @@ impl fmt::Display for LintFinding {
 /// once, at its location in that document, in the draft its `OpenAPI` version reads it in (draft
 /// 4 for 3.0, Draft 2020-12 or the document's `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI`
 /// Schema Object's own fields (`nullable`, `example`, `discriminator`...) are keywords there. Each
-/// is an entry point, so `unreachable-definition` does not run. Other settings do not apply.
+/// is an entry point, so `unreachable-definition` does not run. In 3.0, `ignored-ref-sibling`
+/// reports `nullable: true` beside a `$ref` unless [`JsonSchemaSettings::openapi_nullable_ref`]
+/// applies it. Other settings do not apply.
 ///
 /// Only `document` is read: the documents its `$ref`s name are neither loaded nor linted, so
 /// lint each of them, too.
@@ -620,6 +624,9 @@ struct SchemaNode<'a> {
     known: bool,
     /// The `OpenAPI` Schema Object fields that are keywords here.
     openapi: OpenApiKeywords,
+    /// Whether `nullable: true` beside a `$ref` is ignored: in `OpenAPI` 3.0, unless
+    /// [`JsonSchemaSettings::openapi_nullable_ref`] applies it.
+    ignores_nullable_ref: bool,
     /// The schema resource it belongs to: the one it or its nearest ancestor opens, else the
     /// document.
     resource: Rc<Resource<'a>>,
@@ -646,6 +653,8 @@ fn schema_nodes<'a>(
     resource: &Rc<Resource<'a>>,
     settings: &JsonSchemaSettings,
 ) -> Vec<SchemaNode<'a>> {
+    let ignores_nullable_ref: bool =
+        openapi == OpenApiKeywords::Oas30 && settings.openapi_nullable_ref == NullableRef::Ignored;
     let mut nodes: Vec<SchemaNode<'a>> = Vec::new();
     let mut stack: Vec<(JsonPointer, &'a Value, Dialect, bool, Rc<Resource<'a>>)> =
         vec![(at, start, dialect, known, Rc::clone(resource))];
@@ -686,6 +695,7 @@ fn schema_nodes<'a>(
             dialect,
             known,
             openapi,
+            ignores_nullable_ref,
             resource,
         });
     }
@@ -895,11 +905,12 @@ fn keyword_findings(
 }
 
 /// `ignored-ref-sibling` for `node`, whose `$ref` makes its siblings ignored: each other keyword
-/// of its draft. Not reported: what only annotates or identifies (tools read a `description`
-/// beside a `$ref`, and a root names itself with `$schema` and `$id`), definitions, and a keyword
-/// a reference points into, which all do their work whatever the validator ignores. Nor is a
-/// keyword that only restates what the schema the `$ref` ends at says (`"type": "object"` beside
-/// a `$ref` to an object), as nothing is lost, or one that might ([`RefEnd::Unsure`]).
+/// of its draft, and `OpenAPI` 3.0's `nullable: true` ([`SchemaNode::ignores_nullable_ref`]).
+/// Not reported: what only annotates or identifies (tools read a `description` beside a `$ref`,
+/// and a root names itself with `$schema` and `$id`), definitions, and a keyword a reference
+/// points into, which all do their work whatever the validator ignores. Nor is a keyword that
+/// only restates what the schema the `$ref` ends at says (`"type": "object"` beside a `$ref` to
+/// an object), as nothing is lost, or one that might ([`RefEnd::Unsure`]).
 fn ignored_ref_siblings<'a>(
     node: &'a SchemaNode<'a>,
     surroundings: &mut Surroundings<'a>,
@@ -917,9 +928,11 @@ fn ignored_ref_siblings<'a>(
             RefEnd::Nowhere => false,
             RefEnd::Unsure => true,
         };
+        let is_nullable: bool =
+            node.ignores_nullable_ref && key == "nullable" && *value == Value::Bool(true);
         if is_restated
             || key == "$ref"
-            || node.dialect.keyword(key).is_none()
+            || (node.dialect.keyword(key).is_none() && !is_nullable)
             || NON_ASSERTING.contains(&key.as_str())
             || ANNOTATIONS.contains(&key.as_str())
             || surroundings.is_pointed_into(value)
@@ -929,9 +942,14 @@ fn ignored_ref_siblings<'a>(
         findings.push(LintFinding {
             rule: LintRule::IgnoredRefSibling,
             location: node.at.push(key),
-            message: format!(
-                "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\""
-            ),
+            message: if is_nullable {
+                // Not an `allOf`: a `nullable` without a `type` beside it adds nothing either.
+                "\"nullable\" beside \"$ref\" is ignored; to allow null, set \"nullable\" on the schema the \"$ref\" names, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"".to_string()
+            } else {
+                format!(
+                    "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\""
+                )
+            },
         });
     }
 }
@@ -1845,7 +1863,7 @@ mod tests {
     use crate::diagnostics::Severity;
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{
-        InputFormat, JsonSchemaSettings, OpenApiError, RefSiblings, SpecVersion,
+        InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, RefSiblings, SpecVersion,
     };
 
     const DRAFT4: &str = "http://json-schema.org/draft-04/schema#";
@@ -2375,16 +2393,92 @@ mod tests {
             })
         };
         let expected: Vec<Found> = vec![
-            pairs(&[(
-                "/components/schemas/Pet/properties/name/minLength",
-                "ignored-ref-sibling",
-            )]),
+            pairs(&[
+                (
+                    "/components/schemas/Pet/properties/name/minLength",
+                    "ignored-ref-sibling",
+                ),
+                (
+                    "/components/schemas/Pet/properties/name/nullable",
+                    "ignored-ref-sibling",
+                ),
+            ]),
             Vec::new(),
         ];
         let actual: Vec<Found> = vec![
             found_with(&document("3.0.3"), &openapi()),
             found_with(&document("3.1.0"), &openapi()),
         ];
+        assert_eq!(expected, actual);
+    }
+
+    /// An `OpenAPI` 3.0 document whose `Pet` is a `$ref` to `Name` (`name`) with `nullable`.
+    fn nullable_ref_document(name: &serde_json::Value, nullable: bool) -> serde_json::Value {
+        json!({
+            "openapi": "3.0.3",
+            "paths": {},
+            "components": {"schemas": {
+                "Name": name,
+                "Pet": {"$ref": "#/components/schemas/Name", "nullable": nullable}
+            }}
+        })
+    }
+
+    #[test]
+    fn an_ignored_nullable_ref_says_how_to_allow_null() {
+        let expected: Vec<String> = vec![
+            "/components/schemas/Pet/nullable: \"nullable\" beside \"$ref\" is ignored; to allow null, set \"nullable\" on the schema the \"$ref\" names, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\" [ignored-ref-sibling]".to_string(),
+        ];
+        let actual: Vec<String> = lint(
+            &nullable_ref_document(&json!({"type": "string"}), true),
+            &openapi(),
+            &[],
+        )
+        .expect("an OpenAPI 3.0 document")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nullable_ref_that_loses_nothing_is_not_reported() {
+        let documents: [serde_json::Value; 2] = [
+            nullable_ref_document(&json!({"type": "string"}), false),
+            nullable_ref_document(&json!({"type": "string", "nullable": true}), true),
+        ];
+        let expected: [Found; 2] = [Vec::new(), Vec::new()];
+        let actual: [Found; 2] = documents.map(|document| found_with(&document, &openapi()));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nullable_ref_that_a_setting_applies_is_not_reported() {
+        let document: serde_json::Value = nullable_ref_document(&json!({"type": "string"}), true);
+        let settings: [JsonSchemaSettings; 2] = [
+            JsonSchemaSettings::builder()
+                .input_format(InputFormat::OpenApi)
+                .openapi_nullable_ref(NullableRef::AllowsNull)
+                .build(),
+            JsonSchemaSettings::builder()
+                .input_format(InputFormat::OpenApi)
+                .ref_siblings(RefSiblings::Evaluated)
+                .build(),
+        ];
+        let expected: [Found; 2] = [Vec::new(), Vec::new()];
+        let actual: [Found; 2] = settings.map(|settings| found_with(&document, &settings));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_beside_a_ref_is_an_extension_in_json_schema() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "definitions": {"a": {"type": "string"}},
+            "properties": {"b": {"$ref": "#/definitions/a", "nullable": true}}
+        });
+        let expected: Found = Vec::new();
+        let actual: Found = found(&schema);
         assert_eq!(expected, actual);
     }
 
