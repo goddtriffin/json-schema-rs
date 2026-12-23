@@ -37,14 +37,14 @@ pub use json_schema::{
 pub(crate) use keyword_value::ValueShape;
 pub use openapi::OpenApiSource;
 pub(crate) use openapi::{OpenApiKeywords, SchemaObjects, schema_objects};
-#[cfg(feature = "codegen")]
-pub(crate) use registry::RegistryDocumentKind;
 #[cfg(feature = "async")]
 pub use registry::{AsyncRetrieve, RetrieveFuture};
 pub use registry::{
     DEFAULT_BASE_URI, DereferenceError, OfflineRetriever, Registry, RegistryBuilder, RegistryError,
     RegistryErrors, Resolved, Retrieve, RetrieveError, Scope, UnknownRef,
 };
+#[cfg(feature = "codegen")]
+pub(crate) use registry::{ReferenceTargets, RegistryDocumentKind};
 #[cfg(feature = "http")]
 pub use retrievers::HttpRetriever;
 pub use retrievers::{FileRetriever, FileText, file_path, file_uri};

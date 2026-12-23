@@ -3,7 +3,7 @@
 
 use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
-use super::registry::{Uri, is_schema_content, parse_uri, resolve_ref, resolve_uri};
+use super::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
@@ -163,6 +163,25 @@ impl Locations {
         })
     }
 
+    /// `reference`, written in a document a `$ref` loaded and resolved to `resolved`, with its
+    /// fragment moved to where the converted root (at `root_uri`) holds the schema, when it is a
+    /// pointer into the root that the conversion moved (`api.json#/components/schemas/Pet` is
+    /// `api.json#/definitions/Pet`, and an operation schema's `#/paths/...` the definition it was
+    /// hoisted to). The part before `#` stays as written. `None` for any other reference.
+    fn convert_reference(&self, root_uri: &Uri, reference: &str, resolved: &Uri) -> Option<String> {
+        let (written, fragment) = reference.split_once('#')?;
+        if resolved.strip_fragment().normalize() != root_uri.strip_fragment().normalize() {
+            return None;
+        }
+        let pointer: JsonPointer =
+            JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()?;
+        let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
+        let converted: Vec<String> = self.convert(&segments)?;
+        let mut moved: String = format!("{written}#");
+        push_uri_fragment(converted.iter().map(String::as_str), &mut moved);
+        Some(moved)
+    }
+
     /// `pointer` (into the converted document) as a pointer into the `OpenAPI` document: one
     /// below a definition starts at the definition's origin instead, any other is unchanged.
     pub(crate) fn restore(&self, pointer: &JsonPointer) -> JsonPointer {
@@ -245,6 +264,18 @@ impl OpenApiSource {
             .segments()
             .map(str::to_string)
             .collect()
+    }
+
+    /// `reference`, back into the root from a document a `$ref` loaded, moved to where the
+    /// converted root holds what it names ([`Locations::convert_reference`]).
+    pub(crate) fn convert_reference(
+        &self,
+        root_uri: &Uri,
+        reference: &str,
+        resolved: &Uri,
+    ) -> Option<String> {
+        self.locations
+            .convert_reference(root_uri, reference, resolved)
     }
 }
 
@@ -511,10 +542,10 @@ pub(crate) struct LoadedOpenApi {
 /// fragment; a reference back into the root, `root_uri`, as written moves to where the converted
 /// root holds it; a `$schema` naming the `OpenAPI` dialect reads as Draft 2020-12) but stay where
 /// they are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
-/// Everywhere else in the document (parameters, responses, headers, paths), where the registry
-/// may still compile a schema it reaches, only a reference back into the root moves
-/// ([`Rewrite::root_references`]). `lenient_refs` is how its references are read
-/// ([`JsonSchemaSettings::lenient_refs`]).
+/// Everything else in the document (parameters, responses, headers, paths) stays as written: only
+/// the registry knows which of it is a schema, so it moves a reference back into the root where it
+/// reads one ([`OpenApiSource::convert_reference`]). `lenient_refs` is how the document's
+/// references are read ([`JsonSchemaSettings::lenient_refs`]).
 pub(crate) fn convert_loaded(
     document: &mut Map<String, Value>,
     uri: &Uri,
@@ -554,7 +585,6 @@ pub(crate) fn convert_loaded(
         },
         Some(_) => return Err(OpenApiError::InvalidComponents),
     }
-    rewrite.root_references(document);
     document.insert("$schema".to_string(), Value::String(schema_uri));
     Ok(LoadedOpenApi {
         keywords,
@@ -1588,102 +1618,6 @@ impl Rewrite {
         Ok(())
     }
 
-    /// In a document a `$ref` loaded ([`Rewrite::root`]): moves each `$ref` back into the root
-    /// ([`Rewrite::root_reference`]) found outside `components/schemas` (which
-    /// [`Rewrite::schemas`] reads), wherever the registry may compile one. A `$ref` to the
-    /// document enters its unknown keywords (`components`, `paths`), whose schemas the registry
-    /// classifies as its `discover_unknown` does, and so does this walk: an object is a schema
-    /// when it sits at a subschema position of a schema, or else when it holds a keyword of the
-    /// dialect. Below a schema, a data keyword's value (`enum`, `default`) is never entered, each
-    /// subschema position's schemas are (the entries of `properties` whatever their keys, so a
-    /// property named `type` or `enum` too), and an unknown keyword's value is classified again.
-    /// Any other object or array is a container whose values are classified. Each `$id` (draft
-    /// 4: `id`, ignored beside `$ref`) sets the base below it. The walk uses an explicit stack.
-    fn root_references(&self, document: &mut Map<String, Value>) {
-        let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
-        let id_keyword: &'static str = dialect.id_keyword();
-        let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
-        let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
-        // (value, base index, whether the value sits at a schema position of a schema).
-        let mut stack: Vec<(&mut Value, Option<usize>, bool)> = Vec::new();
-        for (key, value) in document.iter_mut() {
-            match (key.as_str(), value) {
-                ("components", Value::Object(components)) => stack.extend(
-                    components
-                        .iter_mut()
-                        .filter(|(key, _)| key.as_str() != "schemas")
-                        .map(|(_, value)| (value, start, false)),
-                ),
-                (_, value) => stack.push((value, start, false)),
-            }
-        }
-        while let Some((node, mut base, known_schema)) = stack.pop() {
-            let schema: bool = known_schema
-                || node
-                    .as_object()
-                    .is_some_and(|map| is_schema_content(map, dialect));
-            if !schema {
-                match node {
-                    Value::Object(map) => {
-                        stack.extend(map.values_mut().map(|value| (value, base, false)));
-                    }
-                    Value::Array(items) => {
-                        stack.extend(items.iter_mut().map(|item| (item, base, false)));
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            let Value::Object(map) = node else {
-                continue;
-            };
-            let ignores_id: bool =
-                self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
-            if let (Some(index), Some(Value::String(id)), false) =
-                (base, map.get(id_keyword), ignores_id)
-                && let Ok(uri) = resolve_uri(&bases[index], id)
-            {
-                bases.push(uri);
-                base = Some(bases.len() - 1);
-            }
-            let base_uri: Option<&Uri> = base.map(|index| &bases[index]);
-            if let Some(Value::String(reference)) = map.get_mut("$ref")
-                && !reference.starts_with('#')
-                && let Some(moved) = self.root_reference(reference, base_uri)
-            {
-                *reference = moved;
-            }
-            for (key, child) in map.iter_mut() {
-                let position: SubschemaPosition = match dialect.keyword(key) {
-                    // An unknown keyword: its value is classified again.
-                    None => {
-                        stack.push((child, base, false));
-                        continue;
-                    }
-                    // A data keyword (`enum`, `default`): never a schema position.
-                    Some(keyword) => match keyword.subschemas {
-                        None => continue,
-                        Some(position) => position,
-                    },
-                };
-                match (position, child) {
-                    (
-                        SubschemaPosition::Single | SubschemaPosition::SingleOrArray,
-                        child @ Value::Object(_),
-                    ) => stack.push((child, base, true)),
-                    (
-                        SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
-                        Value::Array(items),
-                    ) => stack.extend(items.iter_mut().map(|item| (item, base, true))),
-                    (SubschemaPosition::Map, Value::Object(entries)) => {
-                        stack.extend(entries.values_mut().map(|entry| (entry, base, true)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     /// `reference` as a fragment-only reference when it names the document itself: as written
     /// when it already is one, its fragment (`#` when it has none) when it resolves against
     /// `base` to the document's own URI (`petstore.yaml#/components/schemas/Pet` read from
@@ -1808,25 +1742,12 @@ impl Rewrite {
         }
     }
 
-    /// In a document a `$ref` loaded ([`Rewrite::root`]): `reference` with its fragment moved to
-    /// where the converted root holds the schema, when it resolves against `base` to a pointer
-    /// into the root that the conversion moved (`api.json#/components/schemas/Pet` is
-    /// `api.json#/definitions/Pet`, and an operation schema's `#/paths/...` the definition it was
-    /// hoisted to). The part before `#` stays as written. `None` for any other reference.
+    /// In a document a `$ref` loaded ([`Rewrite::root`]): `reference`, read against `base`, moved
+    /// to where the converted root holds the schema ([`Locations::convert_reference`]).
     fn root_reference(&self, reference: &str, base: Option<&Uri>) -> Option<String> {
         let ((root_uri, locations), base) = (self.root.as_ref()?, base?);
-        let (written, fragment) = reference.split_once('#')?;
         let resolved: Uri = resolve_ref(base, reference, self.lenient_refs).ok()?;
-        if resolved.strip_fragment().normalize() != root_uri.strip_fragment().normalize() {
-            return None;
-        }
-        let pointer: JsonPointer =
-            JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()?;
-        let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
-        let converted: Vec<String> = locations.convert(&segments)?;
-        let mut moved: String = format!("{written}#");
-        push_uri_fragment(converted.iter().map(String::as_str), &mut moved);
-        Some(moved)
+        locations.convert_reference(root_uri, reference, &resolved)
     }
 }
 
@@ -4956,12 +4877,12 @@ mod tests {
 
     #[test]
     fn lenient_reference_from_a_loaded_document_into_the_root_moves() {
-        let reference: Value = json!({"schema": {"$ref": "my api.json#/components/schemas/A<B>"}});
+        let reference: Value = json!({"$ref": "my api.json#/components/schemas/A<B>"});
         let mut document: Map<String, Value> = Map::new();
         document.insert("openapi".to_string(), json!("3.1.0"));
         document.insert(
             "components".to_string(),
-            json!({"parameters": {"P": reference}}),
+            json!({"schemas": {"P": reference}}),
         );
         let mut schemas: Map<String, Value> = Map::new();
         schemas.insert("A<B>".to_string(), json!({}));
@@ -4978,7 +4899,7 @@ mod tests {
         )
         .expect("converts");
         let expected: Value = json!({"$ref": "my api.json#/$defs/A%3CB%3E"});
-        let actual: Value = document["components"]["parameters"]["P"]["schema"].clone();
+        let actual: Value = document["components"]["schemas"]["P"].clone();
         assert_eq!(expected, actual);
     }
 }

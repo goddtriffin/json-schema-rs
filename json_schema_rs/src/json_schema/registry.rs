@@ -873,6 +873,9 @@ struct Document<'a> {
     /// Whether its `$ref`s are read leniently ([`JsonSchemaSettings::lenient_refs`]): the
     /// registry's settings say so, or the ones the document was parsed with.
     lenient_refs: bool,
+    /// Whether it is an `OpenAPI` document read as one because the root was, so its `$ref`s back
+    /// into the root name it as written ([`Registry::converted_reference`]).
+    loaded_openapi: bool,
     /// The values outside its schema positions whose schemas were discovered because a `$ref`
     /// entered them: the only ones whose own `$ref`s were resolved.
     entered: Vec<Entered>,
@@ -913,6 +916,9 @@ pub(crate) struct RegistryDocument<'r> {
     pub(crate) schema: SchemaRef<'r>,
     /// How it entered the registry.
     pub(crate) kind: RegistryDocumentKind,
+    /// The scope of its retrieval URI when its references are written otherwise to be read without
+    /// the `OpenAPI` root (see [`Registry::document_json`]).
+    loaded_openapi: Option<Scope>,
 }
 
 /// Where a `$ref` target's schema lives.
@@ -930,6 +936,10 @@ struct Target {
     pointer: Vec<String>,
     scope: Scope,
 }
+
+/// The JSON Pointers references go to in each document, by its index
+/// ([`Registry::reference_targets`]).
+pub(crate) type ReferenceTargets<'r> = HashMap<usize, Vec<&'r [String]>>;
 
 #[derive(Debug)]
 struct Resource {
@@ -1584,11 +1594,19 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 .as_object()
                 .and_then(|schema| schema.dialect_settings)
                 .is_some_and(|settings| settings.lenient_refs);
+        let loaded_openapi: bool = self.openapi.is_some()
+            && kind == Some(RegistryDocumentKind::Loaded)
+            && root
+                .schema_ref()
+                .as_object()
+                .and_then(|schema| schema.extensions.get("openapi"))
+                .is_some_and(Value::is_string);
         self.registry.documents.push(Document {
             root,
             scope,
             kind,
             lenient_refs,
+            loaded_openapi,
             entered: Vec::new(),
         });
         // A model the caller built (a borrowed root or parsed document, or an owned root) can
@@ -2206,11 +2224,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         {
             return Ok(());
         }
-        let target_uri: Result<Uri, BadRef> = resolve_ref(
-            &self.registry.resources[pending.scope.0].uri,
-            &pending.ref_str,
-            self.registry.lenient_refs(pending.scope),
-        );
+        let target_uri: Result<Uri, BadRef> =
+            self.registry.target_uri(pending.scope, &pending.ref_str);
         let known: Option<Scope> = match &target_uri {
             Ok(target_uri) => {
                 let resource_uri: Uri = without_fragment(target_uri);
@@ -3450,6 +3465,34 @@ impl<'a> Registry<'a> {
         self.documents[self.resources[scope.0].document].lenient_refs
     }
 
+    /// The URI that `reference`, a reference of a schema in `scope`, names.
+    fn target_uri(&self, scope: Scope, reference: &str) -> Result<Uri, BadRef> {
+        let base: &Uri = &self.resources[scope.0].uri;
+        let lenient: bool = self.lenient_refs(scope);
+        let written: Uri = resolve_ref(base, reference, lenient)?;
+        match self.converted_reference(scope, reference, &written) {
+            Some(converted) => resolve_ref(base, &converted, lenient),
+            None => Ok(written),
+        }
+    }
+
+    /// `reference`, a reference of a schema in `scope` that resolves to `resolved`, when it goes
+    /// from an `OpenAPI` document a `$ref` loaded back into the root as written: the reference to
+    /// where the converted root holds the schema ([`OpenApiSource::convert_reference`]). Asked
+    /// only of what the registry reads as a schema, so data spelled like a reference stays as it is.
+    fn converted_reference(&self, scope: Scope, reference: &str, resolved: &Uri) -> Option<String> {
+        if !self.documents[self.resources[scope.0].document].loaded_openapi {
+            return None;
+        }
+        let root: &Document<'a> = &self.documents[0];
+        root.root
+            .schema_ref()
+            .as_object()?
+            .openapi
+            .as_ref()?
+            .convert_reference(&self.resources[root.scope.0].uri, reference, resolved)
+    }
+
     /// The dialect of the resource `scope` is in.
     #[must_use]
     pub fn dialect(&self, scope: Scope) -> Dialect {
@@ -3554,6 +3597,7 @@ impl<'a> Registry<'a> {
                     uri: self.resources[document.scope.0].strict_uri(),
                     schema: document.root.schema_ref(),
                     kind: document.kind?,
+                    loaded_openapi: document.loaded_openapi.then_some(document.scope),
                 })
             })
             .collect();
@@ -3564,10 +3608,44 @@ impl<'a> Registry<'a> {
                     uri,
                     schema: schema.as_schema_ref(),
                     kind: RegistryDocumentKind::Loaded,
+                    loaded_openapi: None,
                 });
             }
         }
         out
+    }
+
+    /// Where every reference goes, by document.
+    pub(crate) fn reference_targets(&self) -> ReferenceTargets<'_> {
+        let mut targets: ReferenceTargets<'_> = HashMap::new();
+        for target in self.resources.iter().flat_map(|r| r.refs.values()) {
+            targets
+                .entry(self.resources[target.scope.0].document)
+                .or_default()
+                .push(&target.pointer);
+        }
+        targets
+    }
+
+    /// The JSON of `document` (one of [`Registry::embeddable_documents`]) for a registry given
+    /// these documents as JSON Schema: an `OpenAPI` document's references back into the root name
+    /// where the converted root holds each schema. `targets` is [`Registry::reference_targets`].
+    #[cfg(feature = "codegen")]
+    pub(crate) fn document_json(
+        &self,
+        document: &RegistryDocument<'_>,
+        targets: &ReferenceTargets<'_>,
+    ) -> Result<String, serde_json::Error> {
+        let schema: &JsonSchema = match document.schema {
+            SchemaRef::Bool(b) => return Ok(b.to_string()),
+            SchemaRef::Object(schema) => schema,
+        };
+        let Some(scope) = document.loaded_openapi else {
+            return serde_json::to_string(schema);
+        };
+        let mut value: Value = serde_json::to_value(schema)?;
+        bundle::rewrite_refs(self, &mut value, scope, None, targets);
+        serde_json::to_string(&value)
     }
 
     /// The retrieval URI of the document the resource `scope` is in, as
@@ -6462,6 +6540,41 @@ mod tests {
                 )
                 .is_ok();
                 (*version, *case, ok)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_reference_back_into_the_root_from_a_default_response_resolves() {
+        // `default` makes `responses` read as a schema, whose data keyword it then is, but the
+        // `$ref` into it names a schema.
+        let versions: [&str; 2] = ["3.0.3", "3.1.0"];
+        let expected: Vec<(Outcome, usize)> = vec![(Ok(()), 1); 2];
+        let actual: Vec<(Outcome, usize)> = versions
+            .iter()
+            .map(|version| {
+                let root: Value = json!({"openapi": version, "components": {"schemas": {
+                    "Pet": {"$ref": "common.json#/components/responses/default/content/a/schema"},
+                    "Tag": {"type": "string"}
+                }}});
+                let common: Value = json!({"openapi": version, "components": {"responses": {
+                    "default": {"description": "d", "content": {"a": {
+                        "schema": {"$ref": "api.json#/components/schemas/Tag"}
+                    }}}
+                }}});
+                let validate = |instance: &Value| {
+                    validate_with_back_reference(
+                        &root,
+                        &openapi_root("Pet"),
+                        common.clone(),
+                        instance,
+                    )
+                };
+                (
+                    validate(&json!("a")),
+                    validate(&json!(1)).err().map_or(0, |errors| errors.len()),
+                )
             })
             .collect();
         assert_eq!(expected, actual);
