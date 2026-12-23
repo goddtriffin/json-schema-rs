@@ -74,19 +74,26 @@ export function problemSection(problem: Problem, title: string, detail: string):
 }
 
 /**
- * Show `notice` over the bottom edge of `results`, in place of the one there. It comes after what the pane shows, and
- * the pane keeps its height (`--kept`; the stylesheet grows one too short for the notice), so nothing on screen moves.
- * Scrolling reaches what the notice covers.
+ * Show `notice` over the bottom edge of `results`, in place of the one there. It comes after what the pane shows, so
+ * scrolling reaches what it covers. The stylesheet takes its height (`--notice`, kept up to date here) back out of the
+ * pane's, so nothing on screen moves.
  */
 export function showNotice(results: HTMLElement, notice: Notice): void {
   results.querySelector(":scope > [data-notice]")?.remove();
-  results.style.setProperty("--kept", `${results.getBoundingClientRect().height}px`);
   const note: HTMLParagraphElement = document.createElement("p");
   note.className = "note";
   note.dataset.notice = "";
   note.setAttribute("role", "status");
   describe(note, notice.problem, notice.detail);
   results.append(note);
+  const fit = (): void => {
+    const height: number = note.getBoundingClientRect().height;
+    // Zero while the pane is hidden (or the notice is gone): the last height still holds.
+    if (height > 0) results.style.setProperty("--notice", `${height}px`);
+  };
+  // At once, so that no frame shows the pane grown; then whenever the notice wraps differently, or its pane shows again.
+  fit();
+  new ResizeObserver(fit).observe(note);
 }
 
 /** Why a share link that did not open did not. */

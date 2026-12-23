@@ -453,14 +453,15 @@ body:has(.pg) {
   margin: 0 0 10px;
 }
 
-// Why a share link could not be opened or made: over the pane's bottom edge, so it moves nothing. The pane keeps the
-// height it had without it (`--kept`, set by the script), where its height follows its content; one too short to show
-// the notice beside a line of results (a share refused under a one-line result) grows to fit both.
+// Why a share link could not be opened or made: over the pane's bottom edge, so it moves nothing. Where the pane's
+// height follows its content, the negative margin takes the notice's height (`--notice`, set by the script) back out.
 .results > [data-notice] {
   position: sticky;
-  bottom: 0;
+  // A pane's height can be a fraction of a pixel, which would show a line of the results below the notice.
+  bottom: -1px;
   left: 0;
-  margin: 0 -12px;
+  // Plus the pane's bottom padding, which goes below.
+  margin: 0 -12px calc(16px - var(--notice, 0px));
   padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface);
@@ -468,9 +469,17 @@ body:has(.pg) {
 }
 
 .results:has(> [data-notice]) {
-  flex-basis: max(var(--kept), 120px);
   // Sticky stops at the padding, and results would show below the notice.
   padding-bottom: 0;
+  // What the keyboard focuses scrolls clear of the notice.
+  scroll-padding-bottom: var(--notice, 0px);
+}
+
+// A pane too short for a line of results above the notice (a share refused under a one-line result) grows to fit both.
+.results:has(> [data-notice])::before {
+  content: "";
+  float: left;
+  height: calc(var(--notice, 0px) + 40px);
 }
 
 .jump {
@@ -662,7 +671,7 @@ body:has(.pg) {
 }
 
 .results--code > [data-notice] {
-  margin: 0;
+  margin: 0 0 calc(-1 * var(--notice, 0px));
 }
 
 // The generated Rust scrolls inside the output box (its embedded schema is one long line).

@@ -15,14 +15,16 @@ export function afterPress(target: EventTarget): (then: () => void) => void {
     pressed = true;
   }, { capture: true });
   // The browser sends `click` right after `mouseup`, before any timer.
-  target.addEventListener("mouseup", (): void => {
+  const end = (): void => {
     setTimeout((): void => {
       pressed = false;
       const then: (() => void) | null = waiting;
       waiting = null;
       then?.();
     });
-  }, { capture: true });
+  };
+  // A press that becomes a drag, or opens a context menu, may get no `mouseup`, and has no click to wait for.
+  for (const type of ["mouseup", "dragstart", "contextmenu"]) target.addEventListener(type, end, { capture: true });
   return (then: () => void): void => {
     if (pressed) waiting = then;
     else then();

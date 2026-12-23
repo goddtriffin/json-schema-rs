@@ -136,6 +136,8 @@ export function setUpLayout(root: HTMLElement): Layout {
   let left: boolean = false;
   root.addEventListener("focusin", (event: FocusEvent): void => {
     if (!(event.target as HTMLElement).matches("textarea")) return;
+    // A jump from the results into an editor comes back before they settled: they close over it all the same.
+    if (left) root.classList.remove("is-expanded");
     left = false;
     if (phonePortrait.matches) typing(true);
   });
