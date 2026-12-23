@@ -1092,7 +1092,7 @@ mod tests {
         let count: usize = 200_000;
         let mut verdicts: Verdicts = Verdicts::default();
         let verdict = |index: usize| Verdict {
-            valid: index % 2 == 0,
+            valid: index.is_multiple_of(2),
             depth: 1,
             levels: 1,
             work: 100,
@@ -1106,7 +1106,9 @@ mod tests {
             verdicts.scope = scope(index);
             verdicts.remember(compiled.root, 8, verdict(index));
         }
-        let expected: Vec<Option<bool>> = (0..count).map(|index| Some(index % 2 == 0)).collect();
+        let expected: Vec<Option<bool>> = (0..count)
+            .map(|index| Some(index.is_multiple_of(2)))
+            .collect();
         let actual: Vec<Option<bool>> = (0..count)
             .map(|index| {
                 verdicts.scope = scope(index);
@@ -1179,14 +1181,12 @@ mod tests {
         let mut verdicts: Verdicts = Verdicts::default();
         let node = compile(&json!({})).root;
         let mut work: u64 = REMEMBER_AFTER;
-        let mut lookups: u64 = 0;
-        for address in 0..1_000_000 {
+        for (lookups, address) in (0_u64..).zip(0..1_000_000) {
             work += 1;
             if let Some(resume) = verdicts.pause(work) {
                 work = resume;
                 assert!(lookups <= work / 16, "{lookups} lookups for {work} work");
             }
-            lookups += 1;
             assert!(verdicts.recall(node, address, 1, false).is_none());
         }
         assert!(verdicts.round > 8);
@@ -1195,8 +1195,8 @@ mod tests {
     #[test]
     fn an_evaluation_that_spans_a_pause_is_not_remembered() {
         // Remembering is given up in `before`, so nothing notes how deep `deep` goes, and `later`
-        // is work enough for it to start again. The second reference to `value` is entered deeper, where some depth
-        // limits still fit all but `deep`.
+        // is work enough for it to start again. The second reference to `value` is entered deeper,
+        // where some depth limits still fit all but `deep`.
         let schema: Value = json!({
             "allOf": [
                 {"properties": {"start": {"items": {"type": "integer"}}}},
