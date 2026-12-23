@@ -51,7 +51,7 @@ fn reference_evaluate(compiled: &CompiledSchema, instance: &Value, format: Outpu
         OutputFormat::Basic => match compiled.validate_unlimited(instance) {
             Err(errors) => Output::Basic(BasicOutput {
                 valid: false,
-                errors: basic(&errors),
+                errors: basic(errors),
                 annotations: Vec::new(),
             }),
             Ok(()) => Output::Basic(BasicOutput {
@@ -67,7 +67,7 @@ fn reference_evaluate(compiled: &CompiledSchema, instance: &Value, format: Outpu
             }),
         },
         OutputFormat::Detailed => match compiled.validate_unlimited(instance) {
-            Err(errors) => Output::Detailed(detailed(&errors)),
+            Err(errors) => Output::Detailed(detailed(errors)),
             Ok(()) => Output::Detailed(reference_trace(compiled, instance).map_or_else(
                 || OutputUnit {
                     valid: true,

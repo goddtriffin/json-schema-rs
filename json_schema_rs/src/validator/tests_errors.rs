@@ -3,7 +3,11 @@
 
 use super::instance::display_value;
 use super::packed::{Details, Packed, PackedKind, Packer, SchemaPath};
-use super::{CompiledSchema, ValidationError, ValidationErrorKind, ValidationErrorParts};
+use super::{
+    CompiledSchema, TypeValidationError, ValidationError, ValidationErrorKind,
+    ValidationErrorParts, best_match,
+};
+use crate::diagnostics::HasDiagnostic;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{Registry, Schema};
 use crate::validator::compiled::Kw;
@@ -147,6 +151,157 @@ fn printing_an_error_keeps_nothing() {
         false,
     );
     let actual: ([String; 2], bool) = (printed, error.is_read());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn printing_a_type_validation_error_keeps_nothing() {
+    let error: TypeValidationError =
+        TypeValidationError::Invalid(vec![pattern_error("y"), pattern_error("z")]);
+    let printed: String = error.to_string();
+    let expected: (String, Vec<bool>) = (
+        [
+            r#"/a~1b: string "y" does not match pattern "^x$""#,
+            r#"/a~1b: string "z" does not match pattern "^x$""#,
+        ]
+        .join("\n"),
+        vec![false; 2],
+    );
+    let actual: (String, Vec<bool>) = (printed, read_errors(&error));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn listing_the_problems_of_a_type_validation_error_keeps_nothing() {
+    let error: TypeValidationError = TypeValidationError::Invalid(vec![pattern_error("y")]);
+    let problems: Vec<(&'static str, String)> = error
+        .problems()
+        .into_iter()
+        .map(|(diagnostic, message)| (diagnostic.code, message))
+        .collect();
+    let expected: (Vec<(&'static str, String)>, Vec<bool>) = (
+        vec![(
+            crate::diagnostics::PATTERN.code,
+            r#"/a~1b: string "y" does not match pattern "^x$""#.to_string(),
+        )],
+        vec![false],
+    );
+    let actual: (Vec<(&'static str, String)>, Vec<bool>) = (problems, read_errors(&error));
+    assert_eq!(expected, actual);
+}
+
+/// Which errors of `error` keep built locations.
+fn read_errors(error: &TypeValidationError) -> Vec<bool> {
+    let TypeValidationError::Invalid(errors) = error else {
+        panic!("the instance is invalid");
+    };
+    errors.iter().map(ValidationError::is_read).collect()
+}
+
+/// A `false` schema's diagnostic depends on its keyword location.
+#[test]
+fn a_diagnostic_keeps_nothing() {
+    let schema: Value = json!({"properties": {"a": false}});
+    let found: Vec<ValidationError> = errors(&schema, &json!({"a": 1}));
+    let codes: Vec<&'static str> = found.iter().map(|error| error.diagnostic().code).collect();
+    let expected: (Vec<&'static str>, bool) = (vec![crate::diagnostics::PROPERTIES.code], false);
+    let actual: (Vec<&'static str>, bool) = (codes, found[0].is_read());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn picking_the_best_match_keeps_nothing() {
+    let schema: Value = json!({"anyOf": [{"type": "string"}, {"properties": {"a": {"const": 1}}}]});
+    let found: Vec<ValidationError> = errors(&schema, &json!({"a": {}}));
+    let best: &ValidationError = best_match(&found).expect("a best match");
+    let expected: (bool, bool, String) = (
+        false,
+        false,
+        "/a: value {} does not match const (expected: 1)".to_string(),
+    );
+    let actual: (bool, bool, String) = (found[0].is_read(), best.is_read(), best.to_string());
+    assert_eq!(expected, actual);
+}
+
+/// The kind of a numeric keyword's error is made with the error.
+#[test]
+fn reading_a_kind_made_with_the_error_builds_no_locations() {
+    let found: Vec<ValidationError> = errors(&json!({"minimum": 5}), &json!(1));
+    let kind: &ValidationErrorKind = found[0].kind();
+    let numeric: bool = matches!(kind, ValidationErrorKind::BelowMinimum { .. });
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (numeric, found[0].is_read());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn only_the_crash_guards_errors_are_guard_errors() {
+    let schema: Schema = Schema::try_from(&json!({"items": {"$ref": "#"}})).expect("valid schema");
+    let registry: Registry = Registry::new(&schema).expect("registry");
+    let depth: Vec<ValidationError> = CompiledSchema::builder()
+        .max_depth(Some(4))
+        .build(&registry)
+        .expect("schema compiles")
+        .validate(&json!([[[[]]]]))
+        .expect_err("nested too deep");
+    let pattern: ValidationError = ValidationError::new(
+        ValidationErrorKind::PatternMemoryLimitExceeded {
+            pattern: Arc::from("^x$"),
+            length: 9,
+            limit: 8,
+        },
+        JsonPointer::root(),
+        pointer(&["pattern"]),
+    );
+    let number: Vec<ValidationError> = errors(&json!({"minimum": 5}), &json!(1));
+    let expected: [bool; 4] = [true, true, false, false];
+    let actual: [bool; 4] =
+        [&depth[0], &pattern, &number[0], &pattern_error("y")].map(ValidationError::is_guard);
+    assert_eq!(expected, actual);
+}
+
+/// The absolute location of the one error of `schema`, wrapped so that `/a` leads to it.
+fn absolute_location(schema: &Value) -> Option<String> {
+    let mut found: Vec<ValidationError> = errors(schema, &json!({"a": 1}));
+    found
+        .pop()
+        .expect("one error")
+        .into_parts()
+        .absolute_keyword_location
+}
+
+#[test]
+fn the_absolute_location_starts_at_the_nearest_reference() {
+    let schema: Value = json!({
+        "$id": "https://example.com/root",
+        "properties": {"a": {"$ref": "outer"}},
+        "$defs": {
+            "outer": {"$id": "outer", "allOf": [{"$ref": "inner"}]},
+            "inner": {"$id": "inner", "allOf": [{"type": "string"}]}
+        }
+    });
+    let expected: Option<String> = Some("https://example.com/inner#/allOf/0/type".to_string());
+    let actual: Option<String> = absolute_location(&schema);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_error_no_reference_leads_to_has_no_absolute_location() {
+    let schema: Value =
+        json!({"$id": "https://example.com/root", "properties": {"a": {"type": "string"}}});
+    let expected: Option<String> = None;
+    let actual: Option<String> = absolute_location(&schema);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_reference_target_without_a_base_uri_gives_no_absolute_location() {
+    let schema: Value = json!({
+        "properties": {"a": {"$ref": "#/$defs/text"}},
+        "$defs": {"text": {"type": "string"}}
+    });
+    let expected: Option<String> = None;
+    let actual: Option<String> = absolute_location(&schema);
     assert_eq!(expected, actual);
 }
 
@@ -388,8 +543,8 @@ fn follow<'s>(root: &'s Value, location: &JsonPointer) -> (&'s Value, Option<Str
 fn eager_kind(root: &Value, instance: &Value, error: &ValidationError) -> ValidationErrorKind {
     let at: &str = &error.instance_location().to_string();
     let value: &Value = instance.pointer(at).expect("the location exists");
-    let member: Option<&str> = error.instance_location().segments().last();
-    if error.keyword_location().segments().last() == Some("additionalProperties") {
+    let member: Option<&str> = error.instance_location().last_segment();
+    if error.keyword_location().last_segment() == Some("additionalProperties") {
         return ValidationErrorKind::DisallowedAdditionalProperty {
             property: member.expect("a member").to_string(),
         };

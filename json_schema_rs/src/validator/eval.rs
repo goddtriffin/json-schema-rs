@@ -27,9 +27,11 @@ use super::compiled::{
 use super::content::{Content, ContentFailure};
 use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
-use super::instance::{Instance, InstanceObject, InstanceRef, push_display_value, type_name};
+use super::instance::{
+    Instance, InstanceObject, InstanceRef, display_len, push_display_value, type_name,
+};
 use super::name_index::{Property, PropertyTable};
-use super::packed::{Details, PackedKind, Packer, SchemaPath};
+use super::packed::{self, Details, PackedKind, Packer, SchemaPath};
 use super::recursion::{self, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{Scope, TypeSet};
@@ -833,18 +835,18 @@ fn contains_all_names<I: Instance>(object: &I::Object, names: &[Box<str>]) -> bo
 macro_rules! fail {
     ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $kind:expr) => {{
         if $mode::ALL {
-            $this.report::<$mode>($cx, $location, Some($keyword), |_| Details::from($kind));
+            $this.report::<$mode>($cx, $location, Some($keyword), 0, |_| Details::from($kind));
         }
         false
     }};
 }
 
 /// [`fail!`] for a kind that is rendered when it is read: `$make` appends the text the kind
-/// quotes to the packed error.
+/// quotes, about `$quoted` bytes, to the packed error.
 macro_rules! fail_packed {
-    ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $make:expr) => {{
+    ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $quoted:expr, $make:expr) => {{
         if $mode::ALL {
-            $this.report::<$mode>($cx, $location, Some($keyword), $make);
+            $this.report::<$mode>($cx, $location, Some($keyword), $quoted, $make);
         }
         false
     }};
@@ -1133,12 +1135,13 @@ impl CompiledSchema {
         cx: &mut Context,
         location: &Location<'_>,
         keyword: Option<Kw>,
+        quoted: usize,
         make: impl FnOnce(&mut String) -> Details,
     ) {
         if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
             return;
         }
-        let error: ValidationError = self.pack(location, keyword.map(KeywordRef::Kw), make);
+        let error: ValidationError = self.pack(location, keyword.map(KeywordRef::Kw), quoted, make);
         cx.record::<M>(error);
     }
 
@@ -1150,24 +1153,32 @@ impl CompiledSchema {
         keyword: Option<Kw>,
         kind: ValidationErrorKind,
     ) -> ValidationError {
-        self.pack(location, keyword.map(KeywordRef::Kw), |_| kind.into())
+        self.pack(location, keyword.map(KeywordRef::Kw), 0, |_| kind.into())
     }
 
     /// The error of `keyword` evaluated at `location`, its steps copied into one buffer; `make`
-    /// appends the text its kind quotes.
+    /// appends the text its kind quotes, about `quoted` bytes.
     fn pack(
         &self,
         location: &Location<'_>,
         keyword: Option<KeywordRef<'_>>,
+        quoted: usize,
         make: impl FnOnce(&mut String) -> Details,
     ) -> ValidationError {
-        // Room for each step's tags, numbers and name, and for a short text.
-        let mut room: usize = 40;
+        // The buffer lives as long as the error, so it has room for what is written, and no more.
+        let mut room: usize = packed::text_room(quoted)
+            + match keyword {
+                Some(KeywordRef::Custom(name)) => packed::name_room(name),
+                _ => 2,
+            };
         let mut cursor: Option<&Location<'_>> = Some(location);
         while let Some(frame) = cursor {
             room += match frame.step {
-                Step::Key(key, _) => 8 + key.len(),
-                _ => 8,
+                Step::Root => 0,
+                Step::Key(key, via) => packed::name_room(key) + self.schema_path(via).room(),
+                Step::Index(index, via) => packed::index_room(index) + self.schema_path(via).room(),
+                Step::InPlace(via) => 1 + self.schema_path(via).room(),
+                Step::Ref { .. } => 2,
             };
             cursor = frame.parent;
         }
@@ -1197,6 +1208,11 @@ impl CompiledSchema {
         let base: Option<Arc<str>> =
             nearest.and_then(|target| self.target_uris.get(&target).cloned());
         let (packed, details) = steps.finish(base, make);
+        #[cfg(test)]
+        assert!(
+            packed.steps_len() + packed::text_room(quoted) <= room,
+            "a step took more room than was counted"
+        );
         #[cfg(test)]
         assert_eq!(
             self.locations(
@@ -2341,7 +2357,7 @@ impl CompiledSchema {
             message,
         };
         let error: ValidationError =
-            self.pack(location, Some(KeywordRef::Custom(&custom.name)), |_| {
+            self.pack(location, Some(KeywordRef::Custom(&custom.name)), 0, |_| {
                 kind.into()
             });
         cx.record::<M>(error);
@@ -2483,7 +2499,7 @@ impl CompiledSchema {
 
     fn false_schema<M: Mode, I: Instance>(&self, at: At<'_, '_, I>, cx: &mut Context) -> bool {
         if M::ALL {
-            self.report::<M>(cx, at.location, None, |_| PackedKind::FalseSchema.into());
+            self.report::<M>(cx, at.location, None, 0, |_| PackedKind::FalseSchema.into());
         }
         false
     }
@@ -2494,7 +2510,7 @@ impl CompiledSchema {
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
-        fail_packed!(M, self, cx, at.location, Kw::Type, |_| {
+        fail_packed!(M, self, cx, at.location, Kw::Type, 0, |_| {
             Details::from(PackedKind::Type {
                 expected: types,
                 got: type_name(at.instance),
@@ -2509,10 +2525,18 @@ impl CompiledSchema {
         cx: &mut Context,
     ) -> bool {
         number::json_equal(at.instance, &expected.value)
-            || fail_packed!(M, self, cx, at.location, Kw::Const, |text| {
-                push_display_value(at.instance, text);
-                Details::from(PackedKind::Const(Arc::clone(expected.display())))
-            })
+            || fail_packed!(
+                M,
+                self,
+                cx,
+                at.location,
+                Kw::Const,
+                display_len(at.instance),
+                |text| {
+                    push_display_value(at.instance, text);
+                    Details::from(PackedKind::Const(Arc::clone(expected.display())))
+                }
+            )
     }
 
     fn enum_check<M: Mode, I: Instance>(
@@ -2522,10 +2546,18 @@ impl CompiledSchema {
         cx: &mut Context,
     ) -> bool {
         self.enum_list(id).contains(at.instance)
-            || fail_packed!(M, self, cx, at.location, Kw::Enum, |text| {
-                push_display_value(at.instance, text);
-                Details::from(PackedKind::Enum(Arc::clone(self.enum_display(id))))
-            })
+            || fail_packed!(
+                M,
+                self,
+                cx,
+                at.location,
+                Kw::Enum,
+                display_len(at.instance),
+                |text| {
+                    push_display_value(at.instance, text);
+                    Details::from(PackedKind::Enum(Arc::clone(self.enum_display(id))))
+                }
+            )
     }
 
     fn numeric<M: Mode, I: Instance>(
@@ -2663,13 +2695,13 @@ impl CompiledSchema {
                     return false;
                 };
                 matched
-                    || fail_packed!(M, self, cx, at.location, Kw::Pattern, |text| {
+                    || fail_packed!(M, self, cx, at.location, Kw::Pattern, s.len(), |text| {
                         Details::quoting(PackedKind::Pattern(Arc::clone(&pattern.source)), s, text)
                     })
             }
             Keyword::Format(format) => {
                 format.is_valid(s)
-                    || fail_packed!(M, self, cx, at.location, Kw::Format, |text| {
+                    || fail_packed!(M, self, cx, at.location, Kw::Format, s.len(), |text| {
                         Details::quoting(PackedKind::Format(format.name()), s, text)
                     })
             }
@@ -2754,10 +2786,18 @@ impl CompiledSchema {
             Keyword::UniqueItems => match first_duplicate(items) {
                 None => true,
                 Some(duplicate) => {
-                    fail_packed!(M, self, cx, at.location, Kw::UniqueItems, |text| {
-                        push_display_value(duplicate, text);
-                        Details::from(PackedKind::DuplicateItems)
-                    })
+                    fail_packed!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        Kw::UniqueItems,
+                        display_len(duplicate),
+                        |text| {
+                            push_display_value(duplicate, text);
+                            Details::from(PackedKind::DuplicateItems)
+                        }
+                    )
                 }
             },
             _ => true,
@@ -2860,6 +2900,7 @@ impl CompiledSchema {
                                     cx,
                                     &at.location.key(key, Via::None),
                                     Kw::AdditionalProperties,
+                                    key.len(),
                                     |text| {
                                         Details::quoting(PackedKind::AdditionalProperty, key, text)
                                     }
@@ -2941,6 +2982,7 @@ impl CompiledSchema {
                 cx,
                 at.location,
                 Kw::Required,
+                name.len(),
                 |text| { Details::quoting(PackedKind::MissingRequired, name, text) }
             ))
     }
@@ -3204,7 +3246,7 @@ impl CompiledSchema {
                     .flat_map(|required| &required.names)
                     .filter(|name| missing(name))
                 {
-                    self.report::<M>(cx, at.location, Some(Kw::Required), |text| {
+                    self.report::<M>(cx, at.location, Some(Kw::Required), name.len(), |text| {
                         Details::quoting(PackedKind::MissingRequired, name, text)
                     });
                 }
@@ -3217,6 +3259,7 @@ impl CompiledSchema {
                         cx,
                         &at.location.key(key, Via::None),
                         Some(Kw::AdditionalProperties),
+                        key.len(),
                         |text| Details::quoting(PackedKind::AdditionalProperty, key, text),
                     );
                 }
@@ -3412,6 +3455,7 @@ impl CompiledSchema {
                         cx,
                         &at.location.key(key, Via::None),
                         Kw::UnevaluatedProperties,
+                        key.len(),
                         |text| { Details::quoting(PackedKind::UnevaluatedProperty, key, text) }
                     )
                 } else {
@@ -3803,7 +3847,7 @@ impl CompiledSchema {
             return;
         }
         if M::TRACE {
-            self.report::<M>(cx, at.location, Some(keyword), |_| {
+            self.report::<M>(cx, at.location, Some(keyword), 0, |_| {
                 Details::from(ValidationErrorKind::NoSubschemaMatched {
                     subschema_count: nodes.len(),
                     causes: traced,
@@ -3817,7 +3861,7 @@ impl CompiledSchema {
             self.eval::<Collect, _>(*node, at.instance, &branch, cx, None);
         }
         let causes: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
-        self.report::<M>(cx, at.location, Some(keyword), |_| {
+        self.report::<M>(cx, at.location, Some(keyword), 0, |_| {
             Details::from(ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: nodes.len(),
                 causes,

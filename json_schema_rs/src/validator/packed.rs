@@ -48,6 +48,16 @@ impl SchemaPath<'_> {
         }
     }
 
+    /// The bytes [`push`](Self::push) writes.
+    pub(super) const fn room(self) -> usize {
+        match self {
+            SchemaPath::None => 0,
+            SchemaPath::Keyword(_) | SchemaPath::Member(_) => 1,
+            SchemaPath::Index(_, index) => index_room(index as usize),
+            SchemaPath::Name(_, name) => name_room(name),
+        }
+    }
+
     fn push(self, out: &mut String) {
         match self {
             SchemaPath::None => {}
@@ -75,6 +85,24 @@ pub(super) struct Packed {
     steps: usize,
     /// The absolute URI of the nearest reference's target, `#` included.
     base: Option<Arc<str>>,
+}
+
+/// The bytes a step takes for `name` and its tag, when the name is under 4 KiB.
+pub(super) const fn name_room(name: &str) -> usize {
+    2 + name.len() + (name.len() >= 0x40) as usize
+}
+
+/// The bytes a step takes for `index` and its tag.
+pub(super) const fn index_room(index: usize) -> usize {
+    match index.checked_ilog10() {
+        None => 3,
+        Some(more_digits) => 3 + more_digits as usize,
+    }
+}
+
+/// The bytes a quoted text of `len` bytes takes in the buffer.
+pub(super) const fn text_room(len: usize) -> usize {
+    if len > TEXT_LIMIT { 0 } else { len }
 }
 
 /// Writes an error's steps, the failing keyword first.
@@ -181,8 +209,8 @@ fn push_index(mut n: usize, out: &mut String) {
 }
 
 /// Pointer segments, leaf first: on the stack until there are many.
-struct Segments<'a> {
-    inline: [&'a str; 24],
+pub(super) struct Segments<'a> {
+    inline: [&'a str; 12],
     len: usize,
     /// Every segment, once `inline` is full.
     heap: Vec<&'a str>,
@@ -191,7 +219,7 @@ struct Segments<'a> {
 impl<'a> Segments<'a> {
     const fn new() -> Self {
         Segments {
-            inline: [""; 24],
+            inline: [""; 12],
             len: 0,
             heap: Vec::new(),
         }
@@ -213,7 +241,7 @@ impl<'a> Segments<'a> {
         JsonPointer::from_segments(self.as_slice().iter().rev().copied())
     }
 
-    fn as_slice(&self) -> &[&'a str] {
+    pub(super) fn as_slice(&self) -> &[&'a str] {
         if self.heap.is_empty() {
             &self.inline[..self.len]
         } else {
@@ -271,16 +299,41 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The steps read back as pointer segments.
-struct Paths<'a> {
-    instance: Segments<'a>,
-    schema: Segments<'a>,
+impl<'a> From<&'a JsonPointer> for Segments<'a> {
+    fn from(pointer: &'a JsonPointer) -> Segments<'a> {
+        let mut segments: Segments<'a> = Segments::new();
+        for segment in pointer.segments() {
+            segments.push(segment);
+        }
+        if segments.heap.is_empty() {
+            segments.inline[..segments.len].reverse();
+        } else {
+            segments.heap.reverse();
+        }
+        segments
+    }
+}
+
+/// An error's locations as segments, read without building the pointers.
+pub(super) struct Paths<'a> {
+    pub(super) instance: Segments<'a>,
+    pub(super) schema: Segments<'a>,
     /// How many schema segments come after the nearest reference, when one was crossed.
     after_ref: Option<usize>,
 }
 
+impl<'a> From<&'a UnitLocations> for Paths<'a> {
+    fn from(locations: &'a UnitLocations) -> Paths<'a> {
+        Paths {
+            instance: Segments::from(&locations.instance_location),
+            schema: Segments::from(&locations.keyword_location),
+            after_ref: None,
+        }
+    }
+}
+
 impl Packed {
-    fn paths(&self) -> Paths<'_> {
+    pub(super) fn paths(&self) -> Paths<'_> {
         let steps: &str = &self.buffer[..self.steps];
         let mut paths: Paths<'_> = Paths {
             instance: Segments::new(),
@@ -320,12 +373,11 @@ impl Packed {
             keyword_location: paths.schema.pointer(),
             absolute_keyword_location: paths.after_ref.zip(self.base.as_deref()).map(
                 |(count, base): (usize, &str)| {
-                    let mut uri: String = String::with_capacity(base.len() + 64);
+                    let path: &[&str] = &paths.schema.as_slice()[..count];
+                    let room: usize = path.iter().map(|segment| 1 + segment.len()).sum();
+                    let mut uri: String = String::with_capacity(base.len() + room);
                     uri.push_str(base);
-                    json_pointer::push_uri_fragment(
-                        paths.schema.as_slice()[..count].iter().rev().copied(),
-                        &mut uri,
-                    );
+                    json_pointer::push_uri_fragment(path.iter().rev().copied(), &mut uri);
                     uri
                 },
             ),
@@ -335,6 +387,11 @@ impl Packed {
     /// The locations and `kind`, built.
     pub(super) fn details(&self, kind: &PackedKind) -> (UnitLocations, ValidationErrorKind) {
         (self.locations(), kind.build(self.text()))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn steps_len(&self) -> usize {
+        self.steps
     }
 
     /// The text the error's kind quotes.
@@ -399,6 +456,62 @@ pub(super) enum PackedKind {
     Enum(Arc<[String]>),
     Const(Arc<str>),
     DuplicateItems,
+}
+
+/// What an error says about whether its value is of the kind a schema describes.
+#[derive(Clone, Copy)]
+pub(super) enum KindTest {
+    /// Nothing.
+    None,
+    /// The value's type is rejected, or the schema is `false`.
+    Type,
+    /// A tag, a `const` or a single-value `enum`, rejects the value.
+    Tag,
+}
+
+impl KindTest {
+    const fn of_enum(allowed: &[String]) -> KindTest {
+        if allowed.len() == 1 {
+            KindTest::Tag
+        } else {
+            KindTest::None
+        }
+    }
+}
+
+impl From<&ValidationErrorKind> for KindTest {
+    fn from(kind: &ValidationErrorKind) -> KindTest {
+        match kind {
+            ValidationErrorKind::ExpectedObject { .. }
+            | ValidationErrorKind::ExpectedString { .. }
+            | ValidationErrorKind::ExpectedInteger { .. }
+            | ValidationErrorKind::ExpectedNumber { .. }
+            | ValidationErrorKind::ExpectedArray { .. }
+            | ValidationErrorKind::ExpectedBoolean { .. }
+            | ValidationErrorKind::ExpectedNull { .. }
+            | ValidationErrorKind::ExpectedType { .. }
+            | ValidationErrorKind::FalseSchema => KindTest::Type,
+            ValidationErrorKind::NotConst { .. } => KindTest::Tag,
+            ValidationErrorKind::NotInEnum { allowed, .. } => KindTest::of_enum(allowed),
+            _ => KindTest::None,
+        }
+    }
+}
+
+impl From<&PackedKind> for KindTest {
+    fn from(kind: &PackedKind) -> KindTest {
+        match kind {
+            PackedKind::FalseSchema | PackedKind::Type { .. } => KindTest::Type,
+            PackedKind::Const(_) => KindTest::Tag,
+            PackedKind::Enum(allowed) => KindTest::of_enum(allowed),
+            PackedKind::MissingRequired
+            | PackedKind::AdditionalProperty
+            | PackedKind::UnevaluatedProperty
+            | PackedKind::Pattern(_)
+            | PackedKind::Format(_)
+            | PackedKind::DuplicateItems => KindTest::None,
+        }
+    }
 }
 
 impl PackedKind {

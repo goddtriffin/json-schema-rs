@@ -1,6 +1,7 @@
 use super::compiled::CompileErrors;
 use super::eval::UnitLocations;
-use super::packed::{Details, Packed};
+use super::packed::{Details, KindTest, Packed, Paths};
+use crate::diagnostics::Diagnostic;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{RegistryErrors, TypeSet};
 use crate::shown::shown_key;
@@ -107,9 +108,12 @@ impl From<CompileErrors> for SchemaError {
 /// URI with a JSON Pointer fragment, after the last reference followed
 /// (`https://example.com/schemas/common#/$defs/count/minimum`).
 ///
-/// The locations and the kind are built when one of them is first read and then kept, so errors
-/// nobody reads cost little; printing an error keeps nothing. [`into_parts`](Self::into_parts)
-/// takes them out of the error without copying.
+/// Errors nobody reads cost little: the locations are built when one of them is first read, all
+/// three together, and then kept. So is the kind, with the locations, unless it was made with the
+/// error (one that holds only numbers, causes, a custom message or a long text), in which case
+/// reading it builds nothing. Printing an error or asking for its
+/// [diagnostic](crate::HasDiagnostic) keeps nothing. [`into_parts`](Self::into_parts) takes the
+/// details out of the error without copying.
 #[derive(Clone)]
 pub struct ValidationError {
     /// Where the evaluator was. The root when the error was made from its locations.
@@ -145,14 +149,14 @@ impl ValidationError {
                 keyword_location,
                 absolute_keyword_location: None,
             },
-            Box::new(kind),
+            kind,
         )
     }
 
-    fn from_locations(locations: UnitLocations, kind: Box<ValidationErrorKind>) -> ValidationError {
+    fn from_locations(locations: UnitLocations, kind: ValidationErrorKind) -> ValidationError {
         ValidationError {
             packed: Packed::default(),
-            details: Details::Kind(kind, OnceLock::from(Box::new(locations))),
+            details: Details::Kind(Box::new(kind), OnceLock::from(Box::new(locations))),
         }
     }
 
@@ -173,26 +177,23 @@ impl ValidationError {
     }
 
     fn with_locations(self, change: impl FnOnce(&mut UnitLocations)) -> ValidationError {
-        let (mut locations, kind): (UnitLocations, Box<ValidationErrorKind>) = self.into_details();
+        let (mut locations, kind): (UnitLocations, ValidationErrorKind) = self.into_details();
         change(&mut locations);
         ValidationError::from_locations(locations, kind)
     }
 
-    fn into_details(self) -> (UnitLocations, Box<ValidationErrorKind>) {
+    fn into_details(self) -> (UnitLocations, ValidationErrorKind) {
         let packed: Packed = self.packed;
         match self.details {
             Details::Kind(kind, locations) => (
                 locations
                     .into_inner()
                     .map_or_else(|| packed.locations(), |locations| *locations),
-                kind,
+                *kind,
             ),
-            Details::Packed(kind, details) => {
-                let (locations, kind): (UnitLocations, ValidationErrorKind) = details
-                    .into_inner()
-                    .map_or_else(|| packed.details(&kind), |details| *details);
-                (locations, Box::new(kind))
-            }
+            Details::Packed(kind, details) => details
+                .into_inner()
+                .map_or_else(|| packed.details(&kind), |details| *details),
         }
     }
 
@@ -212,35 +213,85 @@ impl ValidationError {
     /// The instance location and the kind, for printing: built without keeping them when they
     /// were not read yet.
     pub(super) fn peek(&self) -> (Cow<'_, JsonPointer>, Cow<'_, ValidationErrorKind>) {
-        let (location, kind): (Option<&JsonPointer>, Cow<'_, ValidationErrorKind>) =
-            match &self.details {
-                Details::Kind(kind, locations) => (
-                    locations.get().map(|read| &read.instance_location),
-                    Cow::Borrowed(kind),
-                ),
-                Details::Packed(kind, details) => match details.get().map(AsRef::as_ref) {
-                    Some((locations, kind)) => {
-                        (Some(&locations.instance_location), Cow::Borrowed(kind))
-                    }
-                    None => (None, Cow::Owned(kind.build(self.packed.text()))),
-                },
-            };
-        let location: Cow<'_, JsonPointer> = match location {
-            Some(location) => Cow::Borrowed(location),
+        let location: Cow<'_, JsonPointer> = match self.kept_locations() {
+            Some(locations) => Cow::Borrowed(&locations.instance_location),
             None => Cow::Owned(self.packed.instance_location()),
         };
-        (location, kind)
+        (location, self.peek_kind())
+    }
+
+    /// [`peek`](Self::peek)'s kind.
+    fn peek_kind(&self) -> Cow<'_, ValidationErrorKind> {
+        match &self.details {
+            Details::Kind(kind, _) => Cow::Borrowed(kind),
+            Details::Packed(kind, details) => match details.get() {
+                Some(details) => Cow::Borrowed(&details.1),
+                None => Cow::Owned(kind.build(self.packed.text())),
+            },
+        }
+    }
+
+    /// The keyword location, built without keeping it when it was not read yet.
+    pub(super) fn peek_keyword_location(&self) -> Cow<'_, JsonPointer> {
+        match self.kept_locations() {
+            Some(locations) => Cow::Borrowed(&locations.keyword_location),
+            None => Cow::Owned(self.packed.locations().keyword_location),
+        }
+    }
+
+    /// The locations as segments, borrowed from the error: nothing is built or kept.
+    pub(super) fn paths(&self) -> Paths<'_> {
+        self.kept_locations()
+            .map_or_else(|| self.packed.paths(), Paths::from)
+    }
+
+    /// Whether the error is an `anyOf`'s or `oneOf`'s: its kind is always built with it.
+    pub(super) fn is_combinator(&self) -> bool {
+        matches!(
+            &self.details,
+            Details::Kind(kind, _) if matches!(
+                **kind,
+                ValidationErrorKind::NoSubschemaMatched { .. }
+                    | ValidationErrorKind::MultipleSubschemasMatched { .. }
+            )
+        )
+    }
+
+    /// The errors of the branches, when the error is an `anyOf`'s or `oneOf`'s no branch matched.
+    pub(super) fn causes(&self) -> Option<&[ValidationError]> {
+        match &self.details {
+            Details::Kind(kind, _) => match &**kind {
+                ValidationErrorKind::NoSubschemaMatched { causes, .. } => Some(causes),
+                _ => None,
+            },
+            Details::Packed(..) => None,
+        }
+    }
+
+    pub(super) fn kind_test(&self) -> KindTest {
+        match &self.details {
+            Details::Kind(kind, _) => KindTest::from(&**kind),
+            Details::Packed(kind, _) => KindTest::from(kind),
+        }
+    }
+
+    /// The locations, when they were read.
+    fn kept_locations(&self) -> Option<&UnitLocations> {
+        match &self.details {
+            Details::Kind(_, locations) => locations.get().map(AsRef::as_ref),
+            Details::Packed(_, details) => details.get().map(|details| &details.0),
+        }
     }
 
     /// The error's locations and kind, moved out of it.
     #[must_use]
     pub fn into_parts(self) -> ValidationErrorParts {
-        let (locations, kind): (UnitLocations, Box<ValidationErrorKind>) = self.into_details();
+        let (locations, kind): (UnitLocations, ValidationErrorKind) = self.into_details();
         ValidationErrorParts {
             instance_location: locations.instance_location,
             keyword_location: locations.keyword_location,
             absolute_keyword_location: locations.absolute_keyword_location,
-            kind: *kind,
+            kind,
         }
     }
 
@@ -281,13 +332,10 @@ impl ValidationError {
         }
     }
 
-    /// Whether a detail was read, and so built and kept.
+    /// Whether the locations were built and kept.
     #[cfg(test)]
     pub(super) fn is_read(&self) -> bool {
-        match &self.details {
-            Details::Kind(_, locations) => locations.get().is_some(),
-            Details::Packed(_, details) => details.get().is_some(),
-        }
+        self.kept_locations().is_some()
     }
 
     /// Whether the kind is built from the text in the error's buffer.
@@ -1018,8 +1066,18 @@ impl crate::diagnostics::HasDiagnostic for SchemaError {
 /// `contains` and `minContains`, report one kind each, told apart by the keyword's location.
 impl crate::diagnostics::HasDiagnostic for ValidationError {
     fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
-        let last: Option<&str> = self.keyword_location().segments().last();
-        match self.kind() {
+        self.peek_kind().diagnostic(|| self.peek_keyword_location())
+    }
+}
+
+impl ValidationErrorKind {
+    /// The diagnostic of an error of this kind at `keyword_location`, which few kinds need.
+    pub(super) fn diagnostic<'l, F>(&self, keyword_location: F) -> &'static Diagnostic
+    where
+        F: Fn() -> Cow<'l, JsonPointer>,
+    {
+        let is_last = |keyword: &str| keyword_location().last_segment() == Some(keyword);
+        match self {
             ValidationErrorKind::ExpectedObject { .. }
             | ValidationErrorKind::ExpectedString { .. }
             | ValidationErrorKind::ExpectedInteger { .. }
@@ -1028,7 +1086,7 @@ impl crate::diagnostics::HasDiagnostic for ValidationError {
             | ValidationErrorKind::ExpectedBoolean { .. }
             | ValidationErrorKind::ExpectedNull { .. }
             | ValidationErrorKind::ExpectedType { .. } => crate::diagnostics::TYPE,
-            ValidationErrorKind::FalseSchema => false_schema_diagnostic(self.keyword_location()),
+            ValidationErrorKind::FalseSchema => false_schema_diagnostic(&keyword_location()),
             ValidationErrorKind::DuplicateArrayItems { .. } => crate::diagnostics::UNIQUE_ITEMS,
             ValidationErrorKind::TooFewItems { .. } => crate::diagnostics::MIN_ITEMS,
             ValidationErrorKind::TooManyItems { .. } => crate::diagnostics::MAX_ITEMS,
@@ -1065,7 +1123,7 @@ impl crate::diagnostics::HasDiagnostic for ValidationError {
                 crate::diagnostics::DEPENDENT_REQUIRED
             }
             ValidationErrorKind::InvalidPropertyName { .. } => crate::diagnostics::PROPERTY_NAMES,
-            ValidationErrorKind::TooFewContains { .. } if last == Some("minContains") => {
+            ValidationErrorKind::TooFewContains { .. } if is_last("minContains") => {
                 crate::diagnostics::MIN_CONTAINS
             }
             ValidationErrorKind::TooFewContains { .. } => crate::diagnostics::CONTAINS,
@@ -1080,7 +1138,7 @@ impl crate::diagnostics::HasDiagnostic for ValidationError {
             ValidationErrorKind::PatternMemoryLimitExceeded { .. } => {
                 crate::diagnostics::PATTERN_MEMORY_LIMIT
             }
-            ValidationErrorKind::NoSubschemaMatched { .. } if last == Some("oneOf") => {
+            ValidationErrorKind::NoSubschemaMatched { .. } if is_last("oneOf") => {
                 crate::diagnostics::ONE_OF
             }
             ValidationErrorKind::NoSubschemaMatched { .. } => crate::diagnostics::ANY_OF,

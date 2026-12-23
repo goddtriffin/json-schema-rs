@@ -325,6 +325,14 @@ pub(crate) fn push_display_value<I: Instance>(instance: &I, out: &mut String) {
     *out = bounded.text;
 }
 
+/// About how many bytes [`push_display_value`] appends for `instance`, without visiting it.
+pub(super) fn display_len<I: Instance>(instance: &I) -> usize {
+    match instance.view() {
+        InstanceRef::String(s) => (s.len() + 2).min(DISPLAY_LIMIT + 3),
+        _ => 8,
+    }
+}
+
 /// Text that takes at most `left` more characters; writing past that fails.
 struct Bounded {
     text: String,

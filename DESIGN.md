@@ -2701,25 +2701,30 @@ Spec: [2020-12 core §12.3](https://json-schema.org/draft/2020-12/draft-bhutton-
   [Evaluator](#evaluator)).
 - **An error's details are built when they are read.** A failing document can have thousands of errors, and a
   failing combinator hundreds of causes, of which a caller often reads a few or only the count. So the
-  builder copies what the stack frames hold (steps, names, the quoted text) into one small buffer, and the
-  first call of `instance_location()`, `keyword_location()`, `absolute_keyword_location()` or `kind()`
-  builds all four and keeps them.
+  builder copies what the stack frames hold (steps, names, the quoted text) into one buffer of the size they
+  take. Reading builds the details and keeps them: the first read of a location builds all three locations, and
+  the kind with them unless the kind was made with the error.
   - The API is methods, not public fields, because a field cannot build itself. `into_parts()` moves the four
     values out; `new` and the `with_…` methods make an error from values.
   - The error owns its buffer and shares only `Arc`s with the schema, so it has no lifetime and stays
     `Send + Sync`: it outlives the instance and the schema, and threads may read one error at once.
-  - Printing an unread error (`Display`, `masked`, `with_messages`) keeps nothing, so writing a long list
-    to a log does not grow it. `==` and `Debug` read, and so keep.
-  - Kinds that are only numbers, or that hold causes, are built with the error: that costs no more than
-    packing them. So is a kind quoting more than 1,024 bytes of text, which reading would otherwise hold twice.
+  - Printing an unread error (`Display`, `masked`, `with_messages`, a `TypeValidationError`), asking for its
+    diagnostic and ranking it (`best_match`) keep nothing, so writing a long list to a log does not grow it.
+    `==` and `Debug` read, and so keep.
+  - Kinds that are only numbers, or that hold causes or a custom keyword's message, are made with the error: that
+    costs no more than packing them. So is a kind quoting more than 1,024 bytes of text, which reading would
+    otherwise hold twice. Calling `kind()` on such an error builds nothing.
   - What it costs: a caller who reads every detail pays for the copy and the later build, some tens of
-    nanoseconds per error, and the buffer stays beside the details.
+    nanoseconds per error, and the buffer stays beside the details. A document with one error, or a failed
+    combinator whose causes are all read, takes about a tenth longer than building at once.
+  - The output formats take each error's locations out of it instead of copying them.
   - Rejected: building at once (the time went into details nobody read); an error borrowing the schema and the
     instance (a lifetime in every signature, and no error could outlive its instance); dropping the buffer
     after the first read (needs a lock on every read).
-- **Building the details stays cheap:** a `JsonPointer` is a fixed number of allocations whatever its depth,
-  each reference target's canonical URI is computed at compile time, and each `enum` list's display strings
-  are serialized once, at the first error that reports them.
+- **Building the details stays cheap:** a `JsonPointer` is one allocation whatever its depth, each reference
+  target's canonical URI is computed at compile time, and each `enum` list's display strings are serialized
+  once, at the first error that reports them. The price is that `JsonPointer::len` and `segment_at` walk the
+  pointer; `last_segment` does not.
 
 #### URI encoding
 
