@@ -496,6 +496,19 @@ pub(crate) struct Node {
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
 }
 
+impl Node {
+    /// Whether deciding the node takes constant time on any instance: a lone `type`, unless it has
+    /// to read a number's digits, of which `arbitrary-precision` keeps as many as were written.
+    #[inline]
+    pub(crate) fn is_constant_time(&self) -> bool {
+        self.only_type.is_some_and(|(types, _)| {
+            !cfg!(feature = "arbitrary-precision")
+                || types.contains(JsonType::Number)
+                || !types.contains(JsonType::Integer)
+        })
+    }
+}
+
 /// How a property or item applicator sees an object's members: the names `properties` lists
 /// and the patterns `patternProperties` lists, which `additionalProperties` skips.
 #[derive(Debug, PartialEq)]
@@ -515,8 +528,8 @@ pub(crate) struct Required {
     pub(crate) names: Box<[Box<str>]>,
     /// Sorted and deduplicated, to check against an object's sorted keys in one pass.
     pub(crate) sorted: Box<[Box<str>]>,
-    /// Whether the node's [`Keyword::ClosedProperties`] comes next and lists every name, so its
-    /// walk over the members counts the required ones (see
+    /// Whether the node's [`Keyword::ClosedProperties`] comes next, lists every name and at most
+    /// [`WALK_LIMIT`] in all, so its walk over the members counts the required ones (see
     /// [`CompiledSchema::required_in_walk`]).
     pub(crate) in_walk: bool,
 }
@@ -873,6 +886,11 @@ impl Keyword {
         )
     }
 }
+
+/// The most names a closed `properties` may list for its walk to check `required` too. In the
+/// verdict mode an object with more members is rejected before the walk, so a missing name costs
+/// at most this many lookups and `type` checks more than `required` on its own.
+const WALK_LIMIT: usize = 64;
 
 /// Marks each node that is a leaf through an array of leaves (see [`Node::leaf_levels`]): its
 /// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain
@@ -3219,7 +3237,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
             (Some(Source::Bool(false)), Some(id)) if known_patterns.is_empty() => {
                 if let Some(Keyword::Required(required)) = out.last_mut() {
                     let table: &mut PropertyTable = &mut self.properties[id.0 as usize];
-                    if required.sorted.iter().all(|name| table.contains(name))
+                    if table.len() <= WALK_LIMIT
+                        && required.sorted.iter().all(|name| table.contains(name))
                         && let Some(list) = Arc::get_mut(required)
                     {
                         list.in_walk = true;

@@ -2905,11 +2905,23 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
 - **`required` inside the closed-object walk**: when `properties` + `additionalProperties: false` (next bullet)
   directly follows `required` and lists every required name, its table marks those names and the walk counts
   the ones it meets, so a valid object is walked once. The `required` step then only rejects, in the verdict
-  mode, an object with fewer members than required names. A short count looks the names up in schema order and
-  puts their errors first, where `required` had them. Counting needs unique member names, and the trace
-  records each keyword on its own, so other representations and the trace keep the separate check. Only when
-  adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the `required` check on
-  every failed walk instead of passing on whether the count was short, which slowed invalid objects.
+  mode, an object with fewer members than required names. In collect mode a short count looks the names up in
+  schema order and puts their errors first, where `required` had them.
+  - **The early check**: in the verdict mode the count is only relied on while the members met have a lone
+    `type`. Before the first other member, the walk checks every required name and stops if one is missing. Why:
+    a missing name is what tells the branches of most unions apart, and it must reject the object before a
+    member's value is evaluated. Found only after the walk, it makes a recursive union evaluate each nested
+    object once per branch, which is exponential in the depth, and makes a wrong branch read a large member in full.
+    Even a leaf (a `pattern`, an array of numbers) can take time linear in its value, so only `type` goes
+    before the check.
+  - **Long lists keep the separate check** (`WALK_LIMIT`), so what the walk does before it finds a name missing
+    is bounded by a constant.
+  - The **limited mode** (`max_errors`, the first error of `iter_errors`) also keeps it, as a missing name may be
+    the last error it needs. So do representations whose member names may repeat, which counting would
+    miscount, and the trace, which records each keyword on its own.
+  - Only when adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the
+    `required` check on every failed walk instead of passing on whether the count was short, which slowed invalid
+    objects.
 - **`properties` + `additionalProperties: false`** (no `patternProperties`) compile to one keyword that looks
   each member up once. Collect mode moves the unknown members' errors ahead of the members' own (the two
   keywords' order). In the verdict mode, where `additionalProperties` would have failed before any member was

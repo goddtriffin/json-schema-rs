@@ -2728,10 +2728,15 @@ impl CompiledSchema {
     }
 
     /// Whether the walk of [`Keyword::ClosedProperties`] checks the `required` list marked
-    /// [`Required::in_walk`]. It counts the required members it meets, so no name may repeat;
-    /// the trace records each keyword on its own.
-    const fn required_in_walk<M: Mode, I: Instance>() -> bool {
-        !M::TRACE && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
+    /// [`Required::in_walk`]. It counts the required members it meets, so no name may repeat. The
+    /// trace records each keyword on its own. The limited mode may be done after a missing name,
+    /// and a member's evaluation is refused at the depth limit, so both check the names first.
+    #[inline]
+    fn required_in_walk<M: Mode, I: Instance>(cx: &Context) -> bool {
+        !M::TRACE
+            && !M::LIMITED
+            && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
+            && cx.depth < DEPTH_LIMIT
     }
 
     /// `required`: decided against the object's sorted keys in one pass when the maps are
@@ -2744,9 +2749,20 @@ impl CompiledSchema {
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
-        if required.in_walk && Self::required_in_walk::<M, I>() {
+        if required.in_walk && Self::required_in_walk::<M, I>(cx) {
             return M::ALL || object.len() >= required.sorted.len();
         }
+        self.required_names::<M, _>(required, object, at, cx)
+    }
+
+    /// [`CompiledSchema::required`] apart from the closed-object walk.
+    fn required_names<M: Mode, I: Instance>(
+        &self,
+        required: &Required,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
         let Required { names, sorted, .. } = required;
         if self.sorted_maps && <I::Object as InstanceObject<I>>::SORTED_KEYS {
             // More distinct names than members: some name is missing.
@@ -2925,7 +2941,9 @@ impl CompiledSchema {
     /// *Fast paths*).
     ///
     /// When the table carries the node's `required` list, the walk counts the required members it
-    /// meets, and a short count fails as that keyword before both would.
+    /// meets, and a short count fails as that keyword before both would. In the verdict mode a
+    /// missing name fails the object before any member that may take longer than a lone `type` is
+    /// evaluated, so checking `required` in the walk never costs an evaluation it would have saved.
     fn closed_properties<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,
@@ -2944,6 +2962,12 @@ impl CompiledSchema {
         let via: Via<'_> = Via::Member(Kw::Properties);
         let mut unknown: bool = false;
         let mut present: usize = 0;
+        // The `required` list while the walk still has to check it.
+        let mut required: Option<&Required> = if Self::required_in_walk::<M, I>(cx) {
+            table.required()
+        } else {
+            None
+        };
         let valid: bool = each!(
             M,
             object.iter().enumerate().filter_map(|(i, (key, value))| {
@@ -2955,6 +2979,17 @@ impl CompiledSchema {
                 })
             }),
             |(i, key, value, node)| {
+                // A missing name fails the object before a member that may take longer than a
+                // lone `type` is evaluated: in a recursive union, evaluating nested members only
+                // to find a name missing takes exponential time.
+                if !M::ALL
+                    && required.is_some()
+                    && !self.node(node).is_constant_time()
+                    && let Some(required) = required.take()
+                    && !self.required_names::<M, _>(required, object, at, cx)
+                {
+                    return false;
+                }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
                 }
@@ -2965,10 +3000,7 @@ impl CompiledSchema {
                 }
             }
         );
-        let absent: bool = Self::required_in_walk::<M, I>()
-            && table
-                .required()
-                .is_some_and(|required| present != required.sorted.len());
+        let absent: bool = required.is_some_and(|required| present != required.sorted.len());
         let valid: bool = valid && !unknown && !absent;
         if !valid {
             self.closed_properties_failed::<M, _>(
@@ -3044,10 +3076,9 @@ impl CompiledSchema {
         {
             return;
         }
-        // The walk stopped at its first failure, so its count may be short with no name missing,
-        // and an unknown member may lie past it.
+        // The walk stopped at its first failure; an unknown member may lie past it. No required
+        // name is missing: the walk checks them before it evaluates a member.
         if unknown
-            || required.is_some_and(|required| required.sorted.iter().any(|name| missing(name)))
             || object
                 .iter()
                 .map(|(key, _)| key)

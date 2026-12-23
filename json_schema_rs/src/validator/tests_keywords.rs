@@ -16,6 +16,8 @@ use crate::json_schema::{
 };
 use serde_json::{Number, Value, json};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Parses `json` with the default settings (Draft 2020-12 when `$schema` is absent).
 fn schema(json: &str) -> JsonSchema {
@@ -2051,12 +2053,23 @@ fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
             .flat_map(|node| &node.keywords)
             .any(|keyword| matches!(keyword, Keyword::Required(required) if required.in_walk))
     };
-    let expected: Vec<bool> = vec![true, false, false, false];
+    let expected: Vec<bool> = vec![true, false, false, false, true, false];
+    let listing = |names: usize| -> String {
+        let properties: String = (0..names)
+            .map(|i| format!(r#""p{i}":{{}}"#))
+            .collect::<Vec<String>>()
+            .join(",");
+        format!(
+            r#"{{"required":["p0"],"properties":{{{properties}}},"additionalProperties":false}}"#
+        )
+    };
     let actual: Vec<bool> = [
         CLOSED_REQUIRED,
         CLOSED_REQUIRED_APART,
         r#"{"required":["q"],"properties":{"a":{}},"additionalProperties":false}"#,
         r#"{"required":["a"],"minProperties":2,"properties":{"a":{}},"additionalProperties":false}"#,
+        &listing(64),
+        &listing(65),
     ]
     .into_iter()
     .map(in_walk)
@@ -2098,6 +2111,101 @@ fn closed_properties_missing_name_fails_before_deep_member() {
         .iter()
         .map(|instance| compiled.is_valid(instance))
         .collect();
+    assert_eq!(expected, actual);
+}
+
+/// How many strings the format `counted` checks in `schema_json` on `instance`, with the outcome:
+/// for `is_valid`, `validate`, `validate` under `max_errors` 1, and the first item of
+/// `iter_errors`.
+fn counted_checks(schema_json: &str, instance: &Value) -> Vec<(bool, usize)> {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .format_mode(FormatMode::Assertion)
+        .build();
+    let schema: JsonSchema = schema_with(schema_json, &settings);
+    let registry: Registry = Registry::new(&schema).expect("registry");
+    let checks: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let build = |limit: Option<usize>| -> CompiledSchema {
+        let counter: Arc<AtomicUsize> = Arc::clone(&checks);
+        CompiledSchema::builder()
+            .format("counted", move |_: &str| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+            .max_errors(limit.and_then(NonZeroUsize::new))
+            .build(&registry)
+            .expect("compile")
+    };
+    let compiled: CompiledSchema = build(None);
+    let limited: CompiledSchema = build(Some(1));
+    let modes: [&dyn Fn() -> bool; 4] = [
+        &|| compiled.is_valid(instance),
+        &|| compiled.validate(instance).is_ok(),
+        &|| limited.validate(instance).is_ok(),
+        &|| compiled.iter_errors(instance).next().is_none(),
+    ];
+    modes
+        .iter()
+        .map(|mode| {
+            checks.store(0, Ordering::Relaxed);
+            (mode(), checks.load(Ordering::Relaxed))
+        })
+        .collect()
+}
+
+/// A union of two closed objects told apart by the name each requires, whose `child` is the union
+/// again. `child` sorts before both names, so a walk meets it first.
+fn recursive_closed_union(union: &str) -> String {
+    let branch = |name: &str| -> String {
+        format!(
+            r##"{{"required":["{name}"],"properties":{{"child":{{"$ref":"#"}},"{name}":{{"format":"counted"}}}},"additionalProperties":false}}"##
+        )
+    };
+    format!(
+        r#"{{"{union}":[{},{}]}}"#,
+        branch("kind_a"),
+        branch("kind_b")
+    )
+}
+
+/// `levels` objects, each the `child` of the one around it, all of the union's second kind.
+fn nested_kind_b(levels: usize) -> Value {
+    (1..levels).fold(
+        json!({"kind_b": ""}),
+        |child, _| json!({"child": child, "kind_b": ""}),
+    )
+}
+
+#[test]
+fn recursive_any_of_closed_objects_evaluates_each_level_once() {
+    let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
+    let actual: Vec<(bool, usize)> =
+        counted_checks(&recursive_closed_union("anyOf"), &nested_kind_b(12));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_one_of_closed_objects_evaluates_each_level_once() {
+    let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
+    let actual: Vec<(bool, usize)> =
+        counted_checks(&recursive_closed_union("oneOf"), &nested_kind_b(12));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn closed_properties_missing_name_fails_before_objects_of_a_member_except_to_collect_all_errors() {
+    let schema_json: &str = r#"{"required":["id"],"properties":{"data":{"items":{"properties":{"x":{"format":"counted"}}}},"id":{},"k":{"type":"integer"}},"additionalProperties":false}"#;
+    let instance: Value = json!({"data": vec![json!({"x": ""}); 50], "k": 1});
+    let expected: Vec<(bool, usize)> = vec![(false, 0), (false, 50), (false, 0), (false, 0)];
+    let actual: Vec<(bool, usize)> = counted_checks(schema_json, &instance);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn closed_properties_missing_name_fails_before_leaf_items_of_a_member_in_verdict_mode() {
+    let schema_json: &str = r#"{"required":["id"],"properties":{"data":{"items":{"format":"counted"}},"id":{},"k":{"type":"integer"}},"additionalProperties":false}"#;
+    let instance: Value = json!({"data": vec![""; 50], "k": 1});
+    let expected: Option<(bool, usize)> = Some((false, 0));
+    let actual: Option<(bool, usize)> = counted_checks(schema_json, &instance).into_iter().next();
     assert_eq!(expected, actual);
 }
 
