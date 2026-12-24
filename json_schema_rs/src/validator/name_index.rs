@@ -124,7 +124,11 @@ impl NameIndex {
 
     /// The position of `name`, if the index has it; `name_at` gives the indexed name at a
     /// position.
-    #[inline]
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "every member of a walked object is looked up, and a call per member costs more than the lookup"
+    )]
     pub(crate) fn find<'n>(&self, name: &str, name_at: impl Fn(usize) -> &'n str) -> Option<usize> {
         let bytes: &[u8] = name.as_bytes();
         let head: Head = Head::of(bytes);
@@ -234,10 +238,16 @@ impl PropertyTable {
 
     /// Each name and its schema, sorted by name.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, NodeId)> {
+        self.properties()
+            .map(|(name, property)| (name, property.node))
+    }
+
+    /// Each name with its schema and whether the walk requires it, sorted by name.
+    pub(crate) fn properties(&self) -> impl Iterator<Item = (&str, Property)> {
         self.names
             .iter()
             .map(|name| &**name)
-            .zip(self.nodes.iter().map(|property| property.node))
+            .zip(self.nodes.iter().copied())
     }
 }
 

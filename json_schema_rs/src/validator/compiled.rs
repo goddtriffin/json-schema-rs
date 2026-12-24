@@ -447,12 +447,7 @@ pub(crate) struct Node {
     /// Whether the node has `unevaluatedProperties` / `unevaluatedItems`, so its keywords'
     /// annotations must be collected.
     pub(crate) has_unevaluated: bool,
-    /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
-    /// the node applies no subschema, so it is decided without the evaluator's bookkeeping. A
-    /// node with a `pattern` that may exceed the memory limit (see [`Pattern::is_match`]) is
-    /// not a leaf.
-    pub(crate) leaf: bool,
-    /// How many levels of the instance a leaf check of the node reads: 1 for a [`Node::leaf`];
+    /// How many levels of the instance a leaf check of the node reads: 1 for a [`Node::is_leaf`];
     /// 2 for an array leaf, whose keywords are leaf keywords, `minItems`, `maxItems` and an
     /// `items` whose schema is a leaf; 0 otherwise. Callers that decide a child before
     /// evaluating it take an array leaf as a leaf too: its items sit one level deeper, so it is
@@ -462,6 +457,10 @@ pub(crate) struct Node {
     /// The node's `type`, when that is its only keyword: a caller deciding the node as a leaf
     /// tests it in place, without a call or a walk over the keywords.
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
+    /// Whether deciding the node takes a time that only the schema bounds, on any string and array
+    /// of bounded length: a leaf check that walks no text but to count it, and an array's items
+    /// only for their `type` (see [`mark_bounded`]).
+    pub(crate) bounded: bool,
     /// Whether its verdict on a member or item is worth remembering: evaluation can come back to
     /// the node at one location once per way through a recursive schema (see
     /// [`recursion`]).
@@ -469,15 +468,53 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    /// Whether deciding the node takes constant time on any instance: a lone `type`, unless it has
-    /// to read a number's digits, of which `arbitrary-precision` keeps as many as were written.
+    /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
+    /// the node applies no subschema, so it is decided without the evaluator's bookkeeping. A
+    /// node with a `pattern` that may exceed the memory limit (see [`Pattern::is_match`]) is
+    /// not a leaf.
     #[inline]
-    pub(crate) fn is_constant_time(&self) -> bool {
-        self.only_type.is_some_and(|(types, _)| {
-            !cfg!(feature = "arbitrary-precision")
-                || types.contains(JsonType::Number)
-                || !types.contains(JsonType::Integer)
+    pub(crate) fn is_leaf(&self) -> bool {
+        self.leaf_levels == 1
+    }
+}
+
+/// Whether `types` is checked without reading a number's digits, of which `arbitrary-precision`
+/// keeps as many as were written.
+fn is_constant_time(types: TypeSet) -> bool {
+    !cfg!(feature = "arbitrary-precision")
+        || types.contains(JsonType::Number)
+        || !types.contains(JsonType::Integer)
+}
+
+/// Marks each node that is decided in bounded time (see [`Node::bounded`]).
+fn mark_bounded(nodes: &mut [Node], enums: &[EnumList]) {
+    let marked: Vec<usize> = (0..nodes.len())
+        .filter(|&index| {
+            let node: &Node = &nodes[index];
+            node.leaf_levels != 0
+                && node.keywords.iter().all(|keyword| match keyword {
+                    Keyword::False
+                    | Keyword::MinLength(_)
+                    | Keyword::MaxLength(_)
+                    | Keyword::MinItems(_)
+                    | Keyword::MaxItems(_) => true,
+                    Keyword::Type { types, .. } => is_constant_time(*types),
+                    Keyword::Items { node: items, .. } => nodes[items.index()]
+                        .only_type
+                        .is_some_and(|(types, _)| is_constant_time(types)),
+                    // A list with other values may read the whole instance, as `const` may.
+                    Keyword::Enum(id) => enums[id.0 as usize].only_strings,
+                    Keyword::Minimum(_)
+                    | Keyword::Maximum(_)
+                    | Keyword::ExclusiveMinimum(_)
+                    | Keyword::ExclusiveMaximum(_)
+                    | Keyword::MultipleOf(_) => !cfg!(feature = "arbitrary-precision"),
+                    _ => false,
+                })
         })
+        .collect();
+    for index in marked {
+        nodes[index].bounded = true;
     }
 }
 
@@ -500,9 +537,9 @@ pub(crate) struct Required {
     pub(crate) names: Box<[Box<str>]>,
     /// Sorted and deduplicated, to check against an object's sorted keys in one pass.
     pub(crate) sorted: Box<[Box<str>]>,
-    /// Whether the node's [`Keyword::ClosedProperties`] comes next, lists every name and at most
-    /// [`WALK_LIMIT`] in all, so its walk over the members counts the required ones (see
-    /// [`CompiledSchema::required_in_walk`]).
+    /// Whether the node's [`Keyword::Properties`] or [`Keyword::ClosedProperties`] comes next,
+    /// lists every name and at most [`WALK_LIMIT`] in all, so its walk over the members counts
+    /// the required ones (see [`CompiledSchema::required_in_walk`]).
     pub(crate) in_walk: bool,
 }
 
@@ -859,9 +896,9 @@ impl Keyword {
     }
 }
 
-/// The most names a closed `properties` may list for its walk to check `required` too. In the
-/// verdict mode an object with more members is rejected before the walk, so a missing name costs
-/// at most this many lookups and `type` checks more than `required` on its own.
+/// The most names a `properties` may list for its walk to check `required` too, so in the
+/// verdict mode a missing name costs a bounded number of lookups and bounded leaf checks more
+/// than `required` on its own.
 const WALK_LIMIT: usize = 64;
 
 /// Marks each node that is a leaf through an array of leaves (see [`Node::leaf_levels`]): its
@@ -872,13 +909,13 @@ fn mark_array_leaves(nodes: &mut [Node]) {
         .filter(|&index| {
             let node: &Node = &nodes[index];
             let mut has_items: bool = false;
-            let all: bool = !node.leaf
+            let all: bool = !node.is_leaf()
                 && !node.has_unevaluated
                 && node.keywords.iter().all(|keyword| match keyword {
                     Keyword::MinItems(_) | Keyword::MaxItems(_) => true,
                     Keyword::Items { node: items, .. } => {
                         has_items = true;
-                        nodes[items.index()].leaf
+                        nodes[items.index()].is_leaf()
                     }
                     // A `pattern` that may exceed the memory limit is no leaf keyword, and one
                     // on an array asserts nothing.
@@ -2267,6 +2304,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         inspect(&self);
         let mut nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
         mark_array_leaves(&mut nodes);
+        mark_bounded(&mut nodes, &self.enums);
         let mut compiled: CompiledSchema = CompiledSchema {
             nodes,
             root,
@@ -2433,9 +2471,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 keywords,
                 scope,
                 has_unevaluated: false,
-                leaf: !b,
                 leaf_levels: u8::from(!b),
                 only_type: None,
+                bounded: false,
                 remembers: false,
             };
         }
@@ -2499,9 +2537,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
             keywords: keywords.into_boxed_slice(),
             scope,
             has_unevaluated,
-            leaf,
             leaf_levels: u8::from(leaf),
             only_type,
+            bounded: false,
             remembers: false,
         }
     }
@@ -3215,18 +3253,23 @@ impl<'r, 'a> Compiler<'r, 'a> {
             self.properties.push(PropertyTable::new(properties));
             id
         });
+        let closed: bool = matches!(parts.additional_properties, Some(Source::Bool(false)));
+        // With patterns, a closed object's `additionalProperties` comes between the two.
+        if let Some(id) = properties
+            && (!closed || known_patterns.is_empty())
+            && let Some(Keyword::Required(required)) = out.last_mut()
+        {
+            let table: &mut PropertyTable = &mut self.properties[id.0 as usize];
+            if table.len() <= WALK_LIMIT
+                && required.sorted.iter().all(|name| table.contains(name))
+                && let Some(list) = Arc::get_mut(required)
+            {
+                list.in_walk = true;
+                table.require(Arc::clone(required));
+            }
+        }
         match (parts.additional_properties, properties) {
             (Some(Source::Bool(false)), Some(id)) if known_patterns.is_empty() => {
-                if let Some(Keyword::Required(required)) = out.last_mut() {
-                    let table: &mut PropertyTable = &mut self.properties[id.0 as usize];
-                    if table.len() <= WALK_LIMIT
-                        && required.sorted.iter().all(|name| table.contains(name))
-                        && let Some(list) = Arc::get_mut(required)
-                    {
-                        list.in_walk = true;
-                        table.require(Arc::clone(required));
-                    }
-                }
                 out.push(Keyword::ClosedProperties(id));
             }
             (Some(Source::Bool(false)), _) => {
@@ -3844,11 +3887,11 @@ mod tests {
         ];
         expected.sort();
         let root: &Node = compiled.node(compiled.root);
-        let mut actual: Vec<(String, bool)> = vec![("/".to_owned(), root.leaf)];
+        let mut actual: Vec<(String, bool)> = vec![("/".to_owned(), root.is_leaf())];
         for keyword in &root.keywords {
             if let Keyword::Properties(id) | Keyword::ClosedProperties(id) = keyword {
                 for (name, node) in compiled.property_table(*id).iter() {
-                    actual.push((name.to_owned(), compiled.node(node).leaf));
+                    actual.push((name.to_owned(), compiled.node(node).is_leaf()));
                 }
             }
         }

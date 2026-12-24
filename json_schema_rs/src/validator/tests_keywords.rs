@@ -14,7 +14,7 @@ use crate::json_schema::{
     ContentMode, FormatMode, JsonSchema, JsonSchemaSettings, RefSiblings, Registry, RegistryError,
     RegistryErrors, Schema, SpecVersion, UnknownFormats,
 };
-use serde_json::{Number, Value, json};
+use serde_json::{Map, Number, Value, json};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2045,7 +2045,7 @@ fn closed_properties_with_required_gives_the_errors_of_the_keywords_apart() {
 }
 
 #[test]
-fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
+fn walk_checks_required_only_next_to_it_and_with_every_name_listed() {
     let in_walk = |schema_json: &str| -> bool {
         compile(&schema(schema_json))
             .nodes
@@ -2053,7 +2053,9 @@ fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
             .flat_map(|node| &node.keywords)
             .any(|keyword| matches!(keyword, Keyword::Required(required) if required.in_walk))
     };
-    let expected: Vec<bool> = vec![true, false, false, false, true, false];
+    let expected: Vec<bool> = vec![
+        true, false, false, false, true, false, true, true, true, false, false, false,
+    ];
     let listing = |names: usize| -> String {
         let properties: String = (0..names)
             .map(|i| format!(r#""p{i}":{{}}"#))
@@ -2070,10 +2072,192 @@ fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
         r#"{"required":["a"],"minProperties":2,"properties":{"a":{}},"additionalProperties":false}"#,
         &listing(64),
         &listing(65),
+        r#"{"required":["a"],"properties":{"a":{}}}"#,
+        r#"{"required":["a"],"properties":{"a":{}},"patternProperties":{"^x":{}}}"#,
+        r#"{"required":["a"],"properties":{"a":{}},"additionalProperties":{"type":"null"}}"#,
+        r#"{"required":["a"],"properties":{"a":{}},"patternProperties":{"^x":{}},"additionalProperties":false}"#,
+        r#"{"required":["a","q"],"properties":{"a":{}}}"#,
+        &open_required(true),
     ]
     .into_iter()
     .map(in_walk)
     .collect();
+    assert_eq!(expected, actual);
+}
+
+/// An open object whose walk checks `required`: the names out of order, one of them given twice.
+/// With `apart`, a keyword that always passes sits between `required` and `properties`, so each
+/// runs on its own, at the same depth and locations.
+fn open_required(apart: bool) -> String {
+    let between: &str = if apart {
+        r#""maxProperties":1000,"#
+    } else {
+        ""
+    };
+    format!(
+        r##"{{"required":["c","a","c"],{between}"properties":{{"a":{{"type":"integer"}},"b":{{"type":"string","minLength":2}},"c":{{"items":{{"type":"string"}}}},"d":{{"$ref":"#"}}}}}}"##
+    )
+}
+
+/// Objects that meet and break each part of [`open_required`], alone and together, each also
+/// with enough other members for the names to be looked up in the object.
+fn open_required_instances() -> Vec<Value> {
+    let small: Vec<Value> = vec![
+        json!({"a": 1, "c": ["x"]}),
+        json!({"a": 1, "b": "yy", "c": [], "z": 1}),
+        json!({}),
+        json!({"a": 1}),
+        json!({"b": "yy"}),
+        json!({"a": "x", "b": "y"}),
+        json!({"a": "x", "b": 1, "c": [1, "x", 2]}),
+        json!({"b": "y", "d": {"a": "x"}}),
+        json!({"a": 1, "c": [], "d": {"b": "y", "d": {}}}),
+        json!({"a": 1, "c": vec!["x"; 65], "d": {"a": 1}}),
+        json!({"b": "y".repeat(65), "c": vec![1; 65]}),
+        json!([1]),
+    ];
+    let large: Vec<Value> = small
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|object| {
+            let mut object: Map<String, Value> = object.clone();
+            object.extend((0..100).map(|i| (format!("other{i}"), json!(i))));
+            Value::Object(object)
+        })
+        .collect();
+    [small, large].concat()
+}
+
+/// The verdict and the errors of `schema_json` on each of `instances`, under `limit` errors.
+fn outcomes(
+    schema_json: &str,
+    instances: &[Value],
+    limit: Option<usize>,
+) -> Vec<(bool, ValidationResult)> {
+    let schema: JsonSchema = schema(schema_json);
+    let registry: Registry = Registry::new(&schema).expect("registry");
+    let compiled: CompiledSchema = CompiledSchema::builder()
+        .max_errors(limit.and_then(NonZeroUsize::new))
+        .build(&registry)
+        .expect("compile");
+    instances
+        .iter()
+        .map(|instance| {
+            let errors: ValidationResult = compiled
+                .validate(instance)
+                .map_err(|errors| errors.into_iter().collect());
+            (compiled.is_valid(instance), errors)
+        })
+        .collect()
+}
+
+#[test]
+fn open_properties_with_required_gives_the_errors_of_the_keywords_apart() {
+    let instances: Vec<Value> = open_required_instances();
+    for limit in [None, Some(1), Some(2), Some(3), Some(4)] {
+        let expected: Vec<(bool, ValidationResult)> =
+            outcomes(&open_required(true), &instances, limit);
+        let actual: Vec<(bool, ValidationResult)> =
+            outcomes(&open_required(false), &instances, limit);
+        assert_eq!(expected, actual, "limit {limit:?}");
+    }
+}
+
+/// `inner` four times under `unevaluatedProperties`: from the third walk of a large object,
+/// `properties` looks its names' positions up.
+fn four_times_annotated(inner: &str) -> String {
+    format!(
+        r##"{{"$defs":{{"inner":{}}},"allOf":[{{"$ref":"#/$defs/inner"}},{{"$ref":"#/$defs/inner"}},{{"$ref":"#/$defs/inner"}},{{"$ref":"#/$defs/inner"}}],"unevaluatedProperties":{{"type":"integer"}}}}"##,
+        inner.replace(r##""$ref":"#""##, r##""$ref":"#/$defs/inner""##)
+    )
+}
+
+#[test]
+fn properties_with_required_under_unevaluated_properties_gives_the_errors_of_the_keywords_apart() {
+    let instances: Vec<Value> = open_required_instances();
+    let expected: Vec<(bool, ValidationResult)> = outcomes(
+        &four_times_annotated(&open_required(true)),
+        &instances,
+        None,
+    );
+    let actual: Vec<(bool, ValidationResult)> = outcomes(
+        &four_times_annotated(&open_required(false)),
+        &instances,
+        None,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn properties_with_required_next_to_the_depth_limit_gives_the_errors_of_the_keywords_apart() {
+    let instances: Vec<Value> = (DEPTH_LIMIT / 2 - 3..=DEPTH_LIMIT / 2 + 1)
+        .chain(DEPTH_LIMIT - 3..=DEPTH_LIMIT + 1)
+        .flat_map(|levels| {
+            [json!({"b": "yy", "c": ["x"]}), json!({"a": 1, "c": ["x"]})].map(|innermost| {
+                (0..levels).fold(innermost, |d, _| json!({"a": 1, "c": [], "d": d}))
+            })
+        })
+        .collect();
+    let negated = |inner: String| -> String {
+        format!(
+            r##"{{"$defs":{{"inner":{}}},"not":{{"$ref":"#/$defs/inner"}}}}"##,
+            inner.replace(r##""$ref":"#""##, r##""$ref":"#/$defs/inner""##)
+        )
+    };
+    for wrap in [&negated as &dyn Fn(String) -> String, &|inner| inner] {
+        let expected: Vec<(bool, ValidationResult)> =
+            outcomes(&wrap(open_required(true)), &instances, None);
+        let actual: Vec<(bool, ValidationResult)> =
+            outcomes(&wrap(open_required(false)), &instances, None);
+        assert_eq!(expected, actual);
+    }
+}
+
+#[test]
+fn members_decided_in_bounded_time_are_short_and_read_no_text_but_to_count_it() {
+    let exact: bool = cfg!(feature = "arbitrary-precision");
+    let cases: Vec<(&str, Value, bool)> = vec![
+        (r#"{"type":"string"}"#, json!("x"), true),
+        (r#"{"type":"string"}"#, json!("x".repeat(64)), true),
+        (r#"{"type":"string"}"#, json!("x".repeat(65)), false),
+        (r#"{"type":"integer"}"#, json!(1), !exact),
+        (r#"{"type":"number"}"#, json!(1), true),
+        (r#"{"minLength":1,"maxLength":9}"#, json!("x"), true),
+        (r#"{"minimum":1}"#, json!(1), !exact),
+        (r#"{"enum":["a","b"]}"#, json!("a"), true),
+        (r#"{"enum":["a",{}]}"#, json!("a"), false),
+        (r#"{"const":1}"#, json!(1), false),
+        (r#"{"pattern":"^a"}"#, json!("a"), false),
+        (r#"{"uniqueItems":true}"#, json!([1]), false),
+        (
+            r#"{"minItems":1,"items":{"type":"string"}}"#,
+            json!(["a"]),
+            true,
+        ),
+        (
+            r#"{"items":{"type":"string"}}"#,
+            json!(vec!["a"; 65]),
+            false,
+        ),
+        (r#"{"items":{"maxLength":3}}"#, json!(["a"]), false),
+        (
+            r#"{"items":{"items":{"type":"string"}}}"#,
+            json!([["a"]]),
+            false,
+        ),
+        (r#"{"properties":{"a":{}}}"#, json!({}), false),
+    ];
+    let expected: Vec<(&str, bool)> = cases.iter().map(|case| (case.0, case.2)).collect();
+    let actual: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(schema_json, value, _)| {
+            let compiled: CompiledSchema = compile(&schema(schema_json));
+            (
+                *schema_json,
+                compiled.takes_bounded_time(compiled.root, value),
+            )
+        })
+        .collect();
     assert_eq!(expected, actual);
 }
 
@@ -2152,12 +2336,13 @@ fn counted_checks(schema_json: &str, instance: &Value) -> Vec<(bool, usize)> {
         .collect()
 }
 
-/// A union of two closed objects told apart by the name each requires, whose `child` is the union
-/// again. `child` sorts before both names, so a walk meets it first.
-fn recursive_closed_union(union: &str) -> String {
+/// A union of two objects told apart by the name each requires, whose `child` is the union
+/// again. `child` sorts before both names, so a walk meets it first. `closing` follows each
+/// `properties`.
+fn recursive_union(union: &str, closing: &str) -> String {
     let branch = |name: &str| -> String {
         format!(
-            r##"{{"required":["{name}"],"properties":{{"child":{{"$ref":"#"}},"{name}":{{"format":"counted"}}}},"additionalProperties":false}}"##
+            r##"{{"required":["{name}"],"properties":{{"child":{{"$ref":"#"}},"{name}":{{"format":"counted"}}}}{closing}}}"##
         )
     };
     format!(
@@ -2166,6 +2351,9 @@ fn recursive_closed_union(union: &str) -> String {
         branch("kind_b")
     )
 }
+
+/// Closes an object for [`recursive_union`].
+const CLOSING: &str = r#","additionalProperties":false"#;
 
 /// `levels` objects, each the `child` of the one around it, all of the union's second kind.
 fn nested_kind_b(levels: usize) -> Value {
@@ -2179,7 +2367,7 @@ fn nested_kind_b(levels: usize) -> Value {
 fn recursive_any_of_closed_objects_evaluates_each_level_once() {
     let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
     let actual: Vec<(bool, usize)> =
-        counted_checks(&recursive_closed_union("anyOf"), &nested_kind_b(12));
+        counted_checks(&recursive_union("anyOf", CLOSING), &nested_kind_b(12));
     assert_eq!(expected, actual);
 }
 
@@ -2187,7 +2375,54 @@ fn recursive_any_of_closed_objects_evaluates_each_level_once() {
 fn recursive_one_of_closed_objects_evaluates_each_level_once() {
     let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
     let actual: Vec<(bool, usize)> =
-        counted_checks(&recursive_closed_union("oneOf"), &nested_kind_b(12));
+        counted_checks(&recursive_union("oneOf", CLOSING), &nested_kind_b(12));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_unions_of_open_objects_evaluate_each_level_once() {
+    let expected: Vec<Vec<(bool, usize)>> = vec![vec![(true, 12); 4]; 2];
+    let actual: Vec<Vec<(bool, usize)>> = ["anyOf", "oneOf"]
+        .iter()
+        .map(|union| counted_checks(&recursive_union(union, ""), &nested_kind_b(12)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_union_of_large_open_objects_evaluates_each_level_once() {
+    let pad = |mut level: Value| -> Value {
+        for i in 0..20 {
+            level[format!("other{i}")] = json!(i);
+        }
+        level
+    };
+    let instance: Value = (1..12).fold(pad(json!({"kind_b": ""})), |child, _| {
+        pad(json!({"child": child, "kind_b": ""}))
+    });
+    let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
+    let actual: Vec<(bool, usize)> = counted_checks(&recursive_union("anyOf", ""), &instance);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn open_properties_missing_name_fails_before_a_member_except_to_collect_all_errors() {
+    let schema_json: &str = r#"{"required":["id"],"properties":{"data":{"items":{"properties":{"x":{"format":"counted"}}}},"id":{},"k":{"type":"integer"}}}"#;
+    let instance: Value = json!({"data": vec![json!({"x": ""}); 50], "k": 1});
+    let expected: Vec<(bool, usize)> = vec![(false, 0), (false, 50), (false, 0), (false, 0)];
+    let actual: Vec<(bool, usize)> = counted_checks(schema_json, &instance);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn missing_name_fails_before_the_third_annotated_walk_of_a_large_object_in_verdict_mode() {
+    let schema_json: &str = r#"{"allOf":[{"properties":{"a":{}}},{"properties":{"b":{}}},{"required":["id"],"properties":{"data":{"format":"counted"},"id":{}}}],"unevaluatedProperties":true}"#;
+    let mut instance: Value = json!({"data": ""});
+    for i in 0..100 {
+        instance[format!("other{i}")] = json!(i);
+    }
+    let expected: Option<(bool, usize)> = Some((false, 0));
+    let actual: Option<(bool, usize)> = counted_checks(schema_json, &instance).into_iter().next();
     assert_eq!(expected, actual);
 }
 

@@ -813,21 +813,16 @@ fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
 /// smaller side's entries in the larger one is cheaper.
 const MERGE_RATIO: usize = 4;
 
+/// The longest string and array a member's schema may read before the walk that checks
+/// `required` too has found every required name (see [`Node::bounded`]).
+const SHORT: usize = 64;
+
 /// Whether the object (its keys in sorted order) has every one of the sorted, distinct `names`:
-/// one walk over both.
+/// one walk over both. It only asks whether a key is the name, which the lengths mostly decide:
+/// ordering them, to stop at the first key past a missing name, costs more per key.
 fn contains_all_names<I: Instance>(object: &I::Object, names: &[Box<str>]) -> bool {
     let mut keys = object.iter().map(|(key, _)| key);
-    'names: for name in names {
-        for key in keys.by_ref() {
-            match key.cmp(name) {
-                Ordering::Less => {}
-                Ordering::Equal => continue 'names,
-                Ordering::Greater => return false,
-            }
-        }
-        return false;
-    }
-    true
+    names.iter().all(|name| keys.any(|key| key == &**name))
 }
 
 /// Records, in the collect and trace modes, the error `$kind` of the keyword `$keyword`
@@ -1462,7 +1457,7 @@ impl CompiledSchema {
         // A leaf that passes is valid in the verdict and collect modes (it records nothing); one
         // that fails is evaluated again below in collect mode, which builds its errors. The
         // trace records every keyword that passes, so it evaluates each.
-        if node.leaf && !M::TRACE {
+        if node.is_leaf() && !M::TRACE {
             if self.leaf_valid(&node.keywords, instance, cx) {
                 return true;
             }
@@ -1628,7 +1623,7 @@ impl CompiledSchema {
             .then(|| self.leaf_valid_all(&node.keywords, instances, cx))
     }
 
-    /// Whether `instance` passes every keyword of a leaf node (see [`Node::leaf`]): the same
+    /// Whether `instance` passes every keyword of a leaf node (see [`Node::is_leaf`]): the same
     /// verdicts as [`CompiledSchema::keyword`], without its dispatch or error reporting.
     #[inline(never)]
     fn leaf_valid<I: Instance>(&self, keywords: &[Keyword], instance: &I, cx: &Context) -> bool {
@@ -1712,7 +1707,7 @@ impl CompiledSchema {
             Keyword::Pattern(id) => {
                 let pattern: &Pattern = self.pattern(*id);
                 // A pattern that may exceed the memory limit never sits in a leaf (see
-                // `Node::leaf`), so `None` does not occur here.
+                // `Node::is_leaf`), so `None` does not occur here.
                 instances.all(|instance| match instance.view() {
                     InstanceRef::String(s) => pattern.is_match(s) == Some(true),
                     _ => true,
@@ -2929,16 +2924,17 @@ impl CompiledSchema {
         }
     }
 
-    /// Whether the walk of [`Keyword::ClosedProperties`] checks the `required` list marked
-    /// [`Required::in_walk`]. It counts the required members it meets, so no name may repeat. The
-    /// trace records each keyword on its own. The limited mode may be done after a missing name,
-    /// and a member's evaluation is refused at the depth limit, so both check the names first.
+    /// Whether the walk of [`Keyword::Properties`] or [`Keyword::ClosedProperties`] checks the
+    /// `required` list marked [`Required::in_walk`]. It counts the required members it meets, so no
+    /// name may repeat. The trace records each keyword on its own. The limited mode may be done
+    /// after a missing name, and a member's evaluation is refused at the depth limit (an array
+    /// leaf's one level early), so both check the names first.
     #[inline]
     fn required_in_walk<M: Mode, I: Instance>(cx: &Context) -> bool {
         !M::TRACE
             && !M::LIMITED
             && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
-            && cx.depth < DEPTH_LIMIT
+            && cx.depth + 1 < DEPTH_LIMIT
     }
 
     /// `required`: decided against the object's sorted keys in one pass when the maps are
@@ -2957,7 +2953,7 @@ impl CompiledSchema {
         self.required_names::<M, _>(required, object, at, cx)
     }
 
-    /// [`CompiledSchema::required`] apart from the closed-object walk.
+    /// [`CompiledSchema::required`] apart from the walk over the members.
     fn required_names<M: Mode, I: Instance>(
         &self,
         required: &Required,
@@ -2993,15 +2989,99 @@ impl CompiledSchema {
             ))
     }
 
+    /// [`Keyword::Properties`]. When the table carries the node's `required` list, the walk
+    /// checks that too, with the errors and the verdict the two keywords give in turn.
     fn properties<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
-        mut evaluated: Option<&mut Evaluated>,
+        evaluated: Option<&mut Evaluated>,
     ) -> bool {
+        let required: Option<&Required> = table
+            .required()
+            .filter(|_| Self::required_in_walk::<M, I>(cx));
+        let errors: usize = cx.errors.len();
+        let (valid, present): (bool, usize) =
+            self.listed_members::<M, _>(table, required, object, at, cx, evaluated);
+        let Some(required) = required.filter(|required| present != required.sorted.len()) else {
+            return valid;
+        };
+        if M::ALL {
+            self.missing_first::<M, _>(required, object, at, cx, errors);
+        }
+        false
+    }
+
+    /// Records the error of each `required` name `object` lacks ahead of the errors from the
+    /// `errors`th on.
+    #[cold]
+    #[inline(never)]
+    fn missing_first<M: Mode, I: Instance>(
+        &self,
+        required: &Required,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        errors: usize,
+    ) {
+        let members: Vec<ValidationError> = cx.errors.split_off(errors);
+        self.required_names::<M, _>(required, object, at, cx);
+        cx.errors.extend(members);
+    }
+
+    /// In the verdict mode, whether a walk that checks `required` may evaluate the member
+    /// `value` against `node`: when that may take longer than a bounded time, only if no
+    /// required name is missing, which it then checks once and for all (`required` becomes
+    /// `None`). `present` is how many of the names the walk has met. In a recursive union,
+    /// evaluating nested members only to find a name missing takes exponential time.
+    #[inline]
+    fn may_evaluate<M: Mode, I: Instance>(
+        &self,
+        (required, present): (&mut Option<&Required>, usize),
+        (node, value): (NodeId, &I),
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        if M::ALL || required.is_none() || self.takes_bounded_time(node, value) {
+            return true;
+        }
+        required.take().is_none_or(|required| {
+            present == required.sorted.len()
+                || self.required_names::<M, _>(required, object, at, cx)
+        })
+    }
+
+    /// Whether deciding `value` against `node` takes a time that only the schema bounds.
+    #[inline]
+    pub(crate) fn takes_bounded_time<I: Instance>(&self, node: NodeId, value: &I) -> bool {
+        self.node(node).bounded
+            && match value.view() {
+                InstanceRef::String(s) => s.len() <= SHORT,
+                InstanceRef::Array(items) => items.len() <= SHORT,
+                _ => true,
+            }
+    }
+
+    /// Evaluates the members of `object` that `table` lists: whether they are valid (the verdict
+    /// mode stops at the first that is not), and how many of them the table marks required. In
+    /// the verdict mode a name of `required` that is missing may fail the walk early (see
+    /// [`CompiledSchema::may_evaluate`]), and a walk that found every one of them counts all.
+    #[inline]
+    fn listed_members<M: Mode, I: Instance>(
+        &self,
+        table: &PropertyTable,
+        required: Option<&Required>,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        mut evaluated: Option<&mut Evaluated>,
+    ) -> (bool, usize) {
         let via: Via<'_> = Via::Member(Kw::Properties);
+        let mut present: usize = 0;
+        let mut unchecked: Option<&Required> = required;
         // An object much larger than the list: look each name up in the object, unless
         // annotations need each member's position or a name may repeat (a lookup finds one of
         // its members). Without sorted maps the names' order is not the members', and errors
@@ -3015,32 +3095,58 @@ impl CompiledSchema {
                 table.len() <= object.len()
             };
         if by_name {
-            return each!(
+            let valid: bool = each!(
                 M,
-                table
-                    .iter()
-                    .filter_map(|(name, node)| object.get(name).map(|value| ((name, value), node))),
-                |((key, value), node)| match self.leaf_verdict::<M, _>(node, value, cx) {
-                    Some(true) => true,
-                    Some(false) if !M::ALL => false,
-                    _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
+                table.properties().filter_map(|(name, property)| object
+                    .get(name)
+                    .map(|value| (name, value, property))),
+                |(key, value, Property { node, required })| {
+                    present += usize::from(required);
+                    if !self.may_evaluate::<M, _>(
+                        (&mut unchecked, present),
+                        (node, value),
+                        object,
+                        at,
+                        cx,
+                    ) {
+                        return (false, present);
+                    }
+                    match self.leaf_verdict::<M, _>(node, value, cx) {
+                        Some(true) => true,
+                        Some(false) if !M::ALL => false,
+                        _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
+                    }
                 }
             );
+            return (valid, present);
         }
         if object.len() >= INDEXED_MEMBERS
             && object.len() > MERGE_RATIO * table.len()
             && let Some(marks) = evaluated.as_deref_mut()
-            && let Some(valid) = self.properties_by_position::<M, I>(table, object, at, cx, marks)
+            && let Some(result) =
+                self.properties_by_position::<M, I>(table, unchecked, object, at, cx, marks)
         {
-            return valid;
+            return result;
         }
-        each!(
+        let valid: bool = each!(
             M,
             object
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (key, value))| table.get(key).map(|node| (i, key, value, node))),
-            |(i, key, value, node)| {
+                .filter_map(|(i, (key, value))| table
+                    .property(key)
+                    .map(|property| (i, key, value, property))),
+            |(i, key, value, Property { node, required })| {
+                present += usize::from(required);
+                if !self.may_evaluate::<M, _>(
+                    (&mut unchecked, present),
+                    (node, value),
+                    object,
+                    at,
+                    cx,
+                ) {
+                    return (false, present);
+                }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
                 }
@@ -3050,32 +3156,48 @@ impl CompiledSchema {
                     _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
                 }
             }
-        )
+        );
+        (valid, present)
     }
 
-    /// [`CompiledSchema::properties`] under annotations on a large object, through
+    /// [`CompiledSchema::listed_members`] under annotations on a large object, through
     /// [`CompiledSchema::members_by_name`]; `None` when the caller walks the object instead. Out
     /// of line, so the common walk keeps its code size.
     #[inline(never)]
     fn properties_by_position<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,
+        required: Option<&Required>,
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
         evaluated: &mut Evaluated,
-    ) -> Option<bool> {
+    ) -> Option<(bool, usize)> {
         let via: Via<'_> = Via::Member(Kw::Properties);
-        let members: Vec<(usize, &str, &I, NodeId)> =
+        let mut present: usize = 0;
+        let members: Vec<(usize, &str, &I, Property)> =
             Self::members_by_name::<I>(table, object, cx)?;
-        Some(each!(M, members, |(i, key, value, node)| {
+        if !M::ALL
+            && let Some(required) = required
+            && !self.required_names::<M, _>(required, object, at, cx)
+        {
+            return Some((false, present));
+        }
+        let valid: bool = each!(M, members, |(
+            i,
+            key,
+            value,
+            Property { node, required },
+        )| {
+            present += usize::from(required);
             evaluated.mark(i);
             match self.leaf_verdict::<M, _>(node, value, cx) {
                 Some(true) => true,
                 Some(false) if !M::ALL => false,
                 _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
             }
-        }))
+        });
+        Some((valid, present))
     }
 
     /// The members of `object` that `table` lists, as position, name, value and schema, in the
@@ -3087,7 +3209,7 @@ impl CompiledSchema {
         table: &'t PropertyTable,
         object: &'o I::Object,
         cx: &mut Context,
-    ) -> Option<Vec<(usize, &'t str, &'o I, NodeId)>> {
+    ) -> Option<Vec<(usize, &'t str, &'o I, Property)>> {
         // Values of zero size share addresses, and objects of zero size can share one.
         if size_of::<I>() == 0 || size_of_val(object) == 0 {
             return None;
@@ -3117,14 +3239,14 @@ impl CompiledSchema {
         if entries.is_empty() {
             return None;
         }
-        let mut members: Vec<(usize, &'t str, &'o I, NodeId)> = Vec::new();
-        for (name, node) in table.iter() {
+        let mut members: Vec<(usize, &'t str, &'o I, Property)> = Vec::new();
+        for (name, property) in table.properties() {
             if let Some(value) = object.get(name) {
                 members.push((
                     MemberPositions::position(entries, value)?,
                     name,
                     value,
-                    node,
+                    property,
                 ));
             }
         }
@@ -3180,21 +3302,25 @@ impl CompiledSchema {
             object.iter().enumerate().filter_map(|(i, (key, value))| {
                 let property: Option<Property> = table.property(key);
                 unknown |= property.is_none();
-                property.map(|property| {
-                    present += usize::from(property.required);
-                    (i, key, value, property.node)
-                })
+                property.map(|property| (i, key, value, property))
             }),
-            |(i, key, value, node)| {
-                // A missing name fails the object before a member that may take longer than a
-                // lone `type` is evaluated: in a recursive union, evaluating nested members only
-                // to find a name missing takes exponential time.
-                if !M::ALL
-                    && required.is_some()
-                    && !self.node(node).is_constant_time()
-                    && let Some(required) = required.take()
-                    && !self.required_names::<M, _>(required, object, at, cx)
-                {
+            |(
+                i,
+                key,
+                value,
+                Property {
+                    node,
+                    required: listed,
+                },
+            )| {
+                present += usize::from(listed);
+                if !self.may_evaluate::<M, _>(
+                    (&mut required, present),
+                    (node, value),
+                    object,
+                    at,
+                    cx,
+                ) {
                     return false;
                 }
                 if let Some(evaluated) = evaluated.as_deref_mut() {

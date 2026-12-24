@@ -2958,35 +2958,46 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   mispredicted branch per step, and on objects much smaller than their lists those comparisons dominated. A
   head comparison decides almost every probe without reading the name. Rejected: comparing eight-byte
   prefixes inside the sorted walks, which saved nothing because the time went to the branches and loads, not
-  the call. The short-list threshold is where scanning stopped beating hashing.
+  the call. The lookup is always inlined into the member walks, as a call per member costs more than a probe of
+  a short list. The short-list threshold is where scanning stopped beating hashing.
 - **`properties` picks its side**: it looks members up in its table, or its names up in the object when the
   object is much larger than the list (with unsorted maps, only when that keeps errors in the names' order),
   and only when the representation's names are unique (see
   [Instances other than `serde_json::Value`](#instances-other-than-serde_jsonvalue)).
 - **`required` merge walk**: when maps iterate in key order and the object and the name list are of
-  comparable size, it walks both sorted; the schema-order list still builds the errors. Whether maps are
+  comparable size, it walks both; the schema-order list still builds the errors. Whether maps are
   sorted is checked when the schema is compiled, since serde_json's `preserve_order` is decided by the final
-  binary.
-- **`required` inside the closed-object walk**: when `properties` + `additionalProperties: false` (next bullet)
-  directly follows `required` and lists every required name, its table marks those names and the walk counts
-  the ones it meets, so a valid object is walked once. The `required` step then only rejects, in the verdict
-  mode, an object with fewer members than required names. In collect mode a short count looks the names up in
-  schema order and puts their errors first, where `required` had them.
-  - **The early check**: in the verdict mode the count is only relied on while the members met have a lone
-    `type`. Before the first other member, the walk checks every required name and stops if one is missing. Why:
-    a missing name is what tells the branches of most unions apart, and it must reject the object before a
-    member's value is evaluated. Found only after the walk, it makes a union evaluate each nested object
-    once per branch, and makes a wrong branch read a large member in full.
-    Even a leaf (a `pattern`, an array of numbers) can take time linear in its value, so only `type` goes
-    before the check.
+  binary. It asks of each key only whether it is the next name, which the lengths mostly decide. Rejected:
+  ordering the two, to stop at the first key past a missing name, which costs a `memcmp` per key of every
+  valid object.
+- **`required` inside the walk over the members**: when `properties`, open or with `additionalProperties:
+  false` (next bullet), directly follows `required` and lists every required name, its table marks those names
+  and the walk counts the ones it meets, so a valid object is walked once. The `required` step then only
+  rejects, in the verdict mode, an object with fewer members than required names. In collect mode a short
+  count looks the names up in schema order and puts their errors first, where `required` had them.
+  - **The early check**: in the verdict mode the count is only relied on while each member met is decided in
+    bounded time. Before the first other member, the walk checks every required name and stops if one is
+    missing. Why: a missing name is what tells the branches of most unions apart, and it must reject the object
+    before a member's value is evaluated. Found only after the walk, it makes a union evaluate each nested
+    object once per branch, and makes a wrong branch read a large member in full.
+  - **Bounded** (`Node::bounded`) is a leaf that reads no text but to count it or look it up in an `enum`, or an
+    array of items with a lone `type`, on a string or array of at most 64 bytes or items. A `pattern`, a
+    `format`, a `const` or an `enum` that may hold an object, and an exact number take time that grows with the
+    value, so they wait for the check.
+  - Rejected: looking every member of a small object up first, into an array on the stack, and evaluating in a
+    second walk, so the count is complete before anything is evaluated. It cost small open objects more than the
+    check it saved.
   - **Long lists keep the separate check** (`WALK_LIMIT`), so what the walk does before it finds a name missing
     is bounded by a constant.
   - The **limited mode** (`max_errors`, the first error of `iter_errors`) also keeps it, as a missing name may be
     the last error it needs. So do representations whose member names may repeat, which counting would
-    miscount, and the trace, which records each keyword on its own.
+    miscount, and the trace, which records each keyword on its own. So does an object at the last level or two
+    above the depth limit, where evaluating a member may record the guard's error.
   - Only when adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the
     `required` check on every failed walk instead of passing on whether the count was short, which slowed invalid
     objects.
+  - **`additionalProperties` with a schema stays a walk of its own.** In one walk the verdict mode would evaluate
+    an unlisted member before a listed one that fails, which in a recursive schema can take exponential time.
 - **`properties` + `additionalProperties: false`** (no `patternProperties`) compile to one keyword that looks
   each member up once. Collect mode moves the unknown members' errors ahead of the members' own (the two
   keywords' order). In the verdict mode, where `additionalProperties` would have failed before any member was
