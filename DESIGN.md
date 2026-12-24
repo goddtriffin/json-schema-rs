@@ -2656,6 +2656,10 @@ first conversion every `type` accepts wins, whatever order the schema lists the 
   - Cycles of different lengths that apply together bring the same set back only after their least common
     multiple, which can grow exponentially with the schema. So more arrays than the schema has nodes also
     counts as never ending; without recursion no schema asks for that many.
+  - Following them that far costs up to the square of the schema's size, so a wrapping found never to end is
+    remembered for the rest of the call: many scalars under one recursive schema follow it once. The answer
+    depends on the scalar too (a level that takes integers ends the wrapping of `1`, not of `"a"`), but only
+    on the types it has or converts to, so those are part of what is remembered.
   - ajv (8.20.0, `coerceTypes: "array"`) wraps until the call stack overflows and throws a `RangeError`,
     leaving the value thousands of arrays deep, so it has no result to match.
   - Rejected: wrap once, then stop (`[1]`). It changes the value without bringing it closer to valid.

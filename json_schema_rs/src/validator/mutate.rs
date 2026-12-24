@@ -4,7 +4,7 @@
 use super::compiled::{CompiledSchema, Keyword, NodeId, PropertiesId, RegexId};
 use super::error::ValidationResult;
 use super::name_index::PropertyTable;
-use crate::json_schema::{IntegerSemantics, TypeSet};
+use crate::json_schema::{IntegerSemantics, JsonType, TypeSet};
 use serde_json::{Map, Number, Value};
 use std::collections::HashSet;
 
@@ -82,6 +82,11 @@ impl AppliedTypes {
     }
 }
 
+/// The schemas applying to a scalar that arrays without end would wrap (see
+/// [`CompiledSchema::wraps`]), in order, with the types the scalar has or converts to: all of the
+/// scalar that decides where the wrapping ends.
+type EndlessWrap = (Vec<NodeId>, [bool; 6]);
+
 impl CompiledSchema {
     /// Changes `instance` as the builder's settings ask, then validates it like
     /// [`validate`](Self::validate). With none of them set, it is `validate`.
@@ -155,10 +160,11 @@ impl CompiledSchema {
         // disjoint borrows of the values themselves, so reaching one costs nothing however deep
         // it sits.
         let mut stack: Vec<(&mut Value, Vec<NodeId>)> = vec![(instance, vec![self.root])];
+        let mut endless: HashSet<EndlessWrap> = HashSet::new();
         while let Some((value, nodes)) = stack.pop() {
             let closure: Vec<NodeId> = self.in_place_closure_of(&nodes);
             if let Some(mode) = mutations.coerce_types {
-                self.coerce(&closure, value, mode);
+                self.coerce(&closure, value, mode, &mut endless);
             }
             match value {
                 Value::Object(object) => {
@@ -258,8 +264,15 @@ impl CompiledSchema {
     // --- coercion ---
 
     /// Replaces `value` with a value of a type every `type` of `closure` accepts, when it has
-    /// none and one converts (see [`CoerceTypes`]).
-    fn coerce(&self, closure: &[NodeId], value: &mut Value, mode: CoerceTypes) {
+    /// none and one converts (see [`CoerceTypes`]). `endless` holds the wraps found never to end, so
+    /// that many scalars under one recursive schema follow it once.
+    fn coerce(
+        &self,
+        closure: &[NodeId],
+        value: &mut Value,
+        mode: CoerceTypes,
+        endless: &mut HashSet<EndlessWrap>,
+    ) {
         let types: AppliedTypes = self.applied_types(closure);
         let accepts = |value: &Value| -> bool { types.accept(value) };
         if accepts(value) {
@@ -282,17 +295,24 @@ impl CompiledSchema {
         if let Some(coerced) = coerce_scalar(value, &accepts) {
             *value = coerced;
         } else if mode == CoerceTypes::Arrays && !value.is_object() && !value.is_array() {
-            for _ in 0..self.wraps(closure, value) {
+            if !endless.is_empty() && endless.contains(&endless_wrap(closure, value)) {
+                return;
+            }
+            let Some(wraps) = self.wraps(closure, value) else {
+                endless.insert(endless_wrap(closure, value));
+                return;
+            };
+            for _ in 0..wraps {
                 *value = Value::Array(vec![value.take()]);
             }
         }
     }
 
     /// How many arrays to wrap `scalar`, which `closure` applies to, in: one for each level of
-    /// items that asks for an array and neither accepts nor converts the scalar. 0 when that
+    /// items that asks for an array and neither accepts nor converts the scalar. `None` when that
     /// never ends, as under `{"type":"array","items":{"$ref":"#"}}`: no number of arrays
     /// satisfies such a schema.
-    fn wraps(&self, closure: &[NodeId], scalar: &Value) -> usize {
+    fn wraps(&self, closure: &[NodeId], scalar: &Value) -> Option<usize> {
         let array: Value = Value::Array(Vec::new());
         let mut closure: Vec<NodeId> = closure.to_vec();
         let mut seen: HashSet<Vec<NodeId>> = HashSet::new();
@@ -301,7 +321,7 @@ impl CompiledSchema {
             let types: AppliedTypes = self.applied_types(&closure);
             let accepts = |value: &Value| -> bool { types.accept(value) };
             if accepts(scalar) || coerce_scalar(scalar, &accepts).is_some() || !accepts(&array) {
-                return wraps;
+                return Some(wraps);
             }
             // The same schemas again ask for the same arrays again. Each level of a schema that
             // is not recursive has a node no level above it has, so only a recursive one asks
@@ -309,7 +329,7 @@ impl CompiledSchema {
             // lengths, whose schemas coincide only after the lengths' common multiple.
             closure.sort_unstable();
             if wraps == self.nodes.len() || seen.contains(&closure) {
-                return 0;
+                return None;
             }
             let nodes: Vec<NodeId> = self.item_nodes(&closure, 0);
             seen.insert(closure);
@@ -503,6 +523,27 @@ impl CompiledSchema {
         });
         found
     }
+}
+
+/// The key of `scalar` under `closure` in the set of wraps that never end. A `type` tells numbers
+/// apart only by whether they are integers, which the drafts read in two ways, and a scalar has or
+/// converts to at most one value of each type, so these six types decide every level alike.
+fn endless_wrap(closure: &[NodeId], scalar: &Value) -> EndlessWrap {
+    let mut nodes: Vec<NodeId> = closure.to_vec();
+    nodes.sort_unstable();
+    let kinds: [bool; 6] = [
+        (JsonType::String, IntegerSemantics::Numeric),
+        (JsonType::Number, IntegerSemantics::Numeric),
+        (JsonType::Integer, IntegerSemantics::Numeric),
+        (JsonType::Integer, IntegerSemantics::Lexical),
+        (JsonType::Boolean, IntegerSemantics::Numeric),
+        (JsonType::Null, IntegerSemantics::Numeric),
+    ]
+    .map(|(ty, semantics)| {
+        let accepts = |value: &Value| -> bool { TypeSet::from(ty).matches(value, semantics) };
+        accepts(scalar) || coerce_scalar(scalar, &accepts).is_some()
+    });
+    (nodes, kinds)
 }
 
 /// `value` converted to the first scalar type `accepts` takes, trying string, number (and

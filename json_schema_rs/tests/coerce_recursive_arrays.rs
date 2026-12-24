@@ -207,28 +207,143 @@ fn scalar_under_a_cycle_through_a_static_dynamic_reference_is_left_alone() {
     );
 }
 
-/// Twelve cycles of prime lengths apply together: their schemas coincide again only after
+/// Twelve cycles of prime lengths that apply together: their schemas coincide again only after
 /// 7,420,738,134,810 arrays.
+fn cycles_of_many_lengths() -> Value {
+    let mut defs: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut starts: Vec<Value> = Vec::new();
+    for length in [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        starts.push(json!({"$ref": format!("#/$defs/c{length}_0")}));
+        for step in 0..length {
+            let next: usize = (step + 1) % length;
+            defs.insert(
+                format!("c{length}_{step}"),
+                json!({"type": "array", "items": {"$ref": format!("#/$defs/c{length}_{next}")}}),
+            );
+        }
+    }
+    json!({"allOf": starts, "$defs": defs})
+}
+
 #[test]
 fn scalar_under_cycles_of_many_lengths_is_left_alone() {
     in_limited_child("scalar_under_cycles_of_many_lengths_is_left_alone", || {
-        let mut defs: serde_json::Map<String, Value> = serde_json::Map::new();
-        let mut starts: Vec<Value> = Vec::new();
-        for length in [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
-            starts.push(json!({"$ref": format!("#/$defs/c{length}_0")}));
-            for step in 0..length {
-                let next: usize = (step + 1) % length;
-                defs.insert(
-                    format!("c{length}_{step}"),
-                    json!({"type": "array", "items": {"$ref": format!("#/$defs/c{length}_{next}")}}),
-                );
-            }
-        }
-        let schema: Value = json!({"allOf": starts, "$defs": defs});
         let expected: (bool, Value) = (false, json!(1));
-        let actual: (bool, Value) = coerce_arrays(&schema, json!(1));
+        let actual: (bool, Value) = coerce_arrays(&cycles_of_many_lengths(), json!(1));
         assert_eq!(expected, actual);
     });
+}
+
+/// The arrays below one scalar are followed once for all of them: once for each would take
+/// minutes.
+#[test]
+fn many_scalars_under_cycles_of_many_lengths_are_left_alone() {
+    in_limited_child(
+        "many_scalars_under_cycles_of_many_lengths_are_left_alone",
+        || {
+            let instance: Value = (0..20_000).collect();
+            let expected: (bool, Value) = (false, instance.clone());
+            let actual: (bool, Value) = coerce_arrays(&cycles_of_many_lengths(), instance);
+            assert_eq!(expected, actual);
+        },
+    );
+}
+
+/// The same schema wraps one scalar and not another, whichever comes first.
+#[test]
+fn scalars_a_level_of_a_cycle_takes_are_wrapped_among_scalars_it_does_not_take() {
+    in_limited_child(
+        "scalars_a_level_of_a_cycle_takes_are_wrapped_among_scalars_it_does_not_take",
+        || {
+            let schema = |draft: &str, level: Value| -> Value {
+                json!({
+                    "$schema": draft,
+                    "items": {"$ref": "#/definitions/a"},
+                    "definitions": {
+                        "a": {"type": "array", "items": {"$ref": "#/definitions/b"}},
+                        "b": {"type": level, "items": {"$ref": "#/definitions/a"}},
+                    },
+                })
+            };
+            let draft4: &str = "http://json-schema.org/draft-04/schema#";
+            let draft7: &str = "http://json-schema.org/draft-07/schema#";
+            let scalars: Value = json!(["a", 1.5, "1.0", 1.0, "", "5", 5, true, null, "true", "a"]);
+            for (schema, left) in [
+                (
+                    schema(draft7, json!(["array", "integer"])),
+                    json!(["a", 1.5, [1.0], [1.0], "", [5], [5], [1], [0], "true", "a"]),
+                ),
+                (
+                    schema(draft4, json!(["array", "integer"])),
+                    json!(["a", 1.5, "1.0", 1.0, "", [5], [5], [1], [0], "true", "a"]),
+                ),
+                (
+                    schema(draft7, json!(["array", "number"])),
+                    json!([
+                        "a",
+                        [1.5],
+                        [1.0],
+                        [1.0],
+                        "",
+                        [5],
+                        [5],
+                        [1],
+                        [0],
+                        "true",
+                        "a"
+                    ]),
+                ),
+                (
+                    schema(draft7, json!(["array", "boolean"])),
+                    json!([
+                        "a",
+                        1.5,
+                        "1.0",
+                        [true],
+                        "",
+                        "5",
+                        5,
+                        [true],
+                        [false],
+                        [true],
+                        "a"
+                    ]),
+                ),
+                (
+                    schema(draft7, json!(["array", "null"])),
+                    json!([
+                        "a",
+                        1.5,
+                        "1.0",
+                        1.0,
+                        [null],
+                        "5",
+                        5,
+                        true,
+                        [null],
+                        "true",
+                        "a"
+                    ]),
+                ),
+            ] {
+                let reversed = |value: &Value| -> Value {
+                    value
+                        .as_array()
+                        .expect("array")
+                        .iter()
+                        .rev()
+                        .cloned()
+                        .collect()
+                };
+                let expected: [(bool, Value); 2] = [(false, reversed(&left)), (false, left)];
+                let actual: [(bool, Value); 2] = [
+                    coerce_arrays(&schema, reversed(&scalars)),
+                    coerce_arrays(&schema, scalars.clone()),
+                ];
+                assert_eq!(expected, actual, "{schema}");
+            }
+        },
+    );
 }
 
 /// A recursive schema that also accepts or converts the scalar needs no array.
