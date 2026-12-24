@@ -1896,7 +1896,9 @@ Every number is held and compared **exactly**; there is no epsilon anywhere (`nu
   a `BigFraction` fallback, boon's `as_f64()` does not.)
 - **Equality (`json_equal`)**, used by `const`, `enum` and `uniqueItems`, compares numbers by value
   (`1 == 1.0`) and never across kinds (`0 != false`). `json_hash` agrees with it: a whole number within
-  `i128` hashes as that integer, so `1` and `1.0` collide as they must.
+  `i128` hashes as that integer, so `1` and `1.0` collide as they must. An object that repeats a name
+  counts, in both, as if it had only the name's last value
+  ([Instance representations](#instances-other-than-serde_jsonvalue)).
 - **Validator.** The numeric keywords apply to every numeric instance whatever `type` says
   (`{"minimum": 1.1}` rejects `0.6`), and errors carry the bound and instance as written, so a message
   never shows a rounded value. A `type: "integer"` instance with a fraction reports both
@@ -2644,6 +2646,23 @@ first conversion every `type` accepts wins, whatever order the schema lists the 
 - `integer` follows the draft: `"1.0"` becomes `1.0`, an integer from draft 6 on, but not in draft 4.
 - Objects and arrays never become scalars. `Arrays` also wraps a scalar into `[x]` (coercing `x` to the
   items' type happens when the item is visited) and unwraps a one-item array where no array is allowed.
+- **A scalar is wrapped only when the wrapping ends.** An array of arrays of integers turns `1` into `[[1]]`.
+  Under a recursive schema such as `{"type":"array","items":{"$ref":"#"}}`, the item of every array must be
+  an array again, so no number of arrays makes a scalar valid: it stays as it is and validation reports it.
+  - How: before the first array, the schemas of the first item, of its first item and so on are followed
+    without touching the value, until some level accepts the scalar, converts it or refuses an array (then
+    that many arrays are added), or until the same set of schemas comes back (then none is). Comparing whole
+    sets keeps a schema that two levels share without recursion from looking like a cycle.
+  - Cycles of different lengths that apply together bring the same set back only after their least common
+    multiple, which can grow exponentially with the schema. So more arrays than the schema has nodes also
+    counts as never ending; without recursion no schema asks for that many.
+  - Following them that far costs up to the square of the schema's size, so a wrapping found never to end is
+    remembered for the rest of the call: many scalars under one recursive schema follow it once. The answer
+    depends on the scalar too (a level that takes integers ends the wrapping of `1`, not of `"a"`), but only
+    on the types it has or converts to, so those are part of what is remembered.
+  - ajv (8.20.0, `coerceTypes: "array"`) wraps until the call stack overflows and throws a `RangeError`,
+    leaving the value thousands of arrays deep, so it has no result to match.
+  - Rejected: wrap once, then stop (`[1]`). It changes the value without bringing it closer to valid.
 
 **Removal** (`RemoveAdditional::Disallowed`, `Undeclared`).
 
@@ -3306,6 +3325,23 @@ monomorphised per representation, so the `Value` path costs nothing for the abst
   flag, since a repeat changes no answer. Rejected: requiring unique names of every `Instance` with a debug
   assertion, which gives wrong verdicts in release builds for an input the trait can express, and a
   release-build check, which costs a sort per object on every path.
+- **Compared as a whole value, such an object has only each name's last value**, as JSON readers keep it and
+  as `to_value` builds it: `{"a":1,"a":2}` equals `{"a":2}`. So `const`, `enum` and `uniqueItems` give the
+  answer the object would get after a trip through a reader, in either order of the two sides, and
+  `json_hash` hashes only those members.
+  - Cost: a pair of objects that both declare `UNIQUE_NAMES` pays nothing. Any other pair is matched name by
+    name, by position where the two list the same name there, and one side's names are then checked for a
+    repeat: against each other for a few, through a bitmap on the stack for up to 256, sorted beyond. Only
+    objects that repeat a name, or have many names in another order, are copied and sorted. Objects with different member counts are unequal
+    only once a name of the longer one is missing in the shorter, so that takes more than one comparison.
+  - At most 128 names are looked up, then both sides are sorted: a type's `get` may scan its members, and one
+    scan per name is quadratic. Up to 128 members the sort would cost more than the lookups.
+  - Rejected: sorting both sides at the first name out of place, and no bitmap. The code is shorter, but
+    comparing two objects of 64 to 256 members with different names takes over ten times the instructions
+    (the first lookup settles most such pairs), and two that list their names alike, unsorted, up to three
+    times.
+  - Rejected: comparing the members as a list with repeats (`{"a":1,"a":2}` differs from `{"a":2}`). It would
+    make `uniqueItems` pass where the same text read into a `Value` fails.
 - **`to_value` for what needs a `Value`**: custom keywords, whole-value user formats, error details that
   carry the instance and output annotations. None runs on a valid instance unless the schema uses it, so the
   valid path of any representation never converts.
