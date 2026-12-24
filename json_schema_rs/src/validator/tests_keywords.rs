@@ -5167,6 +5167,48 @@ fn reference_leaves_count_towards_the_depth_limit_as_references_followed_in_full
 }
 
 #[test]
+fn string_leaves_give_the_verdicts_and_errors_of_the_general_path() {
+    let mut keywords: Vec<String> = [
+        r#""type":"string""#,
+        r#""type":["integer","null"]"#,
+        r#""enum":["ab","abcd",7]"#,
+        r#""const":"ab""#,
+        r#""pattern":"^a""#,
+        r#""format":"date""#,
+        r#""minimum":5"#,
+        r#""type":"string","minLength":2,"maxLength":3"#,
+        r#""type":"string","minLength":3,"maxLength":3,"pattern":"^a""#,
+        r#""type":["string","null"],"maxLength":4,"enum":["ab","abcde",null]"#,
+    ]
+    .map(String::from)
+    .to_vec();
+    for limit in 0..=9 {
+        keywords.push(format!(r#""minLength":{limit}"#));
+        keywords.push(format!(r#""maxLength":{limit}"#));
+    }
+    // Of one to four bytes a code point, so each limit is met and broken with the byte length
+    // deciding it and with the code points counted.
+    let mut instances: Vec<Value> = vec![json!({"a": 7}), json!({"a": null}), json!({"a": []})];
+    for character in ["a", "\u{e9}", "\u{20ac}", "\u{1f600}"] {
+        instances.extend((0..=9).map(|count| json!({"a": character.repeat(count)})));
+    }
+    instances.extend(
+        ["ab", "abc", "abcd", "abcde", "a\u{1f600}", "2024-02-30"].map(|s| json!({"a": s})),
+    );
+    for keywords in keywords {
+        let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+            [r#","maxProperties":1000"#, ""].map(|more| {
+                built_outcomes(
+                    &schema(&format!(r#"{{"properties":{{"a":{{{keywords}{more}}}}}}}"#)),
+                    &CompiledSchema::builder(),
+                    &instances,
+                )
+            });
+        assert_eq!(expected, actual, "{keywords}");
+    }
+}
+
+#[test]
 fn reference_leaf_under_unevaluated_items_keeps_annotations() {
     let schema: JsonSchema = schema(
         r##"{"$defs":{"ints":{"items":{"type":"integer"}}},"properties":{"a":{"allOf":[{"$ref":"#/$defs/ints"}],"unevaluatedItems":false}}}"##,

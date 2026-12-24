@@ -2940,6 +2940,12 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   one-keyword list cost more than the bit test. The check that a number is an integer sits out of line
   there: compiled in place, it slowed the loops' other members. The `items` loop keeps it in place, as a call per
   item slowed arrays of integers.
+- **A string leaf is viewed once**: the leaf function reads the string, then runs `type`, the lengths, `enum`
+  and `pattern` on it in one loop. The byte length decides a length limit when it can (a code point takes one
+  to four bytes); otherwise the code points are counted, once for both limits. Why: strings with a type and
+  length limits are the most common members of real schemas, and each keyword read the instance and dispatched
+  on its type again. Rejected: keeping a string's limits together on the node, which grows every node or
+  costs a lookup, for the short loop it saves.
 - **`items` with a leaf schema swaps the loops**: each keyword once over every item, so the dispatch leaves
   the per-item loop. Safe because a leaf's keywords only assert, so order changes no verdict; a failure in
   collect mode falls back to the per-item path for its errors. `type` is one bit test against the type set.
