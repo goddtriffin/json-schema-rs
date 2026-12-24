@@ -2996,8 +2996,8 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
     missing. Why: a missing name is what tells the branches of most unions apart, and it must reject the object
     before a member's value is evaluated. Found only after the walk, it makes a union evaluate each nested
     object once per branch, and makes a wrong branch read a large member in full. The price: `is_valid` of an
-    object that lacks a name takes longer than with the check first, as it decides the bounded members it meets
-    before that; accepted, since a valid object is walked once.
+    object that lacks a name may take longer than with the check first, as it decides the bounded members it
+    meets before that; accepted, since a valid object is walked once.
   - **Bounded** (`Node::bounded`) is a leaf that reads no text but to count it or look it up in an `enum`, or an
     array of items with a lone `type`, on a string or array of at most 64 bytes or items. A `pattern`, a
     `format`, a `const` or an `enum` that may hold an object, and an exact number take time that grows with the
@@ -3009,8 +3009,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
     is bounded by a constant.
   - The **limited mode** (`max_errors`, the first error of `iter_errors`) also keeps it, as a missing name may be
     the last error it needs. So do representations whose member names may repeat, which counting would
-    miscount, and the trace, which records each keyword on its own. So does an object in the last five levels
-    above the depth limit (`MOST_LEAF_LEVELS`), where deciding even a bounded member may record the guard's error.
+    miscount, and the trace, which records each keyword on its own. So does an object whose members have fewer
+    than five levels left to the depth limit (`MOST_LEAF_LEVELS`), since deciding even a bounded member too near
+    it may record the guard's error. That is one level more cautious than needed: a bounded member takes at most
+    four.
   - Only when adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the
     `required` check on every failed walk instead of passing on whether the count was short, which slowed invalid
     objects.
