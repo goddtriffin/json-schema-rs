@@ -34,7 +34,7 @@ use super::name_index::{Property, PropertyTable};
 use super::packed::{self, Details, PackedKind, Packer, SchemaPath};
 use super::recursion::{self, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
-use crate::json_schema::{JsonType, Scope, TypeSet};
+use crate::json_schema::{Scope, TypeSet};
 use crate::number::{self, JsonEqKey};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
@@ -1624,41 +1624,9 @@ impl CompiledSchema {
     }
 
     /// Whether `instance` passes every keyword of a leaf node (see [`Node::is_leaf`]): the same
-    /// verdicts as [`CompiledSchema::keyword`], without its dispatch or error reporting. A string
-    /// is viewed once for all the keywords, and its code points are counted at most once, and only
-    /// when its length in bytes does not decide the limits.
+    /// verdicts as [`CompiledSchema::keyword`], without its dispatch or error reporting.
     #[inline(never)]
     fn leaf_valid<I: Instance>(&self, keywords: &[Keyword], instance: &I, cx: &Context) -> bool {
-        let InstanceRef::String(s) = instance.view() else {
-            return self.leaf_valid_general(keywords, instance, cx);
-        };
-        let bytes: u64 = s.len() as u64;
-        let mut counted: Option<u64> = None;
-        let mut code_points = || *counted.get_or_insert_with(|| s.chars().count() as u64);
-        keywords.iter().all(|keyword| match keyword {
-            Keyword::Type { types, .. } => types.contains(JsonType::String),
-            // A code point takes one to four bytes.
-            Keyword::MinLength(min_length) => {
-                bytes / 4 >= *min_length || (bytes >= *min_length && code_points() >= *min_length)
-            }
-            Keyword::MaxLength(max_length) => {
-                bytes <= *max_length || (bytes / 4 <= *max_length && code_points() <= *max_length)
-            }
-            // A leaf's pattern stays within the memory limit (see `Node::is_leaf`).
-            Keyword::Pattern(id) => self.pattern(*id).is_match(s) == Some(true),
-            Keyword::Enum(id) => self.enum_list(*id).contains(instance),
-            keyword => self.leaf_valid_general(std::slice::from_ref(keyword), instance, cx),
-        })
-    }
-
-    /// [`CompiledSchema::leaf_valid`] for any instance and any keyword of a leaf.
-    #[inline(never)]
-    fn leaf_valid_general<I: Instance>(
-        &self,
-        keywords: &[Keyword],
-        instance: &I,
-        cx: &Context,
-    ) -> bool {
         keywords
             .iter()
             .all(|keyword| self.leaf_keyword(keyword, std::iter::once(instance), cx))
