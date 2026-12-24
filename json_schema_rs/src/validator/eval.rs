@@ -1760,6 +1760,17 @@ impl CompiledSchema {
                 let keywords: &[Keyword] = &self.node(*target).keywords;
                 instances.all(|instance| self.leaf_valid(keywords, instance, cx))
             }
+            // Only in a union leaf, whose branches are plain leaves told apart by the string
+            // itself: only the picked one can pass, and it does when the string is all it asserts.
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => {
+                instances.all(|instance| match Self::pick(union, instance) {
+                    Pick::Branch(i) => {
+                        let keywords: &[Keyword] = &self.node(union.nodes[i]).keywords;
+                        keywords.len() == 1 || self.leaf_valid(keywords, instance, cx)
+                    }
+                    Pick::NoBranch | Pick::Undecided => false,
+                })
+            }
             // Only in an array leaf, whose `items` schema is a plain leaf or a reference to one:
             // this nests one level at most.
             Keyword::MinItems(min_items) => instances.all(|instance| match instance.view() {

@@ -1238,7 +1238,7 @@ mod tests {
     #[test]
     fn a_leaf_below_a_remembered_value_counts_towards_the_depth_limit() {
         // The items are checked without entering a node: two levels below `list`, or four with a
-        // reference at each.
+        // reference at each, or five when the last is to a union.
         let schema = |items: Value| -> Value {
             let branch = |or: Value| {
                 json!({"properties": {
@@ -1250,7 +1250,9 @@ mod tests {
             json!({
                 "$defs": {
                     "integer": {"type": "integer"},
-                    "integers": {"items": {"$ref": "#/$defs/integer"}}
+                    "integers": {"items": {"$ref": "#/$defs/integer"}},
+                    "mode": {"oneOf": [{"enum": ["on"]}, {"enum": ["off"]}]},
+                    "modes": {"items": {"$ref": "#/$defs/mode"}}
                 },
                 "anyOf": [
                     branch(json!({"const": 2})),
@@ -1258,15 +1260,19 @@ mod tests {
                 ]
             })
         };
-        let list: Value = json!([[1, 2, 3], [4, 5, 6]]);
-        let mut instance: Value = json!({"or": 1, "list": list});
-        for _ in 0..11 {
-            instance = json!({"or": 1, "child": instance});
-        }
-        for items in [
-            json!({"items": {"type": "integer"}}),
-            json!({"$ref": "#/$defs/integers"}),
+        let integers: Value = json!([[1, 2, 3], [4, 5, 6]]);
+        for (items, list) in [
+            (json!({"items": {"type": "integer"}}), &integers),
+            (json!({"$ref": "#/$defs/integers"}), &integers),
+            (
+                json!({"$ref": "#/$defs/modes"}),
+                &json!([["on", "off"], ["on"]]),
+            ),
         ] {
+            let mut instance: Value = json!({"or": 1, "list": list});
+            for _ in 0..11 {
+                instance = json!({"or": 1, "child": instance});
+            }
             let schema: Value = schema(items);
             let saved: usize = (20..70)
                 .map(|max_depth| {

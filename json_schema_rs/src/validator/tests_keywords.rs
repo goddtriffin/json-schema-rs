@@ -5036,9 +5036,9 @@ fn array_leaf_under_unevaluated_items_keeps_annotations() {
 }
 
 /// Every child position with a reference to a leaf: of `type` alone, of several keywords, beside
-/// a sibling, to an array of references, through two references, and around a loop. With
-/// `general`, each leaf also holds a `maxProperties` that always passes, which no leaf holds, so
-/// every reference is followed in full.
+/// a sibling, to an array of references, through two references, and around a loop; and unions
+/// of strings, in place and through references. With `general`, each leaf also holds a
+/// `maxProperties` that always passes, which no leaf holds, so every reference is followed in full.
 fn reference_leaves(general: bool) -> String {
     let more: &str = if general {
         r#","maxProperties":1000"#
@@ -5052,6 +5052,8 @@ fn reference_leaves(general: bool) -> String {
                 "word":{{"type":"string","minLength":2,"maxLength":3{more}}},
                 "words":{{"type":"array","minItems":1,"items":{{"$ref":"#/definitions/word"}}{more}}},
                 "chain":{{"$ref":"#/definitions/word"}},
+                "mode":{{"oneOf":[{{"enum":["on","all"]{more}}},{{"enum":["off","a"],"minLength":2{more}}}]}},
+                "modes":{{"type":"array","items":{{"$ref":"#/definitions/mode"}}{more}}},
                 "loop":{{"$ref":"#/definitions/loop"}}
             }},
             "properties":{{
@@ -5061,6 +5063,8 @@ fn reference_leaves(general: bool) -> String {
                 "beside":{{"$ref":"#/definitions/word","enum":["ab","a"]}},
                 "chain":{{"$ref":"#/definitions/chain"}},
                 "loop":{{"$ref":"#/definitions/loop"}},
+                "mode":{{"anyOf":[{{"enum":["on","all"]{more}}},{{"enum":["off","a"],"minLength":2{more}}}],"maxLength":2}},
+                "modes":{{"$ref":"#/definitions/modes"}},
                 "tuple":{{"items":{{"$ref":"#/definitions/words"}}}},
                 "map":{{"additionalProperties":{{"$ref":"#/definitions/integer"}}}},
                 "next":{{"$ref":"#"}}
@@ -5082,6 +5086,11 @@ fn reference_leaves_instances() -> Vec<Value> {
         json!({"word": 1, "words": ["ab", "a", 1, "abcd"], "beside": "abc", "x": "a", "y": 1}),
         json!({"tuple": [["ab"], "x", [], ["a"], [1, "ab"]], "map": {"a": "x", "b": 1, "c": []}}),
         json!({"p": "a", "px": 1, "word": "\u{e9}", "chain": "\u{1f600}\u{1f600}"}),
+        json!({"mode": "on", "modes": ["on", "all", "off"]}),
+        json!({"mode": "all", "modes": ["a", "x", 1, null, "on"]}),
+        json!({"mode": "a", "modes": 1}),
+        json!({"mode": "x", "integer": "x"}),
+        json!({"mode": ["on"]}),
         json!({"loop": 1, "integer": "x"}),
         json!({"next": {"word": "a", "next": {"words": ["ab", 1], "integer": "x"}}}),
         json!([]),
@@ -6675,6 +6684,10 @@ fn union_discriminated_by_the_instance_reports_every_branch_for_a_non_string() {
 /// branch: the slow path the discriminator must agree with.
 fn without_discriminators(mut compiled: CompiledSchema) -> CompiledSchema {
     for node in &mut compiled.nodes {
+        // Only a discriminated union is a leaf, and what leads to one is again evaluated in full.
+        if !node.is_leaf() {
+            node.leaf_levels = 0;
+        }
         for keyword in &mut node.keywords {
             if let Keyword::AnyOf(union) | Keyword::OneOf(union) = keyword {
                 union.discriminator = None;

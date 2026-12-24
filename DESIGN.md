@@ -2954,10 +2954,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   `additionalProperties` or `items` loop meets it as a child: arrays of numbers or strings skip the node's
   dispatch and location frame. It reads two instance levels, so it is taken only where the items still sit
   below the depth limit (`Node::leaf_levels`). In place (`allOf`, `$ref`) it is evaluated in full, since there
-  its `items` annotates for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won on arrays but cost
-  small objects about 5% (a wider check on every node). Also rejected: deciding an `if` whose first keyword
-  is a `required` the object lacks without entering it; circleci, whose job types are such an `if` chain,
-  did not move, as entering a failing condition was a small share of its time.
+  its `items` annotates for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won
+  on arrays but cost small objects about 5% (a wider check on every node). Also rejected: deciding an `if`
+  whose first keyword is a `required` the object lacks without entering it; circleci, whose job types are such
+  an `if` chain, did not move, as entering a failing condition was a small share of its time.
 - **Reference leaves**: a node whose keywords are leaf keywords and a `$ref` to a leaf (array leaves
   included) is decided the same way, by the target's keywords. Compiling marks it, and gives a lone `$ref` its
   target's lone `type`, so a member that refers to a simple type costs about what the type written in place
@@ -2968,6 +2968,11 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   value that fails is checked once more before its errors are built, which only invalid data pays for. A node
   with a second reference (a static `$dynamicRef` or `$recursiveRef`) is evaluated in full.
   Rejected: replacing the node by its target, which loses the reference's keyword location.
+- **Union leaves**: a node whose keywords are leaf keywords and an `anyOf` / `oneOf` of leaves that pin the
+  instance to their own strings (`oneOf` of `{"enum": ["always"]}`, `{"enum": ["avoid"]}`) is decided the same
+  way: one search of the strings picks the only branch that can pass, and it is checked in place when it
+  asserts more than its strings. Only a string passes such a union, and a union's choice is recorded only for
+  objects and arrays, so skipping the evaluation loses no record.
 - **Name lookup is a head table** (`validator/name_index.rs`): sorted names with their length and first and
   last eight bytes in parallel arrays, an open-addressed index over the heads for longer lists, a linear head
   scan for short ones. Why: binary search or a merge walk over sorted names cost a `memcmp` call and a
@@ -3044,12 +3049,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   twice. An instance whose members share an address (zero-sized values) or a name (a custom `Instance`
   without unique names; a lookup finds one of them) keeps the walk. `additionalProperties`, `patternProperties` and the closed
   object form read every member anyway and are unchanged.
-- **Unions stay in the general path.** Rejected: deciding a node whose `anyOf` / `oneOf` branches are all
-  leaves (prettierrc's `oneOf` of one-string `enum`s) by the leaf function, and looking a discriminator's tag
-  up in the head table instead of a binary search. Neither moved prettierrc, package-json or circleci beyond
-  noise: on those small objects the time is spread over the member lookups and node entries, not the union
-  step. Also rejected: plain nested loops in place of `patternProperties`' iterator chain, which moved
-  nothing.
+- **Other unions stay in the general path**: which branch passed may have to be recorded for generated types,
+  and a branch may annotate. Rejected: looking a discriminator's tag up in the head table instead of a binary
+  search, which moved no benchmark beyond noise. Also rejected: plain nested loops in place of
+  `patternProperties`' iterator chain, which moved nothing.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
   bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
   integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not

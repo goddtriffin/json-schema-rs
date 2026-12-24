@@ -450,8 +450,9 @@ pub(crate) struct Node {
     /// How many levels of the depth limit a leaf check of the node takes: 1 for a
     /// [`Node::is_leaf`]; one more than its items' or target's for an array leaf, whose keywords
     /// are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a leaf, and for a
-    /// reference leaf, whose keywords are leaf keywords and a `$ref` to a leaf (at most
-    /// [`MOST_LEAF_LEVELS`]); 0 otherwise. Callers that decide a child before evaluating it take
+    /// reference leaf, whose keywords are leaf keywords and a `$ref` to a leaf; 2 for a union
+    /// leaf, whose keywords are leaf keywords and an `anyOf` / `oneOf` that pins the instance to
+    /// strings (at most [`MOST_LEAF_LEVELS`]); 0 otherwise. Callers that decide a child before evaluating it take
     /// all of these, where the last level stays below the limit. [`CompiledSchema::eval`] takes
     /// only a plain leaf: there `items` may have to annotate the items it evaluated, and a
     /// reference may close a loop.
@@ -947,8 +948,30 @@ fn mark_array_leaves(nodes: &mut [Node]) {
     }
 }
 
-/// The most [`Node::leaf_levels`]: a reference to an array of references to a leaf.
-pub(crate) const MOST_LEAF_LEVELS: usize = 4;
+/// The most [`Node::leaf_levels`]: a reference to an array of references to a union of strings.
+pub(crate) const MOST_LEAF_LEVELS: usize = 5;
+
+/// Marks each node of `unions` that is a leaf through an `anyOf` / `oneOf` (see
+/// [`Node::leaf_levels`]): its keywords are leaf keywords and unions of leaves told apart by the
+/// instance itself. Only a string passes such a union, so it never has a choice to record.
+fn mark_union_leaves(nodes: &mut [Node], unions: &[NodeId]) {
+    for id in unions {
+        let node: &Node = &nodes[id.index()];
+        let marks: bool = node.keywords.iter().all(|keyword| match keyword {
+            // Plain leaves have no property to be told apart by.
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => {
+                union.discriminator.is_some()
+                    && union.nodes.iter().all(|node| nodes[node.index()].is_leaf())
+            }
+            // It may exceed the memory limit.
+            Keyword::Pattern(_) => false,
+            keyword => keyword.is_leaf(),
+        });
+        if marks {
+            nodes[id.index()].leaf_levels = 2;
+        }
+    }
+}
 
 /// Marks each node that is a leaf through a reference (see [`Node::leaf_levels`]): its keywords
 /// are leaf keywords and a `$ref` to a leaf without a reference of its own, so a leaf check
@@ -2361,12 +2384,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             return Err(errors);
         }
         inspect(&self);
-        let mut nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
-        // Again after the arrays, for the references to those.
-        mark_reference_leaves(&mut nodes);
-        mark_array_leaves(&mut nodes);
-        mark_reference_leaves(&mut nodes);
-        mark_bounded(&mut nodes, &self.enums);
+        let nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
         let mut compiled: CompiledSchema = CompiledSchema {
             nodes,
             root,
@@ -2390,6 +2408,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
             mutations: Mutations::default(),
         };
         compiled.add_discriminators(&unions);
+        let nodes: &mut [Node] = &mut compiled.nodes;
+        mark_union_leaves(nodes, &unions);
+        // Again after the arrays, for the references to those.
+        mark_reference_leaves(nodes);
+        mark_array_leaves(nodes);
+        mark_reference_leaves(nodes);
+        mark_bounded(nodes, &compiled.enums);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }
@@ -4072,6 +4097,56 @@ mod tests {
                         node.only_type.is_some(),
                         node.bounded,
                     ));
+                }
+            }
+        }
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_leaves_pin_the_instance_to_strings_of_plain_leaves() {
+        let compiled: CompiledSchema = compile(&json!({
+            "$defs": {"on": {"const": "on"}, "mode": {"oneOf": [{"const": "on"}, {"const": "off"}]}},
+            "properties": {
+                "one": {"oneOf": [{"enum": ["on"]}, {"enum": ["off", "a"], "minLength": 2}]},
+                "any": {"type": "string", "anyOf": [{"const": "on"}, {"const": "off"}]},
+                "ref": {"$ref": "#/$defs/mode"},
+                "list": {"items": {"$ref": "#/$defs/mode"}},
+                "shared": {"oneOf": [{"enum": ["on"]}, {"enum": ["off", "on"]}]},
+                "number": {"oneOf": [{"enum": ["on"]}, {"enum": [1]}]},
+                "open": {"oneOf": [{"enum": ["on"]}, {"type": "string"}]},
+                "tagged": {"oneOf": [
+                    {"properties": {"a": {"const": "on"}}},
+                    {"properties": {"a": {"const": "off"}}},
+                ]},
+                "inner": {"oneOf": [{"const": "off"}, {"const": "on", "items": {"type": "null"}}]},
+                "patterned": {"pattern": "^o", "oneOf": [{"const": "on"}, {"const": "off"}]},
+                "beside": {"properties": {"a": {}}, "oneOf": [{"const": "on"}, {"const": "off"}]},
+            },
+        }));
+        let mut expected: Vec<(String, u8)> = [
+            ("one", 2),
+            ("any", 2),
+            ("ref", 3),
+            ("list", 4),
+            ("shared", 0),
+            ("number", 0),
+            ("open", 0),
+            ("tagged", 0),
+            ("inner", 0),
+            ("patterned", 0),
+            ("beside", 0),
+        ]
+        .map(|(name, levels)| (name.to_owned(), levels))
+        .to_vec();
+        expected.sort();
+        let root: &Node = compiled.node(compiled.root);
+        let mut actual: Vec<(String, u8)> = Vec::new();
+        for keyword in &root.keywords {
+            if let Keyword::Properties(id) = keyword {
+                for (name, node) in compiled.property_table(*id).iter() {
+                    actual.push((name.to_owned(), compiled.node(node).leaf_levels));
                 }
             }
         }
