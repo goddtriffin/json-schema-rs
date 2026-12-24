@@ -2644,6 +2644,19 @@ first conversion every `type` accepts wins, whatever order the schema lists the 
 - `integer` follows the draft: `"1.0"` becomes `1.0`, an integer from draft 6 on, but not in draft 4.
 - Objects and arrays never become scalars. `Arrays` also wraps a scalar into `[x]` (coercing `x` to the
   items' type happens when the item is visited) and unwraps a one-item array where no array is allowed.
+- **A scalar is wrapped only when the wrapping ends.** An array of arrays of integers turns `1` into `[[1]]`.
+  Under a recursive schema such as `{"type":"array","items":{"$ref":"#"}}`, the item of every array must be
+  an array again, so no number of arrays makes a scalar valid: it stays as it is and validation reports it.
+  - How: before the first array, the schemas of the first item, of its first item and so on are followed
+    without touching the value, until some level accepts the scalar, converts it or refuses an array (then
+    that many arrays are added), or until the same set of schemas comes back (then none is). Comparing whole
+    sets keeps a schema that two levels share without recursion from looking like a cycle.
+  - Cycles of different lengths that apply together bring the same set back only after their least common
+    multiple, which can grow exponentially with the schema. So more arrays than the schema has nodes also
+    counts as never ending; without recursion no schema asks for that many.
+  - ajv (8.20.0, `coerceTypes: "array"`) wraps until the call stack overflows and throws a `RangeError`,
+    leaving the value thousands of arrays deep, so it has no result to match.
+  - Rejected: wrap once, then stop (`[1]`). It changes the value without bringing it closer to valid.
 
 **Removal** (`RemoveAdditional::Disallowed`, `Undeclared`).
 
