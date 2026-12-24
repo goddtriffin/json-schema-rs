@@ -73,6 +73,13 @@ impl Head {
     }
 }
 
+/// A hash of `name` among `1 << (64 - shift)` slots, for a table small enough that a collision
+/// costs a comparison.
+#[inline]
+pub(crate) fn name_slot(name: &str, shift: u32) -> usize {
+    Head::of(name.as_bytes()).slot(shift)
+}
+
 /// An index over names, each found by its position (a name given twice, at its first). It keeps
 /// only the names' heads: the caller owns the names and gives the index the name at a position
 /// when a long name needs its middle bytes compared, so an index adds no copy of its names.

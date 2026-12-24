@@ -59,6 +59,7 @@ pub use instance_text::{
 };
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
 pub use mutate::{CoerceTypes, RemoveAdditional};
+pub(crate) use name_index::name_slot;
 pub use output::{Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit};
 
 use crate::json_schema::{Registry, SchemaRef};

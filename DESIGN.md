@@ -1896,7 +1896,9 @@ Every number is held and compared **exactly**; there is no epsilon anywhere (`nu
   a `BigFraction` fallback, boon's `as_f64()` does not.)
 - **Equality (`json_equal`)**, used by `const`, `enum` and `uniqueItems`, compares numbers by value
   (`1 == 1.0`) and never across kinds (`0 != false`). `json_hash` agrees with it: a whole number within
-  `i128` hashes as that integer, so `1` and `1.0` collide as they must.
+  `i128` hashes as that integer, so `1` and `1.0` collide as they must. An object that repeats a name
+  counts, in both, as if it had only the name's last value
+  ([Instance representations](#instances-other-than-serde_jsonvalue)).
 - **Validator.** The numeric keywords apply to every numeric instance whatever `type` says
   (`{"minimum": 1.1}` rejects `0.6`), and errors carry the bound and instance as written, so a message
   never shows a rounded value. A `type: "integer"` instance with a fraction reports both
@@ -3319,6 +3321,17 @@ monomorphised per representation, so the `Value` path costs nothing for the abst
   flag, since a repeat changes no answer. Rejected: requiring unique names of every `Instance` with a debug
   assertion, which gives wrong verdicts in release builds for an input the trait can express, and a
   release-build check, which costs a sort per object on every path.
+- **Compared as a whole value, such an object has only each name's last value**, as JSON readers keep it and
+  as `to_value` builds it: `{"a":1,"a":2}` equals `{"a":2}`. So `const`, `enum` and `uniqueItems` give the
+  answer the object would get after a trip through a reader, in either order of the two sides, and
+  `json_hash` hashes only those members.
+  - Cost: a pair of objects that both declare `UNIQUE_NAMES` pays nothing. Any other pair is matched name by
+    name, by position where the two list the same name there, and one side's names are then checked for a
+    repeat: against each other for a few, through a bitmap on the stack for up to 256, sorted beyond. Only
+    objects that do repeat a name are copied and sorted. Objects with different member counts are unequal
+    only once a name of the longer one is missing in the shorter, so that takes more than one comparison.
+  - Rejected: comparing the members as a list with repeats (`{"a":1,"a":2}` differs from `{"a":2}`). It would
+    make `uniqueItems` pass where the same text read into a `Value` fails.
 - **`to_value` for what needs a `Value`**: custom keywords, whole-value user formats, error details that
   carry the instance and output annotations. None runs on a valid instance unless the schema uses it, so the
   valid path of any representation never converts.

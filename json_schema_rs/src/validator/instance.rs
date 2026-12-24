@@ -128,8 +128,10 @@ pub trait InstanceObject<I: Instance> {
     /// read a member count above its list of names as an unknown member and find a missing
     /// `required` name by counting the required members it meets. The default makes no such
     /// promise, and an object whose names repeat has each of its members evaluated, as
-    /// every keyword's walk over [`InstanceObject::iter`] does; claiming it falsely gives wrong
-    /// verdicts.
+    /// every keyword's walk over [`InstanceObject::iter`] does. As a whole value (`const`, `enum`,
+    /// `uniqueItems`, [`json_equal`](crate::json_equal), [`Instance::to_value`]) such an object
+    /// has only the last member of each name, as a JSON reader keeps it. Claiming the promise
+    /// falsely gives wrong verdicts.
     const UNIQUE_NAMES: bool = false;
 
     /// The number of members.
