@@ -48,16 +48,6 @@ impl SchemaPath<'_> {
         }
     }
 
-    /// The bytes [`push`](Self::push) writes.
-    pub(super) const fn room(self) -> usize {
-        match self {
-            SchemaPath::None => 0,
-            SchemaPath::Keyword(_) | SchemaPath::Member(_) => 1,
-            SchemaPath::Index(_, index) => index_room(index as usize),
-            SchemaPath::Name(_, name) => name_room(name),
-        }
-    }
-
     fn push(self, out: &mut String) {
         match self {
             SchemaPath::None => {}
@@ -85,19 +75,6 @@ pub(super) struct Packed {
     steps: usize,
     /// The absolute URI of the nearest reference's target, `#` included.
     base: Option<Arc<str>>,
-}
-
-/// The bytes a step takes for `name` and its tag, when the name is under 4 KiB.
-pub(super) const fn name_room(name: &str) -> usize {
-    2 + name.len() + (name.len() >= 0x40) as usize
-}
-
-/// The bytes a step takes for `index` and its tag.
-pub(super) const fn index_room(index: usize) -> usize {
-    match index.checked_ilog10() {
-        None => 3,
-        Some(more_digits) => 3 + more_digits as usize,
-    }
 }
 
 /// The bytes a quoted text of `len` bytes takes in the buffer.
@@ -387,11 +364,6 @@ impl Packed {
     /// The locations and `kind`, built.
     pub(super) fn details(&self, kind: &PackedKind) -> (UnitLocations, ValidationErrorKind) {
         (self.locations(), kind.build(self.text()))
-    }
-
-    #[cfg(test)]
-    pub(super) const fn steps_len(&self) -> usize {
-        self.steps
     }
 
     /// The text the error's kind quotes.

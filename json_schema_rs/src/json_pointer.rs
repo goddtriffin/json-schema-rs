@@ -42,6 +42,11 @@ fn needs_escape(segment: &str) -> bool {
     segment.bytes().any(|b| b == b'~' || b == b'/')
 }
 
+/// How many characters of `segment` RFC 6901 escapes: each takes one byte more encoded.
+fn count_escaped(segment: &str) -> usize {
+    segment.bytes().filter(|b| matches!(b, b'~' | b'/')).count()
+}
+
 /// Appends one segment to `out`, encoded for RFC 6901: `~` → `~0`, `/` → `~1`.
 fn encode_segment(segment: &str, out: &mut String) {
     if !needs_escape(segment) {
@@ -264,7 +269,7 @@ impl JsonPointer {
         let mut any_escape: bool = false;
         for segment in segments.clone() {
             bytes += 1 + segment.len();
-            let escapes: usize = segment.bytes().filter(|b| matches!(b, b'~' | b'/')).count();
+            let escapes: usize = count_escaped(segment);
             if escapes > 0 {
                 any_escape = true;
                 bytes += escapes + segment.len();
@@ -292,13 +297,18 @@ impl JsonPointer {
     /// Returns a new pointer with `segment` (decoded) appended.
     #[must_use]
     pub fn push(&self, segment: &str) -> Self {
-        let mut buffer: String = String::with_capacity(self.buffer.len() + 1 + segment.len());
+        let escapes: usize = count_escaped(segment);
+        let mut bytes: usize = self.buffer.len() + 1 + segment.len();
+        if escapes > 0 {
+            bytes += escapes + segment.len();
+        }
+        let mut buffer: String = String::with_capacity(bytes);
         buffer.push_str(self.as_str());
         buffer.push('/');
         encode_segment(segment, &mut buffer);
         let encoded_len: usize = buffer.len();
         buffer.push_str(self.decoded());
-        if needs_escape(segment) {
+        if escapes > 0 {
             buffer.push_str(segment);
         }
         Self {
@@ -966,6 +976,19 @@ mod tests {
                 pushed,
             ];
             assert_eq!(expected, actual, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn push_reserves_what_it_writes() {
+        for list in stored_lists() {
+            let pointer: JsonPointer = JsonPointer::from_segments(list.iter().copied());
+            for segment in STORED_SEGMENTS {
+                let pushed: JsonPointer = pointer.push(segment);
+                let expected: usize = pushed.buffer.len();
+                let actual: usize = pushed.buffer.capacity();
+                assert_eq!(expected, actual, "{list:?} {segment:?}");
+            }
         }
     }
 

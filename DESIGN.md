@@ -2701,9 +2701,9 @@ Spec: [2020-12 core §12.3](https://json-schema.org/draft/2020-12/draft-bhutton-
   [Evaluator](#evaluator)).
 - **An error's details are built when they are read.** A failing document can have thousands of errors, and a
   failing combinator hundreds of causes, of which a caller often reads a few or only the count. So the
-  builder copies what the stack frames hold (steps, names, the quoted text) into one buffer of the size they
-  take. Reading builds the details and keeps them: the first read of a location builds all three locations, and
-  the kind with them unless the kind was made with the error.
+  builder copies what the stack frames hold (steps, names, the quoted text) into one buffer of about the size
+  they take. Reading builds the details and keeps them: the first read of a location builds all three locations,
+  and the kind with them unless the kind was made with the error.
   - The API is methods, not public fields, because a field cannot build itself. `into_parts()` moves the four
     values out; `new` and the `with_…` methods make an error from values.
   - The error owns its buffer and shares only `Arc`s with the schema, so it has no lifetime and stays

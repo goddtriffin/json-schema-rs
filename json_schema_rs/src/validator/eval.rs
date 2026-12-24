@@ -835,7 +835,13 @@ fn contains_all_names<I: Instance>(object: &I::Object, names: &[Box<str>]) -> bo
 macro_rules! fail {
     ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $kind:expr) => {{
         if $mode::ALL {
-            $this.report::<$mode>($cx, $location, Some($keyword), 0, |_| Details::from($kind));
+            $this.report::<$mode>(
+                $cx,
+                $location,
+                Some($keyword),
+                || 0,
+                |_| Details::from($kind),
+            );
         }
         false
     }};
@@ -846,7 +852,7 @@ macro_rules! fail {
 macro_rules! fail_packed {
     ($mode:ident, $this:expr, $cx:expr, $location:expr, $keyword:expr, $quoted:expr, $make:expr) => {{
         if $mode::ALL {
-            $this.report::<$mode>($cx, $location, Some($keyword), $quoted, $make);
+            $this.report::<$mode>($cx, $location, Some($keyword), || $quoted, $make);
         }
         false
     }};
@@ -1126,8 +1132,8 @@ impl CompiledSchema {
     }
 
     /// Records the error `make` builds, of `keyword` (`None`: of the subschema itself) evaluated
-    /// at `location`. Out of line and cold, so building the error (its locations and
-    /// temporaries) takes no space in the evaluator's recursive frames.
+    /// at `location`. Out of line and cold, so building the error (its locations, `quoted` and
+    /// temporaries) takes no code or space in the evaluator's recursive frames.
     #[cold]
     #[inline(never)]
     fn report<M: Mode>(
@@ -1135,13 +1141,14 @@ impl CompiledSchema {
         cx: &mut Context,
         location: &Location<'_>,
         keyword: Option<Kw>,
-        quoted: usize,
+        quoted: impl FnOnce() -> usize,
         make: impl FnOnce(&mut String) -> Details,
     ) {
         if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
             return;
         }
-        let error: ValidationError = self.pack(location, keyword.map(KeywordRef::Kw), quoted, make);
+        let error: ValidationError =
+            self.pack(location, keyword.map(KeywordRef::Kw), quoted(), make);
         cx.record::<M>(error);
     }
 
@@ -1165,20 +1172,18 @@ impl CompiledSchema {
         quoted: usize,
         make: impl FnOnce(&mut String) -> Details,
     ) -> ValidationError {
-        // The buffer lives as long as the error, so it has room for what is written, and no more.
+        // An estimate that rarely falls short: counting each step exactly slows every error.
         let mut room: usize = packed::text_room(quoted)
             + match keyword {
-                Some(KeywordRef::Custom(name)) => packed::name_room(name),
-                _ => 2,
+                Some(KeywordRef::Custom(name)) => 8 + name.len(),
+                _ => 8,
             };
         let mut cursor: Option<&Location<'_>> = Some(location);
         while let Some(frame) = cursor {
             room += match frame.step {
                 Step::Root => 0,
-                Step::Key(key, via) => packed::name_room(key) + self.schema_path(via).room(),
-                Step::Index(index, via) => packed::index_room(index) + self.schema_path(via).room(),
-                Step::InPlace(via) => 1 + self.schema_path(via).room(),
-                Step::Ref { .. } => 2,
+                Step::Key(key, _) => 8 + key.len(),
+                _ => 8,
             };
             cursor = frame.parent;
         }
@@ -1208,11 +1213,6 @@ impl CompiledSchema {
         let base: Option<Arc<str>> =
             nearest.and_then(|target| self.target_uris.get(&target).cloned());
         let (packed, details) = steps.finish(base, make);
-        #[cfg(test)]
-        assert!(
-            packed.steps_len() + packed::text_room(quoted) <= room,
-            "a step took more room than was counted"
-        );
         #[cfg(test)]
         assert_eq!(
             self.locations(
@@ -2499,7 +2499,13 @@ impl CompiledSchema {
 
     fn false_schema<M: Mode, I: Instance>(&self, at: At<'_, '_, I>, cx: &mut Context) -> bool {
         if M::ALL {
-            self.report::<M>(cx, at.location, None, 0, |_| PackedKind::FalseSchema.into());
+            self.report::<M>(
+                cx,
+                at.location,
+                None,
+                || 0,
+                |_| PackedKind::FalseSchema.into(),
+            );
         }
         false
     }
@@ -3246,9 +3252,13 @@ impl CompiledSchema {
                     .flat_map(|required| &required.names)
                     .filter(|name| missing(name))
                 {
-                    self.report::<M>(cx, at.location, Some(Kw::Required), name.len(), |text| {
-                        Details::quoting(PackedKind::MissingRequired, name, text)
-                    });
+                    self.report::<M>(
+                        cx,
+                        at.location,
+                        Some(Kw::Required),
+                        || name.len(),
+                        |text| Details::quoting(PackedKind::MissingRequired, name, text),
+                    );
                 }
                 for key in object
                     .iter()
@@ -3259,7 +3269,7 @@ impl CompiledSchema {
                         cx,
                         &at.location.key(key, Via::None),
                         Some(Kw::AdditionalProperties),
-                        key.len(),
+                        || key.len(),
                         |text| Details::quoting(PackedKind::AdditionalProperty, key, text),
                     );
                 }
@@ -3847,12 +3857,18 @@ impl CompiledSchema {
             return;
         }
         if M::TRACE {
-            self.report::<M>(cx, at.location, Some(keyword), 0, |_| {
-                Details::from(ValidationErrorKind::NoSubschemaMatched {
-                    subschema_count: nodes.len(),
-                    causes: traced,
-                })
-            });
+            self.report::<M>(
+                cx,
+                at.location,
+                Some(keyword),
+                || 0,
+                |_| {
+                    Details::from(ValidationErrorKind::NoSubschemaMatched {
+                        subschema_count: nodes.len(),
+                        causes: traced,
+                    })
+                },
+            );
             return;
         }
         let outer: Vec<ValidationError> = std::mem::take(&mut cx.errors);
@@ -3861,12 +3877,18 @@ impl CompiledSchema {
             self.eval::<Collect, _>(*node, at.instance, &branch, cx, None);
         }
         let causes: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
-        self.report::<M>(cx, at.location, Some(keyword), 0, |_| {
-            Details::from(ValidationErrorKind::NoSubschemaMatched {
-                subschema_count: nodes.len(),
-                causes,
-            })
-        });
+        self.report::<M>(
+            cx,
+            at.location,
+            Some(keyword),
+            || 0,
+            |_| {
+                Details::from(ValidationErrorKind::NoSubschemaMatched {
+                    subschema_count: nodes.len(),
+                    causes,
+                })
+            },
+        );
     }
 
     fn not<M: Mode, I: Instance>(&self, node: NodeId, at: At<'_, '_, I>, cx: &mut Context) -> bool {
