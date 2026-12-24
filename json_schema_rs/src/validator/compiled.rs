@@ -447,15 +447,18 @@ pub(crate) struct Node {
     /// Whether the node has `unevaluatedProperties` / `unevaluatedItems`, so its keywords'
     /// annotations must be collected.
     pub(crate) has_unevaluated: bool,
-    /// How many levels of the instance a leaf check of the node reads: 1 for a [`Node::is_leaf`];
-    /// 2 for an array leaf, whose keywords are leaf keywords, `minItems`, `maxItems` and an
-    /// `items` whose schema is a leaf; 0 otherwise. Callers that decide a child before
-    /// evaluating it take an array leaf as a leaf too: its items sit one level deeper, so it is
-    /// decided only where they stay below the depth limit. [`CompiledSchema::eval`] takes only
-    /// a plain leaf, since there `items` may have to annotate the items it evaluated.
+    /// How many levels of the depth limit a leaf check of the node takes: 1 for a
+    /// [`Node::is_leaf`]; one more than its items' or target's for an array leaf, whose keywords
+    /// are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a leaf, and for a
+    /// reference leaf, whose keywords are leaf keywords and a `$ref` to a leaf (at most
+    /// [`MOST_LEAF_LEVELS`]); 0 otherwise. Callers that decide a child before evaluating it take
+    /// all of these, where the last level stays below the limit. [`CompiledSchema::eval`] takes
+    /// only a plain leaf: there `items` may have to annotate the items it evaluated, and a
+    /// reference may close a loop.
     pub(crate) leaf_levels: u8,
-    /// The node's `type`, when that is its only keyword: a caller deciding the node as a leaf
-    /// tests it in place, without a call or a walk over the keywords.
+    /// The node's `type`, when that is its only keyword, or its only keyword is a reference to
+    /// such a node: a caller deciding the node as a leaf tests it in place, without a call or a
+    /// walk over the keywords.
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
     /// Whether deciding the node takes a time that only the schema bounds, on any string and array
     /// of bounded length: a leaf check that walks no text but to count it, and an array's items
@@ -488,16 +491,18 @@ fn is_constant_time(types: TypeSet) -> bool {
 
 /// Marks each node that is decided in bounded time (see [`Node::bounded`]).
 fn mark_bounded(nodes: &mut [Node], enums: &[EnumList]) {
-    let marked: Vec<usize> = (0..nodes.len())
-        .filter(|&index| {
-            let node: &Node = &nodes[index];
+    let own: Vec<bool> = nodes
+        .iter()
+        .map(|node| {
             node.leaf_levels != 0
                 && node.keywords.iter().all(|keyword| match keyword {
                     Keyword::False
                     | Keyword::MinLength(_)
                     | Keyword::MaxLength(_)
                     | Keyword::MinItems(_)
-                    | Keyword::MaxItems(_) => true,
+                    | Keyword::MaxItems(_)
+                    // Decided below: the target of a reference leaf has no reference.
+                    | Keyword::Ref { .. } => true,
                     Keyword::Type { types, .. } => is_constant_time(*types),
                     Keyword::Items { node: items, .. } => nodes[items.index()]
                         .only_type
@@ -513,8 +518,12 @@ fn mark_bounded(nodes: &mut [Node], enums: &[EnumList]) {
                 })
         })
         .collect();
-    for index in marked {
-        nodes[index].bounded = true;
+    for (index, node) in nodes.iter_mut().enumerate() {
+        node.bounded = own[index]
+            && node.keywords.iter().all(|keyword| match keyword {
+                Keyword::Ref { target, .. } => own[target.index()],
+                _ => true,
+            });
     }
 }
 
@@ -902,20 +911,20 @@ impl Keyword {
 const WALK_LIMIT: usize = 64;
 
 /// Marks each node that is a leaf through an array of leaves (see [`Node::leaf_levels`]): its
-/// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain
-/// leaf, so a leaf check reads at most two levels of the instance.
+/// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain or
+/// a reference leaf, so a leaf check reads at most two levels of the instance.
 fn mark_array_leaves(nodes: &mut [Node]) {
     let marked: Vec<usize> = (0..nodes.len())
         .filter(|&index| {
             let node: &Node = &nodes[index];
             let mut has_items: bool = false;
-            let all: bool = !node.is_leaf()
+            let all: bool = node.leaf_levels == 0
                 && !node.has_unevaluated
                 && node.keywords.iter().all(|keyword| match keyword {
                     Keyword::MinItems(_) | Keyword::MaxItems(_) => true,
                     Keyword::Items { node: items, .. } => {
                         has_items = true;
-                        nodes[items.index()].is_leaf()
+                        nodes[items.index()].leaf_levels != 0
                     }
                     // A `pattern` that may exceed the memory limit is no leaf keyword, and one
                     // on an array asserts nothing.
@@ -926,7 +935,57 @@ fn mark_array_leaves(nodes: &mut [Node]) {
         })
         .collect();
     for index in marked {
-        nodes[index].leaf_levels = 2;
+        let items: u8 = nodes[index]
+            .keywords
+            .iter()
+            .find_map(|keyword| match keyword {
+                Keyword::Items { node: items, .. } => Some(nodes[items.index()].leaf_levels),
+                _ => None,
+            })
+            .unwrap_or_default();
+        nodes[index].leaf_levels = 1 + items;
+    }
+}
+
+/// The most [`Node::leaf_levels`]: a reference to an array of references to a leaf.
+pub(crate) const MOST_LEAF_LEVELS: usize = 4;
+
+/// Marks each node that is a leaf through a reference (see [`Node::leaf_levels`]): its keywords
+/// are leaf keywords and a `$ref` to a leaf without a reference of its own, so a leaf check
+/// follows one. A leaf applies nothing in place, so the reference cannot close a loop. A second
+/// reference beside it (a static `$dynamicRef` or `$recursiveRef`) may lead anywhere.
+fn mark_reference_leaves(nodes: &mut [Node]) {
+    let targets = |node: &Node| -> (usize, Option<NodeId>) {
+        node.keywords
+            .iter()
+            .fold((0, None), |(count, to), keyword| match keyword {
+                Keyword::Ref { target, .. } => (count + 1, Some(*target)),
+                _ => (count, to),
+            })
+    };
+    let marked: Vec<(usize, NodeId)> = (0..nodes.len())
+        .filter_map(|index| {
+            let node: &Node = &nodes[index];
+            let (1, Some(to)) = targets(node) else {
+                return None;
+            };
+            let marks: bool = node.leaf_levels == 0
+                && nodes[to.index()].leaf_levels != 0
+                && targets(&nodes[to.index()]).0 == 0
+                && node.keywords.iter().all(|keyword| match keyword {
+                    Keyword::Ref { .. } => true,
+                    // It may exceed the memory limit.
+                    Keyword::Pattern(_) => false,
+                    keyword => keyword.is_leaf(),
+                });
+            marks.then_some((index, to))
+        })
+        .collect();
+    for (index, to) in marked {
+        nodes[index].leaf_levels = 1 + nodes[to.index()].leaf_levels;
+        if nodes[index].keywords.len() == 1 {
+            nodes[index].only_type = nodes[to.index()].only_type;
+        }
     }
 }
 
@@ -2303,7 +2362,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
         inspect(&self);
         let mut nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
+        // Again after the arrays, for the references to those.
+        mark_reference_leaves(&mut nodes);
         mark_array_leaves(&mut nodes);
+        mark_reference_leaves(&mut nodes);
         mark_bounded(&mut nodes, &self.enums);
         let mut compiled: CompiledSchema = CompiledSchema {
             nodes,
@@ -3934,6 +3996,82 @@ mod tests {
             if let Keyword::Properties(id) | Keyword::ClosedProperties(id) = keyword {
                 for (name, node) in compiled.property_table(*id).iter() {
                     actual.push((name.to_owned(), compiled.node(node).leaf_levels));
+                }
+            }
+        }
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_leaves_follow_one_reference_to_a_leaf() {
+        let compiled: CompiledSchema = compile(&json!({
+            "$defs": {
+                "word": {"type": "string", "minLength": 1},
+                "integer": {"type": "integer"},
+                "words": {"type": "array", "items": {"$ref": "#/$defs/word"}},
+                "chain": {"$ref": "#/$defs/word"},
+                "loop": {"$ref": "#/$defs/loop"},
+                "object": {"properties": {"a": {}}},
+                "anything": true,
+                "rows": {"items": {"$ref": "#/$defs/words"}},
+            },
+            "properties": {
+                "word": {"$ref": "#/$defs/word"},
+                "integer": {"$ref": "#/$defs/integer"},
+                "beside": {"$ref": "#/$defs/integer", "minimum": 1},
+                "words": {"$ref": "#/$defs/words"},
+                "items": {"items": {"$ref": "#/$defs/integer"}},
+                "chain": {"$ref": "#/$defs/chain"},
+                "loop": {"$ref": "#/$defs/loop"},
+                "object": {"$ref": "#/$defs/object"},
+                "anything": {"$ref": "#/$defs/anything"},
+                "rows": {"$ref": "#/$defs/rows"},
+                // Without a `$dynamicAnchor` there, a plain reference.
+                "dynamic": {"$dynamicRef": "#/$defs/word"},
+                "two": {"$ref": "#/$defs/word", "$dynamicRef": "#/$defs/object"},
+                "two leaves": {"$ref": "#/$defs/word", "$dynamicRef": "#/$defs/integer"},
+                "patterned": {"$ref": "#/$defs/word", "pattern": "^a"},
+                "objects": {"$ref": "#/$defs/word", "properties": {"a": {}}},
+                "unevaluated": {"$ref": "#/$defs/words", "unevaluatedItems": false},
+            },
+        }));
+        let row = |name: &str, levels: u8, only_type: bool, bounded: bool| {
+            (name.to_owned(), levels, only_type, bounded)
+        };
+        // An exact integer may have any number of digits.
+        let exact: bool = cfg!(feature = "arbitrary-precision");
+        let mut expected: Vec<(String, u8, bool, bool)> = vec![
+            row("word", 2, false, true),
+            row("integer", 2, true, !exact),
+            row("beside", 2, false, !exact),
+            row("words", 4, false, false),
+            row("items", 3, false, !exact),
+            row("chain", 0, false, false),
+            row("loop", 0, false, false),
+            row("object", 0, false, false),
+            row("anything", 0, false, false),
+            row("rows", 0, false, false),
+            row("two", 0, false, false),
+            row("two leaves", 0, false, false),
+            row("dynamic", 2, false, true),
+            row("patterned", 0, false, false),
+            row("objects", 0, false, false),
+            row("unevaluated", 0, false, false),
+        ];
+        expected.sort();
+        let root: &Node = compiled.node(compiled.root);
+        let mut actual: Vec<(String, u8, bool, bool)> = Vec::new();
+        for keyword in &root.keywords {
+            if let Keyword::Properties(id) = keyword {
+                for (name, node) in compiled.property_table(*id).iter() {
+                    let node: &Node = compiled.node(node);
+                    actual.push(row(
+                        name,
+                        node.leaf_levels,
+                        node.only_type.is_some(),
+                        node.bounded,
+                    ));
                 }
             }
         }

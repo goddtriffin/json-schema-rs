@@ -2134,12 +2134,19 @@ fn outcomes(
     instances: &[Value],
     limit: Option<usize>,
 ) -> Vec<(bool, ValidationResult)> {
-    let schema: JsonSchema = schema(schema_json);
-    let registry: Registry = Registry::new(&schema).expect("registry");
-    let compiled: CompiledSchema = CompiledSchema::builder()
-        .max_errors(limit.and_then(NonZeroUsize::new))
-        .build(&registry)
-        .expect("compile");
+    let builder: CompiledSchemaBuilder =
+        CompiledSchema::builder().max_errors(limit.and_then(NonZeroUsize::new));
+    built_outcomes(&schema(schema_json), &builder, instances)
+}
+
+/// The verdict and the errors of `schema`, compiled by `builder`, on each of `instances`.
+fn built_outcomes(
+    schema: &JsonSchema,
+    builder: &CompiledSchemaBuilder,
+    instances: &[Value],
+) -> Vec<(bool, ValidationResult)> {
+    let registry: Registry = Registry::new(schema).expect("registry");
+    let compiled: CompiledSchema = builder.build(&registry).expect("compile");
     instances
         .iter()
         .map(|instance| {
@@ -5025,6 +5032,151 @@ fn array_leaf_under_unevaluated_items_keeps_annotations() {
         compiled.validate(&json!([1, 2])),
         compiled.validate(&json!([1, "x"])),
     ];
+    assert_eq!(expected, actual);
+}
+
+/// Every child position with a reference to a leaf: of `type` alone, of several keywords, beside
+/// a sibling, to an array of references, through two references, and around a loop. With
+/// `general`, each leaf also holds a `maxProperties` that always passes, which no leaf holds, so
+/// every reference is followed in full.
+fn reference_leaves(general: bool) -> String {
+    let more: &str = if general {
+        r#","maxProperties":1000"#
+    } else {
+        ""
+    };
+    format!(
+        r##"{{
+            "definitions":{{
+                "integer":{{"type":"integer"{more}}},
+                "word":{{"type":"string","minLength":2,"maxLength":3{more}}},
+                "words":{{"type":"array","minItems":1,"items":{{"$ref":"#/definitions/word"}}{more}}},
+                "chain":{{"$ref":"#/definitions/word"}},
+                "loop":{{"$ref":"#/definitions/loop"}}
+            }},
+            "properties":{{
+                "integer":{{"$ref":"#/definitions/integer"}},
+                "word":{{"$ref":"#/definitions/word"}},
+                "words":{{"$ref":"#/definitions/words"}},
+                "beside":{{"$ref":"#/definitions/word","enum":["ab","a"]}},
+                "chain":{{"$ref":"#/definitions/chain"}},
+                "loop":{{"$ref":"#/definitions/loop"}},
+                "tuple":{{"items":{{"$ref":"#/definitions/words"}}}},
+                "map":{{"additionalProperties":{{"$ref":"#/definitions/integer"}}}},
+                "next":{{"$ref":"#"}}
+            }},
+            "patternProperties":{{"^p":{{"$ref":"#/definitions/word"}}}},
+            "additionalProperties":{{"$ref":"#/definitions/word"}}
+        }}"##
+    )
+}
+
+/// Objects that meet and break each part of [`reference_leaves`], alone and together.
+fn reference_leaves_instances() -> Vec<Value> {
+    vec![
+        json!({"integer": 1, "word": "ab", "words": ["ab", "abc"], "beside": "ab", "chain": "ab"}),
+        json!({"tuple": [["ab"], ["abc", "ab"]], "map": {"a": 1, "b": 2}, "p": "ab", "x": "ab"}),
+        json!({"next": {"next": {"words": ["ab"], "integer": 1}}}),
+        json!({"integer": "x"}),
+        json!({"integer": 1.5, "word": "a", "words": [], "beside": "a", "chain": "abcd"}),
+        json!({"word": 1, "words": ["ab", "a", 1, "abcd"], "beside": "abc", "x": "a", "y": 1}),
+        json!({"tuple": [["ab"], "x", [], ["a"], [1, "ab"]], "map": {"a": "x", "b": 1, "c": []}}),
+        json!({"p": "a", "px": 1, "word": "\u{e9}", "chain": "\u{1f600}\u{1f600}"}),
+        json!({"loop": 1, "integer": "x"}),
+        json!({"next": {"word": "a", "next": {"words": ["ab", 1], "integer": "x"}}}),
+        json!([]),
+    ]
+}
+
+#[test]
+fn reference_leaves_give_the_errors_of_references_followed_in_full() {
+    let instances: Vec<Value> = reference_leaves_instances();
+    for version in VERSIONS {
+        let schemas: [JsonSchema; 2] =
+            [true, false].map(|general| schema_in(&reference_leaves(general), version));
+        for limit in [None, Some(1), Some(2), Some(3)] {
+            let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+                schemas.each_ref().map(|schema| {
+                    built_outcomes(
+                        schema,
+                        &CompiledSchema::builder().max_errors(limit.and_then(NonZeroUsize::new)),
+                        &instances,
+                    )
+                });
+            assert_eq!(expected, actual, "{version:?}, limit {limit:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reference_to_a_leaf_beside_another_reference_applies_both() {
+    // Each second reference is static, so it compiles to a plain one.
+    let schemas: [JsonSchema; 4] = [
+        (SpecVersion::Draft201909, "$recursiveRef", "#"),
+        (SpecVersion::Draft201909, "$recursiveRef", "#/$defs/closed"),
+        (SpecVersion::Draft202012, "$dynamicRef", "#"),
+        (SpecVersion::Draft202012, "$dynamicRef", "#/$defs/closed"),
+    ]
+    .map(|(version, keyword, target)| {
+        schema_in(
+            &format!(
+                r##"{{
+                    "$defs":{{
+                        "object":{{"type":"object"}},
+                        "closed":{{"properties":{{"v":{{"type":"string"}}}}}}
+                    }},
+                    "properties":{{
+                        "v":{{"type":"string"}},
+                        "next":{{"$ref":"#/$defs/object","{keyword}":"{target}"}}
+                    }}
+                }}"##
+            ),
+            version,
+        )
+    });
+    let instances: [Value; 3] = [
+        json!({"next": {"v": "x"}}),
+        json!({"next": {"v": 1}}),
+        json!({"next": 1}),
+    ];
+    let expected: [[bool; 3]; 4] = [[true, false, false]; 4];
+    let actual: [[bool; 3]; 4] = schemas.map(|schema| {
+        let compiled: CompiledSchema = compile(&schema);
+        instances
+            .each_ref()
+            .map(|instance| compiled.is_valid(instance) && compiled.validate(instance).is_ok())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn reference_leaves_count_towards_the_depth_limit_as_references_followed_in_full() {
+    let instances: Vec<Value> = reference_leaves_instances();
+    let schemas: [JsonSchema; 2] = [true, false].map(|general| schema(&reference_leaves(general)));
+    for max_depth in 1..=12 {
+        let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+            schemas.each_ref().map(|schema| {
+                built_outcomes(
+                    schema,
+                    &CompiledSchema::builder().max_depth(Some(max_depth)),
+                    &instances,
+                )
+            });
+        assert_eq!(expected, actual, "depth {max_depth}");
+    }
+}
+
+#[test]
+fn reference_leaf_under_unevaluated_items_keeps_annotations() {
+    let schema: JsonSchema = schema(
+        r##"{"$defs":{"ints":{"items":{"type":"integer"}}},"properties":{"a":{"allOf":[{"$ref":"#/$defs/ints"}],"unevaluatedItems":false}}}"##,
+    );
+    let expected: Vec<bool> = vec![true, false];
+    let compiled: CompiledSchema = compile(&schema);
+    let actual: Vec<bool> = [json!({"a": [1, 2]}), json!({"a": [1, "x"]})]
+        .iter()
+        .map(|instance| compiled.is_valid(instance))
+        .collect();
     assert_eq!(expected, actual);
 }
 

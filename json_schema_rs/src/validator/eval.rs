@@ -1722,8 +1722,14 @@ impl CompiledSchema {
                 instances.all(|instance| format.check(instance))
             }
             Keyword::Custom(id) => self.custom_leaf(*id, instances),
-            // Only in an array leaf (see `Node::leaf_levels`), whose `items` schema is a plain
-            // leaf: this nests one level at most.
+            // Only in a reference leaf (see `Node::leaf_levels`), whose target has no reference:
+            // this nests one level at most.
+            Keyword::Ref { target, .. } => {
+                let keywords: &[Keyword] = &self.node(*target).keywords;
+                instances.all(|instance| self.leaf_valid(keywords, instance, cx))
+            }
+            // Only in an array leaf, whose `items` schema is a plain leaf or a reference to one:
+            // this nests one level at most.
             Keyword::MinItems(min_items) => instances.all(|instance| match instance.view() {
                 InstanceRef::Array(items) => items.len() as u64 >= *min_items,
                 _ => true,

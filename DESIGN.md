@@ -2947,11 +2947,21 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   schema (no `unevaluatedItems`) is decided by the same leaf function when a `properties`,
   `additionalProperties` or `items` loop meets it as a child: arrays of numbers or strings skip the node's
   dispatch and location frame. It reads two instance levels, so it is taken only where the items still sit
-  below the depth limit. In place (`allOf`, `$ref`) it is evaluated in full, since there its `items` annotates
-  for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won on arrays but cost
+  below the depth limit (`Node::leaf_levels`). In place (`allOf`, `$ref`) it is evaluated in full, since there
+  its `items` annotates for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won on arrays but cost
   small objects about 5% (a wider check on every node). Also rejected: deciding an `if` whose first keyword
   is a `required` the object lacks without entering it; circleci, whose job types are such an `if` chain,
   did not move, as entering a failing condition was a small share of its time.
+- **Reference leaves**: a node whose keywords are leaf keywords and a `$ref` to a leaf (array leaves
+  included) is decided the same way, by the target's keywords. Compiling marks it, and gives a lone `$ref` its
+  target's lone `type`, so a member that refers to a simple type costs about what the type written in place
+  does. The node stays its own: a failure is evaluated again through the reference, so the error's locations and
+  text are the general path's, and the leaf check takes one level of the depth limit more, as following the
+  reference does. Only one reference is followed, to a target without one, so the check's nesting has a fixed
+  bound (`MOST_LEAF_LEVELS`), and a leaf applies nothing in place, so the reference cannot close a loop. A
+  value that fails is checked once more before its errors are built, which only invalid data pays for. A node
+  with a second reference (a static `$dynamicRef` or `$recursiveRef`) is evaluated in full.
+  Rejected: replacing the node by its target, which loses the reference's keyword location.
 - **Name lookup is a head table** (`validator/name_index.rs`): sorted names with their length and first and
   last eight bytes in parallel arrays, an open-addressed index over the heads for longer lists, a linear head
   scan for short ones. Why: binary search or a merge walk over sorted names cost a `memcmp` call and a
