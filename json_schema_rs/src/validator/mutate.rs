@@ -323,10 +323,11 @@ impl CompiledSchema {
             if accepts(scalar) || coerce_scalar(scalar, &accepts).is_some() || !accepts(&array) {
                 return Some(wraps);
             }
-            // The same schemas again ask for the same arrays again. Each level of a schema that
-            // is not recursive has a node no level above it has, so only a recursive one asks
-            // for more arrays than there are nodes; stopping there bounds cycles of different
-            // lengths, whose schemas coincide only after the lengths' common multiple.
+            // The same schemas again ask for the same arrays again. The schemas that lead down k
+            // levels of items are k + 1 different nodes unless one leads back to itself, so only a
+            // recursive schema asks for as many arrays as there are nodes; stopping there bounds
+            // cycles of different lengths, whose schemas coincide only after the lengths' common
+            // multiple.
             closure.sort_unstable();
             if wraps == self.nodes.len() || seen.contains(&closure) {
                 return None;
