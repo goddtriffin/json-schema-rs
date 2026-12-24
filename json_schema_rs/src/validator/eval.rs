@@ -2944,14 +2944,16 @@ impl CompiledSchema {
     /// Whether the walk of [`Keyword::Properties`] or [`Keyword::ClosedProperties`] checks the
     /// `required` list marked [`Required::in_walk`]. It counts the required members it meets, so no
     /// name may repeat. The trace records each keyword on its own. The limited mode may be done
-    /// after a missing name, and a member's evaluation is refused at the depth limit (an array
-    /// leaf's one level early), so both check the names first.
+    /// after a missing name, so it checks the names first. So does an object so near the depth
+    /// limit that a member decided before a name is found missing may not fit below it: a bounded
+    /// member (see [`Node::bounded`]) is a leaf, which takes up to
+    /// [`MOST_LEAF_LEVELS`](super::compiled::MOST_LEAF_LEVELS).
     #[inline]
     fn required_in_walk<M: Mode, I: Instance>(cx: &Context) -> bool {
         !M::TRACE
             && !M::LIMITED
             && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
-            && cx.depth + 1 < DEPTH_LIMIT
+            && cx.depth + super::compiled::MOST_LEAF_LEVELS <= DEPTH_LIMIT
     }
 
     /// `required`: decided against the object's sorted keys in one pass when the maps are

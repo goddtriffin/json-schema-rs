@@ -2220,6 +2220,90 @@ fn properties_with_required_next_to_the_depth_limit_gives_the_errors_of_the_keyw
     }
 }
 
+/// An object schema that lists `a`, a bounded leaf of one to four levels of the depth limit, and
+/// requires `z`. In the verdict mode an object without `z` must fail as `{"required":["z"]}`
+/// does, whatever `a` holds and however near the limit it sits.
+const BOUNDED_MEMBERS: [&str; 5] = [
+    r#"{"type":"array"}"#,
+    r##"{"$ref":"#/$defs/int"}"##,
+    r#"{"items":{"type":"integer"}}"#,
+    r##"{"items":{"$ref":"#/$defs/int"}}"##,
+    r##"{"$ref":"#/$defs/ints"}"##,
+];
+
+/// `not` of an object schema (see [`BOUNDED_MEMBERS`]), below any number of `next`; with
+/// `closing` after its `properties`.
+fn not_bounded_member(member: &str, closing: &str) -> String {
+    format!(
+        r##"{{
+            "$defs":{{
+                "int":{{"type":"integer"}},
+                "ints":{{"items":{{"$ref":"#/$defs/int"}}}},
+                "o":{{"required":["z"],"properties":{{"a":{member},"z":{{}}}}{closing}}}
+            }},
+            "properties":{{"next":{{"$ref":"#"}},"last":{{"not":{{"$ref":"#/$defs/o"}}}}}}
+        }}"##
+    )
+}
+
+/// The same with nothing but `required` in the object schema.
+const NOT_REQUIRED: &str = r##"{
+    "$defs":{"o":{"required":["z"]}},
+    "properties":{"next":{"$ref":"#"},"last":{"not":{"$ref":"#/$defs/o"}}}
+}"##;
+
+#[test]
+fn missing_name_fails_before_a_reference_leaf_too_deep_for_the_depth_limit() {
+    let schema: JsonSchema = schema(
+        r##"{"$defs":{"int":{"type":"integer"},"o":{"required":["z"],"properties":{"a":{"items":{"$ref":"#/$defs/int"}},"z":{}}}},"not":{"$ref":"#/$defs/o"}}"##,
+    );
+    // The root, `not` and the reference take three levels; `required` needs no more.
+    let expected: Vec<(bool, bool)> = [vec![(false, false); 2], vec![(true, true); 11]].concat();
+    let actual: Vec<(bool, bool)> = (1..=13)
+        .map(|limit| {
+            let builder: CompiledSchemaBuilder = CompiledSchema::builder().max_depth(Some(limit));
+            let (valid, errors): (bool, ValidationResult) =
+                built_outcomes(&schema, &builder, &[json!({"a": [1]})]).remove(0);
+            (valid, errors.is_ok())
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn missing_name_fails_before_any_bounded_member_next_to_the_default_depth_limit() {
+    // Each `next` takes two levels, and `last` starts on either parity.
+    let instances: Vec<Value> = (DEPTH_LIMIT / 2 - 6..=DEPTH_LIMIT / 2)
+        .flat_map(|levels| {
+            [json!({"last": {"a": [1]}}), json!({"last": {"a": ["x"]}})]
+                .map(|last| (0..levels).fold(last, |next, _| json!({"next": next})))
+        })
+        .collect();
+    let is_valid = |schema_json: &str| -> Vec<bool> {
+        let wrapped: String = format!(r##"{{"$ref":"#/$defs/root","$defs":{{"root":{}}}}}"##, {
+            schema_json
+                .replace("#/$defs/", "#/$defs/root/$defs/")
+                .replace(r##""$ref":"#""##, r##""$ref":"#/$defs/root""##)
+        });
+        [schema_json, &wrapped]
+            .iter()
+            .flat_map(|schema_json| outcomes(schema_json, &instances, None))
+            .flat_map(|(valid, errors)| [valid, errors.is_ok()])
+            .collect()
+    };
+    let expected: Vec<bool> = is_valid(NOT_REQUIRED);
+    assert!(
+        expected.contains(&true) && expected.contains(&false),
+        "the deepest instances pass the depth limit"
+    );
+    for member in BOUNDED_MEMBERS {
+        for closing in ["", r#","additionalProperties":false"#] {
+            let actual: Vec<bool> = is_valid(&not_bounded_member(member, closing));
+            assert_eq!(expected, actual, "{member}{closing}");
+        }
+    }
+}
+
 #[test]
 fn members_decided_in_bounded_time_are_short_and_read_no_text_but_to_count_it() {
     let exact: bool = cfg!(feature = "arbitrary-precision");
