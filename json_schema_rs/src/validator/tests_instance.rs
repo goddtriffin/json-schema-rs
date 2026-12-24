@@ -11,7 +11,13 @@ use crate::json_schema::{JsonSchemaSettings, Registry, Schema};
 use crate::number::{json_equal, json_hash};
 use serde_json::{Map, Number, Value, json};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hasher};
+
+thread_local! {
+    /// How often this thread looked a name up in a [`Members`], each time a scan.
+    static LOOKUPS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// A JSON tree with objects as member lists in insertion order; with `UNIQUE`, its objects
 /// declare [`InstanceObject::UNIQUE_NAMES`].
@@ -66,6 +72,7 @@ impl<const UNIQUE: bool> InstanceObject<Doc<UNIQUE>> for Members<UNIQUE> {
     }
 
     fn get(&self, name: &str) -> Option<&Doc<UNIQUE>> {
+        LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let at: usize = self.members.iter().position(|(key, _)| key == name)?;
         Some(match &self.copies {
             Some(copies) => &copies[at],
@@ -1068,6 +1075,87 @@ fn repeated_name_is_found_at_every_object_size() {
     assert_eq!(expected, actual);
 }
 
+/// An object of the members `n<name>: <value>`.
+fn numbered(members: impl IntoIterator<Item = (usize, usize)>) -> Doc {
+    Doc::Record(Members::new(
+        members
+            .into_iter()
+            .map(|(name, value)| (format!("n{name}"), Doc::Number(value.into())))
+            .collect(),
+    ))
+}
+
+/// Up to 128 names out of place are looked up, and more make both objects be sorted: either way
+/// only a repeated name's last value counts, whichever side repeats it.
+#[test]
+fn members_in_another_order_are_equal_by_last_values_at_every_object_size() {
+    let sizes: [usize; 7] = [3, 32, 127, 128, 129, 130, 300];
+    let expected: Vec<[(bool, bool, bool); 6]> = vec![
+        [
+            (true, true, true),
+            (true, true, true),
+            (true, true, true),
+            (false, false, false),
+            (false, false, false),
+            (false, false, false),
+        ];
+        sizes.len()
+    ];
+    let actual: Vec<[(bool, bool, bool); 6]> = sizes
+        .iter()
+        .map(|&size| {
+            let distinct: Doc = numbered((0..size).map(|n| (n, n)));
+            let reversed = || (0..size).rev().map(|n| (n, n));
+            // Name 1 comes first with another value, then again near the end.
+            let twice: Doc = numbered([(1, 0)].into_iter().chain(reversed()));
+            let twice_elsewhere: Doc = numbered((0..size).map(|n| (n, n)).chain([(1, 1)]));
+            [
+                equality(&numbered(reversed()), &distinct),
+                equality(&twice, &distinct),
+                equality(&twice, &twice_elsewhere),
+                // The last value differs.
+                equality(&numbered(reversed().chain([(1, 0)])), &distinct),
+                // One name differs, the last one found out of place.
+                equality(
+                    &numbered((1..size).rev().map(|n| (n, n)).chain([(size, 0)])),
+                    &distinct,
+                ),
+                // As many members, but one side repeats a name in place of another.
+                equality(
+                    &numbered((1..size).rev().map(|n| (n, n)).chain([(1, 1)])),
+                    &distinct,
+                ),
+            ]
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// A lookup may scan every member, so comparing wide objects takes a bounded number of them.
+#[test]
+fn comparing_wide_objects_looks_up_a_bounded_number_of_names() {
+    let size: usize = 1_000;
+    let distinct: Doc = numbered((0..size).map(|n| (n, n)));
+    let reversed: Doc = numbered((0..size).rev().map(|n| (n, n)));
+    let repeating: Doc = numbered(
+        (0..size)
+            .map(|n| (n, n))
+            .chain((0..size).map(|_| (size - 1, size - 1))),
+    );
+    let lookups = |a: &Doc, b: &Doc| -> (bool, usize) {
+        LOOKUPS.with(|lookups| lookups.set(0));
+        (json_equal(a, b), LOOKUPS.with(Cell::get))
+    };
+    let expected: [(bool, usize); 4] = [(true, 128); 4];
+    let actual: [(bool, usize); 4] = [
+        lookups(&reversed, &distinct),
+        lookups(&distinct, &reversed),
+        lookups(&repeating, &distinct),
+        lookups(&distinct, &repeating),
+    ];
+    assert_eq!(expected, actual);
+}
+
 /// A xorshift generator, so the random cases are the same in every run.
 struct Random(u64);
 
@@ -1095,7 +1183,7 @@ fn random_doc(random: &mut Random, depth: usize) -> Doc {
         ),
         _ => {
             let mut members: Vec<(String, Doc)> = if random.below(40) == 0 {
-                (0..63 + random.below(3))
+                (0..[63, 127][random.below(2)] + random.below(3))
                     .map(|n| (format!("w{n}"), Doc::Null))
                     .collect()
             } else {
@@ -1105,6 +1193,10 @@ fn random_doc(random: &mut Random, depth: usize) -> Doc {
                 let name: String = ["a", "b", "c", "w1"][random.below(4)].to_string();
                 let at: usize = random.below(members.len() + 1);
                 members.insert(at, (name, random_doc(random, depth - 1)));
+            }
+            // In another order now and then, for names out of place.
+            if random.below(2) == 0 {
+                members.reverse();
             }
             Doc::Record(Members::new(members))
         }

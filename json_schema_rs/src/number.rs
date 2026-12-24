@@ -102,9 +102,14 @@ pub fn json_equal<A: Instance, B: Instance>(a: &A, b: &B) -> bool {
     true
 }
 
+/// The most names of one object looked up in the other before the members of both are sorted
+/// instead: a lookup may scan every member, so one per name takes quadratic time.
+const LOOKUPS_MAX: usize = 128;
+
 /// Pushes the values two objects hold under each name, at least one of which may repeat names;
 /// `false` when their names differ. Only a repeated name's last value counts, so the values are
-/// paired as they stand when no name repeats, and through [`last_members`] otherwise.
+/// paired as they stand when no name repeats, and through [`last_members`] when one does or that
+/// takes more than [`LOOKUPS_MAX`] lookups.
 fn pair_members<'a, A: Instance, B: Instance>(
     p: &'a A::Object,
     q: &'a B::Object,
@@ -114,20 +119,26 @@ fn pair_members<'a, A: Instance, B: Instance>(
         Ordering::Equal => {
             let start: usize = pairs.len();
             let mut others = q.iter();
-            for (name, x) in p.iter() {
-                // Two objects often list their members in the same order.
-                let y: &B = match others.next() {
-                    Some((other, y)) if other == name => y,
-                    _ => match q.get(name) {
-                        Some(y) => y,
-                        None => return false,
-                    },
-                };
-                pairs.push((x, y));
-            }
-            // `q` has every name of `p`. When those are all different they are, being as many,
-            // all the names of `q`, so `q` repeats none either.
-            if <A::Object as InstanceObject<A>>::UNIQUE_NAMES || !repeats_a_name::<A>(p) {
+            let mut lookups = 0..LOOKUPS_MAX;
+            let paired: bool = 'pairing: {
+                for (name, x) in p.iter() {
+                    // Two objects often list their members in the same order.
+                    let y: &B = match others.next() {
+                        Some((other, y)) if other == name => y,
+                        _ if lookups.next().is_none() => break 'pairing false,
+                        _ => match q.get(name) {
+                            Some(y) => y,
+                            None => return false,
+                        },
+                    };
+                    pairs.push((x, y));
+                }
+                true
+            };
+            // Once paired, `q` has every name of `p`. When those are all different they are, being
+            // as many, all the names of `q`, so `q` repeats none either.
+            if paired && (<A::Object as InstanceObject<A>>::UNIQUE_NAMES || !repeats_a_name::<A>(p))
+            {
                 return true;
             }
             pairs.truncate(start);
@@ -193,13 +204,15 @@ fn repeats_one_of_many_names<I: Instance>(object: &I::Object) -> bool {
     })
 }
 
-/// Whether `object` has a name `other` lacks. A name at the same position in both is found
-/// without a lookup.
+/// Whether `object` has a name `other` lacks, as far as [`LOOKUPS_MAX`] lookups tell. A name at the
+/// same position in both is found without one.
 fn has_other_name<A: Instance, B: Instance>(object: &A::Object, other: &B::Object) -> bool {
     let mut others = other.iter();
-    object.iter().any(|(name, _)| {
-        others.next().is_none_or(|(at, _)| at != name) && !other.contains_key(name)
-    })
+    object
+        .iter()
+        .filter(|(name, _)| others.next().is_none_or(|(at, _)| at != *name))
+        .take(LOOKUPS_MAX)
+        .any(|(name, _)| !other.contains_key(name))
 }
 
 /// The members of `object` in the order of their names, of a repeated name only the last.

@@ -3328,8 +3328,14 @@ monomorphised per representation, so the `Value` path costs nothing for the abst
   - Cost: a pair of objects that both declare `UNIQUE_NAMES` pays nothing. Any other pair is matched name by
     name, by position where the two list the same name there, and one side's names are then checked for a
     repeat: against each other for a few, through a bitmap on the stack for up to 256, sorted beyond. Only
-    objects that do repeat a name are copied and sorted. Objects with different member counts are unequal
+    objects that repeat a name, or have many names in another order, are copied and sorted. Objects with different member counts are unequal
     only once a name of the longer one is missing in the shorter, so that takes more than one comparison.
+  - At most 128 names are looked up, then both sides are sorted: a type's `get` may scan its members, and one
+    scan per name is quadratic. Up to 128 members the sort would cost more than the lookups.
+  - Rejected: sorting both sides at the first name out of place, and no bitmap. The code is shorter, but
+    comparing two objects of 64 to 256 members with different names takes over ten times the instructions
+    (the first lookup settles most such pairs), and two that list their names alike, unsorted, up to three
+    times.
   - Rejected: comparing the members as a list with repeats (`{"a":1,"a":2}` differs from `{"a":2}`). It would
     make `uniqueItems` pass where the same text read into a `Value` fails.
 - **`to_value` for what needs a `Value`**: custom keywords, whole-value user formats, error details that
