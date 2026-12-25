@@ -1,11 +1,13 @@
 //! `OpenAPI` 3.x documents read as JSON Schema ([`InputFormat::OpenApi`]): the JSON Schema
 //! document an `OpenAPI` document's `components/schemas` stand for (DESIGN.md, *`OpenAPI` input*).
 
-use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
+use super::dialect::{Dialect, IntegerSemantics, RefSiblings, ResolvedDialect, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
 use super::json_schema::{JsonSchema, Schema};
 use super::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
-use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
+use super::settings::{
+    InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas, resolve_dialect_for_uri,
+};
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
@@ -142,19 +144,19 @@ pub(crate) struct Converted {
 impl Converted {
     /// The definitions of `schema`, parsed from [`Converted::document`], when
     /// [`Copies::add_to`] can add each copy to them. `None` when one of the schemas to copy is
-    /// not there: in a draft without the container's keyword, a definition that is no schema
-    /// (`null`) leaves the whole container unparsed.
+    /// not there: under a `$schema` whose keywords only its metaschema tells, a definition that is
+    /// no schema (`null`) leaves the whole container unparsed.
     pub(crate) fn definitions_to_copy<'a>(
         &self,
         schema: &'a mut Schema,
     ) -> Option<&'a mut BTreeMap<String, Schema>> {
         let object: &mut JsonSchema = schema.as_object_mut()?;
-        let definitions: &mut BTreeMap<String, Schema> =
-            if self.locations.container == SchemaObject::Draft04.container() {
-                object.definitions.as_mut()?
-            } else {
-                object.defs.as_mut()?
-            };
+        let definitions: &mut BTreeMap<String, Schema> = if self.locations.container == DEFINITIONS
+        {
+            object.definitions.as_mut()?
+        } else {
+            object.defs.as_mut()?
+        };
         self.copies
             .last_use
             .keys()
@@ -404,18 +406,39 @@ impl SchemaObject {
         }
     }
 
-    /// The root keyword the components move to.
-    fn container(self) -> &'static str {
+    /// The dialect of its draft.
+    fn dialect(self) -> Dialect {
+        Dialect::for_spec_version(self.spec_version())
+    }
+
+    /// The root keyword the components move to when they are read in `dialect`: `$defs`, or
+    /// `definitions` in `OpenAPI` 3.0 and in a dialect without `$defs`, whose schemas under
+    /// `$defs` would be the value of an unknown keyword, neither checked nor normalised.
+    fn container(self, dialect: Dialect) -> &'static str {
         match self {
-            SchemaObject::Draft04 => "definitions",
-            SchemaObject::Draft202012 => "$defs",
+            SchemaObject::Draft202012 if dialect.keyword("$defs").is_some() => "$defs",
+            SchemaObject::Draft04 | SchemaObject::Draft202012 => DEFINITIONS,
         }
     }
 }
 
+/// The dialect a converted document whose `$schema` is `schema_uri` is parsed in under `settings`.
+/// A `$schema` they refuse gives the Schema Object's: parsing the document reports it.
+fn converted_dialect(
+    schema_object: SchemaObject,
+    schema_uri: &str,
+    settings: &JsonSchemaSettings,
+) -> Dialect {
+    resolve_dialect_for_uri(Some(schema_uri), settings).map_or_else(
+        |_| schema_object.dialect(),
+        |resolved: ResolvedDialect| resolved.dialect,
+    )
+}
+
 /// The JSON Schema document `document` (an `OpenAPI` 3.x document) stands for, and the settings to
-/// parse it with: `components/schemas` become the root's `definitions` (`OpenAPI` 3.0, draft 4) or
-/// `$defs` (3.1 and 3.2, Draft 2020-12), with each reference to them moved along: a
+/// parse it with: `components/schemas` become the root's `definitions` (`OpenAPI` 3.0, draft 4,
+/// and a `jsonSchemaDialect` without `$defs`) or `$defs` (3.1 and 3.2, Draft 2020-12), with each
+/// reference to them moved along: a
 /// `#/components/schemas/...` `$ref`, one that spells out the document's own URI
 /// ([`JsonSchemaSettings::openapi_document_uri`]), and each `discriminator.mapping` value naming
 /// a component. Under [`OperationSchemas::Included`], each inline schema of an operation (in
@@ -449,10 +472,14 @@ pub(crate) fn to_json_schema(
     let written: Option<Value> = (settings.openapi_operation_schemas == OperationSchemas::Included)
         .then(|| Value::Object(document.clone()));
     let mut schemas: Map<String, Value> = take_schemas(&mut document)?;
-    let container: &'static str = schema_object.container();
+    let dialect: Dialect = converted_dialect(schema_object, &schema_uri, settings);
+    let container: &'static str = schema_object.container(dialect);
     let mut locations: Locations = Locations::of_components(container, &schemas);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
+        read_in: (schema_object == SchemaObject::Draft202012
+            && dialect.spec_version != schema_object.spec_version())
+        .then_some(dialect),
         container,
         names: schemas.keys().cloned().collect(),
         document_uri,
@@ -567,7 +594,8 @@ pub(crate) fn schema_objects(
     let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, map);
     let rewrite: Rewrite = Rewrite {
         schema_object,
-        container: schema_object.container(),
+        read_in: None,
+        container: schema_object.container(schema_object.dialect()),
         names: BTreeSet::new(),
         document_uri: document_uri(settings)?,
         root: None,
@@ -622,6 +650,9 @@ pub(crate) fn is_openapi_document(document: &Value) -> bool {
     document.get("openapi").is_some_and(Value::is_string)
 }
 
+/// The root keyword the components move to in a draft without `$defs`.
+const DEFINITIONS: &str = "definitions";
+
 /// Where the components of an `OpenAPI` document a `$ref` loaded stay: it keeps its layout.
 const LOADED_CONTAINER: &str = "components/schemas";
 
@@ -658,6 +689,7 @@ pub(crate) fn convert_loaded(
     let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, document);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
+        read_in: None,
         container: LOADED_CONTAINER,
         names: BTreeSet::new(),
         document_uri: Some(uri.clone()),
@@ -1562,48 +1594,13 @@ fn component_reference(container: &str, name: &str) -> String {
     reference
 }
 
-/// Points each `$ref` below `schemas` (walked through the subschema positions of `dialect`)
-/// that `hoisted` maps at the component it maps to: the rewritten copy of the data value it
-/// named ([`Rewrite::schemas`]).
-fn repoint_references(
-    schemas: &mut Map<String, Value>,
-    dialect: Dialect,
-    hoisted: &BTreeMap<String, String>,
-) {
-    let mut stack: Vec<&mut Value> = schemas.values_mut().collect();
-    while let Some(node) = stack.pop() {
-        let Value::Object(map) = node else {
-            continue;
-        };
-        if let Some(Value::String(reference)) = map.get_mut("$ref")
-            && let Some(component) = hoisted.get(reference.as_str())
-        {
-            reference.clone_from(component);
-        }
-        for (key, child) in map.iter_mut() {
-            let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
-                continue;
-            };
-            match (position, child) {
-                (
-                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
-                    Value::Array(items),
-                ) => stack.extend(items.iter_mut()),
-                (SubschemaPosition::Map, Value::Object(entries)) => {
-                    stack.extend(entries.values_mut());
-                }
-                (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
-                    stack.push(child);
-                }
-                (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
-            }
-        }
-    }
-}
-
 /// How the schemas of `components/schemas` are rewritten.
 struct Rewrite {
     schema_object: SchemaObject,
+    /// The dialect the schemas are read in when the document's `jsonSchemaDialect` or the settings
+    /// make it another draft than the Schema Object's: the positions it reads schemas at are
+    /// rewritten too, and it decides which id is a base.
+    read_in: Option<Dialect>,
     /// Where the components are after the rewrite (`definitions`, `$defs`, or
     /// `components/schemas` in a document a `$ref` loaded, which keeps its layout), which each
     /// reference to one is moved to.
@@ -1649,7 +1646,6 @@ impl Rewrite {
         schemas: &mut Map<String, Value>,
         copies: &Copies,
     ) -> Result<(), OpenApiError> {
-        let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
         // The base URIs met so far (each nested `$id` adds one); each node carries its index.
         let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
         let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
@@ -1671,7 +1667,7 @@ impl Rewrite {
         let mut named_by: Vec<(usize, Vec<String>)> = Vec::new();
         for (_, first, schema) in uses {
             let mut fragments: Vec<String> = Vec::new();
-            self.rewrite_schemas(vec![(schema, start)], dialect, &mut bases, &mut fragments)?;
+            self.rewrite_schemas(vec![(schema, start)], &mut bases, &mut fragments)?;
             named_by.push((first, fragments));
         }
         named_by.sort_unstable_by_key(|(first, _)| std::cmp::Reverse(*first));
@@ -1686,7 +1682,7 @@ impl Rewrite {
                 continue;
             }
             let Some((name, pointer, base)) =
-                self.named_value(schemas, copies, dialect, &fragment, &mut bases, start)
+                self.named_value(schemas, copies, &fragment, &mut bases, start)
             else {
                 continue;
             };
@@ -1700,7 +1696,7 @@ impl Rewrite {
                 continue;
             }
             let mut copy: Value = value.clone();
-            self.rewrite_schemas(vec![(&mut copy, base)], dialect, &mut bases, &mut named)?;
+            self.rewrite_schemas(vec![(&mut copy, base)], &mut bases, &mut named)?;
             if copy == *value {
                 continue;
             }
@@ -1719,24 +1715,72 @@ impl Rewrite {
             schemas.insert(component, copy);
         }
         if !hoisted.is_empty() {
-            repoint_references(schemas, dialect, &hoisted);
+            self.repoint_references(schemas, &hoisted);
         }
         Ok(())
     }
 
-    /// The base below `map` (a schema at `base`): its `$id`'s (draft 4: `id`, ignored beside
-    /// `$ref`, as every sibling is), added to `bases`, else `base`.
+    /// Where the keyword `key` holds schemas: in the dialect they are read in, or in the Schema
+    /// Object's draft.
+    fn subschemas(&self, key: &str) -> Option<SubschemaPosition> {
+        let position = |dialect: Dialect| dialect.keyword(key).and_then(|k| k.subschemas);
+        self.read_in
+            .and_then(position)
+            .or_else(|| position(self.schema_object.dialect()))
+    }
+
+    /// Points each `$ref` below `schemas` (walked through the subschema positions)
+    /// that `hoisted` maps at the component it maps to: the rewritten copy of the data value it
+    /// named ([`Rewrite::schemas`]).
+    fn repoint_references(
+        &self,
+        schemas: &mut Map<String, Value>,
+        hoisted: &BTreeMap<String, String>,
+    ) {
+        let mut stack: Vec<&mut Value> = schemas.values_mut().collect();
+        while let Some(node) = stack.pop() {
+            let Value::Object(map) = node else {
+                continue;
+            };
+            if let Some(Value::String(reference)) = map.get_mut("$ref")
+                && let Some(component) = hoisted.get(reference.as_str())
+            {
+                reference.clone_from(component);
+            }
+            for (key, child) in map.iter_mut() {
+                let Some(position) = self.subschemas(key) else {
+                    continue;
+                };
+                match (position, child) {
+                    (
+                        SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                        Value::Array(items),
+                    ) => stack.extend(items.iter_mut()),
+                    (SubschemaPosition::Map, Value::Object(entries)) => {
+                        stack.extend(entries.values_mut());
+                    }
+                    (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                        stack.push(child);
+                    }
+                    (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+                }
+            }
+        }
+    }
+
+    /// The base below `map` (a schema at `base`): its `$id`'s (draft 4: `id`; up to draft 7
+    /// ignored beside `$ref`, as every sibling is), added to `bases`, else `base`.
     fn base_of(
         &self,
         map: &Map<String, Value>,
-        id_keyword: &str,
         base: Option<usize>,
         bases: &mut Vec<Uri>,
     ) -> Option<usize> {
+        let dialect: Dialect = self.read_in.unwrap_or_else(|| self.schema_object.dialect());
         let ignores_id: bool =
-            self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
+            dialect.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref");
         if let (Some(index), Some(Value::String(id)), false) =
-            (base, map.get(id_keyword), ignores_id)
+            (base, map.get(dialect.id_keyword()), ignores_id)
             && let Ok(uri) = resolve_uri(&bases[index], id)
         {
             bases.push(uri);
@@ -1754,7 +1798,6 @@ impl Rewrite {
         &self,
         schemas: &Map<String, Value>,
         copies: &Copies,
-        dialect: Dialect,
         fragment: &str,
         bases: &mut Vec<Uri>,
         start: Option<usize>,
@@ -1775,29 +1818,28 @@ impl Rewrite {
         let mut at: usize = 0;
         while at < rest.len() {
             let map: &Map<String, Value> = node.as_object()?;
-            base = self.base_of(map, dialect.id_keyword(), base, bases);
+            base = self.base_of(map, base, bases);
             let token: &str = rest[at].as_str();
             let child: &Value = map.get(token)?;
             let key: Option<&str> = rest.get(at + 1).map(String::as_str);
             // As [`Rewrite::rewrite_schemas`] walks them.
-            let next: Option<&Value> =
-                match (dialect.keyword(token).and_then(|k| k.subschemas), child) {
-                    (
-                        Some(SubschemaPosition::Array | SubschemaPosition::SingleOrArray),
-                        Value::Array(items),
-                    ) => {
-                        at += 1;
-                        Some(items.get(key?.parse::<usize>().ok()?)?)
-                    }
-                    (Some(SubschemaPosition::Map), Value::Object(entries)) => {
-                        at += 1;
-                        Some(entries.get(key?)?)
-                    }
-                    (Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray), child) => {
-                        Some(child)
-                    }
-                    _ => None,
-                };
+            let next: Option<&Value> = match (self.subschemas(token), child) {
+                (
+                    Some(SubschemaPosition::Array | SubschemaPosition::SingleOrArray),
+                    Value::Array(items),
+                ) => {
+                    at += 1;
+                    Some(items.get(key?.parse::<usize>().ok()?)?)
+                }
+                (Some(SubschemaPosition::Map), Value::Object(entries)) => {
+                    at += 1;
+                    Some(entries.get(key?)?)
+                }
+                (Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray), child) => {
+                    Some(child)
+                }
+                _ => None,
+            };
             let Some(next) = next else {
                 let pointer: JsonPointer =
                     JsonPointer::from_segments(rest.iter().map(String::as_str));
@@ -1817,11 +1859,9 @@ impl Rewrite {
     fn rewrite_schemas(
         &self,
         mut stack: Vec<(&mut Value, Option<usize>)>,
-        dialect: Dialect,
         bases: &mut Vec<Uri>,
         named: &mut Vec<String>,
     ) -> Result<(), OpenApiError> {
-        let id_keyword: &'static str = dialect.id_keyword();
         while let Some((node, base)) = stack.pop() {
             let Value::Object(map) = node else {
                 continue;
@@ -1840,7 +1880,7 @@ impl Rewrite {
             {
                 *uri = DRAFT_2020_12_URI.to_string();
             }
-            let base: Option<usize> = self.base_of(map, id_keyword, base, bases);
+            let base: Option<usize> = self.base_of(map, base, bases);
             let base_uri: Option<&Uri> = base.map(|index| &bases[index]);
             if let Some(Value::String(reference)) = map.get_mut("$ref") {
                 let local: String = self.local_reference(reference, base_uri);
@@ -1878,7 +1918,7 @@ impl Rewrite {
                 self.rewrite_mapping(target, base_uri);
             }
             for (key, child) in map.iter_mut() {
-                let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
+                let Some(position) = self.subschemas(key) else {
                     continue;
                 };
                 match (position, child) {
@@ -4824,6 +4864,7 @@ mod tests {
         };
         let rewrite: Rewrite = Rewrite {
             schema_object: SchemaObject::of(map).expect("3.1"),
+            read_in: None,
             container: "$defs",
             names: BTreeSet::new(),
             document_uri: None,

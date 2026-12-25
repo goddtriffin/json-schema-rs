@@ -6504,35 +6504,40 @@ fn cli_bundle_rejects_both_schema_forms() {
 
 // --- dereference ---
 
-/// A 3.1 document read as draft 7, where `$defs` is not a keyword, whose two operations share a
-/// response, beside a component that is not a schema.
-const SHARED_RESPONSE_DRAFT_7: &str = r##"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Bad":null},"responses":{"R":{"content":{"a/b":{"schema":{"type":"string"}}}}}},"paths":{"/a":{"get":{"operationId":"a","responses":{"200":{"$ref":"#/components/responses/R"}}}},"/b":{"get":{"operationId":"b","responses":{"200":{"$ref":"#/components/responses/R"}}}}}}"##;
+/// A 3.1 document in a dialect of its own, whose two operations share a response, beside a
+/// component that is not a schema. Read as draft 7, its definitions are not checked.
+const SHARED_RESPONSE_OWN_DIALECT: &str = r##"{"openapi":"3.1.0","jsonSchemaDialect":"https://example.com/dialect","components":{"schemas":{"Bad":null},"responses":{"R":{"content":{"a/b":{"schema":{"type":"string"}}}}}},"paths":{"/a":{"get":{"operationId":"a","responses":{"200":{"$ref":"#/components/responses/R"}}}},"/b":{"get":{"operationId":"b","responses":{"200":{"$ref":"#/components/responses/R"}}}}}}"##;
 
 #[test]
 fn cli_transforms_keep_each_use_of_a_shared_response_beside_a_non_schema() {
     let (_dir, path): (tempfile::TempDir, PathBuf) =
-        cross_file_dir(&[("api.json", SHARED_RESPONSE_DRAFT_7)]);
-    let args: [&str; 5] = [
+        cross_file_dir(&[("api.json", SHARED_RESPONSE_OWN_DIALECT)]);
+    let args: [&str; 7] = [
         "api.json",
         "--jss-input-format",
         "openapi",
         "--jss-openapi-operation-schemas",
         "included",
+        "--jss-default-spec-version",
+        "draft-07",
     ];
     let written: serde_json::Value = serde_json::json!({
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "$defs": {"AResponse200": {"type": "string"}, "BResponse200": {"type": "string"}, "Bad": null},
+        "$schema": "https://example.com/dialect",
+        "definitions": {"AResponse200": {"type": "string"}, "BResponse200": {"type": "string"}, "Bad": null},
     });
-    let expected: [(i32, serde_json::Value, String); 3] =
-        std::array::from_fn(|_| (0, written.clone(), String::new()));
-    let actual: [(i32, serde_json::Value, String); 3] = [
+    // Every reference is written out, so `dereference` keeps no definitions.
+    let dereferenced: serde_json::Value =
+        serde_json::json!({"$schema": "https://example.com/dialect"});
+    let expected: [(i32, serde_json::Value); 3] =
+        [(0, written.clone()), (0, written), (0, dereferenced)];
+    let actual: [(i32, serde_json::Value); 3] = [
         cli_bundle_from(&path, &args),
         cli_canonicalize_from(&path, &args),
         cli_dereference_from(&path, &args),
     ]
-    .map(|(code, stdout, stderr)| {
+    .map(|(code, stdout, _warning)| {
         let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
-        (code, printed, stderr)
+        (code, printed)
     });
     assert_eq!(expected, actual);
 }
@@ -11947,6 +11952,51 @@ fn cli_lint_help_says_that_referenced_documents_are_not_loaded() {
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn cli_component_with_a_wrong_value_is_refused_in_an_older_dialect() {
+    let (_dir, work_dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "api.json",
+            r#"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Pet":{"minLength":-1}}}}"#,
+        ),
+        ("p.json", "1"),
+    ]);
+    let refused: &str = "error[JSRS01003] invalid-keyword-value: api.json: invalid \"minLength\" value -1 at /components/schemas/Pet: expected a non-negative integer";
+    let expected: Vec<(&str, i32, String)> = vec![
+        ("validate -s api.json -p p.json", 2, refused.to_string()),
+        ("generate rust -o out api.json", 1, refused.to_string()),
+        ("bundle api.json", 2, refused.to_string()),
+    ];
+    let actual: Vec<(&str, i32, String)> = expected
+        .iter()
+        .map(|&(args, _, _)| {
+            let (code, line): (i32, String) =
+                first_error(&work_dir, &format!("{args} --jss-input-format openapi"));
+            (args, code, line)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Runs `jsonschemars <args>` from `work_dir`: its exit code and the first line it writes to
+/// stderr, without the folder `generate` names files in.
+fn first_error(work_dir: &Path, args: &str) -> (i32, String) {
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .current_dir(work_dir)
+        .args(args.split(' '))
+        .output()
+        .expect("run jsonschemars");
+    let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
+    (
+        output.status.code().expect("exit code"),
+        stderr
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .replace(&format!("{}/", work_dir.display()), ""),
+    )
+}
+
 /// Every command that loads a schema refuses one with the same diagnostic; `lint` reads the
 /// document as written and refuses no keyword's value, in any draft.
 #[test]
@@ -11970,22 +12020,8 @@ fn cli_draft3_keyword_with_a_wrong_value_is_refused_by_every_command_that_loads_
     let actual: Vec<(&str, i32, String)> = expected
         .iter()
         .map(|&(args, _, _)| {
-            let output: std::process::Output = Command::new(jsonschemars_bin())
-                .current_dir(&work_dir)
-                .args(args.split(' '))
-                .output()
-                .expect("run jsonschemars");
-            let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
-            (
-                args,
-                output.status.code().expect("exit code"),
-                // `generate` names the file by its full path.
-                stderr
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .replace(&format!("{}/", work_dir.display()), ""),
-            )
+            let (code, line): (i32, String) = first_error(&work_dir, args);
+            (args, code, line)
         })
         .collect();
     assert_eq!(expected, actual);

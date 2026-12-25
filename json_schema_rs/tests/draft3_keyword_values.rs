@@ -321,15 +321,13 @@ fn the_check_follows_the_draft_the_schema_is_read_in() {
             &any,
             None,
         ),
-        // Components are read under `$defs`, which draft 3 does not define: none of a component's
-        // keywords is checked, these no less than `minLength`.
         (
             "OpenAPI 3.1 whose dialect is draft 3",
             json!({"openapi": "3.1.0", "info": {"title": "t", "version": "1"},
                 "jsonSchemaDialect": DRAFT3,
                 "components": {"schemas": {"Pet": {"divisibleBy": -1}}}}),
             &openapi,
-            None,
+            Some("/components/schemas/Pet"),
         ),
         (
             "OpenAPI 3.1",

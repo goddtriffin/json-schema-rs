@@ -508,9 +508,12 @@ validation and codegen then see only JSON Schema.
   loudly instead of silently becoming a schema that accepts everything. The default parse path skips the
   rewrite entirely.
 - **Which schemas become types.** Every entry of `components/schemas` moves to the draft's container
-  (`definitions` for 3.0, `$defs` for 3.1+), so each becomes a type named by its key, the same as a
-  definitions bundle. A `#/components/schemas/...` `$ref` is rewritten to the container; other refs are
-  kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
+  (`definitions` for 3.0, `$defs` for 3.1+, or `definitions` when the dialect is a draft before 2019-09,
+  where a schema under `$defs` would be the value of an unknown keyword: neither checked nor normalised),
+  so each becomes a type named by its key, the same as a definitions bundle. A
+  `#/components/schemas/...` `$ref` is rewritten to the container; other refs are kept. The rewrite walks
+  only the subschema positions of the Schema Object's draft and of the dialect's (an array `items`,
+  `extends`), so a `const`, `enum` or `example` holding
   a `$ref`-shaped value is untouched: data stays exactly as written, since an `enum` compares against it. A
   `$ref` may name such a value (`#/components/schemas/E/enum/0`), and the registry reads a ref's target as a
   schema. When rewriting it as one would change it (a ref inside follows the container, or its `nullable`
@@ -675,8 +678,8 @@ validation and codegen then see only JSON Schema.
   document, and the parsed model is cloned under the others, so the output is the same as reading each use. The
   model still holds one copy per use, so memory grows with uses times schema size. A document with an
   error in a schema is parsed again with every copy in place, so that each use reports it. So is one whose
-  definitions stay raw JSON, with no parsed model to clone: in a draft where `$defs` (or `definitions`) is
-  not a keyword, one definition that is no schema (`null`) leaves them all unparsed.
+  definitions stay raw JSON, with no parsed model to clone: under an unknown `$schema`, whose keywords are
+  not checked at parse time, one definition that is no schema (`null`) leaves them all unparsed.
 
   A `paths` that is not an object is `OpenApiError::InvalidPaths`, a `webhooks` that is not an object
   `OpenApiError::InvalidWebhooks`; naming the setting under JSON Schema input is

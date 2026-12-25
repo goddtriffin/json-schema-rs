@@ -661,6 +661,19 @@ mod tests {
     }
 
     #[test]
+    fn a_component_with_a_wrong_keyword_value_is_an_error_in_an_older_dialect() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS01003] invalid-keyword-value: invalid \"minLength\" value -1 at /components/schemas/Pet: expected a non-negative integer".to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Pet":{"minLength":-1}}}}"#, input_format = OpenApi"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn openapi_schema_naming_no_component_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
             r#"[JSRS01015] openapi-unknown-schema: no schema "Cat" in "components/schemas""#
