@@ -18960,6 +18960,41 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         assert_eq!(expected, actual);
     }
 
+    /// `a` and `b` have one shape, so deduplication compiles them before the rest of the schema;
+    /// the pattern of `c`, which it does not compile, is reported with theirs.
+    #[test]
+    fn invalid_patterns_outside_types_of_one_shape_are_reported() {
+        let schema: Vec<Schema> = schemas_of(&[serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "patternProperties": {"(": {"type": "string"}}},
+                "b": {"type": "object", "patternProperties": {")": {"type": "string"}}},
+                "c": {"type": "string", "pattern": "["}
+            }
+        })]);
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(true)
+            .constrained_newtypes(false)
+            .build();
+        let error: String = generate_rust(&schema, &settings)
+            .expect_err("invalid patterns")
+            .to_string();
+        let mut actual: Vec<&str> = error
+            .strip_prefix(
+                "schema at index 0: the schema cannot be embedded for self-validating types: ",
+            )
+            .expect("a schema that cannot be embedded")
+            .lines()
+            .collect();
+        actual.sort_unstable();
+        let expected: Vec<&str> = vec![
+            r#"/properties/a/patternProperties/(: invalid regular expression "(": Unbalanced parenthesis"#,
+            r#"/properties/b/patternProperties/): invalid regular expression ")": Unbalanced parenthesis"#,
+            r#"/properties/c/pattern: invalid regular expression "[": Unbalanced bracket"#,
+        ];
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn schema_the_validator_cannot_compile_generates_without_self_validating() {
         let schema: Vec<Schema> = schemas_of(&[serde_json::json!({

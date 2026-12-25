@@ -248,9 +248,25 @@ pub(crate) fn validation_keys<'r>(
                 reason = "the method path is bound to one `TypeValidators` lifetime; the closure is not"
             )]
             let compiled = compile(set.settings, &set.documents, &group.uris, |v| v.compile());
-            compiled.map_err(|e| CodeGenError::Batch {
-                index: schema,
-                source: Box::new(CodeGenError::SelfValidation(e)),
+            compiled.map_err(|error| {
+                // The candidates reach only part of the schema: compile every target of the
+                // input, so one run reports every problem.
+                let all: Vec<Vec<String>> = graph
+                    .targets
+                    .iter()
+                    .flatten()
+                    .filter(|target| target.schema == schema)
+                    .map(|target| target.uris.clone())
+                    .collect();
+                #[expect(
+                    clippy::redundant_closure_for_method_calls,
+                    reason = "the method path is bound to one `TypeValidators` lifetime; the closure is not"
+                )]
+                let every = compile(set.settings, &set.documents, &all, |v| v.compile());
+                CodeGenError::Batch {
+                    index: schema,
+                    source: Box::new(CodeGenError::SelfValidation(every.err().unwrap_or(error))),
+                }
             })?
         };
         compiled.push((schema, entries));
