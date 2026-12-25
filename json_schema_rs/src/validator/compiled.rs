@@ -188,108 +188,75 @@ pub(crate) struct UserFormatId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CustomKeywordId(u32);
 
-/// A keyword's name, for the keyword locations of errors (one byte, so the evaluator's location
-/// frames stay small).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kw {
-    Type,
-    Const,
-    Enum,
-    Minimum,
-    Maximum,
-    ExclusiveMinimum,
-    ExclusiveMaximum,
-    MultipleOf,
-    MinLength,
-    MaxLength,
-    Pattern,
-    Format,
-    ContentEncoding,
-    ContentMediaType,
-    MinItems,
-    MaxItems,
-    UniqueItems,
-    Required,
-    MinProperties,
-    MaxProperties,
-    DependentRequired,
-    Dependencies,
-    DependentSchemas,
-    Properties,
-    PatternProperties,
-    AdditionalProperties,
-    PropertyNames,
-    UnevaluatedProperties,
-    Items,
-    PrefixItems,
-    AdditionalItems,
-    Contains,
-    MinContains,
-    MaxContains,
-    UnevaluatedItems,
-    AllOf,
-    AnyOf,
-    OneOf,
-    Not,
-    If,
-    Then,
-    Else,
-    Ref,
-    DynamicRef,
-    RecursiveRef,
+macro_rules! keywords {
+    ($($keyword:ident => $name:literal,)*) => {
+        /// A keyword's name, for the keyword locations of errors (one byte, so the evaluator's
+        /// location frames and packed errors stay small).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Kw {
+            $($keyword,)*
+        }
+
+        impl Kw {
+            /// Every keyword, at the index `as u8` gives.
+            pub(crate) const ALL: &'static [Kw] = &[$(Kw::$keyword,)*];
+
+            /// The keyword as written in a schema.
+            pub(crate) const fn as_str(self) -> &'static str {
+                match self {
+                    $(Kw::$keyword => $name,)*
+                }
+            }
+        }
+    };
 }
 
-impl Kw {
-    /// The keyword as written in a schema.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Kw::Type => "type",
-            Kw::Const => "const",
-            Kw::Enum => "enum",
-            Kw::Minimum => "minimum",
-            Kw::Maximum => "maximum",
-            Kw::ExclusiveMinimum => "exclusiveMinimum",
-            Kw::ExclusiveMaximum => "exclusiveMaximum",
-            Kw::MultipleOf => "multipleOf",
-            Kw::MinLength => "minLength",
-            Kw::MaxLength => "maxLength",
-            Kw::Pattern => "pattern",
-            Kw::Format => "format",
-            Kw::ContentEncoding => "contentEncoding",
-            Kw::ContentMediaType => "contentMediaType",
-            Kw::MinItems => "minItems",
-            Kw::MaxItems => "maxItems",
-            Kw::UniqueItems => "uniqueItems",
-            Kw::Required => "required",
-            Kw::MinProperties => "minProperties",
-            Kw::MaxProperties => "maxProperties",
-            Kw::DependentRequired => "dependentRequired",
-            Kw::Dependencies => "dependencies",
-            Kw::DependentSchemas => "dependentSchemas",
-            Kw::Properties => "properties",
-            Kw::PatternProperties => "patternProperties",
-            Kw::AdditionalProperties => "additionalProperties",
-            Kw::PropertyNames => "propertyNames",
-            Kw::UnevaluatedProperties => "unevaluatedProperties",
-            Kw::Items => "items",
-            Kw::PrefixItems => "prefixItems",
-            Kw::AdditionalItems => "additionalItems",
-            Kw::Contains => "contains",
-            Kw::MinContains => "minContains",
-            Kw::MaxContains => "maxContains",
-            Kw::UnevaluatedItems => "unevaluatedItems",
-            Kw::AllOf => "allOf",
-            Kw::AnyOf => "anyOf",
-            Kw::OneOf => "oneOf",
-            Kw::Not => "not",
-            Kw::If => "if",
-            Kw::Then => "then",
-            Kw::Else => "else",
-            Kw::Ref => "$ref",
-            Kw::DynamicRef => "$dynamicRef",
-            Kw::RecursiveRef => "$recursiveRef",
-        }
-    }
+keywords! {
+    Type => "type",
+    Const => "const",
+    Enum => "enum",
+    Minimum => "minimum",
+    Maximum => "maximum",
+    ExclusiveMinimum => "exclusiveMinimum",
+    ExclusiveMaximum => "exclusiveMaximum",
+    MultipleOf => "multipleOf",
+    MinLength => "minLength",
+    MaxLength => "maxLength",
+    Pattern => "pattern",
+    Format => "format",
+    ContentEncoding => "contentEncoding",
+    ContentMediaType => "contentMediaType",
+    MinItems => "minItems",
+    MaxItems => "maxItems",
+    UniqueItems => "uniqueItems",
+    Required => "required",
+    MinProperties => "minProperties",
+    MaxProperties => "maxProperties",
+    DependentRequired => "dependentRequired",
+    Dependencies => "dependencies",
+    DependentSchemas => "dependentSchemas",
+    Properties => "properties",
+    PatternProperties => "patternProperties",
+    AdditionalProperties => "additionalProperties",
+    PropertyNames => "propertyNames",
+    UnevaluatedProperties => "unevaluatedProperties",
+    Items => "items",
+    PrefixItems => "prefixItems",
+    AdditionalItems => "additionalItems",
+    Contains => "contains",
+    MinContains => "minContains",
+    MaxContains => "maxContains",
+    UnevaluatedItems => "unevaluatedItems",
+    AllOf => "allOf",
+    AnyOf => "anyOf",
+    OneOf => "oneOf",
+    Not => "not",
+    If => "if",
+    Then => "then",
+    Else => "else",
+    Ref => "$ref",
+    DynamicRef => "$dynamicRef",
+    RecursiveRef => "$recursiveRef",
 }
 
 /// A user-defined format check: answers whether an instance is a member of the format.
@@ -958,7 +925,7 @@ pub struct CompiledSchema {
     /// The canonical URI of every reference target that has one (see
     /// [`Registry::canonical_uri`]): where the absolute keyword locations of errors start. Cold:
     /// read only when an error is built.
-    pub(crate) target_uris: IntMap<NodeId, Box<str>>,
+    pub(crate) target_uris: IntMap<NodeId, Arc<str>>,
     /// The user-defined formats, by [`UserFormatId`].
     pub(crate) user_formats: Box<[UserFormat]>,
     /// The custom keywords, by [`CustomKeywordId`].
@@ -2006,7 +1973,7 @@ struct Compiler<'r, 'a> {
     uses_recursive_ref: bool,
     uses_dynamic_scope: bool,
     /// See [`CompiledSchema::target_uris`].
-    target_uris: IntMap<NodeId, Box<str>>,
+    target_uris: IntMap<NodeId, Arc<str>>,
     /// The user-defined formats (see [`CompiledSchemaBuilder::format`]).
     user_formats: Vec<UserFormat>,
     /// The content encodings and media types the user registered or removed (see
@@ -3078,7 +3045,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             Source::Raw(o) => self.registry.enter_raw(scope, o),
         };
         if let Some(uri) = self.registry.canonical_uri(scope, pointer) {
-            self.target_uris.insert(id, uri.into_boxed_str());
+            self.target_uris.insert(id, Arc::from(uri));
         }
     }
 

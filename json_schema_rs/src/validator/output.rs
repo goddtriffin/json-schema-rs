@@ -17,13 +17,14 @@
 //! passed (2020-12 core §7.7.1.2); `verbose` renders the whole tree.
 
 use super::compiled::CompiledSchema;
-use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
+use super::error::{ValidationError, ValidationErrorKind, ValidationErrorParts, ValidationResult};
 use super::eval::{Locator, TraceKind, TraceRecord, TraceUnit, UnitLocations};
 use super::instance::Instance;
-use crate::diagnostics::HasDiagnostic;
+use crate::diagnostics::{Diagnostic, HasDiagnostic};
 use crate::json_pointer::{self, JsonPointer};
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Which output format to render (2020-12 core §12.2).
@@ -183,7 +184,7 @@ impl CompiledSchema {
             OutputFormat::Basic => match self.errors_and_trace(instance) {
                 (Err(errors), _) => Output::Basic(BasicOutput {
                     valid: false,
-                    errors: basic(&errors),
+                    errors: basic(errors),
                     annotations: Vec::new(),
                 }),
                 (Ok(()), trace) => Output::Basic(BasicOutput {
@@ -199,7 +200,7 @@ impl CompiledSchema {
                 }),
             },
             OutputFormat::Detailed => match self.errors_and_trace(instance) {
-                (Err(errors), _) => Output::Detailed(detailed(&errors)),
+                (Err(errors), _) => Output::Detailed(detailed(errors)),
                 (Ok(()), trace) => Output::Detailed(trace.map_or_else(
                     || OutputUnit {
                         valid: true,
@@ -213,7 +214,7 @@ impl CompiledSchema {
                     self.trace_verbose(instance);
                 // Cut short, the trace says nothing reliable: the guard's error alone.
                 if let Some(error) = depth_exceeded {
-                    return Output::Verbose(detailed(&[error]));
+                    return Output::Verbose(detailed(vec![error]));
                 }
                 // A failing subschema's annotations are dropped (§7.7.1.2): every subschema
                 // and error is reported, annotations only where they are kept.
@@ -427,35 +428,52 @@ fn tree(locator: &Locator<'_>, include: impl Fn(usize) -> bool, condense: bool) 
 
 /// The unit of one error, without its causes.
 fn error_unit(error: &ValidationError) -> OutputUnit {
+    let diagnostic: &Diagnostic = error.diagnostic();
     OutputUnit {
+        error: Some(error.kind().to_string()),
+        code: Some(diagnostic.code),
+        name: Some(diagnostic.name),
+        ..located(false, error.locations())
+    }
+}
+
+/// The unit of one error, its locations moved into it, and the error's causes.
+fn into_error_unit(error: ValidationError) -> (OutputUnit, Vec<ValidationError>) {
+    let ValidationErrorParts {
+        instance_location,
+        keyword_location,
+        absolute_keyword_location,
+        kind,
+    } = error.into_parts();
+    let diagnostic: &Diagnostic = kind.diagnostic(|| Cow::Borrowed(&keyword_location));
+    let unit: OutputUnit = OutputUnit {
         valid: false,
-        keyword_location: error.keyword_location.to_string(),
-        absolute_keyword_location: error.absolute_keyword_location.clone(),
-        instance_location: error.instance_location.to_string(),
-        error: Some(error.kind.to_string()),
-        code: Some(error.diagnostic().code),
-        name: Some(error.diagnostic().name),
+        keyword_location: keyword_location.into(),
+        absolute_keyword_location,
+        instance_location: instance_location.into(),
+        error: Some(kind.to_string()),
+        code: Some(diagnostic.code),
+        name: Some(diagnostic.name),
         annotation: None,
         errors: Vec::new(),
         annotations: Vec::new(),
-    }
-}
-
-/// The causes of `error`, when it is a combinator failure that has them.
-fn causes(error: &ValidationError) -> &[ValidationError] {
-    match &error.kind {
+    };
+    let causes: Vec<ValidationError> = match kind {
         ValidationErrorKind::NoSubschemaMatched { causes, .. } => causes,
-        _ => &[],
-    }
+        _ => Vec::new(),
+    };
+    (unit, causes)
 }
 
 /// Every error, each followed by its causes (depth first, in order).
-fn basic(errors: &[ValidationError]) -> Vec<OutputUnit> {
-    let mut units: Vec<OutputUnit> = Vec::new();
-    let mut stack: Vec<&ValidationError> = errors.iter().rev().collect();
+fn basic(errors: Vec<ValidationError>) -> Vec<OutputUnit> {
+    let mut units: Vec<OutputUnit> = Vec::with_capacity(errors.len());
+    let mut stack: Vec<ValidationError> = errors;
+    stack.reverse();
     while let Some(error) = stack.pop() {
-        units.push(error_unit(error));
-        stack.extend(causes(error).iter().rev());
+        let (unit, causes): (OutputUnit, Vec<ValidationError>) = into_error_unit(error);
+        units.push(unit);
+        stack.extend(causes.into_iter().rev());
     }
     units
 }
@@ -500,8 +518,8 @@ fn applies(keyword: &str, next: Option<&str>) -> Applies {
 /// The subschemas an error's path enters before its own keyword: for each, how many segments
 /// of the keyword location and of the instance location lead to it.
 fn subschemas(error: &ValidationError) -> Vec<(usize, usize)> {
-    let keyword: Vec<&str> = error.keyword_location.segments().collect();
-    let instance_len: usize = error.instance_location.len();
+    let keyword: Vec<&str> = error.keyword_location().segments().collect();
+    let instance_len: usize = error.instance_location().len();
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut i: usize = 0;
     let mut instance: usize = 0;
@@ -528,8 +546,8 @@ fn subschemas(error: &ValidationError) -> Vec<(usize, usize)> {
 /// location: known when the error's absolute location is and no reference lies between that
 /// subschema and the error's keyword.
 fn branch_absolute(error: &ValidationError, keyword_len: usize) -> Option<String> {
-    let absolute: &str = error.absolute_keyword_location.as_deref()?;
-    let segments: Vec<&str> = error.keyword_location.segments().collect();
+    let absolute: &str = error.absolute_keyword_location()?;
+    let segments: Vec<&str> = error.keyword_location().segments().collect();
     let last_ref: usize = segments
         .iter()
         .rposition(|s| matches!(*s, "$ref" | "$dynamicRef" | "$recursiveRef"))?;
@@ -555,7 +573,7 @@ struct TreeNode {
 }
 
 /// The `detailed` tree of `errors` under a root unit.
-fn detailed(errors: &[ValidationError]) -> OutputUnit {
+fn detailed(errors: Vec<ValidationError>) -> OutputUnit {
     let mut nodes: Vec<TreeNode> = vec![TreeNode {
         unit: branch_unit(),
         children: Vec::new(),
@@ -564,14 +582,20 @@ fn detailed(errors: &[ValidationError]) -> OutputUnit {
     // the same however many siblings it has.
     let mut branches: HashMap<(usize, String, String), usize> = HashMap::new();
     // (parent node, error, how many of its subschemas the parent already stands for)
-    let mut pending: Vec<(usize, &ValidationError, usize)> =
-        errors.iter().rev().map(|error| (0, error, 0)).collect();
+    let mut pending: Vec<(usize, ValidationError, usize)> = errors
+        .into_iter()
+        .rev()
+        .map(|error| (0, error, 0))
+        .collect();
     while let Some((parent, error, skip)) = pending.pop() {
         let mut current: usize = parent;
-        for (keyword_len, instance_len) in subschemas(error).into_iter().skip(skip) {
-            let keyword_location: String = error.keyword_location.truncate(keyword_len).to_string();
+        let subschemas: Vec<(usize, usize)> = subschemas(&error);
+        // Causes nest under the failure's own unit; the subschemas above it are already there.
+        let depth: usize = subschemas.len();
+        for (keyword_len, instance_len) in subschemas.into_iter().skip(skip) {
+            let keyword_location: String = error.keyword_location().prefix(keyword_len).to_string();
             let instance_location: String =
-                error.instance_location.truncate(instance_len).to_string();
+                error.instance_location().prefix(instance_len).to_string();
             let key: (usize, String, String) = (current, keyword_location, instance_location);
             current = if let Some(child) = branches.get(&key) {
                 *child
@@ -580,7 +604,7 @@ fn detailed(errors: &[ValidationError]) -> OutputUnit {
                     unit: OutputUnit {
                         valid: false,
                         keyword_location: key.1.clone(),
-                        absolute_keyword_location: branch_absolute(error, keyword_len),
+                        absolute_keyword_location: branch_absolute(&error, keyword_len),
                         instance_location: key.2.clone(),
                         error: None,
                         code: None,
@@ -597,15 +621,14 @@ fn detailed(errors: &[ValidationError]) -> OutputUnit {
                 child
             };
         }
+        let (unit, causes): (OutputUnit, Vec<ValidationError>) = into_error_unit(error);
         nodes.push(TreeNode {
-            unit: error_unit(error),
+            unit,
             children: Vec::new(),
         });
         let leaf: usize = nodes.len() - 1;
         nodes[current].children.push(leaf);
-        // Causes nest under the failure's own unit; the subschemas above it are already there.
-        let depth: usize = subschemas(error).len();
-        pending.extend(causes(error).iter().rev().map(|cause| (leaf, cause, depth)));
+        pending.extend(causes.into_iter().rev().map(|cause| (leaf, cause, depth)));
     }
     assemble(nodes)
 }

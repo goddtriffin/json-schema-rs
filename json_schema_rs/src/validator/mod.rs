@@ -22,8 +22,11 @@ mod messages;
 mod mutate;
 mod name_index;
 mod output;
+mod packed;
 mod recursion;
 mod simple_pattern;
+#[cfg(test)]
+mod tests_errors;
 #[cfg(test)]
 mod tests_instance;
 #[cfg(test)]
@@ -44,7 +47,7 @@ pub(crate) use compiled::{CompiledEntries, NodeId};
 pub(crate) use equivalence::validation_classes;
 pub use error::{
     MaskedValidationError, MaskedValidationErrorKind, SchemaError, ValidateError, ValidationError,
-    ValidationErrorKind, ValidationResult,
+    ValidationErrorKind, ValidationErrorParts, ValidationResult,
 };
 pub use eval::ErrorIter;
 pub use generated::{
@@ -863,15 +866,15 @@ mod tests {
         ];
         let mut expected_sorted = expected_errors;
         expected_sorted.sort_by(|a, b| {
-            a.instance_location
+            a.instance_location()
                 .to_string()
-                .cmp(&b.instance_location.to_string())
+                .cmp(&b.instance_location().to_string())
         });
         let mut actual_errors = actual_result.expect_err("expected validation errors");
         actual_errors.sort_by(|a, b| {
-            a.instance_location
+            a.instance_location()
                 .to_string()
-                .cmp(&b.instance_location.to_string())
+                .cmp(&b.instance_location().to_string())
         });
         let expected: ValidationResult = Err(expected_sorted);
         let actual: ValidationResult = Err(actual_errors);
@@ -1064,7 +1067,7 @@ mod tests {
         let actual: ValidationResult = validate_usable(&schema, &instance);
         assert!(matches!(
             actual,
-            Err(ref e) if e.iter().any(|err| matches!(&err.kind, ValidationErrorKind::MissingRequired { property, .. } if property == "b"))
+            Err(ref e) if e.iter().any(|err| matches!(err.kind(), ValidationErrorKind::MissingRequired { property, .. } if property == "b"))
         ));
     }
 
@@ -1170,7 +1173,7 @@ mod tests {
         let errs = actual.unwrap_err();
         assert!(
             errs.iter()
-                .any(|e| matches!(&e.kind, ValidationErrorKind::NotInEnum { .. }))
+                .any(|e| matches!(e.kind(), ValidationErrorKind::NotInEnum { .. }))
         );
     }
 
@@ -1225,7 +1228,7 @@ mod tests {
         let actual_count: usize = errs.len();
         assert_eq!(expected, actual_count);
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: 2,
                 ..
@@ -1246,7 +1249,7 @@ mod tests {
         let actual_count: usize = errs.len();
         assert_eq!(expected, actual_count);
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: 0,
                 ..
@@ -1289,7 +1292,7 @@ mod tests {
         let errs = actual.unwrap_err();
         assert_eq!(1, errs.len());
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: 1,
                 ..
@@ -1342,7 +1345,7 @@ mod tests {
         let errs = actual.unwrap_err();
         assert_eq!(1, errs.len());
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: 2,
                 ..
@@ -1368,7 +1371,7 @@ mod tests {
         let errs = actual.unwrap_err();
         assert_eq!(1, errs.len());
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::MultipleSubschemasMatched {
                 subschema_count: 2,
                 match_count: 2,
@@ -1388,7 +1391,7 @@ mod tests {
         let errs = actual.unwrap_err();
         assert_eq!(1, errs.len());
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: 0,
                 ..
@@ -1431,7 +1434,7 @@ mod tests {
         let errs = actual.unwrap_err();
         assert_eq!(1, errs.len());
         assert!(errs.iter().any(|e| matches!(
-            &e.kind,
+            e.kind(),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count: 1,
                 ..
@@ -2165,7 +2168,7 @@ mod tests {
         let actual: ValidationResult = validate_usable(&schema, &instance);
         let errs = actual.as_ref().expect_err("expected NotConst error");
         assert_eq!(errs.len(), 1);
-        assert!(matches!(&errs[0].kind, ValidationErrorKind::NotConst {
+        assert!(matches!(errs[0].kind(), ValidationErrorKind::NotConst {
                 expected: e,
                 actual: a,
                 ..
@@ -2258,7 +2261,7 @@ mod tests {
         let errs = actual.as_ref().expect_err("expected NotConst");
         assert_eq!(errs.len(), 1);
         assert!(matches!(
-            &errs[0].kind,
+            errs[0].kind(),
             ValidationErrorKind::NotConst { .. }
         ));
     }
@@ -3691,7 +3694,7 @@ mod tests {
         let actual: ValidationResult = validate_usable(&schema, &instance);
         let expected_has_duplicate_error: bool = actual.as_ref().err().is_some_and(|e| {
             e.iter()
-                .any(|err| matches!(&err.kind, ValidationErrorKind::DuplicateArrayItems { .. }))
+                .any(|err| matches!(err.kind(), ValidationErrorKind::DuplicateArrayItems { .. }))
         });
         assert!(
             expected_has_duplicate_error,

@@ -1748,9 +1748,9 @@ fn unreachable_definitions(schemas: &Schemas<'_>, findings: &mut Vec<LintFinding
     };
     for definition in definitions.values() {
         if is_reached(definition)
-            || (1..definition.at.len()).any(|len: usize| {
+            || (definition.at.as_str().match_indices('/').skip(1)).any(|(end, _)| {
                 definitions
-                    .get(definition.at.truncate(len).as_str())
+                    .get(&definition.at.as_str()[..end])
                     .is_some_and(|outer: &Definition<'_>| !is_reached(outer))
             })
         {
