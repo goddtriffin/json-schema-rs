@@ -1607,6 +1607,68 @@ impl CompiledSchema {
         }
     }
 
+    /// [`CompiledSchema::leaf_verdict`] for a branch of a union, which most instances fail: also
+    /// decides a node whose leading `type` rejects `instance`.
+    #[inline]
+    fn branch_verdict<M: Mode, I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        cx: &Context,
+    ) -> Option<bool> {
+        if M::TRACE || cx.guard.is_some() {
+            return None;
+        }
+        let node: &Node = self.node(id);
+        if node.leaf_levels != 0 {
+            return self.leaf_verdict::<M, _>(id, instance, cx);
+        }
+        match node.keywords.first() {
+            Some(Keyword::Type {
+                types,
+                integer_semantics,
+            }) if cx.depth < DEPTH_LIMIT && !types.matches(instance, *integer_semantics) => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// Tries the branches of an `anyOf` or `oneOf` (`keyword`) in turn until `most` of them
+    /// passed, when no annotations are wanted: how many passed, and the first that did.
+    #[inline(never)]
+    fn passing_branches<M: Mode, I: Instance>(
+        &self,
+        keyword: Kw,
+        nodes: &[NodeId],
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        most: usize,
+    ) -> (usize, usize) {
+        let mut passed: usize = 0;
+        let mut first: usize = 0;
+        for (i, node) in nodes.iter().enumerate() {
+            let valid: bool = if let Some(valid) =
+                self.branch_verdict::<M, _>(*node, at.instance, cx)
+            {
+                valid
+            } else {
+                let branch: Location<'_> = at.location.in_place(Via::Index(keyword, index_u32(i)));
+                self.eval::<M, _>(*node, at.instance, &branch, cx, None)
+            };
+            if valid {
+                if passed == 0 {
+                    first = i;
+                }
+                passed += 1;
+                if passed == most {
+                    break;
+                }
+            }
+        }
+        (passed, first)
+    }
+
     /// [`CompiledSchema::leaf_verdict`] on each of `instances`: whether all of them pass, when
     /// node `id` is a leaf.
     #[inline]
@@ -3964,6 +4026,16 @@ impl CompiledSchema {
                 return false;
             }
         }
+        if evaluated.is_none() && !M::TRACE {
+            let (passed, first): (usize, usize) =
+                self.passing_branches::<M::Branch, _>(Kw::AnyOf, nodes, at, cx, 1);
+            if passed != 0 {
+                Self::record_choice(union, at.instance, first, cx);
+            } else if M::ALL {
+                self.no_match::<M, _>(Kw::AnyOf, nodes, at, cx, Vec::new());
+            }
+            return passed != 0;
+        }
         let mut matched: bool = false;
         let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -4024,6 +4096,16 @@ impl CompiledSchema {
                 return false;
             }
         }
+        if evaluated.is_none() && !M::TRACE {
+            let most: usize = if M::ALL { usize::MAX } else { 2 };
+            let (passed, first): (usize, usize) =
+                self.passing_branches::<M::Branch, _>(Kw::OneOf, nodes, at, cx, most);
+            if passed == 1 {
+                Self::record_choice(union, at.instance, first, cx);
+                return true;
+            }
+            return self.one_of_failed::<M, _>(nodes, at, cx, passed, Vec::new());
+        }
         let mut match_count: usize = 0;
         let mut first: Option<(usize, Evaluated)> = None;
         let mut causes: Vec<ValidationError> = Vec::new();
@@ -4057,24 +4139,38 @@ impl CompiledSchema {
                 }
                 true
             }
-            0 => {
-                if M::ALL {
-                    self.no_match::<M, _>(Kw::OneOf, nodes, at, cx, causes);
-                }
-                false
-            }
-            _ => fail!(
-                M,
-                self,
-                cx,
-                at.location,
-                Kw::OneOf,
-                ValidationErrorKind::MultipleSubschemasMatched {
-                    subschema_count: nodes.len(),
-                    match_count,
-                }
-            ),
+            _ => self.one_of_failed::<M, _>(nodes, at, cx, match_count, causes),
         }
+    }
+
+    /// Fails a `oneOf` of which `match_count` branches passed: none, with `causes` (see
+    /// [`CompiledSchema::no_match`]), or several.
+    #[inline]
+    fn one_of_failed<M: Mode, I: Instance>(
+        &self,
+        nodes: &[NodeId],
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        match_count: usize,
+        causes: Vec<ValidationError>,
+    ) -> bool {
+        if match_count == 0 {
+            if M::ALL {
+                self.no_match::<M, _>(Kw::OneOf, nodes, at, cx, causes);
+            }
+            return false;
+        }
+        fail!(
+            M,
+            self,
+            cx,
+            at.location,
+            Kw::OneOf,
+            ValidationErrorKind::MultipleSubschemasMatched {
+                subschema_count: nodes.len(),
+                match_count,
+            }
+        )
     }
 
     /// Evaluates a branch whose outcome alone counts (`run` evaluates it in `M::Branch`). The

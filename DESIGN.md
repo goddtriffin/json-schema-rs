@@ -2992,6 +2992,9 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   way: one search of the strings picks the only branch that can pass, and it is checked in place when it
   asserts more than its strings. Only a string passes such a union, and a union's choice is recorded only for
   objects and arrays, so skipping the evaluation loses no record.
+- **Branches of other unions**: without annotations to collect, a branch is first tried as a leaf, or
+  rejected by its leading `type`, before its location frame is built. Why: most branches fail, and most of those
+  on their `type`.
 - **Name lookup is a head table** (`validator/name_index.rs`): sorted names with their length and first and
   last eight bytes in parallel arrays, an open-addressed index over the heads for longer lists, a linear head
   scan for short ones. Why: binary search or a merge walk over sorted names cost a `memcmp` call and a

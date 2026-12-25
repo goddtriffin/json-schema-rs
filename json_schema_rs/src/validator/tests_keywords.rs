@@ -5260,6 +5260,32 @@ fn reference_leaves_count_towards_the_depth_limit_as_references_followed_in_full
 }
 
 #[test]
+fn a_branch_with_a_rejecting_type_counts_towards_the_depth_limit() {
+    // Each second branch starts with a `type` that rejects the instance, and is no leaf.
+    let schema: JsonSchema = schema(
+        r#"{"anyOf":[{"type":"array","contains":{}},{"type":"object","properties":{"a":{}}}]}"#,
+    );
+    let expected: Vec<(bool, bool)> = vec![(false, true), (false, false), (false, false)];
+    let actual: Vec<(bool, bool)> = (1..=3)
+        .map(|max_depth| {
+            let outcome: (bool, ValidationResult) = built_outcomes(
+                &schema,
+                &CompiledSchema::builder().max_depth(Some(max_depth)),
+                &[json!(1)],
+            )
+            .remove(0);
+            let too_deep: bool = outcome.1.is_err_and(|errors| {
+                errors.iter().any(|error| {
+                    matches!(error.kind(), ValidationErrorKind::DepthLimitExceeded { .. })
+                })
+            });
+            (outcome.0, too_deep)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn string_leaves_give_the_verdicts_and_errors_of_the_general_path() {
     let mut keywords: Vec<String> = [
         r#""type":"string""#,
