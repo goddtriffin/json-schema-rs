@@ -2220,15 +2220,16 @@ fn properties_with_required_next_to_the_depth_limit_gives_the_errors_of_the_keyw
     }
 }
 
-/// An object schema that lists `a`, a bounded leaf of one to four levels of the depth limit, and
+/// An object schema that lists `a`, a bounded leaf of one to five levels of the depth limit, and
 /// requires `z`. In the verdict mode an object without `z` must fail as `{"required":["z"]}`
 /// does, whatever `a` holds and however near the limit it sits.
-const BOUNDED_MEMBERS: [&str; 5] = [
+const BOUNDED_MEMBERS: [&str; 6] = [
     r#"{"type":"array"}"#,
     r##"{"$ref":"#/$defs/int"}"##,
     r#"{"items":{"type":"integer"}}"#,
     r##"{"items":{"$ref":"#/$defs/int"}}"##,
     r##"{"$ref":"#/$defs/ints"}"##,
+    r##"{"$ref":"#/$defs/unions"}"##,
 ];
 
 /// `not` of an object schema (see [`BOUNDED_MEMBERS`]), below any number of `next`; with
@@ -2239,6 +2240,8 @@ fn not_bounded_member(member: &str, closing: &str) -> String {
             "$defs":{{
                 "int":{{"type":"integer"}},
                 "ints":{{"items":{{"$ref":"#/$defs/int"}}}},
+                "union":{{"anyOf":[{{"type":"integer"}},{{"type":"null"}}]}},
+                "unions":{{"items":{{"$ref":"#/$defs/union"}}}},
                 "o":{{"required":["z"],"properties":{{"a":{member},"z":{{}}}}{closing}}}
             }},
             "properties":{{"next":{{"$ref":"#"}},"last":{{"not":{{"$ref":"#/$defs/o"}}}}}}
@@ -5353,6 +5356,42 @@ fn unions_of_types_give_the_verdicts_and_errors_of_the_general_path() {
 }
 
 #[test]
+fn a_union_of_types_from_two_drafts_keeps_each_branchs_integer_rule() {
+    // Draft 4 takes `1.0` for no integer, later drafts do. A member is where such a union is
+    // checked as one `type`.
+    let union = |keyword: &str, draft_4: &str, latest: &str| -> String {
+        format!(
+            r#"{{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{{"a":{{"{keyword}":[
+                {{"$id":"http://example.com/4","id":"http://example.com/4","$schema":"http://json-schema.org/draft-04/schema#","type":"{draft_4}"}},
+                {{"type":"{latest}"}}
+            ]}}}}}}"#
+        )
+    };
+    let instances: [Value; 3] = [json!({"a": 1}), json!({"a": 1.0}), json!({"a": "a"})];
+    // Each keyword over a draft-4 branch and a later one, and what each instance gets.
+    let cases: [(&str, &str, &str, [bool; 3]); 4] = [
+        ("anyOf", "integer", "string", [true, false, true]),
+        ("oneOf", "integer", "string", [true, false, true]),
+        ("anyOf", "string", "integer", [true, true, true]),
+        ("oneOf", "string", "integer", [true, true, true]),
+    ];
+    let expected: Vec<Vec<(bool, bool)>> = cases
+        .iter()
+        .map(|case| case.3.map(|valid| (valid, valid)).to_vec())
+        .collect();
+    let actual: Vec<Vec<(bool, bool)>> = cases
+        .iter()
+        .map(|(keyword, draft_4, latest, _)| {
+            outcomes(&union(keyword, draft_4, latest), &instances, None)
+                .into_iter()
+                .map(|(valid, errors)| (valid, errors.is_ok()))
+                .collect()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn a_union_of_types_records_the_branch_of_an_object_and_an_array() {
     let schema: JsonSchema = schema(
         r##"{
@@ -5384,25 +5423,31 @@ fn a_union_of_types_records_the_branch_of_an_object_and_an_array() {
 
 #[test]
 fn a_branch_with_a_rejecting_type_counts_towards_the_depth_limit() {
-    // Each second branch starts with a `type` that rejects the instance, and is no leaf.
+    // The first branch starts with a `type` that rejects the instance, and neither is a leaf: at
+    // depth 1 the first is already too deep.
     let schema: JsonSchema = schema(
-        r#"{"anyOf":[{"type":"array","contains":{}},{"type":"object","properties":{"a":{}}}]}"#,
+        r#"{"oneOf":[{"type":"object","properties":{"a":{}}},{"type":"integer","allOf":[{}]}]}"#,
     );
-    let expected: Vec<(bool, bool)> = vec![(false, true), (false, false), (false, false)];
-    let actual: Vec<(bool, bool)> = (1..=3)
+    let expected: Vec<(bool, Vec<String>)> =
+        vec![(false, vec!["/oneOf/0".to_string()]), (true, vec![])];
+    let actual: Vec<(bool, Vec<String>)> = (1..=2)
         .map(|max_depth| {
-            let outcome: (bool, ValidationResult) = built_outcomes(
+            let (valid, errors): (bool, ValidationResult) = built_outcomes(
                 &schema,
                 &CompiledSchema::builder().max_depth(Some(max_depth)),
                 &[json!(1)],
             )
             .remove(0);
-            let too_deep: bool = outcome.1.is_err_and(|errors| {
-                errors.iter().any(|error| {
+            let too_deep: Vec<String> = errors
+                .err()
+                .iter()
+                .flat_map(|errors| errors.iter())
+                .filter(|error| {
                     matches!(error.kind(), ValidationErrorKind::DepthLimitExceeded { .. })
                 })
-            });
-            (outcome.0, too_deep)
+                .map(|error| error.keyword_location().to_string())
+                .collect();
+            (valid, too_deep)
         })
         .collect();
     assert_eq!(expected, actual);
