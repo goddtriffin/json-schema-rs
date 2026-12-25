@@ -428,6 +428,16 @@ impl Pattern {
         }
     }
 
+    /// Whether an automaton of our own decides the pattern: one table lookup per byte, so a
+    /// short string takes little time whatever the pattern.
+    fn is_simple(&self) -> bool {
+        match &self.regex {
+            Matcher::Ecma(regex) => regex.is_simple(),
+            #[cfg(feature = "linear-regex")]
+            Matcher::Linear { simple, .. } => simple.is_some(),
+        }
+    }
+
     /// Whether [`Pattern::is_match`] may return `None`.
     pub(crate) fn may_exceed_limit(&self) -> bool {
         match &self.regex {
@@ -462,7 +472,7 @@ pub(crate) struct Node {
     /// walk over the keywords.
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
     /// Whether deciding the node takes a time that only the schema bounds, on any string and array
-    /// of bounded length: a leaf check that walks no text but to count it, and an array's items
+    /// of bounded length: a leaf check that reads a text once at most, and an array's items
     /// only for their `type` (see [`mark_bounded`]).
     pub(crate) bounded: bool,
     /// Whether its verdict on a member or item is worth remembering: evaluation can come back to
@@ -491,7 +501,7 @@ fn is_constant_time(types: TypeSet) -> bool {
 }
 
 /// Marks each node that is decided in bounded time (see [`Node::bounded`]).
-fn mark_bounded(nodes: &mut [Node], enums: &[EnumList]) {
+fn mark_bounded(nodes: &mut [Node], enums: &[EnumList], patterns: &[Pattern]) {
     let own: Vec<bool> = nodes
         .iter()
         .map(|node| {
@@ -510,6 +520,8 @@ fn mark_bounded(nodes: &mut [Node], enums: &[EnumList]) {
                         .is_some_and(|(types, _)| is_constant_time(types)),
                     // A list with other values may read the whole instance, as `const` may.
                     Keyword::Enum(id) => enums[id.0 as usize].only_strings,
+                    Keyword::Const(expected) => expected.value.is_string(),
+                    Keyword::Pattern(id) => patterns[id.0 as usize].is_simple(),
                     Keyword::Minimum(_)
                     | Keyword::Maximum(_)
                     | Keyword::ExclusiveMinimum(_)
@@ -2414,7 +2426,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_reference_leaves(nodes);
         mark_array_leaves(nodes);
         mark_reference_leaves(nodes);
-        mark_bounded(nodes, &compiled.enums);
+        mark_bounded(nodes, &compiled.enums, &compiled.patterns);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }

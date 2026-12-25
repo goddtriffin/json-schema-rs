@@ -3027,10 +3027,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
     object once per branch, and makes a wrong branch read a large member in full. The price: `is_valid` of an
     object that lacks a name may take longer than with the check first, as it decides the bounded members it
     meets before that; accepted, since a valid object is walked once.
-  - **Bounded** (`Node::bounded`) is a leaf that reads no text but to count it or look it up in an `enum`, or an
-    array of items with a lone `type`, on a string or array of at most 64 bytes or items. A `pattern`, a
-    `format`, a `const` or an `enum` that may hold an object, and an exact number take time that grows with the
-    value, so they wait for the check.
+  - **Bounded** (`Node::bounded`) is a leaf that reads a text once at most (its length, an `enum`, a `const`
+    string, a `pattern` our own automaton decides), or an array of items with a lone `type`, on a string or
+    array of at most 64 bytes or items. Another `pattern`, a `format`, a `const` or an `enum` that may hold an
+    object, and an exact number take time that grows with the value, so they wait for the check.
   - Rejected: looking every member of a small object up first, into an array on the stack, and evaluating in a
     second walk, so the count is complete before anything is evaluated. It cost small open objects more than the
     check it saved.

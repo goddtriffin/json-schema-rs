@@ -831,8 +831,7 @@ impl EcmaRegex {
     }
 
     /// Whether the automaton decides the pattern (see [`SimplePattern`]).
-    #[cfg(test)]
-    fn is_linear(&self) -> bool {
+    pub(crate) fn is_simple(&self) -> bool {
         self.simple.is_some()
     }
 
@@ -1808,7 +1807,7 @@ mod tests {
             .iter()
             .map(|&pattern| {
                 let regex = compile(pattern).expect("valid pattern");
-                (pattern, regex.is_linear(), regex.is_match(&text))
+                (pattern, regex.is_simple(), regex.is_match(&text))
             })
             .collect();
         let expected: Vec<(&str, bool, Option<bool>)> = patterns

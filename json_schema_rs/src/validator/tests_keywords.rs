@@ -2305,7 +2305,7 @@ fn missing_name_fails_before_any_bounded_member_next_to_the_default_depth_limit(
 }
 
 #[test]
-fn members_decided_in_bounded_time_are_short_and_read_no_text_but_to_count_it() {
+fn members_decided_in_bounded_time_are_short_and_read_their_text_once_at_most() {
     let exact: bool = cfg!(feature = "arbitrary-precision");
     let cases: Vec<(&str, Value, bool)> = vec![
         (r#"{"type":"string"}"#, json!("x"), true),
@@ -2318,7 +2318,11 @@ fn members_decided_in_bounded_time_are_short_and_read_no_text_but_to_count_it() 
         (r#"{"enum":["a","b"]}"#, json!("a"), true),
         (r#"{"enum":["a",{}]}"#, json!("a"), false),
         (r#"{"const":1}"#, json!(1), false),
-        (r#"{"pattern":"^a"}"#, json!("a"), false),
+        (r#"{"const":"a"}"#, json!("a"), true),
+        (r#"{"const":"a"}"#, json!("a".repeat(65)), false),
+        (r#"{"pattern":"^a"}"#, json!("a"), true),
+        (r#"{"pattern":"^a"}"#, json!("a".repeat(65)), false),
+        (r#"{"pattern":"^(a)\\1"}"#, json!("aa"), false),
         (r#"{"uniqueItems":true}"#, json!([1]), false),
         (
             r#"{"minItems":1,"items":{"type":"string"}}"#,
