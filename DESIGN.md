@@ -2955,6 +2955,11 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   real schemas are leaves, and on them the general path's bookkeeping (depth, dynamic scope, location frame,
   per-keyword dispatch) cost more than the checks. Rejected: reading a string once for all of a leaf's keywords,
   which sped up no valid instance and slowed invalid ones.
+  - The function tests `type` and `enum` in place and calls a function of its own for each other group of
+    keywords. Compiled as one body, the rare arms' work (converting a number, saving registers for the regex
+    engine) was hoisted ahead of the dispatch and paid by every leaf. Rejected: the same split of the general
+    path's dispatch, or peeling a leading `type`, `required` or `$ref` off it, which each sped up one
+    fixture and slowed others.
 - **Nodes with only `type`** carry their type set on the node, and the member loops test it in place, without
   calling the leaf function. Why: `type` alone is the most common leaf, and the call and the walk over a
   one-keyword list cost more than the bit test. The check that a number is an integer sits out of line

@@ -1595,13 +1595,16 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf_levels != 0
-            && cx.guard.is_none()
-            && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
-            .then(|| match node.only_type {
-                Some((types, integer_semantics)) => types.matches(instance, integer_semantics),
-                None => self.leaf_valid(&node.keywords, instance, cx),
-            })
+        if node.leaf_levels == 0
+            || cx.guard.is_some()
+            || cx.depth + usize::from(node.leaf_levels) > DEPTH_LIMIT
+        {
+            return None;
+        }
+        match node.only_type {
+            Some((types, integer_semantics)) => Some(types.matches(instance, integer_semantics)),
+            None => Some(self.leaf_valid(&node.keywords, instance, cx)),
+        }
     }
 
     /// [`CompiledSchema::leaf_verdict`] on each of `instances`: whether all of them pass, when
@@ -1617,19 +1620,102 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf_levels != 0
-            && cx.guard.is_none()
-            && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
-            .then(|| self.leaf_valid_all(&node.keywords, instances, cx))
+        if node.leaf_levels == 0
+            || cx.guard.is_some()
+            || cx.depth + usize::from(node.leaf_levels) > DEPTH_LIMIT
+        {
+            return None;
+        }
+        Some(self.leaf_items(node, instances, cx))
+    }
+
+    /// Whether every one of `items` passes the leaf `node`.
+    #[inline]
+    fn leaf_items<I: Instance>(&self, node: &Node, items: &[I], cx: &Context) -> bool {
+        match node.only_type {
+            Some((types, integer_semantics)) => items
+                .iter()
+                .all(|item| types.matches_in_loop(item, integer_semantics)),
+            None => self.leaf_valid_all(&node.keywords, items, cx),
+        }
     }
 
     /// Whether `instance` passes every keyword of a leaf node (see [`Node::is_leaf`]): the same
     /// verdicts as [`CompiledSchema::keyword`], without its dispatch or error reporting.
     #[inline(never)]
     fn leaf_valid<I: Instance>(&self, keywords: &[Keyword], instance: &I, cx: &Context) -> bool {
-        keywords
-            .iter()
-            .all(|keyword| self.leaf_keyword(keyword, std::iter::once(instance), cx))
+        keywords.iter().all(|keyword| match keyword {
+            Keyword::Type {
+                types,
+                integer_semantics,
+            } => types.matches(instance, *integer_semantics),
+            Keyword::Enum(id) => self.enum_list(*id).contains(instance),
+            Keyword::MinLength(_) | Keyword::MaxLength(_) => {
+                self.leaf_valid_length(keyword, instance, cx)
+            }
+            Keyword::Pattern(_) => self.leaf_valid_pattern(keyword, instance, cx),
+            Keyword::MinItems(_) | Keyword::MaxItems(_) | Keyword::Items { .. } => {
+                self.leaf_valid_all_arrays(keyword, std::slice::from_ref(instance), cx)
+            }
+            Keyword::Ref { .. } | Keyword::AnyOf(_) | Keyword::OneOf(_) => {
+                self.leaf_valid_applied(keyword, instance, cx)
+            }
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        })
+    }
+
+    /// [`CompiledSchema::leaf_keyword`] on one instance, for the keywords whose check is long.
+    /// Out of line: inlined, the compiler converts the instance's number ahead of the loop over
+    /// the keywords, for every leaf.
+    #[inline(never)]
+    fn leaf_valid_rare<I: Instance>(&self, keyword: &Keyword, instance: &I, cx: &Context) -> bool {
+        self.leaf_keyword(keyword, std::iter::once(instance), cx)
+    }
+
+    /// [`CompiledSchema::leaf_valid_rare`] for the length keywords.
+    #[inline(never)]
+    fn leaf_valid_length<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::MinLength(_) | Keyword::MaxLength(_) => {
+                self.leaf_keyword(keyword, std::iter::once(instance), cx)
+            }
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        }
+    }
+
+    /// [`CompiledSchema::leaf_valid_rare`] for `pattern`.
+    #[inline(never)]
+    fn leaf_valid_pattern<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::Pattern(_) => self.leaf_keyword(keyword, std::iter::once(instance), cx),
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        }
+    }
+
+    /// [`CompiledSchema::leaf_valid_rare`] for the keywords that apply another node in place.
+    #[inline(never)]
+    fn leaf_valid_applied<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::Ref { .. } | Keyword::AnyOf(_) | Keyword::OneOf(_) => {
+                self.leaf_keyword(keyword, std::iter::once(instance), cx)
+            }
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        }
     }
 
     /// Whether every one of `instances` passes every keyword of a leaf node: [`leaf_valid`] on
@@ -1645,13 +1731,54 @@ impl CompiledSchema {
         instances: &[I],
         cx: &Context,
     ) -> bool {
-        keywords
-            .iter()
-            .all(|keyword| self.leaf_keyword(keyword, instances.iter(), cx))
+        keywords.iter().all(|keyword| match keyword {
+            Keyword::Type {
+                types,
+                integer_semantics,
+            } => instances
+                .iter()
+                .all(|instance| types.matches_in_loop(instance, *integer_semantics)),
+            Keyword::MinItems(_) | Keyword::MaxItems(_) | Keyword::Items { .. } => {
+                self.leaf_valid_all_arrays(keyword, instances, cx)
+            }
+            _ => self.leaf_valid_all_rare(keyword, instances, cx),
+        })
+    }
+
+    /// [`CompiledSchema::leaf_keyword`] on `instances`, for the keywords whose check is long. Out
+    /// of line as [`CompiledSchema::leaf_valid_rare`] is.
+    #[inline(never)]
+    fn leaf_valid_all_rare<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instances: &[I],
+        cx: &Context,
+    ) -> bool {
+        self.leaf_keyword(keyword, instances.iter(), cx)
+    }
+
+    /// [`CompiledSchema::leaf_valid_all_rare`] for the keywords of an array.
+    #[inline(never)]
+    fn leaf_valid_all_arrays<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instances: &[I],
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::MinItems(_) | Keyword::MaxItems(_) | Keyword::Items { .. } => {
+                self.leaf_keyword(keyword, instances.iter(), cx)
+            }
+            _ => self.leaf_valid_all_rare(keyword, instances, cx),
+        }
     }
 
     /// Whether each of `instances` passes `keyword`, one of a leaf node's.
-    #[inline]
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "each caller has matched the keyword, so only its arm is left of the copy"
+    )]
     fn leaf_keyword<'v, I: Instance + 'v>(
         &self,
         keyword: &Keyword,
@@ -1750,11 +1877,11 @@ impl CompiledSchema {
                 _ => true,
             }),
             Keyword::Items { node, .. } => {
-                let keywords: &[Keyword] = &self.node(*node).keywords;
+                let node: &Node = self.node(*node);
                 instances.all(|instance| match instance.view() {
                     InstanceRef::Array(items) => {
                         Self::count(items.len() as u64, cx);
-                        self.leaf_valid_all(keywords, items, cx)
+                        self.leaf_items(node, items, cx)
                     }
                     _ => true,
                 })
