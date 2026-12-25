@@ -64,9 +64,10 @@ Backwards compatibility is **not** a priority and **never** a justification (req
      they are `#[ignore]`d and stay out of `make test` and CI.
    - **`make harvest`**: run it on PRs that change codegen, schema parsing or `$ref`
      resolution. It generates Rust from every test schema of the competitors' code generators
-     (`make research_clone` first) and fails on an unexpected failure or pass against
-     `json_schema_rs/tests/harvest.json`, whose `xfail` entries link their issues. It needs the
-     clones, so it stays out of `make test` and CI.
+     (cloned at the commits in `research/harvest-pins.txt`) and fails on an unexpected failure
+     or pass against `json_schema_rs/tests/harvest.json`, whose `xfail` entries give their reason
+     and errors. It needs the clones, so it stays out of `make test` and CI. `make harvest_update`
+     moves the pins to the latest upstream commits.
    - **`make differential`**: run it when the PR has **even the slightest chance of changing
      correctness** in what it measures: validator verdicts or errors, schema parsing, drafts
      and dialects, `$ref` resolution and the registry, regex, formats, numbers, the

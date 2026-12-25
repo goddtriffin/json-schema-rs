@@ -1,32 +1,37 @@
 //! Codegen on the schemas competitors test their own generators with (`make harvest`).
 //!
-//! `tests/harvest.json` names, per competitor clone under `research/repos/<lang>/<name>/`
-//! (`make research_clone`), the directories holding its test schemas and their file extensions.
+//! `tests/harvest.json` names, per competitor clone under `research/repos/<lang>/<name>/`, the
+//! directories holding its test schemas and their file extensions. `make harvest` first puts each
+//! clone at its commit in `research/harvest-pins.txt`, so a run reads the same schemas everywhere;
+//! `make harvest_update` moves the pins to the latest upstream commits.
 //! Every such file under them, at any depth, is one reported test named `<lang>/<name>/<path>`:
 //! it is parsed with the source's default draft for a document without `$schema`, then given to
 //! [`generate_rust`] with default settings, from its own `file:` URI, so relative `$ref`s reach
-//! its sibling files (a [`FileRetriever`] rooted at the clone). An absolute `$ref` to another
-//! file's root `$id` (`https://example.com/person.json`) is served from that file, as the
-//! competitors' tests load every schema of a directory together. The test passes when generation
-//! succeeds.
+//! its sibling files (a [`FileRetriever`] rooted at the clone). A `$ref` to another file's root
+//! `$id` (`https://example.com/person.json`, or `/schemas/person.json` read against the file's own
+//! URI) is served from that file, as the competitors' tests load every schema of a directory
+//! together. The test passes when generation succeeds.
 //!
 //! The manifest also lists:
 //!
 //! - `exclude`: files under those directories that are not schemas to generate from (instances,
 //!   expected output, configuration, schemas the competitor expects to be rejected), each with
 //!   its reason; a key ending in `/` leaves out a whole directory;
-//! - `xfail`: known failures, each linked to the issue that tracks it;
+//! - `xfail`: known failures, each with its `reason` (why the schema is invalid, or the issue that
+//!   tracks it) and `errors`: every line of the failure must contain one of these texts, and each
+//!   text must be in some line, so another failure of the same file still shows;
 //! - `settings`: files read with an opt-in leniency on (`lenient_refs`, `lenient_booleans`),
 //!   because the competitor reads their non-standard spelling; every other file gets none.
 //!
-//! The run fails on an unexpected failure, an unexpected pass (an `xfail` entry that now
-//! generates: remove it), and a stale entry (an `exclude` or `xfail` path, or a source
-//! directory, that does not exist). Competitor clones track their latest upstream commit, so a
-//! refresh can add, move or remove schemas: the run says which.
+//! The run fails on an unexpected failure (another error than an `xfail` entry lists included), an
+//! unexpected pass (an `xfail` entry that now generates: remove it), and a stale entry (an
+//! `exclude` or `xfail` path, or a source directory, that does not exist, or a source without a
+//! pin). Moving the pins can add, move or remove schemas: the run says which.
 //!
 //! The clones are not part of the repository, so every test is ignored and runs only with
 //! `--ignored`: `make test` stays independent of them.
 
+use fluent_uri::{Iri, IriRef};
 use json_schema_rs::{
     CodeGenInput, CodeGenSettings, FileRetriever, JsonSchemaSettings, Retrieve, RetrieveError,
     Schema, SpecVersion, file_uri, generate_rust,
@@ -44,8 +49,30 @@ use std::sync::Arc;
 struct Manifest {
     sources: Vec<Source>,
     exclude: BTreeMap<String, String>,
-    xfail: BTreeMap<String, String>,
+    xfail: BTreeMap<String, KnownFailure>,
     settings: BTreeMap<String, FileSettings>,
+}
+
+/// Why a file does not generate, and the texts its error lines contain.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownFailure {
+    reason: String,
+    errors: Vec<String>,
+}
+
+impl KnownFailure {
+    /// Whether `error` is this failure and no other: every line contains one of the texts, and
+    /// every text is in some line.
+    fn matches(&self, error: &str) -> bool {
+        error
+            .lines()
+            .all(|line| self.errors.iter().any(|text| line.contains(text.as_str())))
+            && self
+                .errors
+                .iter()
+                .all(|text| error.lines().any(|line| line.contains(text.as_str())))
+    }
 }
 
 /// The opt-in leniencies one file is read with.
@@ -119,14 +146,13 @@ fn schema_files(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
     files
 }
 
-/// The absolute root `$id` (or draft-4 `id`) of each of a source's files, without its fragment,
-/// mapped to the file's `file:` URI: competitors load a directory of schemas and find a
-/// document by its `$id`, so a `$ref` to `https://example.com/person.json` reaches the file
-/// whose `$id` that is.
-type IdIndex = BTreeMap<String, String>;
+/// The root `$id` (or draft-4 `id`) of each of a source's files, resolved against the file's
+/// `file:` URI and without its fragment, mapped to the URIs of the files that declare it:
+/// competitors load a directory of schemas and find a document by its `$id`, so a `$ref` to
+/// `https://example.com/person.json` reaches the file whose `$id` that is.
+type IdIndex = BTreeMap<String, Vec<String>>;
 
-/// Adds `path`'s root identifier to `index` when it is an absolute URI (the first file to claim
-/// one keeps it).
+/// Adds `path`'s root identifier to `index`, when it has a valid one.
 fn index_id(path: &Path, index: &mut IdIndex) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
@@ -141,29 +167,47 @@ fn index_id(path: &Path, index: &mut IdIndex) {
     else {
         return;
     };
-    let id: &str = id.split_once('#').map_or(id, |(base, _)| base);
-    let absolute: bool = id
-        .split_once(':')
-        .is_some_and(|(scheme, _)| !scheme.is_empty() && !scheme.contains('/'));
-    if let (true, Some(uri)) = (absolute, file_uri(path)) {
-        index.entry(id.to_string()).or_insert(uri);
+    let Some(uri) = file_uri(path) else {
+        return;
+    };
+    let base: Iri<&str> = Iri::parse(uri.as_str()).expect("a file URI is an absolute URI");
+    let resolved: Option<Iri<String>> = IriRef::parse(id)
+        .ok()
+        .and_then(|id| id.resolve_against(&base).ok());
+    if let Some(resolved) = resolved {
+        let id: String = resolved.strip_fragment().normalize().into_string();
+        index.entry(id).or_default().push(uri);
     }
 }
 
-/// Retrieves a document named by a harvested file's `$id` from that file, any other from the
-/// clone's files.
+/// How many leading characters `a` and `b` share.
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
+}
+
+/// Retrieves a document from the clone's files, or, when none is there, from the harvested file
+/// whose `$id` names it; of several (each test directory has its own `person.json`), the one
+/// nearest to the schema being generated.
 struct HarvestRetriever {
+    /// The `file:` URI of the schema being generated.
+    schema: String,
     ids: Arc<IdIndex>,
     files: FileRetriever,
 }
 
 impl Retrieve for HarvestRetriever {
     fn retrieve(&self, uri: &str) -> Result<serde_json::Value, RetrieveError> {
-        let base: &str = uri.split_once('#').map_or(uri, |(base, _)| base);
-        match self.ids.get(base) {
-            Some(file) => self.files.retrieve(file),
-            None => self.files.retrieve(uri),
-        }
+        self.files.retrieve(uri).or_else(|error| {
+            let nearest: Option<&String> = self.ids.get(uri).and_then(|files| {
+                files
+                    .iter()
+                    .max_by_key(|file| common_prefix(file, &self.schema))
+            });
+            match nearest {
+                Some(file) => self.files.retrieve(file),
+                None => Err(error),
+            }
+        })
     }
 }
 
@@ -187,6 +231,7 @@ fn generate(
         file_uri(path).ok_or_else(|| format!("no file URI for {}", path.display()))?;
     let input: CodeGenInput<'_> = CodeGenInput::new()
         .retriever(HarvestRetriever {
+            schema: uri.clone(),
             ids,
             files: FileRetriever::new(clone_root),
         })
@@ -205,10 +250,10 @@ struct Case {
     ids: Arc<IdIndex>,
     draft: SpecVersion,
     settings: FileSettings,
-    xfail: Option<String>,
+    xfail: Option<KnownFailure>,
 }
 
-/// The trial for one schema: generation must succeed, or fail when it is a known failure.
+/// The trial for one schema: generation must succeed, or fail as its known failure says.
 fn trial(case: Case) -> Trial {
     let Case {
         name,
@@ -222,13 +267,46 @@ fn trial(case: Case) -> Trial {
     Trial::test(name, move || {
         let result: Result<(), String> = generate(&path, &clone_root, ids, draft, settings);
         match (result, xfail) {
-            (Ok(()), None) | (Err(_), Some(_)) => Ok(()),
+            (Ok(()), None) => Ok(()),
             (Err(error), None) => Err(Failed::from(error)),
-            (Ok(()), Some(issue)) => Err(Failed::from(format!(
-                "unexpected pass: generation succeeds; remove its xfail entry ({issue})"
+            (Err(error), Some(known)) if known.matches(&error) => Ok(()),
+            (Err(error), Some(known)) => Err(Failed::from(format!(
+                "not the failure its xfail entry lists ({}; errors: {:?}):\n{error}",
+                known.reason, known.errors
+            ))),
+            (Ok(()), Some(known)) => Err(Failed::from(format!(
+                "unexpected pass: generation succeeds; remove its xfail entry ({})",
+                known.reason
             ))),
         }
     })
+}
+
+/// The manifest's entries that name no file of `seen` (the harvested ones), and the known failures
+/// that are excluded too.
+fn stale_entries(manifest: &Manifest, seen: &BTreeSet<String>) -> Vec<String> {
+    let mut stale: Vec<String> = Vec::new();
+    for name in manifest
+        .exclude
+        .keys()
+        .chain(manifest.xfail.keys())
+        .chain(manifest.settings.keys())
+    {
+        let found: bool = if name.ends_with('/') {
+            seen.iter().any(|seen| seen.starts_with(name.as_str()))
+        } else {
+            seen.contains(name)
+        };
+        if !found {
+            stale.push(format!("manifest entry {name} names no harvested file"));
+        }
+    }
+    for name in manifest.xfail.keys() {
+        if excluded(&manifest.exclude, name) {
+            stale.push(format!("{name} is both excluded and a known failure"));
+        }
+    }
+    stale
 }
 
 fn main() {
@@ -242,7 +320,7 @@ fn main() {
     let repos: PathBuf = crate_root
         .join("../research/repos")
         .canonicalize()
-        .expect("research/repos/ exists (run make research_clone)");
+        .expect("research/repos/ exists (run make harvest)");
     let manifest_text: String =
         std::fs::read_to_string(crate_root.join("tests/harvest.json")).expect("read harvest.json");
     let manifest: Manifest = serde_json::from_str(&manifest_text).expect("parse harvest.json");
@@ -250,7 +328,18 @@ fn main() {
     let mut trials: Vec<Trial> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut stale: Vec<String> = Vec::new();
+    let pins: String = std::fs::read_to_string(crate_root.join("../research/harvest-pins.txt"))
+        .expect("read harvest-pins.txt");
     for source in &manifest.sources {
+        if !pins
+            .lines()
+            .any(|line| line.split(' ').next() == Some(source.clone.as_str()))
+        {
+            stale.push(format!(
+                "{} has no commit in research/harvest-pins.txt",
+                source.clone
+            ));
+        }
         let clone_root: PathBuf = repos.join(&source.clone);
         let draft: SpecVersion = spec_version(&source.default_draft);
         let mut files: Vec<PathBuf> = Vec::new();
@@ -260,7 +349,7 @@ fn main() {
                 files.extend(schema_files(&dir_path, &source.extensions));
             } else {
                 stale.push(format!(
-                    "source directory {}/{dir} is missing (run make research_clone)",
+                    "source directory {}/{dir} is missing (run make harvest)",
                     source.clone
                 ));
             }
@@ -284,7 +373,7 @@ fn main() {
             if excluded(&manifest.exclude, &name) {
                 continue;
             }
-            let xfail: Option<String> = manifest.xfail.get(&name).cloned();
+            let xfail: Option<KnownFailure> = manifest.xfail.get(&name).cloned();
             let settings: FileSettings = manifest.settings.get(&name).copied().unwrap_or_default();
             trials.push(trial(Case {
                 name,
@@ -297,26 +386,7 @@ fn main() {
             }));
         }
     }
-    for name in manifest
-        .exclude
-        .keys()
-        .chain(manifest.xfail.keys())
-        .chain(manifest.settings.keys())
-    {
-        let found: bool = if name.ends_with('/') {
-            seen.iter().any(|seen| seen.starts_with(name.as_str()))
-        } else {
-            seen.contains(name)
-        };
-        if !found {
-            stale.push(format!("manifest entry {name} names no harvested file"));
-        }
-    }
-    for name in manifest.xfail.keys() {
-        if excluded(&manifest.exclude, name) {
-            stale.push(format!("{name} is both excluded and a known failure"));
-        }
-    }
+    stale.extend(stale_entries(&manifest, &seen));
     trials.push(Trial::test("harvest.json is current", move || {
         if stale.is_empty() {
             Ok(())

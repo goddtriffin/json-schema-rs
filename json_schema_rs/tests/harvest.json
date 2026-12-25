@@ -260,21 +260,220 @@
     "zig/travisstaloch-json-schema-gen/examples/8.json": "not a schema: an instance, a test-case list or a value of another kind"
   },
   "xfail": {
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/all.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/validArray.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/fragmentRefs.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointer_split_name.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_anchor/root.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_anchor_subdirectory/sub/anchor.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_parent_root.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_ref_slash_key/schema.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/other/ref1.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/ref0.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/ref1.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/json_pointer_empty_token.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/multiple_files_json_pointer/file_a.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "rust/oxidecomputer-typify/typify/tests/schemas/maps.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
-    "typescript/glideapps-quicktype/test/inputs/schema/ref-id-files.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778"
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/all.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/779",
+      "errors": [
+        "invalid JSON Schema: duplicate field `minimum` at line 6 column 21"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/existingJavaTypeProperties.json": {
+      "reason": "invalid schema: null where a type name belongs (the competitor reads it loosely)",
+      "errors": [
+        "invalid \"type\" value [null,\"object\"] at /properties/mapOfStringOptionalListOfExistingClasses:"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/validArray.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "jsr303/validArray.json#definitions/product\") does not resolve: no anchor \"definitions/product\" in \""
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/fragmentRefs.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "ref/a.json/#/additionalProperties\") does not resolve: could not retrieve \"",
+        "ref/nestedSelfRefsReadAsString.json/#/definitions/Thing/properties/namespace\") does not resolve: could not retrieve \""
+      ]
+    },
+    "php/wol-soft-php-json-schema-model-generator/tests/Schema/ArrayContainsTest/MinContainsExceedsMaxContains.json": {
+      "reason": "not JSON: a template the competitor's test fills in",
+      "errors": [
+        "invalid JSON Schema: expected value at line 6 column 19"
+      ]
+    },
+    "php/wol-soft-php-json-schema-model-generator/tests/Schema/RefSiblingsTest/StringNextToAReference.json": {
+      "reason": "not JSON: a template the competitor's test fills in",
+      "errors": [
+        "invalid JSON Schema: expected value at line 3 column 14"
+      ]
+    },
+    "php/wol-soft-php-json-schema-model-generator/tests/Schema/ReferencePropertyTest/NotResolvedReferenceInAComposition.json": {
+      "reason": "a `%s` template where a URI belongs: the competitor's test fills it in",
+      "errors": [
+        "$ref \"%s\" at /properties/person/allOf/0 (\"%s\") does not resolve: it is not a valid URI reference"
+      ]
+    },
+    "php/wol-soft-php-json-schema-model-generator/tests/Schema/ReferencePropertyTest/SameRelativeReferenceWithSiblingsInDifferentIdScopes.json": {
+      "reason": "a `%s` template where a URI belongs: the competitor's test fills it in",
+      "errors": [
+        "\"%s\" is not a valid URI"
+      ]
+    },
+    "php/wol-soft-php-json-schema-model-generator/tests/Schema/UnevaluatedItemsOfAReferencedDefinitionTest/PropertyReferencingAnArrayDefinition.json": {
+      "reason": "not JSON: a template the competitor's test fills in",
+      "errors": [
+        "invalid JSON Schema: expected value at line 89 column 13"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/allof_site_forms/unchecked.json": {
+      "reason": "invalid for its draft: an items array under 2020-12",
+      "errors": [
+        "/properties/positions/allOf/0: the value of \"items\" must be a schema"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointer_split_name.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "jsonschema/escaped_ref_pointer_split_name.json#/$defs/a~1b/c\") does not resolve: no such location; did you mean \"#/$defs/a~1b~1c\"?",
+        "jsonschema/escaped_ref_pointer_split_name.json#/$defs/a/b/c\") does not resolve: no such location; did you mean \"#/$defs/a~1b~1c\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_anchor/root.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "external_anchor/child.json#$defs/LegacyChild\") does not resolve: no anchor \"$defs/LegacyChild\" in \""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_anchor_subdirectory/sub/anchor.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778 (and draft 7, this source's default, has no $anchor)",
+      "errors": [
+        "sub/defs.json#$defs/Count\") does not resolve: no anchor \"$defs/Count\" in \"",
+        "sub/defs.json#Label\") does not resolve: no anchor \"Label\" in \""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_parent_root.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "jsonschema/external_child_root.json#/\") points at a value that is not a schema; did you mean \"external_child_root.json\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_ref_slash_key/schema.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "external_ref_slash_key/schema.json#/definitions/user/created\") does not resolve: no such location; did you mean \"#/definitions/user~1created\"?",
+        "external_ref_slash_key/external-list.json#/items/0/https://example.com/schema.json\") does not resolve: no such location; did you mean \"external-list.json#/items/0/https:~1~1example.com~1schema.json\"?",
+        "external_ref_slash_key/external.json#/definitions/https://example.com/schema.json/properties/name\") does not resolve: no such location; did you mean \"external.json#/definitions/https:~1~1example.com~1schema.json/properties/name\"?",
+        "external_ref_slash_key/external.json#/definitions/https://example.com/schema.json\") does not resolve: no such location; did you mean \"external.json#/definitions/https:~1~1example.com~1schema.json\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/other/ref1.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "other/ref2.json#/\") points at a value that is not a schema; did you mean \"ref2.json\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/ref0.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "other/ref1.json#/\") points at a value that is not a schema; did you mean \"other/ref1.json\"?",
+        "external_reference/ref1.json#/\") points at a value that is not a schema; did you mean \"ref1.json\"?",
+        "other/ref2.json#/\") points at a value that is not a schema; did you mean \"ref2.json\"?",
+        "external_reference/ref2.json#/\") points at a value that is not a schema; did you mean \"ref2.json\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/ref1.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "external_reference/ref2.json#/\") points at a value that is not a schema; did you mean \"ref2.json\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_root_ids_late/nested_id/AFacet.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/845 (ours: another document is found by its root $id, not by an $id inside it)",
+      "errors": [
+        "could not retrieve \"https://example.com/nested-id/2-0-2/BaseFacet.json\""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_uri_references_path_mapping/owner.json": {
+      "reason": "the competitor resolves a $ref against the file path, ignoring the enclosing $id (non-standard): no schema has the URI it names",
+      "errors": [
+        "could not retrieve \"file:///schemas/cat.json\"",
+        "could not retrieve \"file:///schemas/dog.json\""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_uri_references_unread_mapping/owner.json": {
+      "reason": "the competitor resolves a $ref against the file path, ignoring the enclosing $id (non-standard): no schema has the URI it names",
+      "errors": [
+        "could not retrieve \"https://example.com/spec/owners/v1/cat.json\"",
+        "could not retrieve \"https://example.com/spec/owners/v1/dog.json\""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_uri_references_urn_anchor_twice/base.json": {
+      "reason": "invalid schema: two schemas of one resource declare the same anchor (the competitor tests the error)",
+      "errors": [
+        "duplicate anchor \"facet\" in schema resource \"urn:example:twice:base\""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_uri_references_urn_anchor_twice/user.json": {
+      "reason": "invalid schema: two schemas of one resource declare the same anchor (the competitor tests the error)",
+      "errors": [
+        "duplicate anchor \"facet\" in schema resource \"urn:example:twice:base\""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/json_pointer_empty_token.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "jsonschema/json_pointer_empty_token.json#/definitions//k\") points at a value that is not a schema; did you mean \"#/definitions/k\"?",
+        "jsonschema/json_pointer_empty_token.json#/definitions//m\") points at a value that is not a schema; did you mean \"#/definitions/m\"?"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/msgspec_map_key_patterns_python_rejects.json": {
+      "reason": "a pattern that is not ECMA-262 (Python syntax): the self-validating types cannot compile it",
+      "errors": [
+        "/properties/pairs/patternProperties/^(?P<key>a)$: invalid regular expression \"^(?P<key>a)$\": Invalid group modifier",
+        "/properties/pairs/patternProperties/^(?P<key>b)$: invalid regular expression \"^(?P<key>b)$\": Invalid group modifier"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/msgspec_patterns_with_late_flags.json": {
+      "reason": "a pattern that is not ECMA-262 (Python syntax): the self-validating types cannot compile it",
+      "errors": [
+        "/properties/word/pattern: invalid regular expression \"(?#any case)(?i)^a[(?i)]*$\": Invalid group modifier",
+        "/properties/ports/patternProperties/^(?i)port-: invalid regular expression \"^(?i)port-\": Invalid group modifier",
+        "/properties/note/pattern: invalid regular expression \"(?x)^a  # not (?i)\": Invalid group modifier",
+        "/properties/mixed/allOf/1/pattern: invalid regular expression \"^(?i)b\": Invalid group modifier",
+        "/properties/labels/patternProperties/(?i)^y-: invalid regular expression \"(?i)^y-\": Invalid group modifier",
+        "/properties/code/pattern: invalid regular expression \"^(?i)a\": Invalid group modifier"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/multiple_files_json_pointer/file_a.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "multiple_files_json_pointer/file_b.json#definitions/Pets/Dog\") does not resolve: no anchor \"definitions/Pets/Dog\" in \""
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/python_engine_pattern_beside_all_of_in_defaults.json": {
+      "reason": "a pattern that is not ECMA-262 (Python syntax): the self-validating types cannot compile it",
+      "errors": [
+        "/definitions/HostName/pattern: invalid regular expression \"^[a-z][a-z0-9-]*\\Z\": Invalid character escape"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/python_re_rejected_group_names.json": {
+      "reason": "a pattern that is not ECMA-262 (Python syntax): the self-validating types cannot compile it",
+      "errors": [
+        "/properties/pair/pattern: invalid regular expression \"^(?!x)(?:(?P<key>a)|(?P<key>b))$\": Invalid group modifier"
+      ]
+    },
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/python_re_rejected_late_flags.json": {
+      "reason": "a pattern that is not ECMA-262 (Python syntax): the self-validating types cannot compile it",
+      "errors": [
+        "/properties/tags/patternProperties/(?i)^y-: invalid regular expression \"(?i)^y-\": Invalid group modifier",
+        "/properties/name/pattern: invalid regular expression \"^(?i)c\": Invalid group modifier",
+        "/properties/code/pattern: invalid regular expression \"^(?=.*x)(?i)a\": Invalid group modifier",
+        "/properties/both/allOf/1/pattern: invalid regular expression \"(?i)b\": Invalid group modifier"
+      ]
+    },
+    "rust/oxidecomputer-typify/typify/tests/schemas/maps.json": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/779",
+      "errors": [
+        "invalid JSON Schema: duplicate field `$comment` at line 42 column 12"
+      ]
+    },
+    "typescript/glideapps-quicktype/test/inputs/schema/ref-id-files.schema": {
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
+      "errors": [
+        "a/test2.json#/\") points at a value that is not a schema; did you mean \"a/test2.json\"?",
+        "b/test3.json#/foo\") points at a value that is not a schema"
+      ]
+    }
   },
   "settings": {
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/collapse_root_models_parse_warning.json": {"lenient_booleans": true},
