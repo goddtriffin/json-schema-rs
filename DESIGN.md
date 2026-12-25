@@ -6164,26 +6164,35 @@ real bug: file it), and refresh `make differential`.
 ### Competitors' test schemas
 
 `make harvest` (`json_schema_rs/tests/harvest.rs`) runs codegen on every schema the competitor code
-generators test with, read from their clones under `research/repos/` (`make research_clone`). The aim
-is that we generate from anything they do.
+generators test with, read from their clones under `research/repos/`. The aim is that we generate from
+anything they do.
+
+- **Pinned.** `research/harvest-pins.txt` holds one commit per clone, and `make harvest` puts each clone
+  there first (cloning a missing one; no network when nothing moves), so a failure is a change of ours,
+  never of theirs. `make harvest_update` moves the pins to the latest upstream commits: run `make harvest`
+  after it and review what the new schemas do. Without a deliberate bump, new upstream schemas go unseen.
+  `make research_clone` still takes every clone to its latest commit, for the research reports.
 
 - **Manifest, not copies.** `json_schema_rs/tests/harvest.json` lists each clone's schema directories,
   file extension and default draft (the draft the competitor assumes without `$schema`). Vendoring
-  thousands of files under several licences was rejected; the clones track upstream, and the run reports
-  a stale entry when a refresh moves a file.
+  thousands of files under several licences was rejected; the run reports a stale entry when a new pin
+  moves a file.
 - **What is left out.** `exclude` names files that are not schemas to generate from, each with a reason:
   instances and templates, schemas the competitor expects to fail, refs to missing files or the network,
   and inputs our documented decisions reject (non-ECMA regexes, numbers beyond `f64`, invalid keyword
   values, duplicate keys).
-- **Known failures.** `xfail` names files we should accept but do not, each with its issue. A pass is
-  an error, so a fix must remove its entries. It also names files we reject on purpose although their
-  competitor accepts them (the `$ref` spellings of #778 that would need a guess, the duplicate keys of
-  #779), each linked to the issue that decided it, so the decision stays visible beside the schemas it costs.
+- **Known failures.** `xfail` names files that must fail, each with its reason and the texts its error
+  lines contain. A pass is an error, so a fix must remove its entries, and so is another error, so a bug
+  elsewhere in the same file still shows. They are files we should accept but do not, each with its issue;
+  files we reject on purpose although their competitor accepts them (the `$ref` spellings of #778 that
+  would need a guess, the duplicate keys of #779), each linked to the issue that decided it, so the decision
+  stays visible beside the schemas it costs; and invalid schemas, whose error is worth checking. Prefer it
+  to `exclude` for a schema we must refuse.
 - **Settings.** `settings` names files generated with an opt-in leniency on (`lenient_refs`,
   `lenient_booleans`), because the competitor reads their non-standard spelling. Every other file gets the
   defaults, so the run still measures strict reading.
-- **Loaded together.** Competitors' tests load a directory's schemas at once, so an absolute `$ref` to
-  another file's root `$id` is served from that file. Otherwise each file resolves on its own, through a
+- **Loaded together.** Competitors' tests load a directory's schemas at once, so a `$ref` to another
+  file's root `$id` is served from that file (the nearest one, when several directories declare it). Otherwise each file resolves on its own, through a
   `FileRetriever` rooted at its clone.
 - **Out of `make test`.** It needs the clones, which are not in the repository.
 

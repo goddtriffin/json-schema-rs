@@ -1,0 +1,17 @@
+# The commit `make harvest` reads each competitor's test schemas at: `<lang>/<name> <commit>`, one
+# line per source of json_schema_rs/tests/harvest.json. `make harvest_update` moves every line to
+# the latest upstream commit.
+rust/oxidecomputer-typify acb3026d7e0e7447983ac31998ef4b4f2e62884a
+rust/Marwes-schemafy d03858bec5537f355199f48d8cfd562df4a0e840
+python/koxudaxi-datamodel-code-generator 5301b1a3063634b916569ad5d8d93e91e77484d5
+typescript/bcherny-json-schema-to-typescript 5caacfc53671f9c891bb4e2a78bccc6190ed3ef4
+typescript/glideapps-quicktype 015d5e3f77911506e7590873e12e88a3cfa6d8d5
+go/omissis-go-jsonschema 981317255fca5203a72883c1200f89d3f76bf606
+java/joelittlejohn-jsonschema2pojo 6b44c8a9d9cb01f479e6b95e34c01b27dfc7fc80
+csharp/RicoSuter-NJsonSchema 2def07e93c23a2584135cfca6e079f0c8184f316
+csharp/corvus-dotnet-Corvus.JsonSchema b77b78c62d4b9dd96668b6b0d231828f51d39c55
+php/wol-soft-php-json-schema-model-generator b3494df5b04ead09e64ea10923a996900dd00fb3
+kotlin/pwall567-json-kotlin-schema-codegen 76130d51b41320bc5ae2c632d22b54e05bd3ab3f
+c/badicsalex-json_schema_to_c 570075656a080a6756add4dc209d8f8d5ed4c0da
+zig/travisstaloch-json-schema-gen b275361f0a786df1c124cda9ed317ac1ff028438
+dart/jpedrosouza-json_schema_to_freezed 700b530049c4213dbe0888c657c10e06a732f1a2

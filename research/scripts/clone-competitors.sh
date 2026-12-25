@@ -1,14 +1,44 @@
 #!/usr/bin/env sh
-# Clone or update competitor repos into research/repos/<lang>/<name>/ (`make research_clone`).
-# Runs from any directory. Idempotent: safe to run repeatedly.
-# Every competitor tracks its latest upstream version; nothing is pinned. A failure on one
-# competitor does not stop the rest; failures are listed at the end and the script exits 1.
+# Clone or update competitor repos into research/repos/<lang>/<name>/. Runs from any directory.
+# Idempotent: safe to run repeatedly. A failure on one competitor does not stop the rest; failures
+# are listed at the end and the script exits 1.
+#
+#   clone-competitors.sh          every competitor at its latest upstream version
+#                                 (`make research_clone`)
+#   clone-competitors.sh pinned   only the repos of research/harvest-pins.txt, at their pinned
+#                                 commits (`make harvest`); offline when they are there already
+#   clone-competitors.sh repin    only those repos, at their latest commits, which become the pins
+#                                 (`make harvest_update`)
 set -e
+
+MODE="${1-latest}"
+case "$MODE" in
+latest | pinned | repin) ;;
+*)
+	echo "usage: $0 [pinned|repin]" >&2
+	exit 2
+	;;
+esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
+PINS="$REPO_ROOT/research/harvest-pins.txt"
 FAILURES=""
+
+# checkout_pin <lang>/<dir> <url> <commit>: the clone (made when it is missing) at that commit.
+checkout_pin() {
+	CLONE="$REPO_ROOT/research/repos/$1"
+	if [ ! -d "$CLONE/.git" ]; then
+		git clone --depth 1 "$2" "$CLONE" || return 1
+	fi
+	if [ "$(git -C "$CLONE" rev-parse HEAD)" = "$3" ]; then
+		return 0
+	fi
+	echo "==> $1 at $3"
+	git -C "$CLONE" fetch --depth 1 "$2" "$3" &&
+		git -C "$CLONE" checkout --quiet --force --detach "$3"
+}
 
 # git_clone_or_pull <lang> <dir> <url>: clone, or hard-reset an existing clone to the latest
 # commit of the remote's default branch. Clones are read-only research copies, so local state is
@@ -18,6 +48,16 @@ git_clone_or_pull() {
 	lang="$1"
 	dir="$2"
 	url="$3"
+	if [ "$MODE" != latest ]; then
+		pin="$(awk -v repo="$lang/$dir" '$1 == repo { print $2 }' "$PINS")"
+		if [ -z "$pin" ]; then
+			return 0
+		fi
+		if [ "$MODE" = pinned ]; then
+			checkout_pin "$lang/$dir" "$url" "$pin" || FAILURES="$FAILURES $lang/$dir"
+			return 0
+		fi
+	fi
 	LANG_REPOS="$REPO_ROOT/research/repos/$lang"
 	mkdir -p "$LANG_REPOS"
 	echo "==> $lang/$dir"
@@ -28,11 +68,18 @@ git_clone_or_pull() {
 			git fetch --depth 1 --prune origin &&
 			git reset --hard origin/HEAD); then
 			FAILURES="$FAILURES $lang/$dir"
+			return 0
 		fi
 	else
 		if ! git clone --depth 1 "$url" "$LANG_REPOS/$dir"; then
 			FAILURES="$FAILURES $lang/$dir"
+			return 0
 		fi
+	fi
+	if [ "$MODE" = repin ]; then
+		head="$(git -C "$LANG_REPOS/$dir" rev-parse HEAD)"
+		awk -v repo="$lang/$dir" -v head="$head" '$1 == repo { $2 = head } 1' "$PINS" >"$PINS.new"
+		mv "$PINS.new" "$PINS"
 	fi
 }
 
@@ -51,11 +98,15 @@ BELFORDZ_DIR="$RUST_REPOS/BelfordZ-json-schema"
 BELFORDZ_CARGO="$BELFORDZ_DIR/Cargo.toml"
 CRATES_UA="json-schema-rs-research (https://github.com/goddtriffin/json-schema-rs)"
 
-echo "==> rust/BelfordZ-json-schema"
-JSON_SCHEMA_CRATE_VERSION="$(curl -sfL -A "$CRATES_UA" "https://crates.io/api/v1/crates/json_schema" |
-	sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p')"
+if [ "$MODE" = latest ]; then
+	echo "==> rust/BelfordZ-json-schema"
+	JSON_SCHEMA_CRATE_VERSION="$(curl -sfL -A "$CRATES_UA" "https://crates.io/api/v1/crates/json_schema" |
+		sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p')"
+fi
 
-if [ -z "$JSON_SCHEMA_CRATE_VERSION" ]; then
+if [ "$MODE" != latest ]; then
+	: # not a source of the harvest
+elif [ -z "$JSON_SCHEMA_CRATE_VERSION" ]; then
 	FAILURES="$FAILURES rust/BelfordZ-json-schema"
 else
 	if [ -n "${REFRESH-}" ]; then

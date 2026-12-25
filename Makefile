@@ -163,8 +163,13 @@ research_clone: ## clone or update competitor repos into research/repos/<lang>/<
 	@./research/scripts/clone-competitors.sh
 
 .PHONY: harvest
-harvest: ## generate Rust from every test schema of the competitors' code generators (research/repos/, make research_clone); known failures and skipped files are listed in json_schema_rs/tests/harvest.json
+harvest: ## generate Rust from every test schema of the competitors' code generators, cloned or moved to the commits in research/harvest-pins.txt first; known failures and skipped files are listed in json_schema_rs/tests/harvest.json
+	@./research/scripts/clone-competitors.sh pinned
 	$(ADMIT) cargo test -p json-schema-rs --test harvest -- --ignored
+
+.PHONY: harvest_update
+harvest_update: ## move the competitors' code generators and research/harvest-pins.txt to their latest upstream commits; then run make harvest and review what changed
+	@./research/scripts/clone-competitors.sh repin
 
 .PHONY: benchmark
 benchmark: ## quick benchmark for every PR that can change performance or generated output; our library and CLI on main vs the working tree in one session; prints the PR's Performance section
