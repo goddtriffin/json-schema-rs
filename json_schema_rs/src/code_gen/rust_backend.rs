@@ -4423,7 +4423,7 @@ mod tests {
                     .to_string(),
             ],
             vec![
-                "invalid \"divisibleBy\" value -1 at /allOf/0: expected a number strictly greater than 0"
+                "invalid \"divisibleBy\" value -1 at /extends/0: expected a number strictly greater than 0"
                     .to_string(),
             ],
             Vec::new(),

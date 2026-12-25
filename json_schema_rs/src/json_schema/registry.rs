@@ -1928,6 +1928,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             let root: DialectSettings = self.dialect_settings(0);
             settings.lenient_refs |= root.lenient_refs;
             settings.lenient_booleans |= root.lenient_booleans;
+            settings.lenient_draft3_keywords |= root.lenient_draft3_keywords;
         }
         settings.unknown_schema_uri = super::settings::UnknownSchemaUri::Fallback;
         // A loaded document is JSON Schema, whatever the root was read as.
@@ -2891,6 +2892,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         settings.forced_spec_version = recorded.forced_spec_version;
         settings.lenient_refs |= recorded.lenient_refs;
         settings.lenient_booleans |= recorded.lenient_booleans;
+        settings.lenient_draft3_keywords |= recorded.lenient_draft3_keywords;
         let schema: Schema = Schema::new_from_serde_value_in_dialect(value, dialect, &settings)
             .map_err(|e| RegistryError::Parse {
                 uri: target_uri.to_string(),
@@ -3045,8 +3047,8 @@ fn push_children<'r>(
                 );
             }
             let lists: [(&'r str, Option<&'r Vec<Schema>>); 3] = [
-                ("allOf", schema.all_of.as_ref()),
-                ("anyOf", schema.any_of.as_ref()),
+                (schema.all_of_keyword(), schema.all_of.as_ref()),
+                (schema.any_of_keyword(), schema.any_of.as_ref()),
                 ("oneOf", schema.one_of.as_ref()),
             ];
             for (keyword, list) in lists {
@@ -3110,6 +3112,7 @@ fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
         examples,
         // Checked as they are walked.
         extensions: _,
+        draft3_forms: _,
         dialect_settings: _,
         openapi: _,
     } = schema;
@@ -3349,9 +3352,13 @@ fn typed_step<'r>(
         "properties" => in_map(Some(&s.properties)),
         "$defs" => in_map(s.defs.as_ref()),
         "definitions" => in_map(s.definitions.as_ref()),
-        "allOf" => in_list(s.all_of.as_ref()),
-        "anyOf" => in_list(s.any_of.as_ref()),
-        "oneOf" => in_list(s.one_of.as_ref()),
+        // Strict draft 3 has its own forms in those fields, and the draft 4 keywords, which it
+        // does not know, in `extensions`.
+        "extends" if s.draft3_forms && s.all_of.is_some() => in_list(s.all_of.as_ref()),
+        "type" if s.draft3_forms && s.any_of.is_some() => in_list(s.any_of.as_ref()),
+        "allOf" if !dialect.strict_draft3() => in_list(s.all_of.as_ref()),
+        "anyOf" if !dialect.strict_draft3() => in_list(s.any_of.as_ref()),
+        "oneOf" if !dialect.strict_draft3() => in_list(s.one_of.as_ref()),
         // The tuple form of `items` is kept raw in `extensions`.
         "items" => match (s.items.as_ref(), s.extensions.get("items")) {
             (None, Some(array)) => (Step::RawContainer(array), 1),

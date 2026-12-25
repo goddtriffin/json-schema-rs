@@ -24,8 +24,9 @@ const TYPE_ORDER: [&str; 7] = [
 
 /// The validation keywords whose value is a number or holds instance values, where a number
 /// counts by its value alone, not its spelling.
-const NUMBER_KEYWORDS: [&str; 15] = [
+const NUMBER_KEYWORDS: [&str; 16] = [
     "const",
+    "divisibleBy",
     "enum",
     "exclusiveMaximum",
     "exclusiveMinimum",
@@ -715,12 +716,12 @@ mod tests {
 
     #[test]
     fn whole_decimals_of_every_number_keyword_become_integers() {
-        let expected: Vec<String> = NUMBER_KEYWORDS[2..]
+        let expected: Vec<String> = NUMBER_KEYWORDS[3..]
             .iter()
             .map(|keyword| format!(r#"{{"not":{{"{keyword}":2}},"{keyword}":2}}"#))
             .map(|text| canonicalize(&parse(&text)).to_string())
             .collect();
-        let actual: Vec<String> = NUMBER_KEYWORDS[2..]
+        let actual: Vec<String> = NUMBER_KEYWORDS[3..]
             .iter()
             .map(|keyword| format!(r#"{{"not":{{"{keyword}":2.0}},"{keyword}":2.0}}"#))
             .map(|text| canonicalize(&parse(&text)).to_string())

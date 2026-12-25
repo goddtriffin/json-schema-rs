@@ -511,9 +511,10 @@ pub(crate) fn to_json_schema(
             "$ref".to_string(),
             Value::String(component_reference(container, name)),
         );
-        // `allOf`, not a `$ref` beside `definitions`: draft 4 ignores a `$ref`'s siblings.
+        // `allOf` (`extends` in draft 3), not a `$ref` beside `definitions`: draft 4 ignores a
+        // `$ref`'s siblings.
         root.insert(
-            "allOf".to_string(),
+            dialect.all_of_keyword().to_string(),
             Value::Array(vec![Value::Object(target)]),
         );
     }

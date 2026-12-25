@@ -36,6 +36,7 @@ pub use settings::{
 };
 
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::draft3;
 use crate::json_schema::registry::{is_schema_content, parse_uri};
 use crate::json_schema::{
     Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition, TypeSet,
@@ -1174,6 +1175,23 @@ impl SchemaGenerator {
         self.errors.extend(errors);
     }
 
+    /// [`draft3::read_as_draft4`] on `schema`, reporting what it cannot keep: a `$ref` into a
+    /// keyword that moves is a [`ReverseCodeGenError::UnrepresentableKeyword`].
+    fn read_draft3_forms(&mut self, schema: &mut JsonSchema) {
+        let errors: Vec<ReverseCodeGenError> = match draft3::read_as_draft4(schema) {
+            Ok(lost) => lost
+                .into_iter()
+                .map(|at| ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: self.settings.target(),
+                    keyword: "$ref".to_string(),
+                    pointer: at.as_str().to_string(),
+                })
+                .collect(),
+            Err(error) => vec![upgrade::invalid_schema(schema, &error)],
+        };
+        self.report_new_errors(errors);
+    }
+
     /// [`SchemaGenerator::report_errors`], skipping each error already reported (an equal
     /// standalone inlined twice, or a hand-written schema read again).
     fn report_new_errors(&mut self, errors: Vec<ReverseCodeGenError>) {
@@ -1239,6 +1257,7 @@ impl SchemaGenerator {
     ///   in a draft 4-7 target's draft.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
+        self.read_draft3_forms(&mut body);
         // Dropping first: a draft-04 `$schema` dropped beside a `$ref` leaves the `id`s it held to
         // be read in the target's draft.
         self.drop_hand_written_ids_beside_refs(&mut body, spec);
@@ -2045,6 +2064,9 @@ impl SchemaGenerator {
             .as_deref()
             .and_then(SpecVersion::from_schema_uri)
             .is_none();
+        if read_in_target_draft {
+            self.read_draft3_forms(&mut schema);
+        }
         // First: every later walk reads subschemas by the model's table, which would take the
         // value of a keyword the target ignores for subschemas.
         let errors: Vec<ReverseCodeGenError> =

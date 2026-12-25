@@ -19,6 +19,7 @@ use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, is_opaque, tokens_of};
 use super::upgrade::{inert_original, is_inert_keyword, is_model_schema_content};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::draft3;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
     SubschemaPosition, embedded_spec_version,
@@ -993,12 +994,25 @@ impl<'a> Converter<'a> {
                         && self.target_defines(key)
                         && !annotation
                         && !ids.contains(&key.as_str())
+                        // Draft 3 does not define it, but refs name schemas in it there too.
+                        && key.as_str() != "definitions"
                         // 2020-12's array form is `prefixItems`, whose rename handles it.
                         && (key.as_str() != "additionalItems" || !defines("prefixItems"))
                 })
                 .cloned()
                 .collect()
         };
+
+        // The model and the target have draft 4's keywords, not draft 3's own forms. A form that
+        // is not as a draft-3 schema is loaded was read in another draft, as an unknown keyword.
+        if dialect.strict_draft3()
+            && !as_written
+            && !map
+                .iter()
+                .any(|(key, value)| draft3::is_form(key, value, dialect))
+        {
+            draft3::spell_as_draft4(map);
+        }
 
         // The identifier of an embedded resource is hidden by a `$ref` beside it before
         // 2019-09, so the refs inside would resolve against the enclosing resource. A source

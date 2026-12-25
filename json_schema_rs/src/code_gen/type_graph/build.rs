@@ -1275,7 +1275,7 @@ impl<'r> Builder<'_, 'r> {
                             schema: b,
                             scope: self.registry.enter(c.scope, b),
                             pointer: pointer_push(
-                                &pointer_push(&c.pointer, "allOf"),
+                                &pointer_push(&c.pointer, s.all_of_keyword()),
                                 &i.to_string(),
                             ),
                             skip: c.skip & skip::ANNOTATIONS,
@@ -1389,7 +1389,7 @@ impl<'r> Builder<'_, 'r> {
         let s: &'r JsonSchema = c.schema;
         let mut never: bool = false;
         for (keyword, list, bit) in [
-            ("anyOf", &s.any_of, skip::ANY_OF),
+            (s.any_of_keyword(), &s.any_of, skip::ANY_OF),
             ("oneOf", &s.one_of, skip::ONE_OF),
         ] {
             let Some([branch]) = list.as_deref() else {
@@ -2021,7 +2021,7 @@ impl<'r> Builder<'_, 'r> {
         seeds: &[Conjunct<'r>],
         follow: bool,
     ) -> CodeGenResult<Option<BTreeSet<&'r str>>> {
-        const WHOLE_VALUE: [&str; 15] = [
+        const WHOLE_VALUE: [&str; 16] = [
             "patternProperties",
             "propertyNames",
             "minProperties",
@@ -2031,6 +2031,7 @@ impl<'r> Builder<'_, 'r> {
             "dependencies",
             "unevaluatedProperties",
             "not",
+            "disallow",
             "if",
             "then",
             "else",
@@ -2211,7 +2212,7 @@ impl<'r> Builder<'_, 'r> {
             .collect();
         let owner_conjunct: &Conjunct<'r> = &flat.conjuncts[owner];
         let keyword: &str = match kind {
-            UnionKind::AnyOf => "anyOf",
+            UnionKind::AnyOf => owner_conjunct.schema.any_of_keyword(),
             UnionKind::OneOf | UnionKind::TypeArray => "oneOf",
         };
         let base_pointer: String = pointer_push(&owner_conjunct.pointer, keyword);
