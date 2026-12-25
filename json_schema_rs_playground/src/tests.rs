@@ -1032,6 +1032,27 @@ fn draft4_boolean_subschema_names_the_lenient_booleans_toggle() {
 }
 
 #[test]
+fn draft3_keyword_with_a_wrong_value_is_a_problem() {
+    let expected: Vec<(String, String)> = vec![(
+        "JSRS01003".to_string(),
+        "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+            .to_string(),
+    )];
+    let actual: Vec<(String, String)> = problems(&validate(&request(
+        &[(
+            "s.json",
+            r#"{"$schema": "http://json-schema.org/draft-03/schema#", "divisibleBy": -1}"#,
+        )],
+        &["1"],
+        Settings::default(),
+    )))
+    .into_iter()
+    .map(|problem: Problem| (problem.code, problem.message))
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn lenient_booleans_toggle_reads_false_as_a_schema() {
     let settings: Settings = Settings {
         lenient_booleans: true,

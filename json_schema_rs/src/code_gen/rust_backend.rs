@@ -4390,6 +4390,30 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Draft 3's own keywords are read as unknown keys when a schema is not parsed; their values
+    /// are checked all the same, alone and beside another keyword.
+    #[test]
+    fn an_unparsed_draft3_schema_with_wrong_values_of_its_own_keywords_is_refused() {
+        let expected: Vec<Vec<String>> = vec![
+            vec![
+                "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+                    .to_string(),
+            ];
+            2
+        ];
+        let actual: Vec<Vec<String>> = vec![
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1}"#,
+                &default_settings(),
+            ),
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1,"not":{}}"#,
+                &default_settings(),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
     /// The defaults with self-validation off: these goldens show the shape of the generated
     /// types; the self-validating output has its own tests (see *Self-validating types*).
     fn default_settings() -> CodeGenSettings {

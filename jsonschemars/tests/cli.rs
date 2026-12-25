@@ -11946,3 +11946,47 @@ fn cli_lint_help_says_that_referenced_documents_are_not_loaded() {
         .contains("one that a `$ref` names is not loaded");
     assert_eq!(expected, actual);
 }
+
+/// Every command that loads a schema refuses one with the same diagnostic; `lint` reads the
+/// document as written and refuses no keyword's value, in any draft.
+#[test]
+fn cli_draft3_keyword_with_a_wrong_value_is_refused_by_every_command_that_loads_it() {
+    let (_dir, work_dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1}"#,
+        ),
+        ("p.json", "1"),
+    ]);
+    let refused: &str = "error[JSRS01003] invalid-keyword-value: s.json: invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0";
+    let expected: Vec<(&str, i32, String)> = vec![
+        ("validate -s s.json -p p.json", 2, refused.to_string()),
+        ("generate rust -o out s.json", 1, refused.to_string()),
+        ("canonicalize s.json", 2, refused.to_string()),
+        ("bundle s.json", 2, refused.to_string()),
+        ("dereference s.json", 2, refused.to_string()),
+        ("lint s.json", 0, String::new()),
+    ];
+    let actual: Vec<(&str, i32, String)> = expected
+        .iter()
+        .map(|&(args, _, _)| {
+            let output: std::process::Output = Command::new(jsonschemars_bin())
+                .current_dir(&work_dir)
+                .args(args.split(' '))
+                .output()
+                .expect("run jsonschemars");
+            let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
+            (
+                args,
+                output.status.code().expect("exit code"),
+                // `generate` names the file by its full path.
+                stderr
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .replace(&format!("{}/", work_dir.display()), ""),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
