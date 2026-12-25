@@ -4391,15 +4391,23 @@ mod tests {
     }
 
     /// Draft 3's own keywords are read as unknown keys when a schema is not parsed; their values
-    /// are checked all the same, alone and beside another keyword.
+    /// are checked all the same, alone, beside another keyword and inside one another.
     #[test]
     fn an_unparsed_draft3_schema_with_wrong_values_of_its_own_keywords_is_refused() {
         let expected: Vec<Vec<String>> = vec![
             vec![
                 "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
                     .to_string(),
-            ];
-            2
+            ],
+            vec![
+                "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+                    .to_string(),
+            ],
+            vec![
+                "invalid \"divisibleBy\" value -1 at /extends: expected a number strictly greater than 0"
+                    .to_string(),
+            ],
+            Vec::new(),
         ];
         let actual: Vec<Vec<String>> = vec![
             unparsed_input_errors(
@@ -4408,6 +4416,15 @@ mod tests {
             ),
             unparsed_input_errors(
                 r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1,"not":{}}"#,
+                &default_settings(),
+            ),
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","extends":{"divisibleBy":-1}}"#,
+                &default_settings(),
+            ),
+            // Every value is right in draft 3.
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":2,"extends":{"dependencies":{"a":"b"}}}"#,
                 &default_settings(),
             ),
         ];

@@ -2754,7 +2754,8 @@ pub(crate) fn check_unparsed_model(schema: &Schema) -> JsonSchemaParseResult<()>
     let Some(root) = schema.as_object() else {
         return Ok(());
     };
-    if !holds_unchecked_values(root) {
+    let unchecked: u8 = unchecked_values(root);
+    if unchecked == 0 {
         return Ok(());
     }
     let settings: JsonSchemaSettings =
@@ -2762,29 +2763,39 @@ pub(crate) fn check_unparsed_model(schema: &Schema) -> JsonSchemaParseResult<()>
     let resolved: ResolvedDialect = resolve_dialect_for_uri(root.schema.as_deref(), &settings)?;
     // The walk normalises draft-4 bounds in place; the caller's model stays as it is.
     let mut copy: Schema = schema.clone();
-    let errors: Vec<JsonSchemaParseError> = check_model(
+    let mut errors: Vec<JsonSchemaParseError> = check_model(
         &mut copy,
         resolved.dialect,
         vocabularies_known(&resolved),
         &settings,
         None,
     );
+    if unchecked == DRAFT3_RAW {
+        // The schemas under a raw `extends` or `disallow` still have draft 3's other forms,
+        // which the walk takes for wrong values (a string in `dependencies`).
+        errors.retain(|error| {
+            matches!(error, JsonSchemaParseError::InvalidKeywordValue { keyword, .. }
+                if Dialect::is_draft3_only_keyword(keyword))
+        });
+    }
     JsonSchemaParseErrors::from_vec(errors).map_or(Ok(()), Err)
 }
 
-/// Whether a typed schema object below `root` (or `root`) keeps a keyword of some draft raw in
-/// its extensions or holds a boolean schema in a typed field other than
-/// `additionalProperties`: what [`check_model`] looks at. Iterative.
+/// The [`KEPT_RAW`], [`BOOLEAN_SCHEMA`] and [`DRAFT3_RAW`] bits of the typed schema objects at
+/// and below `root`: what [`check_model`] looks at. One of the first two ends the search.
+/// Iterative.
 #[cfg(feature = "codegen")]
-fn holds_unchecked_values(root: &JsonSchema) -> bool {
+fn unchecked_values(root: &JsonSchema) -> u8 {
+    let mut found: u8 = 0;
     let mut stack: Vec<&JsonSchema> = vec![root];
     while let Some(schema) = stack.pop() {
-        if schema
-            .extensions
-            .keys()
-            .any(|key| Dialect::is_standard_keyword(key) || Dialect::is_draft3_only_keyword(key))
-        {
-            return true;
+        for key in schema.extensions.keys() {
+            if Dialect::is_standard_keyword(key) {
+                return found | KEPT_RAW;
+            }
+            if Dialect::is_draft3_only_keyword(key) {
+                found |= DRAFT3_RAW;
+            }
         }
         let maps = [
             schema.defs.as_ref(),
@@ -2804,7 +2815,7 @@ fn holds_unchecked_values(root: &JsonSchema) -> bool {
             .chain(schema.items.as_ref());
         for child in children {
             match child {
-                Schema::Bool(_) => return true,
+                Schema::Bool(_) => return found | BOOLEAN_SCHEMA,
                 Schema::Object(child) => stack.push(child),
             }
         }
@@ -2812,7 +2823,7 @@ fn holds_unchecked_values(root: &JsonSchema) -> bool {
             stack.push(child);
         }
     }
-    false
+    found
 }
 
 /// The typed fields of [`JsonSchema`] that hold subschemas, by their bit in [`Frame`].
