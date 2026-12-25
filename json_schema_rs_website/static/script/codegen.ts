@@ -23,6 +23,7 @@ const FLAGS: readonly (keyof Omit<CodegenSettings, "dialect">)[] = [
   "schema_defaults",
   "lenient_refs",
   "lenient_booleans",
+  "lenient_draft3_keywords",
 ];
 
 const root: HTMLElement = document.querySelector("#playground")!;
@@ -49,6 +50,7 @@ function settings(): CodegenSettings {
     schema_defaults: checks.schema_defaults.checked,
     lenient_refs: checks.lenient_refs.checked,
     lenient_booleans: checks.lenient_booleans.checked,
+    lenient_draft3_keywords: checks.lenient_draft3_keywords.checked,
   };
 }
 
@@ -69,6 +71,7 @@ function renderedSettings(): CodegenSettings {
     schema_defaults: checks.schema_defaults.defaultChecked,
     lenient_refs: checks.lenient_refs.defaultChecked,
     lenient_booleans: checks.lenient_booleans.defaultChecked,
+    lenient_draft3_keywords: checks.lenient_draft3_keywords.defaultChecked,
   };
 }
 

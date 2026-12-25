@@ -35,6 +35,7 @@ Deno.test("a request the page made is read unchanged", (): void => {
       formats: "assert",
       lenient_refs: true,
       lenient_booleans: true,
+      lenient_draft3_keywords: true,
       reject_duplicate_keys: true,
     },
   };
@@ -52,6 +53,7 @@ Deno.test("unknown dialect and formats become the defaults", (): void => {
     formats: "draft",
     lenient_refs: false,
     lenient_booleans: false,
+    lenient_draft3_keywords: false,
     reject_duplicate_keys: false,
   });
 });
@@ -64,6 +66,7 @@ Deno.test("a link shared before a setting existed gets it off", (): void => {
       formats: "assert",
       lenient_refs: true,
       lenient_booleans: true,
+      lenient_draft3_keywords: true,
     }),
     CHOICES,
   );
@@ -77,6 +80,7 @@ Deno.test("settings of the wrong type become the defaults", (): void => {
     formats: "draft",
     lenient_refs: false,
     lenient_booleans: false,
+    lenient_draft3_keywords: false,
     reject_duplicate_keys: false,
   };
   assertEquals(
@@ -88,6 +92,7 @@ Deno.test("settings of the wrong type become the defaults", (): void => {
           formats: null,
           lenient_refs: "yes",
           lenient_booleans: 1,
+          lenient_draft3_keywords: 1,
           reject_duplicate_keys: "true",
         }),
         CHOICES,
@@ -147,6 +152,7 @@ const RENDERED: CodegenSettings = {
   schema_defaults: false,
   lenient_refs: false,
   lenient_booleans: true,
+  lenient_draft3_keywords: true,
 };
 
 Deno.test("a codegen request the page made is read unchanged", (): void => {
@@ -161,6 +167,7 @@ Deno.test("a codegen request the page made is read unchanged", (): void => {
       schema_defaults: true,
       lenient_refs: true,
       lenient_booleans: false,
+      lenient_draft3_keywords: false,
     },
   };
   assertEquals(readCodegenRequest(request, DIALECTS, RENDERED), request);
