@@ -1,0 +1,458 @@
+//! The values of the keywords only draft 3 defines (`divisibleBy`, `extends`, `disallow`) are
+//! checked wherever draft 3 reads a schema, whatever keywords sit beside them, and nowhere else.
+
+use json_schema_rs::{
+    InputFormat, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry, Schema, SpecVersion,
+    validate,
+};
+use serde_json::{Value, json};
+
+const DRAFT3: &str = "http://json-schema.org/draft-03/schema#";
+
+/// The errors of parsing one document, from a `Value` and from text.
+type Errors = (Vec<String>, Vec<String>);
+
+/// Values each keyword does not take, with what the error says it expects.
+fn wrong_values() -> Vec<(&'static str, Value, &'static str)> {
+    let positive: &str = "a number strictly greater than 0";
+    let schemas: &str = "a schema (an object) or an array of schemas (objects)";
+    let types: &str = "a type name or a schema (an object), or an array of them";
+    vec![
+        ("divisibleBy", json!(-1), positive),
+        ("divisibleBy", json!(0), positive),
+        ("divisibleBy", json!("2"), positive),
+        ("divisibleBy", json!(null), positive),
+        ("extends", json!(5), schemas),
+        ("extends", json!("a"), schemas),
+        ("extends", json!(true), schemas),
+        ("extends", json!(false), schemas),
+        ("extends", json!([{}, true]), schemas),
+        ("extends", json!([{}, 5]), schemas),
+        ("disallow", json!(5), types),
+        ("disallow", json!(false), types),
+        ("disallow", json!([true]), types),
+        ("disallow", json!(["string", 5]), types),
+        ("disallow", json!([{}, null]), types),
+    ]
+}
+
+/// Values each keyword takes.
+fn right_values() -> Vec<(&'static str, Value)> {
+    vec![
+        ("divisibleBy", json!(2)),
+        ("divisibleBy", json!(0.5)),
+        ("extends", json!({"minimum": 1})),
+        ("extends", json!([])),
+        ("extends", json!([{"minimum": 1}, {"divisibleBy": 2}])),
+        ("disallow", json!("string")),
+        ("disallow", json!("any")),
+        ("disallow", json!("not-a-type")),
+        ("disallow", json!({"minimum": 3})),
+        ("disallow", json!(["string", {"minimum": 3}])),
+    ]
+}
+
+/// Booleans where a schema goes, which `lenient_booleans` reads only in draft 4.
+#[test]
+fn lenient_booleans_does_not_reach_them() {
+    let lenient: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_booleans(true).build();
+    let mut expected: Vec<Errors> = Vec::new();
+    let mut actual: Vec<Errors> = Vec::new();
+    for (keyword, value, takes) in wrong_values() {
+        for beside in [json!({}), json!({"not": {}})] {
+            let mut schema: Value = beside;
+            schema["$schema"] = json!(DRAFT3);
+            schema[keyword] = value.clone();
+            expected.push(both(format!(
+                "invalid \"{keyword}\" value {value} at root: expected {takes}"
+            )));
+            actual.push(errors(&schema, &lenient));
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+/// Every position of a draft-3 document that holds a schema: the document around `schema`, and
+/// where an error in it points (draft 3's own forms are rewritten before the check).
+fn positions(schema: &Value) -> Vec<(Value, &'static str)> {
+    let mut root: Value = schema.clone();
+    root["$schema"] = json!(DRAFT3);
+    let mut positions: Vec<(Value, &'static str)> = vec![(root, "root")];
+    positions.extend(
+        [
+            (json!({"properties": {"a": schema}}), "/properties/a"),
+            (
+                json!({"patternProperties": {"a": schema}}),
+                "/patternProperties/a",
+            ),
+            (
+                json!({"additionalProperties": schema}),
+                "/additionalProperties",
+            ),
+            (json!({"items": schema}), "/items"),
+            (json!({"items": [{}, schema]}), "/items/1"),
+            (
+                json!({"items": [{}], "additionalItems": schema}),
+                "/additionalItems",
+            ),
+            (json!({"extends": schema}), "/allOf/0"),
+            (json!({"extends": [{}, schema]}), "/allOf/1"),
+            (json!({"type": ["string", schema]}), "/anyOf/1"),
+            (json!({"disallow": schema}), "/not/anyOf/0"),
+            (json!({"disallow": ["string", schema]}), "/not/anyOf/1"),
+            (json!({"dependencies": {"a": schema}}), "/dependencies/a"),
+            (
+                json!({"$ref": "#/definitions/a", "definitions": {"a": schema}}),
+                "/definitions/a",
+            ),
+            (
+                json!({"properties": {"a": {"items": {"extends": schema}}}}),
+                "/properties/a/items/allOf/0",
+            ),
+        ]
+        .map(|(mut document, path): (Value, &'static str)| {
+            document["$schema"] = json!(DRAFT3);
+            (document, path)
+        }),
+    );
+    positions
+}
+
+/// The errors of parsing `document`, read from a `Value` and from text.
+fn errors(document: &Value, settings: &JsonSchemaSettings) -> Errors {
+    let messages = |parsed: Result<Schema, json_schema_rs::JsonSchemaParseErrors>| -> Vec<String> {
+        parsed.map_or_else(
+            |errors| errors.iter().map(ToString::to_string).collect(),
+            |_| Vec::new(),
+        )
+    };
+    (
+        messages(Schema::new_from_serde_value(document, settings)),
+        messages(Schema::new_from_str(&document.to_string(), settings)),
+    )
+}
+
+fn default_errors(document: &Value) -> Errors {
+    errors(document, &JsonSchemaSettings::default())
+}
+
+/// `message` from a `Value` and from text.
+fn both(message: String) -> Errors {
+    (vec![message.clone()], vec![message])
+}
+
+#[test]
+fn a_wrong_value_is_refused_at_every_schema_position_alone_and_beside_other_keywords() {
+    let mut expected: Vec<(Value, Errors)> = Vec::new();
+    let mut actual: Vec<(Value, Errors)> = Vec::new();
+    for (keyword, value, takes) in wrong_values() {
+        for beside in [
+            json!({}),
+            json!({"not": {}}),
+            json!({"minimum": 1, "title": "t"}),
+            json!({"x-unknown": 1}),
+        ] {
+            let mut schema: Value = beside;
+            schema[keyword] = value.clone();
+            for (document, path) in positions(&schema) {
+                expected.push((
+                    document.clone(),
+                    both(format!(
+                        "invalid \"{keyword}\" value {value} at {path}: expected {takes}"
+                    )),
+                ));
+                actual.push((document.clone(), default_errors(&document)));
+            }
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn every_wrong_value_in_a_document_is_reported() {
+    let expected: Errors = {
+        let messages: Vec<String> = vec![
+            r#"invalid "disallow" value 5 at root: expected a type name or a schema (an object), or an array of them"#.to_string(),
+            r#"invalid "extends" value 5 at root: expected a schema (an object) or an array of schemas (objects)"#.to_string(),
+            r#"invalid "divisibleBy" value -1 at /properties/a: expected a number strictly greater than 0"#.to_string(),
+        ];
+        (messages.clone(), messages)
+    };
+    let actual: Errors = default_errors(&json!({
+        "$schema": DRAFT3,
+        "disallow": 5,
+        "extends": 5,
+        "properties": {"a": {"divisibleBy": -1}, "b": {"divisibleBy": 2}},
+    }));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_right_value_loads_at_every_schema_position() {
+    let mut expected: Vec<(Value, Errors)> = Vec::new();
+    let mut actual: Vec<(Value, Errors)> = Vec::new();
+    for (keyword, value) in right_values() {
+        for beside in [json!({}), json!({"not": {"type": "null"}})] {
+            let mut schema: Value = beside;
+            schema[keyword] = value.clone();
+            for (document, _) in positions(&schema) {
+                expected.push((document.clone(), (Vec::new(), Vec::new())));
+                actual.push((document.clone(), default_errors(&document)));
+            }
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_wrong_value_in_data_or_under_an_unknown_keyword_is_left_alone() {
+    let data: Value = json!({"divisibleBy": -1, "extends": 5, "disallow": 5});
+    let expected: Vec<Errors> = vec![(Vec::new(), Vec::new()); 4];
+    let actual: Vec<Errors> = [
+        json!({"$schema": DRAFT3, "enum": [data]}),
+        json!({"$schema": DRAFT3, "default": data}),
+        json!({"$schema": DRAFT3, "x-unknown": data}),
+        // Property names, not keywords.
+        json!({"$schema": DRAFT3, "properties": {"divisibleBy": {}, "extends": {}, "disallow": {}}}),
+    ]
+    .iter()
+    .map(default_errors)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Another draft does not define the names, so any value stays an unknown key, alone and beside
+/// a keyword the check looks at.
+#[test]
+fn the_names_take_any_value_in_other_drafts() {
+    let mut expected: Vec<(Value, Value)> = Vec::new();
+    let mut actual: Vec<(Value, Value)> = Vec::new();
+    for draft in [
+        "http://json-schema.org/draft-04/schema#",
+        "http://json-schema.org/draft-06/schema#",
+        "http://json-schema.org/draft-07/schema#",
+        "https://json-schema.org/draft/2019-09/schema",
+        "https://json-schema.org/draft/2020-12/schema",
+    ] {
+        for (keyword, value, _) in wrong_values() {
+            for beside in [json!({}), json!({"not": {"type": "null"}})] {
+                let mut schema: Value = beside;
+                schema[keyword] = value.clone();
+                let document: Value = json!({"$schema": draft, "properties": {"a": schema}});
+                let parsed: Schema =
+                    Schema::new_from_str(&document.to_string(), &JsonSchemaSettings::default())
+                        .expect("the names are unknown keywords here");
+                expected.push((document.clone(), document.clone()));
+                actual.push((document, serde_json::to_value(&parsed).expect("serialize")));
+            }
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+/// However draft 3 is chosen, the check runs; where another draft wins, it does not.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one case per way to choose a draft")]
+fn the_check_follows_the_draft_the_schema_is_read_in() {
+    let builder = JsonSchemaSettings::builder;
+    let build = JsonSchemaSettingsBuilder::build;
+    let default3: JsonSchemaSettings = build(builder().default_spec_version(SpecVersion::Draft03));
+    let forced3: JsonSchemaSettings = build(builder().forced_spec_version(SpecVersion::Draft03));
+    let forced4: JsonSchemaSettings = build(builder().forced_spec_version(SpecVersion::Draft04));
+    let openapi: JsonSchemaSettings = build(builder().input_format(InputFormat::OpenApi));
+    let any: JsonSchemaSettings = JsonSchemaSettings::default();
+    let draft7: &str = "http://json-schema.org/draft-07/schema#";
+    let embedded = |outer: &str, inner: &str, id: &str| -> Value {
+        json!({"$schema": outer, "properties": {"a": {
+            "$schema": inner, id: "http://example.com/a", "divisibleBy": -1,
+        }}})
+    };
+    let cases: Vec<(&str, Value, &JsonSchemaSettings, Option<&str>)> = vec![
+        ("no $schema", json!({"divisibleBy": -1}), &any, None),
+        (
+            "default draft 3",
+            json!({"divisibleBy": -1}),
+            &default3,
+            Some("root"),
+        ),
+        (
+            "$schema over the default draft",
+            json!({"$schema": draft7, "divisibleBy": -1}),
+            &default3,
+            None,
+        ),
+        (
+            "draft 3 forced over $schema",
+            json!({"$schema": draft7, "divisibleBy": -1}),
+            &forced3,
+            Some("root"),
+        ),
+        (
+            "draft 4 forced over $schema",
+            json!({"$schema": DRAFT3, "divisibleBy": -1}),
+            &forced4,
+            None,
+        ),
+        (
+            "draft 3 in draft 4",
+            embedded("http://json-schema.org/draft-04/schema#", DRAFT3, "id"),
+            &any,
+            Some("/properties/a"),
+        ),
+        (
+            "draft 3 in draft 7",
+            embedded(draft7, DRAFT3, "$id"),
+            &any,
+            Some("/properties/a"),
+        ),
+        (
+            "draft 3 in draft 2020-12",
+            embedded(
+                "https://json-schema.org/draft/2020-12/schema",
+                DRAFT3,
+                "$id",
+            ),
+            &any,
+            Some("/properties/a"),
+        ),
+        (
+            "draft 7 in draft 3",
+            embedded(DRAFT3, draft7, "id"),
+            &any,
+            None,
+        ),
+        // Components are read under `$defs`, which draft 3 does not define: none of a component's
+        // keywords is checked, these no less than `minLength`.
+        (
+            "OpenAPI 3.1 whose dialect is draft 3",
+            json!({"openapi": "3.1.0", "info": {"title": "t", "version": "1"},
+                "jsonSchemaDialect": DRAFT3,
+                "components": {"schemas": {"Pet": {"divisibleBy": -1}}}}),
+            &openapi,
+            None,
+        ),
+        (
+            "OpenAPI 3.1",
+            json!({"openapi": "3.1.0", "info": {"title": "t", "version": "1"},
+                "components": {"schemas": {"Pet": {"divisibleBy": -1}}}}),
+            &openapi,
+            None,
+        ),
+        (
+            "OpenAPI 3.0",
+            json!({"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+                "components": {"schemas": {"Pet": {"divisibleBy": -1}}}}),
+            &openapi,
+            None,
+        ),
+    ];
+    let expected: Vec<(&str, Errors)> = cases
+        .iter()
+        .map(|(name, _, _, path)| {
+            let messages: Vec<String> = path
+                .iter()
+                .map(|path| {
+                    format!(
+                        "invalid \"divisibleBy\" value -1 at {path}: expected a number strictly greater than 0"
+                    )
+                })
+                .collect();
+            (*name, (messages.clone(), messages))
+        })
+        .collect();
+    let actual: Vec<(&str, Errors)> = cases
+        .iter()
+        .map(|(name, document, settings, _)| (*name, errors(document, settings)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// A document a `$ref` loads, and a schema a `$ref` reaches under an unknown keyword, are
+/// checked when the registry reads them.
+#[test]
+fn a_wrong_value_behind_a_ref_is_refused() {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    let build = |root: Value| -> Vec<String> {
+        let root: Schema = Schema::new_from_serde_value(&root, &settings).expect("the root loads");
+        Registry::builder()
+            .document("http://example.com/other.json", json!({"divisibleBy": -1}))
+            .build(&root)
+            .map_or_else(
+                |errors| errors.iter().map(ToString::to_string).collect(),
+                |_| Vec::new(),
+            )
+    };
+    let expected: Vec<Vec<String>> = vec![
+        vec![r#"$ref "http://example.com/other.json" at /properties/a ("http://example.com/other.json") does not resolve: "http://example.com/other.json" is not a valid schema: invalid "divisibleBy" value -1 at root: expected a number strictly greater than 0"#.to_string()],
+        vec![r#""json-schema:///#/x-unknown" is not a valid schema: invalid "divisibleBy" value -1 at root: expected a number strictly greater than 0"#.to_string()],
+    ];
+    let actual: Vec<Vec<String>> = vec![
+        build(
+            json!({"$schema": DRAFT3, "properties": {"a": {"$ref": "http://example.com/other.json"}}}),
+        ),
+        build(
+            json!({"$schema": DRAFT3, "properties": {"a": {"$ref": "#/x-unknown"}},
+            "x-unknown": {"divisibleBy": -1}}),
+        ),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// The canonical form of a draft-3 schema that loads also loads, in canonical form already, and
+/// judges every instance as the schema does.
+#[test]
+fn the_canonical_form_loads_and_keeps_every_verdict() {
+    let instances: Vec<Value> = vec![
+        json!(null),
+        json!(1),
+        json!(2),
+        json!(3),
+        json!(0.5),
+        json!("a"),
+        json!([]),
+        json!([1, 2]),
+        json!([2, "a"]),
+        json!({}),
+        json!({"a": 1}),
+        json!({"a": 2}),
+        json!({"a": "b"}),
+        json!({"b": 3}),
+        json!({"a": [1, 3]}),
+    ];
+    let canonical = |schema: &Schema| -> Value {
+        Registry::builder()
+            .build(schema)
+            .expect("registry")
+            .canonicalize()
+            .expect("canonical form")
+    };
+    let verdicts = |schema: &Schema| -> Vec<bool> {
+        instances
+            .iter()
+            .map(|instance| validate(schema, instance).is_ok())
+            .collect()
+    };
+    let mut expected: Vec<(Value, Value, Vec<bool>)> = Vec::new();
+    let mut actual: Vec<(Value, Value, Vec<bool>)> = Vec::new();
+    for (keyword, value) in right_values() {
+        for beside in [
+            json!({}),
+            json!({"not": {"type": "null"}, "multipleOf": 1, "allOf": [{"maximum": 9}]}),
+        ] {
+            let mut schema: Value = beside;
+            schema[keyword] = value.clone();
+            for (document, _) in positions(&schema) {
+                let parsed: Schema =
+                    Schema::new_from_serde_value(&document, &JsonSchemaSettings::default())
+                        .expect("the schema loads");
+                let form: Value = canonical(&parsed);
+                let reloaded: Schema =
+                    Schema::new_from_serde_value(&form, &JsonSchemaSettings::default())
+                        .expect("the canonical form loads");
+                expected.push((document.clone(), form, verdicts(&parsed)));
+                actual.push((document, canonical(&reloaded), verdicts(&reloaded)));
+            }
+        }
+    }
+    assert_eq!(expected, actual);
+}

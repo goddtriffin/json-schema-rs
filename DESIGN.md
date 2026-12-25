@@ -318,7 +318,10 @@ keywords.
   of some draft, or (in draft 4) where a typed field holds a boolean schema. The read marks each schema
   object whose subtree holds one, by address; a document with no mark skips the walk, and the walk
   descends only into marked typed subschemas (raw ones are always walked). A stale address of an object
-  freed during the read can only add a visit, never skip one.
+  freed during the read can only add a visit, never skip one. The three keywords only draft 3 defines
+  (`divisibleBy`, `extends`, `disallow`) have a mark of their own, which counts only when the document
+  holds a draft-3 schema: there one still raw has a wrong value ([Draft 3](#draft-3)), and elsewhere it is
+  an unknown key that must not cost a walk.
   Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
   entry, then kept whole as written, so the usual case costs no extra copy.
 - **Draft 4 has no boolean schemas.** Only `additionalProperties` and `additionalItems` take a boolean
@@ -475,6 +478,8 @@ model holds, so the validator and codegen see draft 4:
   `multipleOf`), the form joins `allOf` as a schema of its own, so both apply.
 - **Wrong shapes stay.** A value without its keyword's draft-3 shape is left as written, and the
   [keyword-value check](#keyword-values) reports it ("a boolean or an array of strings" for `required`).
+  Under `lenient_booleans`, a boolean as a schema in `extends` or `disallow` is still wrong: the forms are
+  rewritten before booleans are, so the validator would ignore what the model says.
 - **When it runs.** After the keyword checks (which read the forms as written) and before the model is
   built. Lenient parsing takes the `Value` path for a draft-3 root, or when the text names draft 3; a
   borrowed `Value` is copied only when a draft-3 object is in it. Documents the registry loads go through

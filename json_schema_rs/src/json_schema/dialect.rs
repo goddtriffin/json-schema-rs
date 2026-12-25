@@ -605,6 +605,13 @@ impl Dialect {
         STANDARD_KEYWORDS.binary_search(&name).is_ok()
     }
 
+    /// Whether only draft 3 defines the keyword `name`: the ones
+    /// [`is_standard_keyword`](Dialect::is_standard_keyword) does not count.
+    #[must_use]
+    pub(crate) fn is_draft3_only_keyword(name: &str) -> bool {
+        matches!(name, "disallow" | "divisibleBy" | "extends")
+    }
+
     /// The keyword named `name`, when this dialect defines it.
     #[must_use]
     pub fn keyword(&self, name: &str) -> Option<&'static Keyword> {
@@ -826,6 +833,20 @@ mod tests {
     fn draft02_uses_draft4_rules() {
         let expected: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft04));
         let actual: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft02));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft3_only_keywords_are_draft_3s_that_are_not_standard() {
+        let draft3: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft03));
+        let expected: Vec<bool> = draft3
+            .iter()
+            .map(|name| !Dialect::is_standard_keyword(name))
+            .collect();
+        let actual: Vec<bool> = draft3
+            .iter()
+            .map(|name| Dialect::is_draft3_only_keyword(name))
+            .collect();
         assert_eq!(expected, actual);
     }
 

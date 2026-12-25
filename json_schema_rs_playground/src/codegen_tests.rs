@@ -833,6 +833,19 @@ fn lenient_booleans_toggle_generates_from_a_draft_4_boolean_subschema() {
 }
 
 #[test]
+fn draft3_keyword_with_a_wrong_value_generates_nothing() {
+    let expected: Result<Vec<String>, Vec<String>> = Err(vec![
+        "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+            .to_string(),
+    ]);
+    let actual: Result<Vec<String>, Vec<String>> = root_types(
+        r#"{"$schema": "http://json-schema.org/draft-03/schema#", "type": "object", "divisibleBy": -1}"#,
+        CodegenSettings::default(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn schema_with_a_key_given_twice_is_a_problem() {
     let report: CodegenReport = generate(&request(
         &[("s.json", r#"{"properties": {"a": {}, "a": {}}}"#)],

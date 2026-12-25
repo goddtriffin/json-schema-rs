@@ -591,6 +591,19 @@ mod tests {
     }
 
     #[test]
+    fn a_draft3_keyword_with_a_wrong_value_is_an_error() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS01003] invalid-keyword-value: invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0".to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1}"#"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn unknown_key_is_ignored_by_default() {
         let expected: Vec<(String, usize, usize)> = Vec::new();
         let actual: Vec<(String, usize, usize)> =
