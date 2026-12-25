@@ -2992,6 +2992,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   way: one search of the strings picks the only branch that can pass, and it is checked in place when it
   asserts more than its strings. Only a string passes such a union, and a union's choice is recorded only for
   objects and arrays, so skipping the evaluation loses no record.
+- **Unions of plain types** (`oneOf` of `{"type": "null"}` and `{"type": "object"}`) are compiled to the one
+  `type` they amount to, as in nodes with only `type`. The branches of a `oneOf` must share no type. An object
+  or an array can pass such a union, so when choices are recorded for generated types it takes the general path
+  (`Node::chooses`).
 - **Branches of other unions**: without annotations to collect, a branch is first tried as a leaf, or
   rejected by its leading `type`, before its location frame is built. Why: most branches fail, and most of those
   on their `type`.
@@ -3040,8 +3044,7 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
     the last error it needs. So do representations whose member names may repeat, which counting would
     miscount, and the trace, which records each keyword on its own. So does an object whose members have fewer
     than five levels left to the depth limit (`MOST_LEAF_LEVELS`), since deciding even a bounded member too near
-    it may record the guard's error. That is one level more cautious than needed: a bounded member takes at most
-    four.
+    it may record the guard's error.
   - Only when adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the
     `required` check on every failed walk instead of passing on whether the count was short, which slowed invalid
     objects.
@@ -3077,10 +3080,11 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   twice. An instance whose members share an address (zero-sized values) or a name (a custom `Instance`
   without unique names; a lookup finds one of them) keeps the walk. `additionalProperties`, `patternProperties` and the closed
   object form read every member anyway and are unchanged.
-- **Other unions stay in the general path**: which branch passed may have to be recorded for generated types,
-  and a branch may annotate. Rejected: looking a discriminator's tag up in the head table instead of a binary
+- **Other unions are not leaves**: which branch passed may have to be recorded for generated types, and a
+  branch may annotate. Rejected: looking a discriminator's tag up in the head table instead of a binary
   search, which moved no benchmark beyond noise. Also rejected: plain nested loops in place of
-  `patternProperties`' iterator chain, which moved nothing.
+  `patternProperties`' iterator chain, which moved nothing, and trying
+  `patternProperties`' members as leaves, which saved instructions but no time in `validate`.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
   bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
   integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not

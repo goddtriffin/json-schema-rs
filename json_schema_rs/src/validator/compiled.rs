@@ -450,6 +450,10 @@ impl Pattern {
 
 /// One schema object: its keywords and the resource it sits in.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about a node, not states"
+)]
 pub(crate) struct Node {
     pub(crate) keywords: Box<[Keyword]>,
     /// The schema resource the keywords are evaluated in (its dynamic scope entry).
@@ -462,15 +466,18 @@ pub(crate) struct Node {
     /// are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a leaf, and for a
     /// reference leaf, whose keywords are leaf keywords and a `$ref` to a leaf; 2 for a union
     /// leaf, whose keywords are leaf keywords and an `anyOf` / `oneOf` that pins the instance to
-    /// strings (at most [`MOST_LEAF_LEVELS`]); 0 otherwise. Callers that decide a child before evaluating it take
-    /// all of these, where the last level stays below the limit. [`CompiledSchema::eval`] takes
-    /// only a plain leaf: there `items` may have to annotate the items it evaluated, and a
-    /// reference may close a loop.
+    /// strings, or a lone one that amounts to a `type` (at most [`MOST_LEAF_LEVELS`]); 0
+    /// otherwise. Callers that decide a child before evaluating it take all of these, where the
+    /// last level stays below the limit. [`CompiledSchema::eval`] takes only a plain leaf: there
+    /// `items` may have to annotate the items it evaluated, and a reference may close a loop.
     pub(crate) leaf_levels: u8,
-    /// The node's `type`, when that is its only keyword, or its only keyword is a reference to
-    /// such a node: a caller deciding the node as a leaf tests it in place, without a call or a
-    /// walk over the keywords.
+    /// The node's `type`, when that is its only keyword, or its only keyword is a union that
+    /// amounts to one (see [`union_of_types`]) or a reference to such a node: a caller deciding
+    /// the node as a leaf tests it in place, without a call or a walk over the keywords.
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
+    /// Whether the node has [`Node::only_type`] through a union an object or an array can pass,
+    /// whose chosen branch a generated type may want recorded, which a leaf check does not.
+    pub(crate) chooses: bool,
     /// Whether deciding the node takes a time that only the schema bounds, on any string and array
     /// of bounded length: a leaf check that reads a text once at most, and an array's items
     /// only for their `type` (see [`mark_bounded`]).
@@ -515,6 +522,10 @@ fn mark_bounded(nodes: &mut [Node], enums: &[EnumList], patterns: &[Pattern]) {
                     // Decided below: the target of a reference leaf has no reference.
                     | Keyword::Ref { .. } => true,
                     Keyword::Type { types, .. } => is_constant_time(*types),
+                    // One that amounts to a `type`; the others compare strings.
+                    Keyword::AnyOf(_) | Keyword::OneOf(_) => node
+                        .only_type
+                        .is_some_and(|(types, _)| is_constant_time(types)),
                     Keyword::Items { node: items, .. } => nodes[items.index()]
                         .only_type
                         .is_some_and(|(types, _)| is_constant_time(types)),
@@ -937,7 +948,10 @@ fn mark_array_leaves(nodes: &mut [Node]) {
                     Keyword::MinItems(_) | Keyword::MaxItems(_) => true,
                     Keyword::Items { node: items, .. } => {
                         has_items = true;
-                        nodes[items.index()].leaf_levels != 0
+                        // Only a node that is a lone `type` or a reference to one may have a
+                        // choice to record, so the check for it stays with `only_type`.
+                        let items: &Node = &nodes[items.index()];
+                        items.leaf_levels != 0 && !items.chooses
                     }
                     // A `pattern` that may exceed the memory limit is no leaf keyword, and one
                     // on an array asserts nothing.
@@ -963,12 +977,56 @@ fn mark_array_leaves(nodes: &mut [Node]) {
 /// The most [`Node::leaf_levels`]: a reference to an array of references to a union of strings.
 pub(crate) const MOST_LEAF_LEVELS: usize = 5;
 
+/// The one `type` that `node` amounts to, when its only keyword is an `anyOf` or a `oneOf` of
+/// branches that are a lone `type` each (`{"oneOf": [{"type": "null"}, {"type": "object"}]}`). The
+/// branches of a `oneOf` must share no type: an instance of a shared one passes two branches.
+fn union_of_types(node: &Node, nodes: &[Node]) -> Option<(TypeSet, IntegerSemantics)> {
+    let (union, exclusive): (&Union, bool) = match &*node.keywords {
+        [Keyword::AnyOf(union)] => (union, false),
+        [Keyword::OneOf(union)] => (union, true),
+        _ => return None,
+    };
+    let mut all: Option<(TypeSet, IntegerSemantics)> = None;
+    for branch in &union.nodes {
+        let branch: &Node = &nodes[branch.index()];
+        let (types, semantics): (TypeSet, IntegerSemantics) =
+            branch.only_type.filter(|_| branch.is_leaf())?;
+        let (mut seen, first): (TypeSet, IntegerSemantics) =
+            all.unwrap_or((TypeSet::empty(), semantics));
+        if semantics != first {
+            return None;
+        }
+        for ty in types.iter() {
+            let shared: bool = seen.contains(ty)
+                || (ty == JsonType::Integer && seen.contains(JsonType::Number))
+                || (ty == JsonType::Number && seen.contains(JsonType::Integer));
+            // Checked before the branch's own types are added: those may overlap.
+            if exclusive && shared {
+                return None;
+            }
+        }
+        for ty in types.iter() {
+            seen.insert(ty);
+        }
+        all = Some((seen, first));
+    }
+    all
+}
+
 /// Marks each node of `unions` that is a leaf through an `anyOf` / `oneOf` (see
 /// [`Node::leaf_levels`]): its keywords are leaf keywords and unions of leaves told apart by the
-/// instance itself. Only a string passes such a union, so it never has a choice to record.
+/// instance itself, or its only keyword is a union that amounts to a `type`. Only a string passes
+/// the first kind, so it never has a choice to record; the second may (see [`Node::chooses`]).
 fn mark_union_leaves(nodes: &mut [Node], unions: &[NodeId]) {
     for id in unions {
         let node: &Node = &nodes[id.index()];
+        if let Some((types, integer_semantics)) = union_of_types(node, nodes) {
+            let node: &mut Node = &mut nodes[id.index()];
+            node.leaf_levels = 2;
+            node.only_type = Some((types, integer_semantics));
+            node.chooses = types.contains(JsonType::Object) || types.contains(JsonType::Array);
+            continue;
+        }
         let marks: bool = node.keywords.iter().all(|keyword| match keyword {
             // Plain leaves have no property to be told apart by.
             Keyword::AnyOf(union) | Keyword::OneOf(union) => {
@@ -1006,6 +1064,7 @@ fn mark_reference_leaves(nodes: &mut [Node]) {
             };
             let marks: bool = node.leaf_levels == 0
                 && nodes[to.index()].leaf_levels != 0
+                && (node.keywords.len() == 1 || !nodes[to.index()].chooses)
                 && targets(&nodes[to.index()]).0 == 0
                 && node.keywords.iter().all(|keyword| match keyword {
                     Keyword::Ref { .. } => true,
@@ -1018,6 +1077,7 @@ fn mark_reference_leaves(nodes: &mut [Node]) {
         .collect();
     for (index, to) in marked {
         nodes[index].leaf_levels = 1 + nodes[to.index()].leaf_levels;
+        nodes[index].chooses = nodes[to.index()].chooses;
         if nodes[index].keywords.len() == 1 {
             nodes[index].only_type = nodes[to.index()].only_type;
         }
@@ -2572,6 +2632,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 has_unevaluated: false,
                 leaf_levels: u8::from(!b),
                 only_type: None,
+                chooses: false,
                 bounded: false,
                 remembers: false,
             };
@@ -2638,6 +2699,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             has_unevaluated,
             leaf_levels: u8::from(leaf),
             only_type,
+            chooses: false,
             bounded: false,
             remembers: false,
         }
@@ -4037,6 +4099,83 @@ mod tests {
             }
         }
         actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unions_of_plain_types_amount_to_a_type() {
+        let cases: Vec<(&str, u8, bool, bool)> = vec![
+            (
+                r#"{"oneOf":[{"type":"null"},{"type":"object"}]}"#,
+                2,
+                true,
+                true,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"},{"type":"string"}]}"#,
+                2,
+                true,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"number"},{"type":"integer"}]}"#,
+                2,
+                true,
+                false,
+            ),
+            (
+                r#"{"oneOf":[{"type":["integer","number"]},{"type":"null"}]}"#,
+                2,
+                true,
+                false,
+            ),
+            // An integer passes both branches.
+            (
+                r#"{"oneOf":[{"type":"number"},{"type":"integer"}]}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"oneOf":[{"type":"null"},{"type":["null","array"]}]}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"},{"type":"string","minLength":1}]}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"}],"minLength":1}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"},{"anyOf":[{"type":"object"}]}]}"#,
+                0,
+                false,
+                false,
+            ),
+        ];
+        let expected: Vec<(&str, u8, bool, bool)> = cases.clone();
+        let actual: Vec<(&str, u8, bool, bool)> = cases
+            .iter()
+            .map(|(schema, ..)| {
+                let compiled: CompiledSchema =
+                    compile(&serde_json::from_str(schema).expect("valid JSON"));
+                let root: &Node = compiled.node(compiled.root);
+                (
+                    *schema,
+                    root.leaf_levels,
+                    root.only_type.is_some(),
+                    root.chooses,
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

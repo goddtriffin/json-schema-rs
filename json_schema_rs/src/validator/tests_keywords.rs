@@ -2341,6 +2341,16 @@ fn members_decided_in_bounded_time_are_short_and_read_their_text_once_at_most() 
             false,
         ),
         (r#"{"properties":{"a":{}}}"#, json!({}), false),
+        (
+            r#"{"oneOf":[{"type":"null"},{"type":"object"}]}"#,
+            json!({}),
+            true,
+        ),
+        (
+            r#"{"anyOf":[{"type":"null"},{"minLength":1}]}"#,
+            json!("a"),
+            false,
+        ),
     ];
     let expected: Vec<(&str, bool)> = cases.iter().map(|case| (case.0, case.2)).collect();
     let actual: Vec<(&str, bool)> = cases
@@ -5261,6 +5271,115 @@ fn reference_leaves_count_towards_the_depth_limit_as_references_followed_in_full
             });
         assert_eq!(expected, actual, "depth {max_depth}");
     }
+}
+
+/// Unions of plain `type`s in every place a leaf check meets a child: a member, a member of a
+/// closed object, an item, a branch, a member under `patternProperties` and behind a reference,
+/// alone and beside a second reference. With `general`, each has a keyword that asserts nothing
+/// here and takes it off the fast path.
+fn type_unions(union: &str, general: bool) -> String {
+    let more: &str = if general {
+        r#","maxProperties":1000"#
+    } else {
+        ""
+    };
+    let union: String = format!("{union}{more}");
+    format!(
+        r##"{{
+            "$defs":{{"union":{{{union}}},"object":{{"type":["object","null","integer"]}}}},
+            "properties":{{
+                "member":{{{union}}},
+                "closed":{{"required":["b"],"properties":{{"a":{{{union}}},"b":{{}}}},"additionalProperties":false}},
+                "items":{{"items":{{{union}}}}},
+                "branch":{{"anyOf":[{{{union}}},{{"type":"array","items":{{"type":"array"}}}}]}},
+                "reference":{{"$ref":"#/$defs/union"}},
+                "references":{{"items":{{"$ref":"#/$defs/union"}}}},
+                "beside":{{"$ref":"#/$defs/union","$dynamicRef":"#/$defs/object"}}
+            }},
+            "patternProperties":{{"^p":{{{union}}}}}
+        }}"##
+    )
+}
+
+#[test]
+fn unions_of_types_give_the_verdicts_and_errors_of_the_general_path() {
+    let unions: [&str; 7] = [
+        r#""oneOf":[{"type":"null"},{"type":"object"}]"#,
+        r#""oneOf":[{"type":"integer"},{"type":"number"}]"#,
+        r#""oneOf":[{"type":["integer","number"]},{"type":"null"}]"#,
+        r#""oneOf":[{"type":["string","null"]},{"type":["null","array"]}]"#,
+        r#""anyOf":[{"type":"integer"},{"type":"number"}]"#,
+        r#""anyOf":[{"type":["string","null"]},{"type":["null","array"]}]"#,
+        r#""anyOf":[{"type":"boolean"}]"#,
+    ];
+    let values: [Value; 9] = [
+        json!(null),
+        json!(true),
+        json!(1),
+        json!(1.0),
+        json!(1.5),
+        json!("a"),
+        json!([]),
+        json!([[]]),
+        json!({}),
+    ];
+    let mut instances: Vec<Value> = Vec::new();
+    for value in &values {
+        for name in ["member", "branch", "reference", "beside", "p"] {
+            instances.push(json!({ name: value }));
+        }
+        for name in ["items", "references"] {
+            instances.push(json!({ name: [null, value] }));
+        }
+        instances.push(json!({"closed": {"a": value}}));
+        instances.push(json!({"closed": {"a": value, "b": 1}}));
+        instances.push(json!({"closed": {"a": value, "b": 1, "c": 1}}));
+    }
+    for union in unions {
+        let schemas: [JsonSchema; 2] =
+            [true, false].map(|general| schema(&type_unions(union, general)));
+        for max_depth in 1..=8 {
+            let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+                schemas.each_ref().map(|schema| {
+                    built_outcomes(
+                        schema,
+                        &CompiledSchema::builder().max_depth(Some(max_depth)),
+                        &instances,
+                    )
+                });
+            assert_eq!(expected, actual, "{union} at depth {max_depth}");
+        }
+    }
+}
+
+#[test]
+fn a_union_of_types_records_the_branch_of_an_object_and_an_array() {
+    let schema: JsonSchema = schema(
+        r##"{
+            "$defs":{"union":{"anyOf":[{"type":"null"},{"type":"object"},{"type":"array"}]}},
+            "properties":{"a":{"$ref":"#/$defs/union"}},
+            "patternProperties":{"^p":{"$ref":"#/$defs/union"}},
+            "additionalProperties":{"items":{"$ref":"#/$defs/union"}}
+        }"##,
+    );
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<usize> = vec![0, 1, 1, 1, 2];
+    let actual: Vec<usize> = [
+        json!({"a": null, "p": null, "b": [null]}),
+        json!({"a": {}}),
+        json!({"a": []}),
+        json!({"p": {}}),
+        json!({"b": [{}, null, []]}),
+    ]
+    .iter()
+    .map(|instance| {
+        compiled
+            .validate_recording_at(&[compiled.root], instance)
+            .1
+            .len()
+    })
+    .collect();
+    assert_eq!(expected, actual);
 }
 
 #[test]

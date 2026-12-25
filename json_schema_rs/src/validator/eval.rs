@@ -313,6 +313,12 @@ impl UnionChoices {
         self.0.truncate(kept);
     }
 
+    /// How many choices are recorded.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// The branch recorded for `key`.
     pub(crate) fn get(&self, key: (usize, usize)) -> Option<u32> {
         self.0
@@ -1602,6 +1608,7 @@ impl CompiledSchema {
             return None;
         }
         match node.only_type {
+            Some(_) if node.chooses && cx.choices.is_some() => None,
             Some((types, integer_semantics)) => Some(types.matches(instance, integer_semantics)),
             None => Some(self.leaf_valid(&node.keywords, instance, cx)),
         }
@@ -1686,6 +1693,9 @@ impl CompiledSchema {
             || cx.guard.is_some()
             || cx.depth + usize::from(node.leaf_levels) > DEPTH_LIMIT
         {
+            return None;
+        }
+        if node.chooses && cx.choices.is_some() {
             return None;
         }
         Some(self.leaf_items(node, instances, cx))
@@ -1841,6 +1851,7 @@ impl CompiledSchema {
         clippy::inline_always,
         reason = "each caller has matched the keyword, so only its arm is left of the copy"
     )]
+    #[expect(clippy::too_many_lines, reason = "one arm per leaf keyword")]
     fn leaf_keyword<'v, I: Instance + 'v>(
         &self,
         keyword: &Keyword,
@@ -1914,8 +1925,15 @@ impl CompiledSchema {
             // Only in a reference leaf (see `Node::leaf_levels`), whose target has no reference:
             // this nests one level at most.
             Keyword::Ref { target, .. } => {
-                let keywords: &[Keyword] = &self.node(*target).keywords;
-                instances.all(|instance| self.leaf_valid(keywords, instance, cx))
+                let target: &Node = self.node(*target);
+                match target.only_type {
+                    Some((types, integer_semantics)) => {
+                        instances.all(|instance| types.matches(instance, integer_semantics))
+                    }
+                    None => {
+                        instances.all(|instance| self.leaf_valid(&target.keywords, instance, cx))
+                    }
+                }
             }
             // Only in a union leaf, whose branches are plain leaves told apart by the string
             // itself: only the picked one can pass, and it does when the string is all it asserts.
