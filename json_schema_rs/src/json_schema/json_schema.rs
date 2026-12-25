@@ -2815,13 +2815,12 @@ fn unread_values(root: &JsonSchema, frame: Frame, settings: &JsonSchemaSettings)
             if schema.extensions.is_empty() {
                 Unread::Nothing
             } else {
-                let bound: bool = holds_boolean_bound(frame, |key| schema.extensions.get(key));
-                unread_entries(&schema.extensions, frame, settings, bound, &mut raw)
+                let get = |key: &str| schema.extensions.get(key);
+                unread_entries(&schema.extensions, get, frame, settings, &mut raw)
             }
         } else if let Some((map, parent)) = raw.pop() {
             let frame: Frame = parent.raw_resource(map, settings);
-            let bound: bool = holds_boolean_bound(frame, |key| map.get(key));
-            unread_entries(map, frame, settings, bound, &mut raw)
+            unread_entries(map, |key| map.get(key), frame, settings, &mut raw)
         } else if let Some((schema, parent)) = typed.pop() {
             next = Some((schema, parent.typed_resource(schema, settings)));
             continue;
@@ -2837,16 +2836,15 @@ fn unread_values(root: &JsonSchema, frame: Frame, settings: &JsonSchemaSettings)
 }
 
 /// What `entries`, the keys and values of a schema object read in `frame`, hold for
-/// [`unread_values`], [`Unread::Values`] at least when `bound` (it holds a boolean bound).
-/// Queues the raw subschemas under them.
+/// [`unread_values`]; `get` looks up one of them. Queues the raw subschemas under them.
 fn unread_entries<'a>(
     entries: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    get: impl Fn(&str) -> Option<&'a Value>,
     frame: Frame,
     settings: &JsonSchemaSettings,
-    bound: bool,
     raw: &mut Vec<(&'a serde_json::Map<String, Value>, Frame)>,
 ) -> Unread {
-    let mut unread: bool = bound;
+    let mut unread: bool = false;
     for (key, value) in entries {
         let Some(keyword) = frame.dialect.keyword(key) else {
             continue;
@@ -2857,7 +2855,8 @@ fn unread_entries<'a>(
         {
             return Unread::Draft3Forms;
         }
-        unread |= wrong_shape(key, keyword, value, frame).is_some();
+        unread |= wrong_shape(key, keyword, value, frame).is_some()
+            || (value.is_boolean() && is_rewritten_bound(key, frame, &get));
         let Some(position) = keyword.subschemas else {
             continue;
         };
@@ -2892,19 +2891,21 @@ fn holds_rewritten_boolean(value: &Value) -> bool {
     }
 }
 
-/// Whether a schema object read in `frame` holds a boolean bound of draft 4 that
+/// Whether a boolean `key` of a schema object read in `frame` is a bound of draft 4 that
 /// [`normalize_typed_bounds`] or [`normalize_raw_bounds`] rewrites; `get` looks up a keyword the
 /// object keeps raw.
-fn holds_boolean_bound<'a>(frame: Frame, get: impl Fn(&str) -> Option<&'a Value>) -> bool {
+fn is_rewritten_bound<'a>(
+    key: &str,
+    frame: Frame,
+    get: impl Fn(&str) -> Option<&'a Value>,
+) -> bool {
+    let bound: &str = match key {
+        "exclusiveMinimum" => "minimum",
+        "exclusiveMaximum" => "maximum",
+        _ => return false,
+    };
     frame.dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
-        && [
-            ("exclusiveMinimum", "minimum"),
-            ("exclusiveMaximum", "maximum"),
-        ]
-        .into_iter()
-        .any(|(modifier, bound)| {
-            get(modifier).is_some_and(Value::is_boolean) && get(bound).is_none_or(Value::is_number)
-        })
+        && get(bound).is_none_or(Value::is_number)
 }
 
 /// Whether a boolean schema in the typed field `keyword` of a schema object read in `frame` is
