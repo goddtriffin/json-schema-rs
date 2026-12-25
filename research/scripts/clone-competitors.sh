@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 # Clone or update competitor repos into research/repos/<lang>/<name>/. Runs from any directory.
 # Idempotent: safe to run repeatedly. A failure on one competitor does not stop the rest; failures
-# are listed at the end and the script exits 1.
+# are listed at the end and the script exits 1. A clone with local changes, or with commits on no
+# branch, is such a failure and stays as it is.
 #
 #   clone-competitors.sh          every competitor at its latest upstream version
 #                                 (`make research_clone`)
@@ -23,31 +24,71 @@ esac
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
+# A caller's GIT_DIR, GIT_INDEX_FILE and the like (git sets them for hooks and `git rebase -x`) would
+# point the commands below at this repository.
+unset $(git rev-parse --local-env-vars)
+
 PINS="$REPO_ROOT/research/harvest-pins.txt"
 FAILURES=""
 
+# in_clone <git arguments>: git in $CLONE. Naming the .git folder stops git from searching the parent
+# folders, where a broken clone would make it act on this repository.
+in_clone() {
+	git -C "$CLONE" --git-dir=.git --work-tree=. "$@"
+}
+
+# check_clone: fails when moving $CLONE would lose local work, or its files are not upstream's.
+# Commits on a branch are safe, since move_clone moves no branch.
+check_clone() {
+	if [ -L "$CLONE/.git" ] || ! in_clone rev-parse --verify --quiet HEAD >/dev/null; then
+		echo "error: $CLONE is not a usable clone: delete it and rerun" >&2
+		return 1
+	fi
+	changes="$(in_clone status --porcelain --untracked-files=normal)" || return 1
+	if [ -n "$changes" ]; then
+		echo "error: $CLONE has local changes: move them elsewhere, or delete the clone, and rerun" >&2
+		echo "$changes" | head -n 10 >&2
+		return 1
+	fi
+	commit="$(in_clone rev-list -n 1 HEAD --not --branches --tags --remotes --glob=refs/clone-competitors)" || return 1
+	if [ -n "$commit" ]; then
+		echo "error: $CLONE has local commits on no branch: keep them with" \
+			"\`git -C '$CLONE' branch <name> $commit\`, or delete the clone, and rerun" >&2
+		return 1
+	fi
+}
+
+# move_clone <commit>: $CLONE at that commit, which a ref records: a pinned commit is on no branch,
+# and check_clone must tell it from a local one.
+move_clone() {
+	in_clone checkout --quiet --detach --no-overwrite-ignore "$1" &&
+		in_clone update-ref refs/clone-competitors/head HEAD
+}
+
 # checkout_pin <lang>/<dir> <url> <commit>: the clone (made when it is missing) at that commit.
 checkout_pin() {
-	CLONE="$REPO_ROOT/research/repos/$1"
 	if [ ! -d "$CLONE/.git" ]; then
 		git clone --depth 1 "$2" "$CLONE" || return 1
 	fi
-	if [ "$(git -C "$CLONE" rev-parse HEAD)" = "$3" ]; then
+	check_clone || return 1
+	if [ "$(in_clone rev-parse HEAD)" = "$3" ]; then
 		return 0
 	fi
 	echo "==> $1 at $3"
-	git -C "$CLONE" fetch --depth 1 "$2" "$3" &&
-		git -C "$CLONE" checkout --quiet --force --detach "$3"
+	if ! in_clone cat-file -e "$3^{commit}" 2>/dev/null; then
+		in_clone fetch --depth 1 "$2" "$3" || return 1
+	fi
+	move_clone "$3"
 }
 
-# git_clone_or_pull <lang> <dir> <url>: clone, or hard-reset an existing clone to the latest
-# commit of the remote's default branch. Clones are read-only research copies, so local state is
-# discarded. Clones are shallow (only the latest commit): the research reads the current source,
-# and full histories cost gigabytes (one competitor's alone is several).
+# git_clone_or_pull <lang> <dir> <url>: clone, or move an existing clone to the latest commit of the
+# remote's default branch. Clones are shallow (only the latest commit): the research reads the
+# current source, and full histories cost gigabytes (one competitor's alone is several).
 git_clone_or_pull() {
 	lang="$1"
 	dir="$2"
 	url="$3"
+	CLONE="$REPO_ROOT/research/repos/$lang/$dir"
 	if [ "$MODE" != latest ]; then
 		pin="$(awk -v repo="$lang/$dir" '$1 == repo { print $2 }' "$PINS")"
 		if [ -z "$pin" ]; then
@@ -58,26 +99,24 @@ git_clone_or_pull() {
 			return 0
 		fi
 	fi
-	LANG_REPOS="$REPO_ROOT/research/repos/$lang"
-	mkdir -p "$LANG_REPOS"
 	echo "==> $lang/$dir"
-	if [ -d "$LANG_REPOS/$dir/.git" ]; then
-		if ! (cd "$LANG_REPOS/$dir" &&
-			git remote set-url origin "$url" &&
-			git remote set-head origin --auto &&
-			git fetch --depth 1 --prune origin &&
-			git reset --hard origin/HEAD); then
+	if [ -d "$CLONE/.git" ]; then
+		if ! { check_clone &&
+			in_clone remote set-url origin "$url" &&
+			in_clone remote set-head origin --auto &&
+			in_clone fetch --depth 1 --prune origin &&
+			move_clone origin/HEAD; }; then
 			FAILURES="$FAILURES $lang/$dir"
 			return 0
 		fi
 	else
-		if ! git clone --depth 1 "$url" "$LANG_REPOS/$dir"; then
+		if ! git clone --depth 1 "$url" "$CLONE"; then
 			FAILURES="$FAILURES $lang/$dir"
 			return 0
 		fi
 	fi
 	if [ "$MODE" = repin ]; then
-		head="$(git -C "$LANG_REPOS/$dir" rev-parse HEAD)"
+		head="$(in_clone rev-parse HEAD)"
 		awk -v repo="$lang/$dir" -v head="$head" '$1 == repo { $2 = head } 1' "$PINS" >"$PINS.new"
 		mv "$PINS.new" "$PINS"
 	fi
@@ -100,6 +139,7 @@ CRATES_UA="json-schema-rs-research (https://github.com/goddtriffin/json-schema-r
 
 if [ "$MODE" = latest ]; then
 	echo "==> rust/BelfordZ-json-schema"
+	mkdir -p "$RUST_REPOS"
 	JSON_SCHEMA_CRATE_VERSION="$(curl -sfL -A "$CRATES_UA" "https://crates.io/api/v1/crates/json_schema" |
 		sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p')"
 fi

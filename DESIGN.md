@@ -6172,6 +6172,8 @@ anything they do.
   never of theirs. `make harvest_update` moves the pins to the latest upstream commits: run `make harvest`
   after it and review what the new schemas do. Without a deliberate bump, new upstream schemas go unseen.
   `make research_clone` still takes every clone to its latest commit, for the research reports.
+  Both refuse a clone with local changes, or with commits on no branch: moving it would lose them, and
+  the harvest would read them as the competitor's files.
 
 - **Manifest, not copies.** `json_schema_rs/tests/harvest.json` lists each clone's schema directories,
   file extension and default draft (the draft the competitor assumes without `$schema`). Vendoring
