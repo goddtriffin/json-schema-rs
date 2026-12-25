@@ -27,6 +27,12 @@ const INLINE_BYTES: usize = 16;
 /// cheaper than hashing.
 const LINEAR_NAMES: usize = 4;
 
+/// The multiplier of [`Head::slot`] tried first; the others are odd multiples of it.
+const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// How many multipliers an index tries.
+const ATTEMPTS: u64 = 8;
+
 impl Head {
     /// The head of no name: no name is `usize::MAX` bytes long.
     const NONE: Head = Head {
@@ -61,9 +67,9 @@ impl Head {
 
     /// The slot this head starts probing at, among `1 << (64 - shift)` slots.
     #[inline]
-    fn slot(self, shift: u32) -> usize {
-        let mixed: u64 = (self.first ^ self.last.rotate_left(29) ^ self.len as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn slot(self, multiplier: u64, shift: u32) -> usize {
+        let mixed: u64 =
+            (self.first ^ self.last.rotate_left(29) ^ self.len as u64).wrapping_mul(multiplier);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "shifted below the slot count, which is a usize"
@@ -77,7 +83,7 @@ impl Head {
 /// costs a comparison.
 #[inline]
 pub(crate) fn name_slot(name: &str, shift: u32) -> usize {
-    Head::of(name.as_bytes()).slot(shift)
+    Head::of(name.as_bytes()).slot(MULTIPLIER, shift)
 }
 
 /// An index over names, each found by its position (a name given twice, at its first). It keeps
@@ -90,6 +96,8 @@ pub(crate) struct NameIndex {
     /// A power of two, at least twice the names, so a probe ends at an empty slot soon. Empty for
     /// at most [`LINEAR_NAMES`] names, whose heads are scanned instead.
     slots: Box<[u32]>,
+    /// What [`Head::slot`] multiplies by.
+    multiplier: u64,
     /// `64 - log2(slots.len())`: the hash bits that pick a slot.
     shift: u32,
 }
@@ -105,28 +113,58 @@ impl NameIndex {
         if heads.len() <= LINEAR_NAMES {
             return NameIndex {
                 heads,
+                multiplier: MULTIPLIER,
                 slots: Box::new([]),
                 shift: 0,
             };
         }
         let count: usize = (2 * heads.len()).next_power_of_two();
         let shift: u32 = 64 - count.trailing_zeros();
+        let mut index: NameIndex = NameIndex {
+            heads,
+            slots: Box::new([]),
+            multiplier: MULTIPLIER,
+            shift,
+        };
+        // A probe past the first costs a mispredicted branch, so take the multiplier that spreads
+        // these names best.
+        let mut least: usize = usize::MAX;
+        for attempt in 0..ATTEMPTS {
+            let multiplier: u64 = MULTIPLIER.wrapping_mul(2 * attempt + 1);
+            let (slots, cost): (Box<[u32]>, usize) = index.fill(multiplier, count);
+            if cost < least {
+                least = cost;
+                index.slots = slots;
+                index.multiplier = multiplier;
+            }
+        }
+        index
+    }
+
+    /// The slots of the names under `multiplier`, and how many probes past the first they cost: a
+    /// listed name's average plus that of an unlisted one, times the names and the slots.
+    fn fill(&self, multiplier: u64, count: usize) -> (Box<[u32]>, usize) {
         let mut slots: Box<[u32]> = vec![0; count].into_boxed_slice();
-        for (position, head) in heads.iter().enumerate() {
+        let mut collisions: usize = 0;
+        for (position, head) in self.heads.iter().enumerate() {
             if *head == Head::NONE {
                 continue;
             }
-            let mut slot: usize = head.slot(shift);
+            let mut slot: usize = head.slot(multiplier, self.shift);
             while slots[slot] != 0 {
                 slot = (slot + 1) & (count - 1);
+                collisions += 1;
             }
             slots[slot] = u32::try_from(position + 1).unwrap_or(u32::MAX);
         }
-        NameIndex {
-            heads,
-            slots,
-            shift,
+        // What an unlisted name probes from each slot: the rest of the run of taken slots there.
+        let mut run: usize = slots.iter().take_while(|slot| **slot != 0).count();
+        let mut unlisted: usize = 0;
+        for slot in slots.iter().rev() {
+            run = if *slot == 0 { 0 } else { run + 1 };
+            unlisted += run;
         }
+        (slots, collisions * count + unlisted * self.heads.len())
     }
 
     /// The position of `name`, if the index has it; `name_at` gives the indexed name at a
@@ -148,7 +186,7 @@ impl NameIndex {
             return (0..self.heads.len()).find(|position| matches(*position));
         }
         let mask: usize = self.slots.len() - 1;
-        let mut slot: usize = head.slot(self.shift);
+        let mut slot: usize = head.slot(self.multiplier, self.shift);
         loop {
             let entry: u32 = self.slots[slot];
             let position: usize = entry.checked_sub(1)? as usize;
@@ -260,7 +298,7 @@ impl PropertyTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{NameIndex, NodeId, PropertyTable};
+    use super::{ATTEMPTS, MULTIPLIER, NameIndex, NodeId, PropertyTable};
 
     fn table(names: &[&str]) -> PropertyTable {
         let mut properties: Vec<(Box<str>, NodeId)> = names
@@ -278,6 +316,21 @@ mod tests {
         keys.iter()
             .map(|key| table.contains(key).then_some(*key))
             .collect()
+    }
+
+    #[test]
+    fn an_index_takes_the_multiplier_that_costs_the_fewest_probes() {
+        let names: Vec<String> = (0..40).map(|i| format!("name{i}")).collect();
+        let index: NameIndex = NameIndex::new(names.iter().map(|name| Some(&**name)));
+        let costs: Vec<usize> = (0..ATTEMPTS)
+            .map(|attempt| {
+                let multiplier: u64 = MULTIPLIER.wrapping_mul(2 * attempt + 1);
+                index.fill(multiplier, index.slots.len()).1
+            })
+            .collect();
+        let expected: Option<usize> = costs.into_iter().min();
+        let actual: Option<usize> = Some(index.fill(index.multiplier, index.slots.len()).1);
+        assert_eq!(expected, actual);
     }
 
     #[test]

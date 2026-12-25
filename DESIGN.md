@@ -2994,7 +2994,9 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   head comparison decides almost every probe without reading the name. Rejected: comparing eight-byte
   prefixes inside the sorted walks, which saved nothing because the time went to the branches and loads, not
   the call. The lookup is always inlined into the member walks, as a call per member costs more than a probe of
-  a short list. The short-list threshold is where scanning stopped beating hashing.
+  a short list. The short-list threshold is where scanning stopped beating hashing. Compiling tries a few hash
+  multipliers and keeps the one that costs the fewest probes past the first, counting listed and unlisted
+  names, since each such probe is a mispredicted branch for every object.
 - **`properties` picks its side**: it looks members up in its table, or its names up in the object when the
   object is much larger than the list (with unsorted maps, only when that keeps errors in the names' order),
   and only when the representation's names are unique (see
