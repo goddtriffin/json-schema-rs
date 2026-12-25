@@ -378,7 +378,7 @@
       ]
     },
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_root_ids_late/nested_id/AFacet.json": {
-      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/828 (ours: another document is found by its root $id, not by an $id inside it)",
+      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/845 (ours: another document is found by its root $id, not by an $id inside it)",
       "errors": [
         "could not retrieve \"https://example.com/nested-id/2-0-2/BaseFacet.json\""
       ]
