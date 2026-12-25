@@ -30,8 +30,12 @@ const LINEAR_NAMES: usize = 4;
 /// The multiplier of [`Head::slot`] tried first; the others are odd multiples of it.
 const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// How many multipliers an index tries.
+/// The most multipliers an index tries.
 const ATTEMPTS: u64 = 8;
+
+/// The most names an index tries more than one multiplier for: each attempt places every name,
+/// which costs a schema with a long list more than its lookups gain.
+const MOST_TUNED_NAMES: usize = 256;
 
 impl Head {
     /// The head of no name: no name is `usize::MAX` bytes long.
@@ -126,16 +130,28 @@ impl NameIndex {
             multiplier: MULTIPLIER,
             shift,
         };
-        // A probe past the first costs a mispredicted branch, so take the multiplier that spreads
-        // these names best.
-        let mut least: usize = usize::MAX;
-        for attempt in 0..ATTEMPTS {
+        let attempts: u64 = if index.heads.len() <= MOST_TUNED_NAMES {
+            ATTEMPTS
+        } else {
+            1
+        };
+        // A probe past the first costs a mispredicted branch, so take the first multiplier that
+        // spreads these names well, or else the best. Well is one such probe, for a listed name
+        // and an unlisted one together, when the slots are twice the names, and half of one when
+        // they are four times.
+        let names: u64 = index.heads.len() as u64;
+        let good: u64 = 2 * names * names;
+        let mut least: u64 = u64::MAX;
+        for attempt in 0..attempts {
             let multiplier: u64 = MULTIPLIER.wrapping_mul(2 * attempt + 1);
-            let (slots, cost): (Box<[u32]>, usize) = index.fill(multiplier, count);
+            let (slots, cost): (Box<[u32]>, u64) = index.fill(multiplier, count);
             if cost < least {
                 least = cost;
                 index.slots = slots;
                 index.multiplier = multiplier;
+            }
+            if cost <= good {
+                break;
             }
         }
         index
@@ -143,9 +159,9 @@ impl NameIndex {
 
     /// The slots of the names under `multiplier`, and how many probes past the first they cost: a
     /// listed name's average plus that of an unlisted one, times the names and the slots.
-    fn fill(&self, multiplier: u64, count: usize) -> (Box<[u32]>, usize) {
+    fn fill(&self, multiplier: u64, count: usize) -> (Box<[u32]>, u64) {
         let mut slots: Box<[u32]> = vec![0; count].into_boxed_slice();
-        let mut collisions: usize = 0;
+        let mut collisions: u64 = 0;
         for (position, head) in self.heads.iter().enumerate() {
             if *head == Head::NONE {
                 continue;
@@ -158,13 +174,14 @@ impl NameIndex {
             slots[slot] = u32::try_from(position + 1).unwrap_or(u32::MAX);
         }
         // What an unlisted name probes from each slot: the rest of the run of taken slots there.
-        let mut run: usize = slots.iter().take_while(|slot| **slot != 0).count();
-        let mut unlisted: usize = 0;
+        let mut run: u64 = slots.iter().take_while(|slot| **slot != 0).count() as u64;
+        let mut unlisted: u64 = 0;
         for slot in slots.iter().rev() {
             run = if *slot == 0 { 0 } else { run + 1 };
             unlisted += run;
         }
-        (slots, collisions * count + unlisted * self.heads.len())
+        let cost: u64 = collisions * count as u64 + unlisted * self.heads.len() as u64;
+        (slots, cost)
     }
 
     /// The position of `name`, if the index has it; `name_at` gives the indexed name at a
@@ -319,17 +336,27 @@ mod tests {
     }
 
     #[test]
-    fn an_index_takes_the_multiplier_that_costs_the_fewest_probes() {
-        let names: Vec<String> = (0..40).map(|i| format!("name{i}")).collect();
-        let index: NameIndex = NameIndex::new(names.iter().map(|name| Some(&**name)));
-        let costs: Vec<usize> = (0..ATTEMPTS)
-            .map(|attempt| {
-                let multiplier: u64 = MULTIPLIER.wrapping_mul(2 * attempt + 1);
-                index.fill(multiplier, index.slots.len()).1
+    fn an_index_takes_the_first_multiplier_that_spreads_its_names_well_or_the_best() {
+        // The attempt whose multiplier an index of so many names takes: the second is the first
+        // good one, none is good and the seventh is the best, the first is good and the seventh
+        // better, the most names that try more than one, and one name more.
+        let expected: Vec<(usize, Option<u64>)> = vec![
+            (10, Some(1)),
+            (32, Some(6)),
+            (40, Some(0)),
+            (256, Some(6)),
+            (257, Some(0)),
+        ];
+        let actual: Vec<(usize, Option<u64>)> = expected
+            .iter()
+            .map(|(count, _)| {
+                let names: Vec<String> = (0..*count).map(|i| format!("name{i}")).collect();
+                let index: NameIndex = NameIndex::new(names.iter().map(|name| Some(&**name)));
+                let taken: Option<u64> = (0..ATTEMPTS)
+                    .find(|attempt| MULTIPLIER.wrapping_mul(2 * attempt + 1) == index.multiplier);
+                (*count, taken)
             })
             .collect();
-        let expected: Option<usize> = costs.into_iter().min();
-        let actual: Option<usize> = Some(index.fill(index.multiplier, index.slots.len()).1);
         assert_eq!(expected, actual);
     }
 

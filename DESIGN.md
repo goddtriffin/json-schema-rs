@@ -3007,8 +3007,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   prefixes inside the sorted walks, which saved nothing because the time went to the branches and loads, not
   the call. The lookup is always inlined into the member walks, as a call per member costs more than a probe of
   a short list. The short-list threshold is where scanning stopped beating hashing. Compiling tries a few hash
-  multipliers and keeps the one that costs the fewest probes past the first, counting listed and unlisted
-  names, since each such probe is a mispredicted branch for every object.
+  multipliers and keeps the first that costs few probes past the first, or else the one that costs the fewest,
+  counting listed and unlisted names, since each such probe is a mispredicted branch for every object. Rejected:
+  always trying them all, which spreads names little better and costs every compile, and trying more than one on
+  a long list, which places every name again (names with equal heads collide under all of them).
 - **`properties` picks its side**: it looks members up in its table, or its names up in the object when the
   object is much larger than the list (with unsorted maps, only when that keeps errors in the names' order),
   and only when the representation's names are unique (see
