@@ -11978,6 +11978,18 @@ fn cli_component_with_a_wrong_value_is_refused_in_an_older_dialect() {
     assert_eq!(expected, actual);
 }
 
+/// Draft 6 has no `extends`, so its value there is not checked by draft 3's rules.
+#[test]
+fn cli_generates_from_a_resource_of_another_draft_below_pattern_properties() {
+    let (_dir, work_dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[(
+        "s.json",
+        r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","patternProperties":{"q":{"properties":{"z":{"$schema":"http://json-schema.org/draft-06/schema#","id":"http://example.com/a","extends":5}}}}}"#,
+    )]);
+    let expected: (i32, String) = (0, String::new());
+    let actual: (i32, String) = first_error(&work_dir, "generate rust -o out s.json");
+    assert_eq!(expected, actual);
+}
+
 /// Runs `jsonschemars <args>` from `work_dir`: its exit code and the first line it writes to
 /// stderr, without the folder `generate` names files in.
 fn first_error(work_dir: &Path, args: &str) -> (i32, String) {

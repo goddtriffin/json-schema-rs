@@ -673,6 +673,16 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Draft 6 has no `extends`, so its value there is not checked by draft 3's rules.
+    #[test]
+    fn a_resource_of_another_draft_below_pattern_properties_is_read_in_its_own() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","patternProperties":{"q":{"properties":{"z":{"$schema":"http://json-schema.org/draft-06/schema#","id":"http://example.com/a","extends":5}}}}}"#"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn openapi_schema_naming_no_component_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(

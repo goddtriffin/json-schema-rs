@@ -231,8 +231,8 @@ pub(crate) struct RawSubschemas {
 }
 
 /// A raw subschema object found in the walk: its address, a copy, the registry and the scope
-/// (inside its own `$id`) it is evaluated in.
-type Found<'a> = (usize, Value, &'a Registry<'a>, Scope);
+/// (inside its own `$id`) it is evaluated in, and the keyword that holds it.
+type Found<'a> = (usize, Value, &'a Registry<'a>, Scope, &'static str);
 
 /// What a key a schema object does not name in `properties` must be valid against.
 pub(crate) enum UnnamedKeys<'r> {
@@ -270,12 +270,12 @@ impl RawSubschemas {
         // boxes).
         let mut next: usize = 0;
         while next < found.len() {
-            let (address, ref value, registry, scope) = found[next];
+            let (address, ref value, registry, scope, keyword) = found[next];
             next += 1;
             if out.index.contains_key(&address) {
                 continue;
             }
-            let parsed: Box<JsonSchema> = parse_raw(value, registry.dialect(scope))?;
+            let parsed: Box<JsonSchema> = parse_raw(value, registry, scope, keyword)?;
             let index: usize = out.parsed.len();
             out.index.insert(address, index);
             out.parsed.push(parsed);
@@ -449,13 +449,14 @@ fn walk_raw<'a>(
         push_typed_children(s, &mut children);
         stack.extend(children.drain(..).map(|c| (c, registry.enter(scope, c))));
         let dialect: Dialect = registry.dialect(scope);
-        let mut queue = |value: &Value| {
+        let mut queue = |keyword: &'static str, value: &Value| {
             if let Value::Object(map) = value {
                 found.push((
                     std::ptr::from_ref(value) as usize,
                     value.clone(),
                     registry,
                     registry.enter_raw(scope, map),
+                    keyword,
                 ));
             }
         };
@@ -464,13 +465,15 @@ fn walk_raw<'a>(
                 && has_if(s)
                 && let Some(value) = s.extensions.get(keyword)
             {
-                queue(value);
+                queue(keyword, value);
             }
         }
         if dialect.keyword("patternProperties").is_some()
             && let Some(Value::Object(patterns)) = s.extensions.get("patternProperties")
         {
-            patterns.values().for_each(&mut queue);
+            patterns
+                .values()
+                .for_each(|value| queue("patternProperties", value));
         }
         if rust_types
             && let Some(Value::Array(parameters)) = s
@@ -478,7 +481,9 @@ fn walk_raw<'a>(
                 .get(RUST_TYPE)
                 .and_then(|extension| extension.get("parameters"))
         {
-            parameters.iter().for_each(&mut queue);
+            for value in parameters {
+                queue(RUST_TYPE, value);
+            }
         }
     }
 }
@@ -504,24 +509,26 @@ struct RustTypeExtension {
     path: String,
 }
 
-/// Parses a raw subschema object ([`walk_raw`] queues only objects) in `dialect`'s draft.
-fn parse_raw(value: &Value, dialect: Dialect) -> CodeGenResult<Box<JsonSchema>> {
-    let settings: JsonSchemaSettings = JsonSchemaSettings {
-        disallow_unknown_fields: false,
-        forced_spec_version: Some(dialect.spec_version),
-        ..JsonSchemaSettings::default()
+/// Parses a raw subschema object ([`walk_raw`] queues only objects) that `keyword` holds: in the
+/// dialect of `scope`, the resource it is in or opens, and each resource embedded in it in its
+/// own, with the dialect settings its document was parsed with.
+fn parse_raw(
+    value: &Value,
+    registry: &Registry<'_>,
+    scope: Scope,
+    keyword: &str,
+) -> CodeGenResult<Box<JsonSchema>> {
+    let invalid = |reason: String| CodeGenError::InvalidSubschema {
+        reason: format!("in \"{keyword}\": {reason}"),
     };
-    let parsed: Schema = Schema::new_from_serde_value(value, &settings).map_err(|e| {
-        CodeGenError::InvalidSubschema {
-            reason: e.to_string(),
-        }
-    })?;
-    match parsed.into_box() {
-        Ok(schema) => Ok(schema),
-        Err(value) => Err(CodeGenError::InvalidSubschema {
-            reason: format!("expected a schema object, found `{value}`"),
-        }),
-    }
+    let settings: JsonSchemaSettings =
+        JsonSchemaSettings::from_dialect_settings(registry.dialect_settings(scope));
+    let parsed: Schema =
+        Schema::new_from_serde_value_in_dialect(value, registry.dialect(scope), &settings)
+            .map_err(|errors| invalid(errors.to_string()))?;
+    parsed
+        .into_box()
+        .map_err(|value| invalid(format!("expected a schema object, found `{value}`")))
 }
 
 /// Pushes the typed subschema objects of `s` (every position the model types).

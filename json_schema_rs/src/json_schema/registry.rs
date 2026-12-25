@@ -884,6 +884,18 @@ struct Document<'a> {
     entered: Vec<Entered>,
 }
 
+impl Document<'_> {
+    /// The dialect settings the document was parsed with; the defaults for one that was not
+    /// parsed.
+    fn dialect_settings(&self) -> DialectSettings {
+        self.root
+            .schema_ref()
+            .as_object()
+            .and_then(|root| root.dialect_settings)
+            .unwrap_or_default()
+    }
+}
+
 /// A value outside a document's schema positions that a pointer `$ref` entered, by its JSON
 /// Pointer from the document's root.
 #[derive(Debug)]
@@ -2307,12 +2319,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// The dialect settings `document`'s root was parsed with: a forced draft covers every
     /// resource of the document, and the per-flag overrides apply to each resource's own draft.
     fn dialect_settings(&self, document: usize) -> DialectSettings {
-        self.registry.documents[document]
-            .root
-            .schema_ref()
-            .as_object()
-            .and_then(|s| s.dialect_settings)
-            .unwrap_or_default()
+        self.registry.documents[document].dialect_settings()
     }
 
     /// Resolves one queued `$ref` (once per resource and `$ref` string). When no resource has
@@ -3597,6 +3604,12 @@ impl<'a> Registry<'a> {
     #[must_use]
     pub fn dialect(&self, scope: Scope) -> Dialect {
         self.resources[scope.0].dialect
+    }
+
+    /// The dialect settings the document `scope` is in was parsed with.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn dialect_settings(&self, scope: Scope) -> DialectSettings {
+        self.documents[self.resources[scope.0].document].dialect_settings()
     }
 
     /// The base URI of the resource `scope` is in, normalised and written as a strict URI (RFC

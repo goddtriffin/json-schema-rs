@@ -1464,7 +1464,8 @@ Spec: [2020-12 core §10.2.2.1–3](https://json-schema.org/draft/2020-12/draft-
     the base gives keys it does not name (its `additionalProperties`, else any value), and under
     `additionalProperties: false` it is no field. Typing it by its branch would reject valid instances
     (`{"kind": "b", "x": 5}` when `then` makes `x` a string and `if` fails).
-  - The raw `then` / `else` are parsed once before the walk, each in its resource's draft.
+  - The raw `then` / `else` are parsed once before the walk, each in its resource's draft (a resource
+    embedded in one in its own), with the settings the document was parsed with.
 
 Draft differences: from draft 7; in drafts 4 and 6 they are unknown keywords and ignored by both the
 validator and codegen.
@@ -1568,8 +1569,8 @@ Spec: [2020-12 core §10.3.2.2](https://json-schema.org/draft/2020-12/draft-bhut
     pattern, or an absent / `true` `additionalProperties`, allows any value (`serde_json::Value`).
   - Every pattern `false` and `additionalProperties: false`: no unnamed key is valid, so the struct denies
     unknown fields.
-  - A pattern's schema is parsed in its resource's draft, and a pattern makes the schema an object type as
-    `properties` does.
+  - A pattern's schema is parsed as a raw `then` is (see [if / then / else](#if--then--else)), and a
+    pattern makes the schema an object type as `properties` does.
 
 Draft differences: none from draft 4.
 
