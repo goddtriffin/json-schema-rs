@@ -1099,6 +1099,8 @@ fn read_schema_object<'de, A: MapAccess<'de>>(
             Field::Extension(key) => {
                 if Dialect::is_standard_keyword(&key) {
                     mark(KEPT_RAW);
+                } else if Dialect::is_draft3_only_keyword(&key) {
+                    mark(DRAFT3_RAW);
                 }
                 match schema.extensions.entry(key) {
                     btree_map::Entry::Vacant(entry) => {
@@ -1148,16 +1150,20 @@ fn store<T>(
 }
 
 /// What the subtree of a schema object holds that [`check_model`] visits it for, one bit each:
-/// a keyword of some draft kept raw in [`JsonSchema::extensions`] (the only entries the walk
-/// checks, normalises or descends into)...
+/// a keyword of a draft from 4 on kept raw in [`JsonSchema::extensions`] (with [`DRAFT3_RAW`],
+/// the only entries the walk checks, normalises or descends into)...
 const KEPT_RAW: u8 = 1;
-/// ... and a boolean schema in a typed field that draft 4 does not let take one (every field
-/// but `additionalProperties`).
+/// ... a boolean schema in a typed field that draft 4 does not let take one (every field but
+/// `additionalProperties`)...
 const BOOLEAN_SCHEMA: u8 = 2;
+/// ... and a keyword only draft 3 defines ([`Dialect::is_draft3_only_keyword`]), kept raw in
+/// the same place. [`draft3::normalize`] takes the well-formed ones out before a draft-3 object
+/// is read, so there it is a wrong value to report; in any other draft it is an unknown key.
+const DRAFT3_RAW: u8 = 4;
 
 thread_local! {
-    /// The [`KEPT_RAW`] and [`BOOLEAN_SCHEMA`] bits of the schema object being read on this
-    /// thread: of its subtree read so far.
+    /// The [`KEPT_RAW`], [`BOOLEAN_SCHEMA`] and [`DRAFT3_RAW`] bits of the schema object being
+    /// read on this thread: of its subtree read so far.
     static SUBTREE: Cell<u8> = const { Cell::new(0) };
     /// While a parse reads its text ([`start_marking`]): each boxed schema object read whose
     /// subtree has a bit, by address, with its bits. [`check_model`] visits only those below the
@@ -1214,9 +1220,15 @@ struct Marks {
 }
 
 impl Marks {
-    /// The marks of a read: [`KEPT_RAW`] always, and [`BOOLEAN_SCHEMA`] when a schema object
-    /// may be read in draft 4 (`dialect` is, or `embeds_draft4`).
-    fn new(mut marked: Vec<(usize, u8)>, dialect: Dialect, embeds_draft4: bool) -> Marks {
+    /// The marks of a read: [`KEPT_RAW`] always, [`BOOLEAN_SCHEMA`] when a schema object may be
+    /// read in draft 4 (`dialect` is, or `embeds_draft4`), and [`DRAFT3_RAW`] when one is read
+    /// in draft 3 (`holds_draft3`).
+    fn new(
+        mut marked: Vec<(usize, u8)>,
+        dialect: Dialect,
+        embeds_draft4: bool,
+        holds_draft3: bool,
+    ) -> Marks {
         marked.sort_unstable_by_key(|&(address, _)| address);
         marked.dedup_by(|later, kept| {
             let same: bool = later.0 == kept.0;
@@ -1225,11 +1237,13 @@ impl Marks {
             }
             same
         });
-        let mask: u8 = if dialect.boolean_schemas() && !embeds_draft4 {
-            KEPT_RAW
-        } else {
-            KEPT_RAW | BOOLEAN_SCHEMA
-        };
+        let mut mask: u8 = KEPT_RAW;
+        if embeds_draft4 || !dialect.boolean_schemas() {
+            mask |= BOOLEAN_SCHEMA;
+        }
+        if holds_draft3 {
+            mask |= DRAFT3_RAW;
+        }
         Marks { marked, mask }
     }
 
@@ -1779,9 +1793,10 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
         let schema_uri: Option<&str> = schema.as_object().and_then(|s| s.schema.as_deref());
         let resolved: ResolvedDialect = resolve_dialect_for_uri(schema_uri, settings)?;
         if !needs_value_pass(raw, resolved.dialect, settings) {
-            // Without a forced draft, a document that may embed a draft-4 resource took the
-            // `Value` pass: every resource here is read in `resolved`'s draft.
-            let marks: Marks = Marks::new(marked, resolved.dialect, false);
+            // A draft-3 document, and without a forced draft one that may embed a draft-3 or
+            // draft-4 resource, takes the `Value` pass: every resource here is read in
+            // `resolved`'s draft, which is not draft 3.
+            let marks: Marks = Marks::new(marked, resolved.dialect, false, false);
             if !marks.any(bits) {
                 // Nothing for `check_model`: every keyword was read into its typed field.
                 return Ok(finish_parse(schema, &resolved, settings));
@@ -1967,7 +1982,8 @@ fn parse_value_with_keywords(
     // Draft 3's own forms become the forms the model holds, after the checks above read them
     // as written. A borrowed document is copied only when it has some.
     let mut value: Cow<'_, Value> = value;
-    if holds_draft3(&value, resolved.dialect, settings, embeds_draft4) {
+    let holds_draft3: bool = holds_draft3(&value, resolved.dialect, settings, embeds_draft4);
+    if holds_draft3 {
         draft3::normalize(value.to_mut(), resolved.dialect, settings);
     }
     // Built even when the walk found problems: the keyword values the model walk finds wrong
@@ -1990,7 +2006,7 @@ fn parse_value_with_keywords(
             });
         }
     };
-    let marks: Marks = Marks::new(marked, resolved.dialect, embeds_draft4);
+    let marks: Marks = Marks::new(marked, resolved.dialect, embeds_draft4, holds_draft3);
     if marks.any(bits) {
         errors.extend(check_model(
             &mut schema,
@@ -2766,7 +2782,7 @@ fn holds_unchecked_values(root: &JsonSchema) -> bool {
         if schema
             .extensions
             .keys()
-            .any(|key| Dialect::is_standard_keyword(key))
+            .any(|key| Dialect::is_standard_keyword(key) || Dialect::is_draft3_only_keyword(key))
         {
             return true;
         }
@@ -2920,7 +2936,9 @@ fn push_step<'a>(
 /// Reports each of `entries` (a schema object's keys and values) whose value does not have the
 /// shape `frame` gives its keyword, and queues the raw subschemas under them, by `frame`'s
 /// keyword table. With `lenient_booleans`, a boolean subschema where the draft takes only
-/// objects is rewritten first (see [`boolean_as_object`]).
+/// objects is rewritten first (see [`boolean_as_object`]). Not under a keyword only draft 3
+/// defines: [`draft3::normalize`] has already read those, so a rewritten one would say what the
+/// validator does not apply.
 fn check_entries<'a>(
     entries: impl Iterator<Item = (&'a String, &'a mut Value)>,
     frame: Frame,
@@ -2935,8 +2953,10 @@ fn check_entries<'a>(
             continue;
         };
         let boolean_schemas: bool = keyword_value::takes_boolean_schemas(key, frame.dialect);
+        let draft3_only: bool = Dialect::is_draft3_only_keyword(key);
         if lenient_booleans
             && !boolean_schemas
+            && !draft3_only
             && let Some(position) = keyword.subschemas
         {
             rewrite_raw_booleans(position, child);
@@ -2953,7 +2973,7 @@ fn check_entries<'a>(
                 (key.clone(), path_to(steps, at), child.clone());
             let expected: &'static str = shape.expected_in(boolean_schemas);
             // Only its boolean subschemas keep it from fitting: name the setting that reads them.
-            errors.push(if shape.fits_in(child, true) {
+            errors.push(if !draft3_only && shape.fits_in(child, true) {
                 JsonSchemaParseError::BooleanSubschema {
                     keyword,
                     path,
