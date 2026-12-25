@@ -26,10 +26,10 @@ pub use dialect::{
     VocabularySet,
 };
 pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError};
-#[cfg(feature = "codegen")]
-pub(crate) use json_schema::check_unparsed_model;
 pub(crate) use json_schema::embedded_spec_version;
 pub(crate) use json_schema::opens_embedded_resource;
+#[cfg(feature = "codegen")]
+pub(crate) use json_schema::read_unparsed_model;
 pub use json_schema::{
     JsonSchema, Schema, SchemaRef, schema_value_from_slice, schema_value_from_str, skip_bom,
     skip_bom_bytes,

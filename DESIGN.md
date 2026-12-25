@@ -363,8 +363,11 @@ keywords.
 - **A model read straight through serde** (`serde_json::from_str::<Schema>`) or built in code skips the
   walk. Codegen runs it on each such input (in the draft its `$schema` and `dialect_settings` give) and
   returns `CodeGenError::InvalidSchema` in the input's `Batch` error; a quick scan of the typed tree
-  skips the copy and the walk when nothing could be wrong. The compiler checks the same table when it
-  compiles it.
+  skips the copy and the walk when nothing could be wrong. The registry does the same for a document with a
+  draft-3 resource (`RegistryError::InvalidKeywordValue`), whose forms must be rewritten before it is
+  compiled ([Draft 3](#draft-3)). In the other drafts the validator relies on the compiler, which checks the
+  same table for the types of the values and only in the schemas it reaches: a `multipleOf` of 0, or a wrong
+  value in an unused definition, is refused by parsing and codegen but not by the validator.
 
 #### Nesting limit
 
@@ -487,8 +490,13 @@ model holds, so the validator and codegen see draft 4:
 - **What it costs.** Error and keyword locations point at the rewritten keywords (`/allOf/0`, `/anyOf/1`,
   `/not`); serialising the model writes draft 4's forms; a JSON Pointer `$ref` into `/extends`, `/type/1`
   or `/disallow` no longer resolves; a boolean `required` beside `$ref` is lifted anyway (as
-  python-jsonschema does). A model read straight through serde or built in code keeps draft 3's forms as
-  unknown keywords.
+  python-jsonschema does).
+- **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords. The
+  registry and codegen rewrite and check a copy of it (`read_unparsed_model`), so it means and is refused
+  what the parsed document is. The registry looks for them only in a document with a draft-3 resource,
+  so other documents pay one look at each resource's flags. A count written `2.0` is lost before that: the
+  typed model holds 2. A model read with lenient booleans is only checked: a `{}` in its `type` may be a
+  `true` the parser rewrote.
 - **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
   field is `serde_json::Value`.
 

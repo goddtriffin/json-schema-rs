@@ -25,7 +25,7 @@ use super::type_graph::{
 use super::variant_names::lint_clean_variant_names;
 use crate::error_list::ErrorList;
 use crate::json_schema::{
-    IntegerSemantics, JsonSchemaSettings, Registry, Schema, check_unparsed_model,
+    IntegerSemantics, JsonSchemaSettings, Registry, Schema, read_unparsed_model,
 };
 use crate::number;
 use crate::sanitizers::{
@@ -48,22 +48,34 @@ impl CodeGenBackend for RustBackend {
         input: &CodeGenInput<'_>,
         settings: &CodeGenSettings,
     ) -> CodeGenResult<GenerateRustOutput> {
-        let schemas: Vec<&Schema> = input.schemas().collect();
         // A schema read with serde's `Deserialize` (or built in code) skipped the keyword-value
-        // check parsing does; a parsed one has nothing left for it.
-        for (index, schema) in schemas.iter().enumerate() {
-            check_unparsed_model(schema).map_err(|errors| CodeGenError::Batch {
-                index,
-                source: Box::new(CodeGenError::InvalidSchema(errors)),
-            })?;
-        }
+        // check parsing does, and its reading of draft 3's own forms; a parsed one has nothing
+        // left for either.
+        let read: Vec<Option<Schema>> = input
+            .schemas()
+            .enumerate()
+            .map(|(index, schema)| {
+                let Some(root) = schema.as_object() else {
+                    return Ok(None);
+                };
+                read_unparsed_model(root).map_err(|errors| CodeGenError::Batch {
+                    index,
+                    source: Box::new(CodeGenError::InvalidSchema(errors)),
+                })
+            })
+            .collect::<CodeGenResult<Vec<Option<Schema>>>>()?;
+        let schemas: Vec<&Schema> = input
+            .schemas()
+            .zip(&read)
+            .map(|(given, read)| read.as_ref().unwrap_or(given))
+            .collect();
         let retriever: CachingRetriever<'_> = input.caching_retriever();
         let registries: Vec<Registry<'_>> = schemas
             .iter()
             .enumerate()
             .map(|(index, schema)| {
                 input
-                    .registry_builder(index, &retriever)
+                    .registry_builder(index, &schemas, &retriever)
                     .build(*schema)
                     .map_err(|e| CodeGenError::Batch {
                         index,
@@ -4404,7 +4416,7 @@ mod tests {
                     .to_string(),
             ],
             vec![
-                "invalid \"divisibleBy\" value -1 at /extends: expected a number strictly greater than 0"
+                "invalid \"divisibleBy\" value -1 at /allOf/0: expected a number strictly greater than 0"
                     .to_string(),
             ],
             Vec::new(),

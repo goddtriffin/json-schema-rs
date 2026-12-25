@@ -42,8 +42,10 @@
 
 use super::depth::{SCHEMA_NESTING_LIMIT, check_model_nesting, schema_fits, value_fits};
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
-use super::error::JsonSchemaParseResult;
-use super::json_schema::{JsonSchema, Schema, SchemaRef, opens_embedded_resource};
+use super::error::{JsonSchemaParseError, JsonSchemaParseResult};
+use super::json_schema::{
+    JsonSchema, Schema, SchemaRef, opens_embedded_resource, read_unparsed_model,
+};
 use super::keyword_value::checked_shape;
 use super::openapi::OpenApiSource;
 use super::settings::{DialectSettings, JsonSchemaSettings};
@@ -650,8 +652,9 @@ pub enum RegistryError {
     },
     /// A keyword the registry reads to name or find schemas (the draft's id keyword, `$schema`,
     /// `$anchor`, `$dynamicAnchor`, `$recursiveAnchor`, `$ref`, `$dynamicRef`, `$recursiveRef`)
-    /// holds a value of the wrong type (`"$id": 5`). Parsing refuses such a value; a model read
-    /// with serde's `Deserialize` or built in code can hold one.
+    /// holds a value of the wrong type (`"$id": 5`); or, in a document with a draft-3 resource,
+    /// any keyword does. Parsing refuses such a value; a model read with serde's `Deserialize`
+    /// or built in code can hold one.
     InvalidKeywordValue {
         /// JSON Pointer (within its document) of the schema that has the keyword.
         location: String,
@@ -1348,6 +1351,41 @@ struct Walk {
     scope_changes: Vec<(usize, Scope)>,
 }
 
+/// How many documents, resources, errors and walks a [`Builder`] holds.
+#[derive(Clone, Copy)]
+struct Lengths {
+    documents: usize,
+    resources: usize,
+    errors: usize,
+    walks: usize,
+}
+
+/// The registry's error for `error`, found reading the document at `uri` as parsing would.
+fn unread_error(uri: &Uri, error: &JsonSchemaParseError) -> RegistryError {
+    match error {
+        JsonSchemaParseError::InvalidKeywordValue {
+            keyword,
+            path,
+            expected,
+            ..
+        }
+        | JsonSchemaParseError::BooleanSubschema {
+            keyword,
+            path,
+            expected,
+            ..
+        } => RegistryError::InvalidKeywordValue {
+            location: path.to_string(),
+            keyword: keyword.clone(),
+            expected,
+        },
+        error => RegistryError::Parse {
+            uri: uri.to_string(),
+            reason: error.to_string(),
+        },
+    }
+}
+
 /// Build-time state around the registry being built.
 struct Builder<'a, 'b> {
     registry: Registry<'a>,
@@ -1580,6 +1618,65 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         inherited: Option<Dialect>,
         kind: Option<RegistryDocumentKind>,
     ) {
+        let before: Lengths = self.lengths();
+        self.discover_document(uri.clone(), root, inherited, kind);
+        // A model that was not parsed may hold draft 3's own forms, which parsing rewrites, and
+        // values it refuses: it is read as parsing would, and discovered again if that rewrote
+        // it. Only a document with a draft-3 resource needs it.
+        if self.too_deep.is_some()
+            || !self.registry.resources[before.resources..]
+                .iter()
+                .any(|resource| resource.dialect.draft3_forms())
+        {
+            return;
+        }
+        let document: &Document<'a> = &self.registry.documents[before.documents];
+        let Some(schema) = document.root.schema_ref().as_object() else {
+            return;
+        };
+        match read_unparsed_model(schema) {
+            Ok(None) => {}
+            Ok(Some(schema)) => {
+                self.forget_since(before);
+                self.discover_document(uri, DocumentRoot::Owned(Arc::new(schema)), inherited, kind);
+            }
+            Err(errors) => {
+                self.errors
+                    .extend(errors.iter().map(|error| unread_error(&uri, error)));
+            }
+        }
+    }
+
+    /// How much has been recorded so far (see [`Builder::forget_since`]).
+    fn lengths(&self) -> Lengths {
+        Lengths {
+            documents: self.registry.documents.len(),
+            resources: self.registry.resources.len(),
+            errors: self.errors.len(),
+            walks: self.walks.len(),
+        }
+    }
+
+    /// Forgets the document discovered since `before`, as if it had not been added. A `$ref`
+    /// taken back from `parked` for one of its URIs stays in `pending`.
+    fn forget_since(&mut self, before: Lengths) {
+        let known = |scope: Scope| scope.0 < before.resources;
+        self.registry.documents.truncate(before.documents);
+        self.registry.resources.truncate(before.resources);
+        self.errors.truncate(before.errors);
+        self.walks.truncate(before.walks);
+        self.by_uri.retain(|_, scope| known(*scope));
+        self.pending.retain(|pending| known(pending.scope));
+    }
+
+    /// Adds a document under its retrieval `uri` and walks it; see [`Builder::add_document`].
+    fn discover_document(
+        &mut self,
+        uri: Uri,
+        root: DocumentRoot<'a>,
+        inherited: Option<Dialect>,
+        kind: Option<RegistryDocumentKind>,
+    ) {
         let document: usize = self.registry.documents.len();
         let dialect: Dialect = match root.schema_ref() {
             SchemaRef::Object(schema) => self.document_dialect(schema, inherited),
@@ -1612,8 +1709,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // A model the caller built (a borrowed root or parsed document, or an owned root) can
         // nest without limit, and the walks after discovery recurse over it, so discovery
         // checks its nesting. A retrieved document or metaschema was parsed here: bounded.
-        let bound: bool =
-            matches!(walked, DocumentRoot::Borrowed(_)) || kind == Some(RegistryDocumentKind::Root);
+        let bound: bool = matches!(walked, DocumentRoot::Borrowed(_))
+            || matches!(
+                kind,
+                Some(RegistryDocumentKind::Root | RegistryDocumentKind::Parsed)
+            );
         let node: Option<Node<'_>> = walked.schema_ref().as_object().map(Node::Typed);
         if let Some(node) = node {
             let walk: usize = self.walks.len();

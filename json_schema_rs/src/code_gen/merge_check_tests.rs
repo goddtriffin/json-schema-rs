@@ -119,7 +119,7 @@ fn check_generation(
         .enumerate()
         .map(|(index, schema)| {
             input
-                .registry_builder(index, &caching)
+                .registry_builder(index, &all, &caching)
                 .build(*schema)
                 .map_err(|_| ())
         })
@@ -141,7 +141,7 @@ fn check_generation(
         let builder = entries
             .iter()
             .flatten()
-            .fold(input.registry_builder(schema, &caching), |b, uri| {
+            .fold(input.registry_builder(schema, &all, &caching), |b, uri| {
                 b.entry(uri.as_str())
             });
         let registry: Registry<'_> = builder.build(all[schema]).ok()?;

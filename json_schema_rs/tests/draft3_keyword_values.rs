@@ -2,7 +2,8 @@
 //! checked wherever draft 3 reads a schema, whatever keywords sit beside them, and nowhere else.
 
 use json_schema_rs::{
-    InputFormat, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry, Schema, SpecVersion,
+    CodeGenError, CodeGenSettings, CompiledSchema, InputFormat, JsonSchemaSettings,
+    JsonSchemaSettingsBuilder, Registry, RegistryError, Schema, SpecVersion, generate_rust,
     validate,
 };
 use serde_json::{Value, json};
@@ -452,5 +453,179 @@ fn the_canonical_form_loads_and_keeps_every_verdict() {
             }
         }
     }
+    assert_eq!(expected, actual);
+}
+
+/// `document` read with serde's `Deserialize`, which skips what parsing does.
+fn unparsed(document: &Value) -> Schema {
+    serde_json::from_value(document.clone()).expect("serde reads any object")
+}
+
+/// The keyword and location of each value the registry refuses in `schema`.
+fn registry_refusals(schema: &Schema) -> Vec<(String, String)> {
+    let Err(errors) = Registry::builder().build(schema) else {
+        return Vec::new();
+    };
+    errors
+        .iter()
+        .map(|error| match error {
+            RegistryError::InvalidKeywordValue {
+                location, keyword, ..
+            } => (keyword.clone(), location.clone()),
+            other => (String::new(), other.to_string()),
+        })
+        .collect()
+}
+
+/// The generated code, or each error.
+type Generated = Result<Vec<Vec<u8>>, Vec<String>>;
+
+/// What codegen says of `schema`.
+fn generated(schema: &Schema) -> Generated {
+    match generate_rust(&[schema.clone()][..], &CodeGenSettings::default()) {
+        Ok(output) => Ok(output.per_schema),
+        Err(CodeGenError::Batch { source, .. }) => match *source {
+            CodeGenError::InvalidSchema(errors) => {
+                Err(errors.iter().map(ToString::to_string).collect())
+            }
+            other => Err(vec![other.to_string()]),
+        },
+        Err(other) => Err(vec![other.to_string()]),
+    }
+}
+
+/// Draft 3's other forms, and an array `items` holding a boolean, which parsing leaves alone.
+fn other_forms() -> Vec<(&'static str, Value)> {
+    vec![
+        ("dependencies", json!({"a": "b"})),
+        ("dependencies", json!({"a": "b", "b": ["a"], "c": {}})),
+        ("required", json!(true)),
+        ("type", json!("any")),
+        ("type", json!(["string", {"minimum": 3}])),
+        ("items", json!([true])),
+    ]
+}
+
+#[test]
+fn an_unparsed_schema_with_a_wrong_value_is_refused_by_the_registry_where_parsing_refuses_it() {
+    let mut expected: Vec<(Value, Vec<(String, String)>)> = Vec::new();
+    let mut actual: Vec<(Value, Vec<(String, String)>)> = Vec::new();
+    for (keyword, value, _) in wrong_values() {
+        for (document, path) in positions(&json!({keyword: value})) {
+            expected.push((
+                document.clone(),
+                // The root's JSON Pointer is empty.
+                vec![(keyword.to_string(), path.replace("root", ""))],
+            ));
+            actual.push((document.clone(), registry_refusals(&unparsed(&document))));
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_unparsed_schema_with_a_wrong_value_is_refused_by_codegen_as_parsing_refuses_it() {
+    let mut expected: Vec<(Value, Generated)> = Vec::new();
+    let mut actual: Vec<(Value, Generated)> = Vec::new();
+    for (keyword, value, _) in wrong_values() {
+        for (document, _) in positions(&json!({keyword: value})) {
+            expected.push((document.clone(), Err(default_errors(&document).0)));
+            actual.push((document.clone(), generated(&unparsed(&document))));
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_unparsed_schema_judges_and_generates_as_the_parsed_one() {
+    type Outcome = (Vec<bool>, Generated);
+    let instances: Vec<Value> = vec![
+        json!(1),
+        json!(2),
+        json!("a"),
+        json!([1, "a"]),
+        json!({}),
+        json!({"a": 1}),
+        json!({"a": 2, "b": 3}),
+        json!({"a": {"a": 1}}),
+    ];
+    let outcome = |schema: &Schema| -> Outcome {
+        let verdicts: Vec<bool> = instances
+            .iter()
+            .map(|instance| validate(schema, instance).is_ok())
+            .collect();
+        (verdicts, generated(schema))
+    };
+    let mut expected: Vec<(Value, Outcome)> = Vec::new();
+    let mut actual: Vec<(Value, Outcome)> = Vec::new();
+    for (keyword, value) in right_values().into_iter().chain(other_forms()) {
+        for (document, _) in positions(&json!({keyword: value})) {
+            let parsed: Schema =
+                Schema::new_from_serde_value(&document, &JsonSchemaSettings::default())
+                    .expect("the schema parses");
+            expected.push((document.clone(), outcome(&parsed)));
+            actual.push((document.clone(), outcome(&unparsed(&document))));
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+/// An embedded resource of another draft is read in its own.
+#[test]
+fn an_unparsed_schema_is_read_in_the_draft_of_each_resource() {
+    let accepts_three = |document: &Value| -> Result<bool, Vec<String>> {
+        let schema: Schema = unparsed(document);
+        let registry: Registry<'_> = Registry::builder().build(&schema).map_err(|errors| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<String>>()
+        })?;
+        let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("the schema compiles");
+        Ok(compiled.is_valid(&json!(3)))
+    };
+    let draft7: &str = "http://json-schema.org/draft-07/schema#";
+    let expected: Vec<Result<bool, Vec<String>>> = vec![
+        Err(vec![
+            r#"the value of "divisibleBy" at /allOf/0 must be a number strictly greater than 0"#
+                .to_string(),
+        ]),
+        Ok(true),
+        Ok(true),
+    ];
+    let actual: Vec<Result<bool, Vec<String>>> = [
+        json!({"$schema": draft7, "allOf": [
+            {"$schema": DRAFT3, "$id": "http://example.com/a", "divisibleBy": -1}]}),
+        json!({"$schema": DRAFT3, "extends": [
+            {"$schema": draft7, "id": "http://example.com/a", "divisibleBy": -1}]}),
+        json!({"$schema": draft7, "divisibleBy": -1}),
+    ]
+    .iter()
+    .map(accepts_three)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+/// `true` becomes `{}` once draft 3's forms are read, so the `type` it leaves is no list of
+/// schemas.
+#[test]
+fn a_boolean_type_read_leniently_is_refused_by_the_validator() {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_booleans(true).build();
+    let schema: Schema = Schema::new_from_serde_value(
+        &json!({"$schema": "http://json-schema.org/draft-03/schema#", "type": true}),
+        &settings,
+    )
+    .expect("the schema parses");
+    let expected: Option<String> = Some(
+        "root: the value of \"type\" must be a type name or an array of type names".to_string(),
+    );
+    let actual: Option<String> = Registry::new(&schema)
+        .map_err(|error| error.to_string())
+        .and_then(|registry| {
+            CompiledSchema::new(&registry)
+                .map_err(|error| error.to_string())
+                .map(drop)
+        })
+        .err();
     assert_eq!(expected, actual);
 }
