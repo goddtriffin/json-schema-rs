@@ -8,9 +8,16 @@ use super::{
     ValidationError, ValidationErrorKind,
 };
 use crate::json_schema::{JsonSchemaSettings, Registry, Schema};
-use crate::number::json_equal;
+use crate::number::{json_equal, json_hash};
 use serde_json::{Map, Number, Value, json};
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::hash::{DefaultHasher, Hasher};
+
+thread_local! {
+    /// How often this thread looked a name up in a [`Members`], each time a scan.
+    static LOOKUPS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// A JSON tree with objects as member lists in insertion order; with `UNIQUE`, its objects
 /// declare [`InstanceObject::UNIQUE_NAMES`].
@@ -65,6 +72,7 @@ impl<const UNIQUE: bool> InstanceObject<Doc<UNIQUE>> for Members<UNIQUE> {
     }
 
     fn get(&self, name: &str) -> Option<&Doc<UNIQUE>> {
+        LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let at: usize = self.members.iter().position(|(key, _)| key == name)?;
         Some(match &self.copies {
             Some(copies) => &copies[at],
@@ -933,4 +941,308 @@ fn member_lookup_around_its_thresholds_matches_the_walk() {
         }
     }
     assert_eq!(expected, looked_up);
+}
+
+// --- equality of objects that repeat a name ---
+
+/// Whether `a` equals `b`, `b` equals `a`, and their hashes agree.
+fn equality<A: Instance, B: Instance>(a: &A, b: &B) -> (bool, bool, bool) {
+    (json_equal(a, b), json_equal(b, a), hash_of(a) == hash_of(b))
+}
+
+fn hash_of<I: Instance>(value: &I) -> u64 {
+    let mut hasher: DefaultHasher = DefaultHasher::new();
+    json_hash(value, &mut hasher);
+    hasher.finish()
+}
+
+#[test]
+fn objects_that_repeat_different_names_are_unequal_in_both_directions() {
+    let expected: (bool, bool, bool) = (false, false, false);
+    let actual: (bool, bool, bool) = equality(
+        &repeated(&[("a", json!(1)), ("a", json!(1))]),
+        &repeated(&[("a", json!(1)), ("b", json!(1))]),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn object_that_repeats_a_name_equals_the_object_with_its_last_value() {
+    let twice: Doc = repeated(&[("a", json!(1)), ("b", json!(0)), ("a", json!(2))]);
+    let expected: Vec<(bool, bool, bool)> = vec![(true, true, true); 3];
+    let actual: Vec<(bool, bool, bool)> = vec![
+        equality(&twice, &json!({"a": 2, "b": 0})),
+        equality(&twice, &unique_doc(&json!({"a": 2, "b": 0}))),
+        equality(&twice, &doc(&json!({"a": 2, "b": 0}))),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn object_that_repeats_a_name_differs_from_the_object_with_its_first_value() {
+    let expected: (bool, bool, bool) = (false, false, false);
+    let actual: (bool, bool, bool) = equality(
+        &repeated(&[("a", json!(1)), ("a", json!(2))]),
+        &json!({"a": 1}),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The names agree position by position, but each repeats, so only the last values count.
+#[test]
+fn objects_that_repeat_a_name_alike_are_equal_by_their_last_values() {
+    let expected: (bool, bool, bool) = (true, true, true);
+    let actual: (bool, bool, bool) = equality(
+        &repeated(&[("a", json!(1)), ("a", json!(3))]),
+        &repeated(&[("a", json!(2)), ("a", json!(3))]),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unique_items_tells_objects_that_repeat_different_names_apart_in_either_order() {
+    let compiled: CompiledSchema = compile(&json!({"uniqueItems": true}));
+    let twice = || repeated(&[("a", json!(1)), ("a", json!(1))]);
+    let both = || repeated(&[("a", json!(1)), ("b", json!(1))]);
+    let expected: (bool, bool) = (true, true);
+    let actual: (bool, bool) = (
+        compiled.is_valid(&Doc::List(vec![twice(), both()])),
+        compiled.is_valid(&Doc::List(vec![both(), twice()])),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// Up to 15 items are compared pairwise and more through a hash set; both find the duplicate.
+#[test]
+fn unique_items_finds_an_equal_object_that_repeats_a_name_among_few_and_many_items() {
+    let compiled: CompiledSchema = compile(&json!({"uniqueItems": true}));
+    let items = |fillers: u32| -> Doc {
+        let mut items: Vec<Doc> = vec![repeated(&[("a", json!(1)), ("a", json!(2))])];
+        items.extend((0..fillers).map(|n| Doc::Number(n.into())));
+        items.push(repeated(&[("a", json!(2))]));
+        Doc::List(items)
+    };
+    let expected: (bool, bool) = (false, false);
+    let actual: (bool, bool) = (compiled.is_valid(&items(2)), compiled.is_valid(&items(40)));
+    assert_eq!(expected, actual);
+}
+
+/// `enum` compares a few values one by one and looks more up by hash.
+#[test]
+fn const_and_enum_accept_an_object_that_repeats_a_name_by_its_last_value() {
+    let many: Vec<Value> = (0..20).map(|n| json!({"a": n})).collect();
+    let schemas: [Value; 3] = [
+        json!({"const": {"a": 2}}),
+        json!({"enum": [{"a": 2}, {"a": 30}]}),
+        json!({"enum": many}),
+    ];
+    let expected: Vec<(bool, bool)> = vec![(true, false); 3];
+    let actual: Vec<(bool, bool)> = schemas
+        .iter()
+        .map(|schema| {
+            let compiled: CompiledSchema = compile(schema);
+            (
+                compiled.is_valid(&repeated(&[("a", json!(99)), ("a", json!(2))])),
+                compiled.is_valid(&repeated(&[("a", json!(2)), ("a", json!(99))])),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// How a repeat is looked for depends on the member count; each way finds one between the first and
+/// the last member, and none where all names differ.
+#[test]
+fn repeated_name_is_found_at_every_object_size() {
+    let sizes: [usize; 7] = [2, 4, 5, 64, 256, 257, 400];
+    let object = |names: &mut dyn Iterator<Item = usize>| -> Doc {
+        Doc::Record(Members::new(
+            names.map(|n| (format!("n{n}"), Doc::Null)).collect(),
+        ))
+    };
+    let expected: Vec<[(bool, bool, bool); 2]> =
+        vec![[(false, false, false), (true, true, true)]; sizes.len()];
+    let actual: Vec<[(bool, bool, bool); 2]> = sizes
+        .iter()
+        .map(|size| {
+            let distinct: Doc = object(&mut (0..*size));
+            [
+                equality(&object(&mut (0..size - 1).chain([0])), &distinct),
+                equality(&object(&mut (1..*size).chain([0])), &distinct),
+            ]
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// An object of the members `n<name>: <value>`.
+fn numbered(members: impl IntoIterator<Item = (usize, usize)>) -> Doc {
+    Doc::Record(Members::new(
+        members
+            .into_iter()
+            .map(|(name, value)| (format!("n{name}"), Doc::Number(value.into())))
+            .collect(),
+    ))
+}
+
+/// Up to 128 names out of place are looked up, and more make both objects be sorted: either way
+/// only a repeated name's last value counts, whichever side repeats it.
+#[test]
+fn members_in_another_order_are_equal_by_last_values_at_every_object_size() {
+    let sizes: [usize; 7] = [3, 32, 127, 128, 129, 130, 300];
+    let expected: Vec<[(bool, bool, bool); 6]> = vec![
+        [
+            (true, true, true),
+            (true, true, true),
+            (true, true, true),
+            (false, false, false),
+            (false, false, false),
+            (false, false, false),
+        ];
+        sizes.len()
+    ];
+    let actual: Vec<[(bool, bool, bool); 6]> = sizes
+        .iter()
+        .map(|&size| {
+            let distinct: Doc = numbered((0..size).map(|n| (n, n)));
+            let reversed = || (0..size).rev().map(|n| (n, n));
+            // Name 1 comes first with another value, then again near the end.
+            let twice: Doc = numbered([(1, 0)].into_iter().chain(reversed()));
+            let twice_elsewhere: Doc = numbered((0..size).map(|n| (n, n)).chain([(1, 1)]));
+            [
+                equality(&numbered(reversed()), &distinct),
+                equality(&twice, &distinct),
+                equality(&twice, &twice_elsewhere),
+                // The last value differs.
+                equality(&numbered(reversed().chain([(1, 0)])), &distinct),
+                // One name differs, the last one found out of place.
+                equality(
+                    &numbered((1..size).rev().map(|n| (n, n)).chain([(size, 0)])),
+                    &distinct,
+                ),
+                // As many members, but one side repeats a name in place of another.
+                equality(
+                    &numbered((1..size).rev().map(|n| (n, n)).chain([(1, 1)])),
+                    &distinct,
+                ),
+            ]
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// A lookup may scan every member, so comparing wide objects takes a bounded number of them.
+#[test]
+fn comparing_wide_objects_looks_up_a_bounded_number_of_names() {
+    let size: usize = 1_000;
+    let distinct: Doc = numbered((0..size).map(|n| (n, n)));
+    let reversed: Doc = numbered((0..size).rev().map(|n| (n, n)));
+    let repeating: Doc = numbered(
+        (0..size)
+            .map(|n| (n, n))
+            .chain((0..size).map(|_| (size - 1, size - 1))),
+    );
+    let lookups = |a: &Doc, b: &Doc| -> (bool, usize) {
+        LOOKUPS.with(|lookups| lookups.set(0));
+        (json_equal(a, b), LOOKUPS.with(Cell::get))
+    };
+    let expected: [(bool, usize); 4] = [(true, 128); 4];
+    let actual: [(bool, usize); 4] = [
+        lookups(&reversed, &distinct),
+        lookups(&distinct, &reversed),
+        lookups(&repeating, &distinct),
+        lookups(&distinct, &repeating),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// A xorshift generator, so the random cases are the same in every run.
+struct Random(u64);
+
+impl Random {
+    /// A number below `limit`.
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 >> 33).expect("31 bits") % limit
+    }
+}
+
+/// A random value of few distinct names and scalars, so names repeat and equal values are common;
+/// now and then a wide object.
+fn random_doc(random: &mut Random, depth: usize) -> Doc {
+    match random.below(if depth == 0 { 3 } else { 8 }) {
+        0 => Doc::Null,
+        1 => Doc::Number(Number::from_f64(1.0).expect("finite")),
+        2 => Doc::Number(1.into()),
+        3 => Doc::List(
+            (0..random.below(3))
+                .map(|_| random_doc(random, depth - 1))
+                .collect(),
+        ),
+        _ => {
+            let mut members: Vec<(String, Doc)> = if random.below(40) == 0 {
+                (0..[63, 127][random.below(2)] + random.below(3))
+                    .map(|n| (format!("w{n}"), Doc::Null))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for _ in 0..random.below(5) {
+                let name: String = ["a", "b", "c", "w1"][random.below(4)].to_string();
+                let at: usize = random.below(members.len() + 1);
+                members.insert(at, (name, random_doc(random, depth - 1)));
+            }
+            // In another order now and then, for names out of place.
+            if random.below(2) == 0 {
+                members.reverse();
+            }
+            Doc::Record(Members::new(members))
+        }
+    }
+}
+
+/// The definition, written plainly: `to_value` keeps each name's last value, and two values
+/// without repeats are equal when their parts are.
+fn plainly_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| plainly_equal(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.keys().all(|name| b.contains_key(name))
+                && b.keys().all(|name| a.contains_key(name))
+                && a.iter().all(|(name, value)| plainly_equal(value, &b[name]))
+        }
+        (a, b) => a == b,
+    }
+}
+
+#[test]
+fn json_equal_and_json_hash_match_the_plain_definition_on_random_repeated_names() {
+    let mut random: Random = Random(0x9E37_79B9_7F4A_7C15);
+    let (mut equal, mut unequal): (u32, u32) = (0, 0);
+    for _ in 0..20_000 {
+        let (a, b): (Doc, Doc) = (random_doc(&mut random, 2), random_doc(&mut random, 2));
+        let (a_value, b_value): (Value, Value) =
+            (a.to_value().into_owned(), b.to_value().into_owned());
+        let same: bool = plainly_equal(&a_value, &b_value);
+        // Unequal values hash apart too: a 64-bit collision among these is out of the question.
+        let expected: Vec<(bool, bool, bool)> = vec![(same, same, same); 4];
+        let actual: Vec<(bool, bool, bool)> = vec![
+            equality(&a, &b),
+            equality(&a, &b_value),
+            equality(&a_value, &b),
+            equality(&a, &unique_doc(&b_value)),
+        ];
+        assert_eq!(expected, actual, "{a:?}\n{b:?}");
+        assert_eq!((true, true, true), equality(&a, &a_value), "{a:?}");
+        *(if same { &mut equal } else { &mut unequal }) += 1;
+    }
+    assert!(
+        equal > 1_000 && unequal > 1_000,
+        "{equal} equal, {unequal} unequal pairs"
+    );
 }

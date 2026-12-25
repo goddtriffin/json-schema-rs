@@ -29,14 +29,15 @@ pub(crate) use float::{
 #[cfg(all(not(feature = "arbitrary-precision"), feature = "codegen"))]
 pub(crate) use float::{integer_lower_bound, integer_upper_bound};
 
-use crate::validator::{Instance, InstanceObject, InstanceRef};
+use crate::validator::{Instance, InstanceObject, InstanceRef, name_slot};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 /// Whether two JSON values are equal as JSON Schema defines it (`const`, `enum`, `uniqueItems`):
 /// numbers by mathematical value (`1 == 1.0`), objects regardless of key order, arrays element by
-/// element. The two may be of different [`Instance`] representations. Iterative, so deep values
-/// cannot overflow the stack.
+/// element. The two may be of different [`Instance`] representations. An object that repeats a
+/// name (which only a custom representation can hold) counts as if it had the name's last value
+/// alone, as a JSON reader keeps it. Iterative, so deep values cannot overflow the stack.
 #[must_use]
 pub fn json_equal<A: Instance, B: Instance>(a: &A, b: &B) -> bool {
     // Scalars (the common `const` / `enum` case) compare directly, without the work stack.
@@ -77,6 +78,14 @@ pub fn json_equal<A: Instance, B: Instance>(a: &A, b: &B) -> bool {
                 stack.extend(p.iter().zip(q.iter()));
             }
             (InstanceRef::Object(p), InstanceRef::Object(q)) => {
+                if !<A::Object as InstanceObject<A>>::UNIQUE_NAMES
+                    || !<B::Object as InstanceObject<B>>::UNIQUE_NAMES
+                {
+                    if !pair_members(p, q, &mut stack) {
+                        return false;
+                    }
+                    continue;
+                }
                 if p.len() != q.len() {
                     return false;
                 }
@@ -91,6 +100,134 @@ pub fn json_equal<A: Instance, B: Instance>(a: &A, b: &B) -> bool {
         }
     }
     true
+}
+
+/// The most names of one object looked up in the other before the members of both are sorted
+/// instead: a lookup may scan every member, so one per name takes quadratic time.
+const LOOKUPS_MAX: usize = 128;
+
+/// Pushes the values two objects hold under each name, at least one of which may repeat names;
+/// `false` when their names differ. Only a repeated name's last value counts, so the values are
+/// paired as they stand when no name repeats, and through [`last_members`] when one does or that
+/// takes more than [`LOOKUPS_MAX`] lookups.
+fn pair_members<'a, A: Instance, B: Instance>(
+    p: &'a A::Object,
+    q: &'a B::Object,
+    pairs: &mut Vec<(&'a A, &'a B)>,
+) -> bool {
+    match p.len().cmp(&q.len()) {
+        Ordering::Equal => {
+            let start: usize = pairs.len();
+            let mut others = q.iter();
+            let mut lookups = 0..LOOKUPS_MAX;
+            let paired: bool = 'pairing: {
+                for (name, x) in p.iter() {
+                    // Two objects often list their members in the same order.
+                    let y: &B = match others.next() {
+                        Some((other, y)) if other == name => y,
+                        _ if lookups.next().is_none() => break 'pairing false,
+                        _ => match q.get(name) {
+                            Some(y) => y,
+                            None => return false,
+                        },
+                    };
+                    pairs.push((x, y));
+                }
+                true
+            };
+            // Once paired, `q` has every name of `p`. When those are all different they are, being
+            // as many, all the names of `q`, so `q` repeats none either.
+            if paired && (<A::Object as InstanceObject<A>>::UNIQUE_NAMES || !repeats_a_name::<A>(p))
+            {
+                return true;
+            }
+            pairs.truncate(start);
+        }
+        // The longer object equals the shorter only by repeating names.
+        Ordering::Greater => {
+            if <A::Object as InstanceObject<A>>::UNIQUE_NAMES || has_other_name::<A, B>(p, q) {
+                return false;
+            }
+        }
+        Ordering::Less => {
+            if <B::Object as InstanceObject<B>>::UNIQUE_NAMES || has_other_name::<B, A>(q, p) {
+                return false;
+            }
+        }
+    }
+    let p: Vec<(&str, &A)> = last_members(p);
+    let q: Vec<(&str, &B)> = last_members(q);
+    if p.len() != q.len() {
+        return false;
+    }
+    p.into_iter().zip(q).all(|((name, x), (other, y))| {
+        pairs.push((x, y));
+        name == other
+    })
+}
+
+/// The most names [`repeats_a_name`] finds a repeat among without sorting them.
+const UNSORTED_NAMES_MAX: usize = 256;
+
+/// The most names [`repeats_a_name`] compares with one another, which is then cheaper than
+/// hashing them.
+const COMPARED_NAMES_MAX: usize = 4;
+
+/// Whether two members of `object` share a name.
+#[inline]
+fn repeats_a_name<I: Instance>(object: &I::Object) -> bool {
+    if object.len() > COMPARED_NAMES_MAX {
+        return repeats_one_of_many_names::<I>(object);
+    }
+    object
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(at, (name, _))| object.iter().take(at).any(|(earlier, _)| earlier == name))
+}
+
+/// [`repeats_a_name`] for more than a few names.
+fn repeats_one_of_many_names<I: Instance>(object: &I::Object) -> bool {
+    if object.len() > UNSORTED_NAMES_MAX {
+        let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
+        names.sort_unstable();
+        return names.windows(2).any(|pair| pair[0] == pair[1]);
+    }
+    // One of 1024 bits per name: only a name whose bit is taken is compared with those before it.
+    let mut taken: [u64; 16] = [0; 16];
+    object.iter().enumerate().any(|(at, (name, _))| {
+        let slot: usize = name_slot(name, 64 - 10);
+        let (word, bit): (&mut u64, u64) = (&mut taken[slot / 64], 1 << (slot % 64));
+        let first: bool = *word & bit == 0;
+        *word |= bit;
+        !first && object.iter().take(at).any(|(earlier, _)| earlier == name)
+    })
+}
+
+/// Whether `object` has a name `other` lacks, as far as [`LOOKUPS_MAX`] lookups tell. A name at the
+/// same position in both is found without one.
+fn has_other_name<A: Instance, B: Instance>(object: &A::Object, other: &B::Object) -> bool {
+    let mut others = other.iter();
+    object
+        .iter()
+        .filter(|(name, _)| others.next().is_none_or(|(at, _)| at != *name))
+        .take(LOOKUPS_MAX)
+        .any(|(name, _)| !other.contains_key(name))
+}
+
+/// The members of `object` in the order of their names, of a repeated name only the last.
+fn last_members<I: Instance>(object: &I::Object) -> Vec<(&str, &I)> {
+    let mut members: Vec<(&str, &I)> = object.iter().collect();
+    // Stable, so the members of one name stay in their order.
+    members.sort_by_key(|(name, _)| *name);
+    members.dedup_by(|later, kept| {
+        let repeats: bool = later.0 == kept.0;
+        if repeats {
+            *kept = *later;
+        }
+        repeats
+    });
+    members
 }
 
 /// Tags that keep the hashes of different JSON kinds apart.
@@ -120,7 +257,7 @@ enum HashItem<'a, I> {
 /// A number that is a whole number within `i128` hashes as that integer (so `1` and `1.0`
 /// agree), any other number by its `f64` bits (default build) or its normalised decimal
 /// (`arbitrary-precision`); an object's entries are hashed in key order, so insertion order does
-/// not matter. Iterative.
+/// not matter, and of a repeated key only the last. Iterative.
 pub(crate) fn json_hash<I: Instance, H: Hasher>(value: &I, state: &mut H) {
     // The root is hashed without the stack, so a scalar never allocates.
     let mut stack: Vec<HashItem<'_, I>> = Vec::new();
@@ -152,9 +289,14 @@ pub(crate) fn json_hash<I: Instance, H: Hasher>(value: &I, state: &mut H) {
             }
             InstanceRef::Object(map) => {
                 HashTag::Object.hash(state);
-                map.len().hash(state);
-                let mut entries: Vec<(&str, &I)> = map.iter().collect();
-                entries.sort_unstable_by_key(|(key, _)| *key);
+                let entries: Vec<(&str, &I)> = if <I::Object as InstanceObject<I>>::UNIQUE_NAMES {
+                    let mut entries: Vec<(&str, &I)> = map.iter().collect();
+                    entries.sort_unstable_by_key(|(key, _)| *key);
+                    entries
+                } else {
+                    last_members(map)
+                };
+                entries.len().hash(state);
                 for (key, child) in entries.into_iter().rev() {
                     stack.push(HashItem::Value(child));
                     stack.push(HashItem::Key(key));
