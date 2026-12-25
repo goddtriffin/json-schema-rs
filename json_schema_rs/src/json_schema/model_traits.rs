@@ -576,8 +576,8 @@ impl PartialEq for JsonSchema {
 thread_local! {
     /// Schema objects and value containers being formatted with `Debug` on this thread.
     static DEBUG_DEPTH: Cell<usize> = const { Cell::new(0) };
-    /// Whether a schema is being serialized on this thread, its depth already checked.
-    static SERIALIZING: Cell<bool> = const { Cell::new(false) };
+    /// The schema being serialized on this thread, its depth already checked.
+    static SERIALIZING: Cell<Writing> = const { Cell::new(Writing::Nothing) };
 }
 
 /// One level of a schema being formatted with `Debug`; leaving it (by return or unwind) closes
@@ -752,7 +752,20 @@ impl fmt::Debug for JsonSchema {
 pub(crate) fn to_value_unchecked<T: Serialize + ?Sized>(
     schema: &T,
 ) -> Result<Value, serde_json::Error> {
-    let _serializing: Option<Serializing> = Serializing::enter();
+    let _serializing: Option<Serializing> = Serializing::enter(Writing::Schema);
+    serde_json::to_value(schema)
+}
+
+/// `schema` as a JSON value that reads back as the same model: unlike [`JsonSchema`]'s
+/// `Serialize`, it keeps the empty lists and maps the model holds. The fields serde never reads
+/// (`dialect_settings`, `openapi`) are not in it.
+///
+/// # Errors
+///
+/// `schema` nests past [`SCHEMA_NESTING_LIMIT`].
+pub(crate) fn to_value_as_held(schema: &JsonSchema) -> Result<Value, serde_json::Error> {
+    check_model_nesting(SchemaRef::Object(schema)).map_err(serde_json::Error::custom)?;
+    let _serializing: Option<Serializing> = Serializing::enter(Writing::AsHeld);
     serde_json::to_value(schema)
 }
 
@@ -768,20 +781,36 @@ fn entry<M: SerializeMap, T: Serialize + ?Sized>(
     }
 }
 
+/// How a schema is being serialized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writing {
+    /// None is.
+    Nothing,
+    /// Without the empty lists and maps, as `Serialize` writes one.
+    Schema,
+    /// With them ([`to_value_as_held`]).
+    AsHeld,
+}
+
 /// Marks this thread as serializing a schema whose depth is checked; leaving it (by return or
 /// unwind) clears the mark.
 struct Serializing(());
 
 impl Serializing {
     /// `None` when an enclosing schema on this thread is already being serialized.
-    fn enter() -> Option<Self> {
-        SERIALIZING.with(|serializing| (!serializing.replace(true)).then(|| Serializing(())))
+    fn enter(writing: Writing) -> Option<Self> {
+        SERIALIZING.with(|serializing| {
+            (serializing.get() == Writing::Nothing).then(|| {
+                serializing.set(writing);
+                Serializing(())
+            })
+        })
     }
 }
 
 impl Drop for Serializing {
     fn drop(&mut self) {
-        SERIALIZING.with(|serializing| serializing.set(false));
+        SERIALIZING.with(|serializing| serializing.set(Writing::Nothing));
     }
 }
 
@@ -791,7 +820,7 @@ impl Drop for Serializing {
 /// the outermost schema checks the whole tree first, so the recursion below it is bounded.
 impl Serialize for JsonSchema {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let _serializing: Option<Serializing> = match Serializing::enter() {
+        let _serializing: Option<Serializing> = match Serializing::enter(Writing::Schema) {
             Some(serializing) => {
                 check_model_nesting(SchemaRef::Object(self)).map_err(S::Error::custom)?;
                 Some(serializing)
@@ -836,16 +865,18 @@ impl Serialize for JsonSchema {
             dialect_settings: _,
             openapi: _,
         } = self;
+        let as_held: bool = SERIALIZING.with(|writing| writing.get() == Writing::AsHeld);
         let mut map: S::SerializeMap = serializer.serialize_map(None)?;
-        let defs: Option<&BTreeMap<String, Schema>> = defs.as_ref().filter(|m| !m.is_empty());
+        let defs: Option<&BTreeMap<String, Schema>> =
+            defs.as_ref().filter(|m| as_held || !m.is_empty());
         let definitions: Option<&BTreeMap<String, Schema>> =
-            definitions.as_ref().filter(|m| !m.is_empty());
+            definitions.as_ref().filter(|m| as_held || !m.is_empty());
         let properties: Option<&BTreeMap<String, Schema>> =
             Some(properties).filter(|m| !m.is_empty());
-        let required: Option<&Vec<String>> = required.as_ref().filter(|r| !r.is_empty());
-        let all_of: Option<&Vec<Schema>> = all_of.as_ref().filter(|l| !l.is_empty());
-        let any_of: Option<&Vec<Schema>> = any_of.as_ref().filter(|l| !l.is_empty());
-        let one_of: Option<&Vec<Schema>> = one_of.as_ref().filter(|l| !l.is_empty());
+        let required: Option<&Vec<String>> = required.as_ref().filter(|r| as_held || !r.is_empty());
+        let all_of: Option<&Vec<Schema>> = all_of.as_ref().filter(|l| as_held || !l.is_empty());
+        let any_of: Option<&Vec<Schema>> = any_of.as_ref().filter(|l| as_held || !l.is_empty());
+        let one_of: Option<&Vec<Schema>> = one_of.as_ref().filter(|l| as_held || !l.is_empty());
         entry(&mut map, "$schema", schema.as_ref())?;
         entry(&mut map, "$id", id.as_ref())?;
         entry(&mut map, "$ref", ref_.as_ref())?;

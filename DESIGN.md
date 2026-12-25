@@ -361,10 +361,17 @@ keywords.
 - **An array `items` is left to the compiler**, in 2020-12 too, where it is not a schema: reverse codegen
   reads draft-less standalone documents, whose tuple `items` a 2020-12 default would otherwise refuse.
 - **A model read straight through serde** (`serde_json::from_str::<Schema>`) or built in code skips the
-  walk. Codegen runs it on each such input (in the draft its `$schema` and `dialect_settings` give) and
-  returns `CodeGenError::InvalidSchema` in the input's `Batch` error; a quick scan of the typed tree
-  skips the copy and the walk when nothing could be wrong. The compiler checks the same table when it
-  compiles it.
+  walk. Codegen reads each input as parsing would (`read_unparsed_model`, in the draft its `$schema` and
+  `dialect_settings` give) and returns `CodeGenError::InvalidSchema` in the input's `Batch` error. The
+  registry does the same for a document with a draft-3 resource (`RegistryError::InvalidKeywordValue`),
+  whose forms must be rewritten before it is compiled ([Draft 3](#draft-3)), in the draft it resolved: a
+  document without `$schema` is read in that of the resource that refers to it.
+  - *Only a model that needs it is copied.* A read-only pass first looks for a value the walk would refuse
+    or rewrite, with the walk's own tables. A parsed model has none, so it costs that pass. Rejected: a mark
+    on parsed models, which a model changed after parsing would still carry.
+  - *In the other drafts the validator relies on the compiler*, which checks the same table for the types of
+    the values and only in the schemas it reaches: a `multipleOf` of 0, or a wrong value in an unused
+    definition, is refused by parsing and codegen but not by the validator.
 
 #### Nesting limit
 
@@ -453,7 +460,9 @@ with no scan of the text. Lenient parsing goes straight from text to the model a
 goes through a `Value`, because the dialect must be known before unknown keys are rejected.
 - **A model the parser never saw** (read straight through serde, or built in code) keeps a boolean bound in
   `extensions`; the compiler reads it there under `BooleanModifier` with the same rules, so
-  `{"minimum": 100, "exclusiveMinimum": true}` rejects 100 whichever way the model was made.
+  `{"minimum": 100, "exclusiveMinimum": true}` rejects 100 whichever way the model was made. Codegen
+  rewrites it first ([Keyword values](#keyword-values)), one without its bound included, so the types are
+  the parsed schema's.
 
 #### Draft 3
 
@@ -487,8 +496,15 @@ model holds, so the validator and codegen see draft 4:
 - **What it costs.** Error and keyword locations point at the rewritten keywords (`/allOf/0`, `/anyOf/1`,
   `/not`); serialising the model writes draft 4's forms; a JSON Pointer `$ref` into `/extends`, `/type/1`
   or `/disallow` no longer resolves; a boolean `required` beside `$ref` is lifted anyway (as
-  python-jsonschema does). A model read straight through serde or built in code keeps draft 3's forms as
-  unknown keywords.
+  python-jsonschema does).
+- **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords. The
+  registry and codegen rewrite and check a copy of it ([Keyword values](#keyword-values)), so it means and
+  is refused what the parsed document is. The copy is written with its empty lists and maps, which
+  serialising a schema otherwise leaves out: an `anyOf` of `[]` allows nothing. The registry looks for the
+  forms only in a document with a draft-3 resource, so other documents pay one look at each resource's
+  flags. A count written `2.0` is lost before that: the typed model holds 2. In a model read with lenient
+  booleans, a `type` holding `{}` or `{"not": {}}` is left as it is: the parser may have written it for a
+  boolean.
 - **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
   field is `serde_json::Value`.
 
@@ -508,9 +524,12 @@ validation and codegen then see only JSON Schema.
   loudly instead of silently becoming a schema that accepts everything. The default parse path skips the
   rewrite entirely.
 - **Which schemas become types.** Every entry of `components/schemas` moves to the draft's container
-  (`definitions` for 3.0, `$defs` for 3.1+), so each becomes a type named by its key, the same as a
-  definitions bundle. A `#/components/schemas/...` `$ref` is rewritten to the container; other refs are
-  kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
+  (`definitions` for 3.0, `$defs` for 3.1+, or `definitions` when the dialect is a draft before 2019-09,
+  where a schema under `$defs` would be the value of an unknown keyword: neither checked nor normalised),
+  so each becomes a type named by its key, the same as a definitions bundle. A
+  `#/components/schemas/...` `$ref` is rewritten to the container; other refs are kept. The rewrite walks
+  only the subschema positions of the Schema Object's draft and of the dialect's (an array `items`,
+  `extends`), so a `const`, `enum` or `example` holding
   a `$ref`-shaped value is untouched: data stays exactly as written, since an `enum` compares against it. A
   `$ref` may name such a value (`#/components/schemas/E/enum/0`), and the registry reads a ref's target as a
   schema. When rewriting it as one would change it (a ref inside follows the container, or its `nullable`
@@ -675,8 +694,8 @@ validation and codegen then see only JSON Schema.
   document, and the parsed model is cloned under the others, so the output is the same as reading each use. The
   model still holds one copy per use, so memory grows with uses times schema size. A document with an
   error in a schema is parsed again with every copy in place, so that each use reports it. So is one whose
-  definitions stay raw JSON, with no parsed model to clone: in a draft where `$defs` (or `definitions`) is
-  not a keyword, one definition that is no schema (`null`) leaves them all unparsed.
+  definitions stay raw JSON, with no parsed model to clone: under an unknown `$schema`, whose keywords are
+  not checked at parse time, one definition that is no schema (`null`) leaves them all unparsed.
 
   A `paths` that is not an object is `OpenApiError::InvalidPaths`, a `webhooks` that is not an object
   `OpenApiError::InvalidWebhooks`; naming the setting under JSON Schema input is
@@ -1453,7 +1472,8 @@ Spec: [2020-12 core §10.2.2.1–3](https://json-schema.org/draft/2020-12/draft-
     the base gives keys it does not name (its `additionalProperties`, else any value), and under
     `additionalProperties: false` it is no field. Typing it by its branch would reject valid instances
     (`{"kind": "b", "x": 5}` when `then` makes `x` a string and `if` fails).
-  - The raw `then` / `else` are parsed once before the walk, each in its resource's draft.
+  - The raw `then` / `else` are parsed once before the walk, each in its resource's draft (a resource
+    embedded in one in its own), with the settings the document was parsed with.
 
 Draft differences: from draft 7; in drafts 4 and 6 they are unknown keywords and ignored by both the
 validator and codegen.
@@ -1557,8 +1577,8 @@ Spec: [2020-12 core §10.3.2.2](https://json-schema.org/draft/2020-12/draft-bhut
     pattern, or an absent / `true` `additionalProperties`, allows any value (`serde_json::Value`).
   - Every pattern `false` and `additionalProperties: false`: no unnamed key is valid, so the struct denies
     unknown fields.
-  - A pattern's schema is parsed in its resource's draft, and a pattern makes the schema an object type as
-    `properties` does.
+  - A pattern's schema is parsed as a raw `then` is (see [if / then / else](#if--then--else)), and a
+    pattern makes the schema an object type as `properties` does.
 
 Draft differences: none from draft 4.
 

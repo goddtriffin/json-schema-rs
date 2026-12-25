@@ -44,7 +44,7 @@ pub enum CodeGenError {
     /// `$ref` could not be resolved.
     RefResolution { ref_str: String, reason: String },
     /// A subschema kept raw by the schema model (`then` / `else`, a `patternProperties` value or
-    /// an `x-rust-type` `parameters` entry) does not parse as a schema.
+    /// an `x-rust-type` `parameters` entry) does not parse as a schema; `reason` names the keyword.
     InvalidSubschema { reason: String },
     /// The schema's `$ref` registry could not be built: every problem found (a `$ref` that does
     /// not resolve, a duplicate `$id` or anchor, an unsupported vocabulary, ...), one per line
@@ -83,7 +83,7 @@ impl fmt::Display for CodeGenError {
                 write!(f, "could not resolve $ref \"{ref_str}\": {reason}")
             }
             CodeGenError::InvalidSubschema { reason } => {
-                write!(f, "invalid then / else subschema: {reason}")
+                write!(f, "invalid subschema: {reason}")
             }
             CodeGenError::Registry(e) => write!(f, "{e}"),
             CodeGenError::InvalidSchema(e) => write!(f, "invalid schema: {e}"),

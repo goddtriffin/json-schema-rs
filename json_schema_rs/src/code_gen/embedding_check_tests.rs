@@ -51,7 +51,7 @@ fn check_generation(
         .retriever(retriever.clone())
         .settings(settings.clone());
     let caching: CachingRetriever<'_> = input.caching_retriever();
-    let Ok(registry) = input.registry_builder(0, &caching).build(schema) else {
+    let Ok(registry) = input.registry_builder(0, &[schema], &caching).build(schema) else {
         return;
     };
     let registries: [Registry<'_>; 1] = [registry];
