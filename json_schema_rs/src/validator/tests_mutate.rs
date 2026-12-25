@@ -429,6 +429,43 @@ fn coerce_arrays_wraps_scalar_in_array() {
     assert_eq!(expected, actual);
 }
 
+/// Each nested array the schema asks for is added, and the scalar converted inside the last.
+#[test]
+fn coerce_arrays_wraps_once_per_nested_array() {
+    let expected: (bool, Value) = (true, json!([[[5]]]));
+    let actual: (bool, Value) = run(
+        &coerce_arrays(),
+        r#"{"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}}"#,
+        json!("5"),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// One schema applying at two levels in a row is not recursion.
+#[test]
+fn coerce_arrays_wraps_through_a_schema_shared_by_two_levels() {
+    let expected: (bool, Value) = (true, json!([[5]]));
+    let actual: (bool, Value) = run(
+        &coerce_arrays(),
+        r##"{"$ref":"#/$defs/list","items":{"$ref":"#/$defs/list","items":{"type":"integer"}},
+            "$defs":{"list":{"type":"array"}}}"##,
+        json!("5"),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A level that takes neither the scalar nor an array ends the wrapping there.
+#[test]
+fn coerce_arrays_wraps_down_to_a_level_that_refuses_the_scalar() {
+    let expected: (bool, Value) = (false, json!([["a"]]));
+    let actual: (bool, Value) = run(
+        &coerce_arrays(),
+        r#"{"type":"array","items":{"type":"array","items":{"type":"object"}}}"#,
+        json!("a"),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn coerce_arrays_unwraps_single_item_array() {
     let expected: (bool, Value) = (true, json!({"a": 5, "b": "x"}));

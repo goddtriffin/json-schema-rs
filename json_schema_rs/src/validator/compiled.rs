@@ -153,7 +153,7 @@ impl fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 /// The index of a [`Node`] in a [`CompiledSchema`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct NodeId(u32);
 
 impl NodeId {

@@ -659,7 +659,7 @@ fn validate_args(command: Command) -> Command {
                 .value_name("MODE")
                 .value_parser(["scalars", "arrays"])
                 .conflicts_with("output")
-                .help("Convert each value to a type its schema asks for before validating (\"5\" to 5, \"true\" to true, 1 to \"1\", \"\" to null; arrays also wraps a scalar into [x] and unwraps a one-item array). With several allowed types, the first that works in the fixed order string, number/integer, boolean, null wins, whatever order the schema lists them in: \"1\" under {\"type\":[\"integer\",\"boolean\"]} becomes 1. Print the payload as changed to stdout when it conforms. Only schemas that apply whatever the payload holds change it, not anyOf, oneOf, not or if/then/else branches"),
+                .help("Convert each value to a type its schema asks for before validating (\"5\" to 5, \"true\" to true, 1 to \"1\", \"\" to null; arrays also wraps a scalar into [x], unless a recursive schema asks for arrays without end, and unwraps a one-item array). With several allowed types, the first that works in the fixed order string, number/integer, boolean, null wins, whatever order the schema lists them in: \"1\" under {\"type\":[\"integer\",\"boolean\"]} becomes 1. Print the payload as changed to stdout when it conforms. Only schemas that apply whatever the payload holds change it, not anyOf, oneOf, not or if/then/else branches"),
         )
         .arg(
             Arg::new("remove-additional")
