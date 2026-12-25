@@ -83,6 +83,13 @@ impl CodeGenBackend for RustBackend {
                     })
             })
             .collect::<CodeGenResult<Vec<Registry<'_>>>>()?;
+        // A custom metaschema based on draft 3 is known only to the registry, which then read the
+        // root itself.
+        let schemas: Vec<&Schema> = registries
+            .iter()
+            .zip(schemas)
+            .map(|(registry, given)| registry.owned_root().unwrap_or(given))
+            .collect();
         let (mut graph, sets, _): (TypeGraph, Option<Vec<EmbeddedSet>>, Vec<TypeId>) =
             prepare_graph(&schemas, &registries, input.retrieval_settings(), settings)?;
         let mut plan: Plan = Plan::new(&mut graph, settings)?;

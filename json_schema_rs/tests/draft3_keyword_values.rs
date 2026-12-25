@@ -2,11 +2,12 @@
 //! checked wherever draft 3 reads a schema, whatever keywords sit beside them, and nowhere else.
 
 use json_schema_rs::{
-    CodeGenError, CodeGenSettings, CompiledSchema, DialectSettings, FormatMode, InputFormat,
-    JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry, RegistryBuilder, RegistryError,
-    Schema, SpecVersion, generate_rust, validate,
+    CodeGenError, CodeGenInput, CodeGenSettings, CompiledSchema, DialectSettings, FormatMode,
+    GenerateRustOutput, InputFormat, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry,
+    RegistryBuilder, RegistryError, Schema, SpecVersion, generate_rust, validate,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const DRAFT3: &str = "http://json-schema.org/draft-03/schema#";
 
@@ -848,5 +849,52 @@ fn an_unparsed_schema_with_a_boolean_bound_generates_the_parsed_code() {
             actual.push((document.clone(), generated(&unparsed(&document))));
         }
     }
+    assert_eq!(expected, actual);
+}
+
+/// A custom metaschema based on draft 3.
+const CUSTOM: &str = "http://example.com/metaschema";
+
+/// Codegen reads each input in the draft it is read in: a custom metaschema based on draft 3
+/// (which only the registry knows) for the inputs that name it.
+#[test]
+fn codegen_reads_an_unparsed_input_in_the_draft_the_registry_gives_it() {
+    let custom: &str = CUSTOM;
+    let form: Value = json!({"properties": {"a": {"type": "string", "required": true}}});
+    let canonical: Value = json!({"properties": {"a": {"type": "string"}}, "required": ["a"]});
+    let with = |draft: &str, title: &str, schema: &Value| -> Value {
+        let mut schema: Value = schema.clone();
+        schema["$schema"] = json!(draft);
+        schema["title"] = json!(title);
+        schema
+    };
+    let code = |documents: [Value; 2]| -> Vec<Vec<u8>> {
+        let schemas: [Schema; 2] = documents.map(|document: Value| unparsed(&document));
+        let input: CodeGenInput<'_> = CodeGenInput::new()
+            .schema_at("http://example.com/root", &schemas[0])
+            .schema_at(OTHER, &schemas[1])
+            .retriever(HashMap::from([(
+                CUSTOM.to_string(),
+                json!({"$schema": DRAFT3}),
+            )]));
+        let output: GenerateRustOutput =
+            generate_rust(input, &CodeGenSettings::default()).expect("code");
+        output.shared.into_iter().chain(output.per_schema).collect()
+    };
+    let refers: Value = json!({"properties": {"b": {"$ref": OTHER}}});
+    let expected: Vec<Vec<Vec<u8>>> = vec![
+        code([
+            with(custom, "Root", &refers),
+            with(custom, "Other", &canonical),
+        ]),
+        code([
+            with(custom, "Root", &canonical),
+            with(custom, "Other", &canonical),
+        ]),
+    ];
+    let actual: Vec<Vec<Vec<u8>>> = vec![
+        code([with(custom, "Root", &refers), with(custom, "Other", &form)]),
+        code([with(custom, "Root", &form), with(custom, "Other", &form)]),
+    ];
     assert_eq!(expected, actual);
 }

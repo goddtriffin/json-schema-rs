@@ -3502,6 +3502,16 @@ impl<'a> Registry<'a> {
         self.documents[0].root.schema_ref()
     }
 
+    /// The root schema when the registry holds its own: the one it was given had to be read (see
+    /// [`Builder::add_document`]), or it was built with [`RegistryBuilder::build_owned`].
+    #[cfg(feature = "codegen")]
+    pub(crate) fn owned_root(&self) -> Option<&Schema> {
+        match &self.documents[0].root {
+            DocumentRoot::Borrowed(_) => None,
+            DocumentRoot::Owned(schema) => Some(schema),
+        }
+    }
+
     /// The scope to evaluate the root schema in (pass it to [`Registry::enter`] with the root).
     #[must_use]
     pub fn root_scope(&self) -> Scope {
