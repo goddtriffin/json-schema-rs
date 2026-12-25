@@ -58,7 +58,7 @@ impl CodeGenBackend for RustBackend {
                 let Some(root) = schema.as_object() else {
                     return Ok(None);
                 };
-                read_unparsed_model(root).map_err(|errors| CodeGenError::Batch {
+                read_unparsed_model(root, None).map_err(|errors| CodeGenError::Batch {
                     index,
                     source: Box::new(CodeGenError::InvalidSchema(errors)),
                 })

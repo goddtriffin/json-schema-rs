@@ -106,6 +106,28 @@ pub(crate) fn normalize(root: &mut Value, dialect: Dialect, settings: &JsonSchem
     }
 }
 
+/// Whether [`normalize`] rewrites `value` under `key` in a schema object read in draft 3: a form
+/// only draft 3 has, with that form's shape.
+pub(crate) fn is_form(key: &str, value: &Value) -> bool {
+    match key {
+        "type" => matches!(
+            classify(value, Unknown::MatchesAll),
+            Types::Any | Types::Union(_)
+        ),
+        "required" => value.is_boolean(),
+        "dependencies" => value
+            .as_object()
+            .is_some_and(|dependencies| dependencies.values().any(Value::is_string)),
+        "extends" => match value {
+            Value::Array(items) => items.iter().all(Value::is_object),
+            value => value.is_object(),
+        },
+        "disallow" => !matches!(classify(value, Unknown::MatchesNothing), Types::Invalid),
+        "divisibleBy" => value.as_number().is_some_and(number::is_positive),
+        _ => false,
+    }
+}
+
 /// Rewrites the draft-3 forms of one schema object.
 fn rewrite(map: &mut Map<String, Value>, dialect: Dialect, settings: &JsonSchemaSettings) {
     lift_required(map, dialect, settings);
@@ -487,6 +509,49 @@ mod tests {
         });
         let expected: Value = document.clone();
         let actual: Value = normalized(document);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_form_is_a_value_that_is_rewritten() {
+        let values: Vec<Value> = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-1),
+            json!(2),
+            json!("any"),
+            json!("string"),
+            json!("custom"),
+            json!([]),
+            json!(["string"]),
+            json!(["string", "string"]),
+            json!(["string", "any"]),
+            json!(["string", "custom"]),
+            json!(["string", 7]),
+            json!([{}]),
+            json!([{}, "null"]),
+            json!([{}, true]),
+            json!({}),
+            json!({"a": "b"}),
+            json!({"a": ["b"], "c": {}}),
+            json!({"a": 1}),
+        ];
+        let mut expected: Vec<(Value, bool)> = Vec::new();
+        let mut actual: Vec<(Value, bool)> = Vec::new();
+        for key in Dialect::for_spec_version(SpecVersion::Draft03)
+            .keywords()
+            .iter()
+            .map(|keyword| keyword.name)
+        {
+            for value in &values {
+                let document: Value = json!({ key: value });
+                let rewritten: bool = normalized(document.clone()) != document;
+                expected.push((document.clone(), rewritten));
+                actual.push((document, is_form(key, value)));
+            }
+        }
         assert_eq!(expected, actual);
     }
 

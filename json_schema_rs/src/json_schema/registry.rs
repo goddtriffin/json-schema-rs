@@ -1632,9 +1632,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     ) {
         let before: Lengths = self.lengths();
         self.discover_document(uri.clone(), root, inherited, kind);
-        // A model that was not parsed may hold draft 3's own forms, which parsing rewrites, and
-        // values it refuses: it is read as parsing would, and discovered again if that rewrote
-        // it. Only a document with a draft-3 resource needs it.
+        // A model that was not parsed, or was parsed in another draft than the one it is read in
+        // here, may hold draft 3's own forms, which parsing rewrites, and values it refuses: it
+        // is read as parsing would, and discovered again if that rewrote it. Only a document
+        // with a draft-3 resource needs it.
         if self.too_deep.is_some()
             || !self.registry.resources[before.resources..]
                 .iter()
@@ -1646,7 +1647,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let Some(schema) = document.root.schema_ref().as_object() else {
             return;
         };
-        match read_unparsed_model(schema) {
+        // The document's own resource, in the dialect discovery gave it.
+        let dialect: Dialect = self.registry.resources[before.resources].dialect;
+        match read_unparsed_model(schema, Some(dialect)) {
             Ok(None) => {}
             Ok(Some(schema)) => {
                 self.forget_since(before);
