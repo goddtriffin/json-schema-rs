@@ -910,6 +910,15 @@ enum Entered {
     Data(Vec<String>),
 }
 
+impl Entered {
+    /// The JSON Pointer of the value from the document's root.
+    fn pointer(&self) -> &[String] {
+        match self {
+            Entered::Unknown(pointer) | Entered::Data(pointer) => pointer,
+        }
+    }
+}
+
 /// How a document entered a [`Registry`] (see [`Registry::embeddable_documents`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegistryDocumentKind {

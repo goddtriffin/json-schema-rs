@@ -1226,7 +1226,7 @@ documents the validator uses.
 - **Draft 3–7 root with `$ref`.** It ignores what is beside it, the `$id` and the `definitions` that hold the
   embedded documents included, so the `$ref` moves into `allOf` (`extends` in draft 3): same verdict, error
   locations gain `/allOf/0`. The other siblings must stay ignored: they are dropped, or, when a reference in
-  use leads into one, become a schema of their own in `definitions`, which applies to nothing yet reads as
+  use needs them, become a schema of their own in `definitions`, which applies to nothing yet reads as
   before (same base URI, anchors and nested ids; their ignored `$id` goes), and a JSON Pointer into them gains
   its place:
 
@@ -1236,8 +1236,11 @@ documents the validator uses.
    "definitions": {"ref-siblings": {"allOf": [{"type": "string"}]}, …}}
   ```
 
-  A reference is in use unless it is beside a root `$ref` whose siblings no reference in use leads into, so a
-  bundle holds no siblings it does not need. A document keeps all of them or none: which nested ids and
+  A reference in use needs them when it leads into one, or into an unknown keyword (or other value only a
+  `$ref` makes a schema) that a reference in them enters too: `"$ref": "#foo"` finds `foo` in
+  `definitions/b/x-u` only because `properties` holds a pointer into `x-u`. They are kept then even when
+  another reference in use enters that keyword, which costs size, never a verdict. A reference is in use unless
+  it is beside a root `$ref` whose siblings no reference in use needs. A document keeps all of them or none: which nested ids and
   anchors the registry knows can depend on the references in any of them (*Schemas inside unknown keywords*).
   `definitions` stays where it is, and so do the references into it. Rejected: leaving the root document as it
   is, since a reader that ignores every sibling of `$ref` does not see the embedded documents.
