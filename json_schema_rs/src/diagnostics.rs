@@ -13,8 +13,11 @@
 //! warning[JSRS02001] unknown-keyword: /minLenght: "minLenght" is not a draft 2020-12 keyword, so it is ignored; did you mean "minLength"?
 //! ```
 //!
-//! [`ALL`] serializes to JSON (each entry's `code`, `name`, `area`, `severity`, `lifecycle` and
-//! `summary`) for tools that read the registry. Why: DESIGN.md, *Diagnostics*.
+//! [`Diagnostic::fix`] says what to change, and [`Diagnostic::example`] shows input that reports the
+//! diagnostic and the same input fixed, where a test can check one.
+//!
+//! [`ALL`] serializes to JSON (each entry's `code`, `name`, `area`, `severity`, `lifecycle`,
+//! `summary`, `fix` and `example`) for tools that read the registry. Why: DESIGN.md, *Diagnostics*.
 //!
 //! ```
 //! use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
@@ -28,7 +31,8 @@
 //! assert_eq!(Some(diagnostic), diagnostics::find("jsrs04015"));
 //! ```
 
-use serde::Serialize;
+use serde::ser::SerializeStruct as _;
+use serde::{Serialize, Serializer};
 use std::fmt;
 
 /// The part of the library a diagnostic comes from: the first two digits of its code.
@@ -119,7 +123,7 @@ pub enum Lifecycle {
 }
 
 /// One entry of the registry: a kind of error or warning, with its permanent code and name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Diagnostic {
     /// `JSRS`, the two-digit [`Area`], then a three-digit number: `JSRS02001`.
@@ -136,15 +140,10 @@ pub struct Diagnostic {
     pub lifecycle: Lifecycle,
     /// What it means, in one sentence.
     pub summary: &'static str,
-    /// How to fix it, in a sentence or two, where the registry has one.
-    pub fix: Option<&'static str>,
-    /// Input that reports it, and the same input fixed, where the registry has one. A test checks
-    /// that the failing input reports this diagnostic and the fixed one does not.
-    pub example: Option<Example>,
 }
 
 /// Input that reports a diagnostic, and the same input fixed: what its page on jsonschemars.com
-/// shows. Each text is a JSON document.
+/// shows. A test runs every one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -179,9 +178,83 @@ pub enum Example {
         /// The text of an instance that is read and that the schema accepts.
         fixed: &'static str,
     },
+    /// Rust source a derive, `json_schema_to_rust!` or `rust_to_json_schema` refuses, and the
+    /// source fixed.
+    #[non_exhaustive]
+    Rust {
+        /// The source that reports it.
+        failing: &'static str,
+        /// The source fixed.
+        fixed: &'static str,
+    },
+    /// A `jsonschemars` command line that reports it, and the command line fixed, with the same
+    /// files.
+    #[non_exhaustive]
+    Command {
+        /// The files the commands read.
+        files: &'static [ExampleFile],
+        /// The command line that reports it.
+        failing: &'static str,
+        /// The command line fixed.
+        fixed: &'static str,
+    },
+    /// A `jsonschemars` command line that reports it because of one file it reads, and that file
+    /// fixed.
+    #[non_exhaustive]
+    File {
+        /// The command line.
+        command: &'static str,
+        /// The files the command reads that stay as they are.
+        files: &'static [ExampleFile],
+        /// The path of the file that is fixed.
+        path: &'static str,
+        /// The text of the file that reports it.
+        failing: &'static str,
+        /// The text of the file fixed.
+        fixed: &'static str,
+    },
+}
+
+/// A file an [`Example`]'s command line reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[non_exhaustive]
+pub struct ExampleFile {
+    /// Its path, relative to the directory the command runs in.
+    pub path: &'static str,
+    /// Its text.
+    pub text: &'static str,
+}
+
+/// What a registry entry says beyond its [`Diagnostic`]. Kept apart, and read only by
+/// [`Diagnostic::fix`] and [`Diagnostic::example`], so a program that calls neither (generated
+/// code, the CLI, the playground's wasm) does not hold these texts.
+struct Help {
+    code: &'static str,
+    fix: &'static str,
+    example: Option<Example>,
 }
 
 impl Diagnostic {
+    /// Its help, which every entry has.
+    fn help(&self) -> &'static Help {
+        HELP.iter()
+            .find(|help: &&Help| help.code == self.code)
+            .expect("only the registry builds a diagnostic, each with its help")
+    }
+
+    /// How to fix it, in a sentence or two.
+    #[must_use]
+    pub fn fix(&self) -> &'static str {
+        self.help().fix
+    }
+
+    /// Input that reports it, and the same input fixed. `None` where no input alone shows it (it
+    /// takes a network failure, a caller's own Rust code or a bug, say).
+    #[must_use]
+    pub fn example(&self) -> Option<Example> {
+        self.help().example
+    }
+
     /// The page that explains it: `https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword`.
     #[must_use]
     pub fn url(&self) -> String {
@@ -212,6 +285,23 @@ impl Diagnostic {
             severity,
             message,
         }
+    }
+}
+
+/// The entry as JSON: its fields, its `fix` and its `example` (`null` for none).
+impl Serialize for Diagnostic {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let help: &Help = self.help();
+        let mut entry: S::SerializeStruct = serializer.serialize_struct("Diagnostic", 8)?;
+        entry.serialize_field("code", self.code)?;
+        entry.serialize_field("name", self.name)?;
+        entry.serialize_field("area", &self.area)?;
+        entry.serialize_field("severity", &self.severity)?;
+        entry.serialize_field("lifecycle", &self.lifecycle)?;
+        entry.serialize_field("summary", self.summary)?;
+        entry.serialize_field("fix", help.fix)?;
+        entry.serialize_field("example", &help.example)?;
+        entry.end()
     }
 }
 
@@ -315,12 +405,13 @@ pub(crate) fn find_number(number: u16) -> Option<&'static Diagnostic> {
         .find(|diagnostic: &&Diagnostic| code_number(diagnostic.code) == number)
 }
 
-/// Declares each entry as a constant and lists them all in [`ALL`], in code order.
+/// Declares each entry as a constant, lists them all in [`ALL`], in code order, and their help in
+/// [`HELP`]. An entry without a fix does not compile.
 macro_rules! registry {
     (@option) => { None };
     (@option $value:expr) => { Some($value) };
     ($($ident:ident: $code:literal, $name:literal, $severity:ident, $lifecycle:ident, $summary:literal
-        $(, fix: $fix:literal)? $(, example: $example:expr)?;)*) => {
+        , fix: $fix:literal $(, example: $example:expr)?;)*) => {
         $(
             #[doc = concat!("`", $code, "` `", $name, "`: ", $summary)]
             pub const $ident: &Diagnostic = &Diagnostic {
@@ -330,13 +421,18 @@ macro_rules! registry {
                 severity: Severity::$severity,
                 lifecycle: Lifecycle::$lifecycle,
                 summary: $summary,
-                fix: registry!(@option $($fix)?),
-                example: registry!(@option $($example)?),
             };
         )*
 
         /// Every entry, retired ones included, in code order.
         pub const ALL: &[&Diagnostic] = &[$($ident),*];
+
+        /// Every entry's help.
+        static HELP: &[Help] = &[$(Help {
+            code: $code,
+            fix: $fix,
+            example: registry!(@option $($example)?),
+        }),*];
     };
 }
 
@@ -351,7 +447,14 @@ registry! {
         };
     DISALLOWED_UNKNOWN_KEYWORD: "JSRS01002", "disallowed-unknown-keyword", Error, Active,
         "Strict parsing rejects a key the schema's draft does not define.",
-        fix: "Correct or remove the key, or parse without strict keyword checking if the schema uses keywords of its own.";
+        fix: "Correct or remove the key, or parse without strict keyword checking if the schema uses keywords of its own.",
+        example: Example::File {
+            command: "jsonschemars validate --schema schema.json --payload user.json --jss-disallow-unknown-fields",
+            files: &[ExampleFile { path: "user.json", text: r#"{"name": "Ada"}"# }],
+            path: "schema.json",
+            failing: r#"{"type": "object", "x-owner": "accounts"}"#,
+            fixed: r#"{"type": "object"}"#,
+        };
     INVALID_KEYWORD_VALUE: "JSRS01003", "invalid-keyword-value", Error, Active,
         "A keyword's value is not of the type or shape its draft allows.",
         fix: "Give the keyword a value of the type its draft defines (a number for `minLength`, an array of strings for `required`).",
@@ -361,10 +464,25 @@ registry! {
         };
     READ_FAILED: "JSRS01004", "read-failed", Error, Active,
         "A file or stdin could not be read.",
-        fix: "Check that the path exists and is readable, or that stdin is open.";
+        fix: "Check that the path exists and is readable, or that stdin is open.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: "jsonschemars generate rust users.json -o out",
+            fixed: "jsonschemars generate rust user.json -o out",
+        };
     UNKNOWN_SCHEMA_URI: "JSRS01005", "unknown-schema-uri", Error, Active,
         "`$schema` names no known draft or metaschema, and unknown ones are rejected.",
-        fix: "Set `$schema` to a draft's metaschema URI (such as `https://json-schema.org/draft/2020-12/schema`), register the custom metaschema, or allow unknown `$schema` URIs to fall back to the default draft.";
+        fix: "Set `$schema` to a draft's metaschema URI (such as `https://json-schema.org/draft/2020-12/schema`), register the custom metaschema, or allow unknown `$schema` URIs to fall back to the default draft.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --jss-unknown-schema-uri reject",
+            files: &[],
+            path: "user.json",
+            failing: r#"{"$schema": "https://example.com/my-dialect", "type": "object"}"#,
+            fixed: r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object"
+}"#,
+        };
     UNKNOWN_SCHEMA_URI_FALLBACK: "JSRS01006", "unknown-schema-uri-fallback", Warning, Active,
         "`$schema` names no known draft or metaschema, so the default draft's rules apply.",
         fix: "Set `$schema` to a draft's metaschema URI (such as `https://json-schema.org/draft/2020-12/schema`), or register the custom metaschema it names.",
@@ -374,10 +492,22 @@ registry! {
         };
     UNSUPPORTED_DRAFT: "JSRS01007", "unsupported-draft", Warning, Active,
         "The draft (00 to 02) has no rule set of its own, so draft 4's rules apply.",
-        fix: "Move the schema to draft 4 or later, and set `$schema` to match.";
+        fix: "Move the schema to draft 4 or later, and set `$schema` to match.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: "jsonschemars generate rust user.json -o out --jss-default-spec-version draft-02",
+            fixed: "jsonschemars generate rust user.json -o out --jss-default-spec-version draft-04",
+        };
     METASCHEMA_VIOLATION: "JSRS01008", "metaschema-violation", Error, Active,
         "The schema does not conform to its draft's metaschema.",
-        fix: "Correct the keyword the message names so the schema conforms to its draft's metaschema.";
+        fix: "Correct the keyword the message names so the schema conforms to its draft's metaschema.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --jss-metaschema-check validate",
+            files: &[],
+            path: "user.json",
+            failing: r#"{"type": "object", "required": ["name", "name"]}"#,
+            fixed: r#"{"type": "object", "required": ["name"]}"#,
+        };
     SCHEMA_NESTING_LIMIT: "JSRS01009", "schema-nesting-limit", Error, Active,
         "The schema nests deeper than the parser reads.",
         fix: "Flatten the schema: move deeply nested subschemas into `$defs` and refer to them with `$ref`.";
@@ -389,45 +519,182 @@ registry! {
         fix: "Use one of `null`, `boolean`, `object`, `array`, `number`, `string` and `integer`.";
     OPENAPI_MISSING_VERSION: "JSRS01012", "openapi-missing-version", Error, Active,
         "An OpenAPI document has no `openapi` version.",
-        fix: "Add the `openapi` field with the document's version, such as `3.1.0`.";
+        fix: "Add the `openapi` field with the document's version, such as `3.1.0`.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi",
+            files: &[],
+            path: "api.json",
+            failing: r#"{"components": {"schemas": {"Pet": {"type": "object"}}}}"#,
+            fixed: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"#,
+        };
     OPENAPI_UNSUPPORTED_VERSION: "JSRS01013", "openapi-unsupported-version", Error, Active,
         "The OpenAPI version is not 3.0, 3.1 or 3.2.",
-        fix: "Use an OpenAPI 3.0, 3.1 or 3.2 document.";
+        fix: "Use an OpenAPI 3.0, 3.1 or 3.2 document.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi",
+            files: &[],
+            path: "api.json",
+            failing: r#"{"openapi": "2.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"#,
+            fixed: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"#,
+        };
     OPENAPI_INVALID_COMPONENTS: "JSRS01014", "openapi-invalid-components", Error, Active,
         "An OpenAPI document's `components` or `components/schemas` is not an object.",
-        fix: "Make `components` and `components/schemas` objects.";
+        fix: "Make `components` and `components/schemas` objects.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi",
+            files: &[],
+            path: "api.json",
+            failing: r#"{"openapi": "3.1.0", "components": {"schemas": [{"type": "object"}]}}"#,
+            fixed: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"#,
+        };
     OPENAPI_UNKNOWN_SCHEMA: "JSRS01015", "openapi-unknown-schema", Error, Active,
         "The OpenAPI schema asked for is not in `components/schemas`.",
-        fix: "Name a schema the document defines under `components/schemas`.";
+        fix: "Name a schema the document defines under `components/schemas`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "api.json", text: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"# }],
+            failing: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-schema Dog",
+            fixed: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-schema Pet",
+        };
     OPENAPI_UNSUPPORTED_REFERENCE: "JSRS01016", "openapi-unsupported-reference", Error, Active,
-        "A reference in an OpenAPI 3.0 document is not one this library follows.";
+        "A reference in an OpenAPI document points at a component that is not under `components/schemas`.",
+        fix: "Move the schema under `components/schemas` and reference it there, as `#/components/schemas/<Name>`.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi",
+            files: &[],
+            path: "api.json",
+            failing: r##"{
+  "openapi": "3.0.3",
+  "components": {
+    "schemas": {"Pet": {"$ref": "#/components/responses/Pet"}},
+    "responses": {"Pet": {"description": "A pet"}}
+  }
+}"##,
+            fixed: r##"{
+  "openapi": "3.0.3",
+  "components": {
+    "schemas": {
+      "Pet": {"$ref": "#/components/schemas/Animal"},
+      "Animal": {"type": "object"}
+    }
+  }
+}"##,
+        };
     OPENAPI_SCHEMA_WITHOUT_OPENAPI: "JSRS01017", "openapi-schema-without-openapi", Error, Active,
         "An OpenAPI schema name is set while the input is read as JSON Schema.",
-        fix: "Read the input as OpenAPI, or drop the schema name.";
+        fix: "Read the input as OpenAPI, or drop the schema name.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "api.json", text: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"# }],
+            failing: "jsonschemars generate rust api.json -o out --jss-input-format json-schema --jss-openapi-schema Pet",
+            fixed: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-schema Pet",
+        };
     OPENAPI_INVALID_DOCUMENT_URI: "JSRS01018", "openapi-invalid-document-uri", Error, Active,
         "The OpenAPI document URI is not an absolute URI.",
         fix: "Give an absolute URI, with a scheme (such as `file:///api.yaml` or `https://example.com/api.yaml`).";
     OPENAPI_NULLABLE_REF_WITHOUT_OPENAPI: "JSRS01019", "openapi-nullable-ref-without-openapi", Error, Active,
         "Nullable references are allowed while the input is read as JSON Schema.",
-        fix: "Read the input as OpenAPI, or turn nullable references off.";
+        fix: "Read the input as OpenAPI, or turn nullable references off.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "api.json", text: r#"{"openapi": "3.0.3", "components": {"schemas": {"Pet": {"type": "object"}}}}"# }],
+            failing: "jsonschemars generate rust api.json -o out --jss-input-format json-schema --jss-openapi-nullable-ref allows-null",
+            fixed: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-nullable-ref allows-null",
+        };
     OPENAPI_NULLABLE_REF_OUTSIDE_3_0: "JSRS01020", "openapi-nullable-ref-outside-3-0", Error, Active,
         "Nullable references are allowed for an OpenAPI 3.1 or 3.2 document, which has no `nullable`.",
-        fix: "Turn nullable references off: in OpenAPI 3.1 and 3.2, write a nullable reference as `anyOf` with `{\"type\": \"null\"}`.";
+        fix: "Turn nullable references off: in OpenAPI 3.1 and 3.2, write a nullable reference as `anyOf` with `{\"type\": \"null\"}`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "api.json", text: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"# }],
+            failing: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-nullable-ref allows-null",
+            fixed: "jsonschemars generate rust api.json -o out --jss-input-format openapi",
+        };
     OPENAPI_OPERATION_SCHEMAS_WITHOUT_OPENAPI: "JSRS01021", "openapi-operation-schemas-without-openapi", Error, Active,
         "Operation schemas are included while the input is read as JSON Schema.",
-        fix: "Read the input as OpenAPI, or leave operation schemas out.";
+        fix: "Read the input as OpenAPI, or leave operation schemas out.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "api.json", text: r#"{"openapi": "3.1.0", "components": {"schemas": {"Pet": {"type": "object"}}}}"# }],
+            failing: "jsonschemars generate rust api.json -o out --jss-input-format json-schema --jss-openapi-operation-schemas included",
+            fixed: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-operation-schemas included",
+        };
     OPENAPI_INVALID_PATHS: "JSRS01022", "openapi-invalid-paths", Error, Active,
         "An OpenAPI document's operation schemas are read and its `paths` is not an object.",
-        fix: "Make `paths` an object, or leave operation schemas out.";
+        fix: "Make `paths` an object, or leave operation schemas out.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-operation-schemas included",
+            files: &[],
+            path: "api.json",
+            failing: r#"{"openapi": "3.1.0", "paths": ["/pets"]}"#,
+            fixed: r#"{"openapi": "3.1.0", "paths": {"/pets": {}}}"#,
+        };
     OPENAPI_INVALID_WEBHOOKS: "JSRS01023", "openapi-invalid-webhooks", Error, Active,
         "An OpenAPI document's operation schemas are read and its `webhooks` is not an object.",
-        fix: "Make `webhooks` an object, or leave operation schemas out.";
+        fix: "Make `webhooks` an object, or leave operation schemas out.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-operation-schemas included",
+            files: &[],
+            path: "api.json",
+            failing: r#"{"openapi": "3.1.0", "webhooks": ["newPet"]}"#,
+            fixed: r#"{"openapi": "3.1.0", "webhooks": {"newPet": {}}}"#,
+        };
     OPENAPI_UNRESOLVED_REFERENCE: "JSRS01024", "openapi-unresolved-reference", Error, Active,
         "An OpenAPI `$ref` to a parameter, response, request body or path item resolves to nothing.",
-        fix: "Point the `$ref` at a component the document defines, or define it.";
+        fix: "Point the `$ref` at a component the document defines, or define it.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-operation-schemas included",
+            files: &[],
+            path: "api.json",
+            failing: r##"{
+  "openapi": "3.1.0",
+  "paths": {
+    "/pets": {"parameters": [{"$ref": "#/components/parameters/Limit"}]}
+  }
+}"##,
+            fixed: r##"{
+  "openapi": "3.1.0",
+  "paths": {
+    "/pets": {"parameters": [{"$ref": "#/components/parameters/Limit"}]}
+  },
+  "components": {
+    "parameters": {
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {"type": "integer"}
+      }
+    }
+  }
+}"##,
+        };
     OPENAPI_REFERENCE_CYCLE: "JSRS01025", "openapi-reference-cycle", Error, Active,
         "OpenAPI `$ref`s to parameters, responses, request bodies or path items form a cycle.",
-        fix: "Break the cycle: at least one of the referenced objects must be written out rather than referenced.";
+        fix: "Break the cycle: at least one of the referenced objects must be written out rather than referenced.",
+        example: Example::File {
+            command: "jsonschemars generate rust api.json -o out --jss-input-format openapi --jss-openapi-operation-schemas included",
+            files: &[],
+            path: "api.json",
+            failing: r##"{
+  "openapi": "3.1.0",
+  "paths": {
+    "/pets": {"parameters": [{"$ref": "#/components/parameters/Limit"}]}
+  },
+  "components": {
+    "parameters": {"Limit": {"$ref": "#/components/parameters/Limit"}}
+  }
+}"##,
+            fixed: r##"{
+  "openapi": "3.1.0",
+  "paths": {
+    "/pets": {"parameters": [{"$ref": "#/components/parameters/Limit"}]}
+  },
+  "components": {
+    "parameters": {
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {"type": "integer"}
+      }
+    }
+  }
+}"##,
+        };
     BOOLEAN_SUBSCHEMA: "JSRS01026", "boolean-subschema", Error, Active,
         "A draft 4 (or earlier) schema holds a boolean subschema, which came in draft 6.",
         fix: "Write `true` as `{}` and `false` as `{\"not\": {}}` (in draft 3, which has no `not`, `{\"disallow\": \"any\"}`), or turn on lenient booleans (`--jss-lenient-booleans`, `JsonSchemaSettings::lenient_booleans`, the macro's `lenient_booleans = true`) to read them that way.",
@@ -525,113 +792,625 @@ registry! {
     // 03 codegen
     CODEGEN_WRITE_FAILED: "JSRS03001", "codegen-write-failed", Error, Active,
         "Generated code could not be written.",
-        fix: "Check that the output directory exists and is writable.";
+        fix: "Check that the output path is a directory, not a file, and that it is writable.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: "jsonschemars generate rust user.json -o user.json",
+            fixed: "jsonschemars generate rust user.json -o out",
+        };
     UNSUPPORTED_SUBSCHEMA: "JSRS03002", "unsupported-subschema", Error, Active,
-        "A subschema has no Rust type the generator can write.",
-        fix: "Simplify the subschema the message names, or replace its type with a Rust type of your own.";
+        "A subschema that is read only for code generation, such as a type parameter of `x-rust-type`, is not a valid schema.",
+        fix: "Correct the keyword value the message names, inside the keyword it names (such as the `parameters` of `x-rust-type`).",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-crate ids@1.2.0",
+            files: &[],
+            path: "user.json",
+            failing: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {
+        "crate": "ids",
+        "version": "1",
+        "path": "ids::Id",
+        "parameters": [{"type": "text"}]
+      }
+    }
+  }
+}"#,
+            fixed: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {
+        "crate": "ids",
+        "version": "1",
+        "path": "ids::Id",
+        "parameters": [{"type": "string"}]
+      }
+    }
+  }
+}"#,
+        };
     INVALID_CONVERSION_TYPE: "JSRS03003", "invalid-conversion-type", Error, Active,
         "A type conversion's Rust type is not a Rust type.",
-        fix: "Give a Rust type path, such as `chrono::NaiveDate`.";
+        fix: "Give a Rust type path, such as `chrono::NaiveDate`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: r#"jsonschemars generate rust user.json -o out --cgs-convert 'my types::Name={"type": "string"}'"#,
+            fixed: r#"jsonschemars generate rust user.json -o out --cgs-convert 'my_types::Name={"type": "string"}'"#,
+        };
     INEXACT_NUMBER: "JSRS03004", "inexact-number", Error, Active,
-        "A number in the schema does not fit the Rust type generated for it exactly.";
+        "A number in `enum` or `const` has no exact Rust literal, under the `arbitrary-precision` feature.",
+        fix: "Write a number that an `i64`, a `u64` or a finite `f64` holds exactly, or build without the `arbitrary-precision` feature, which rounds such a number to the nearest `f64`.";
     UNION_MISMATCH: "JSRS03005", "union-mismatch", Error, Active,
-        "A value matched no variant (`anyOf`), or not exactly one (`oneOf`), of a generated enum.";
+        "A value matched no variant (`anyOf`), or not exactly one (`oneOf`), of a generated enum.",
+        fix: "Give a value that matches one of the `anyOf` schemas, or exactly one of the `oneOf` schemas. If two `oneOf` schemas both match, make them exclude each other in the schema and generate the code again.";
     NON_FINITE_NUMBER: "JSRS03006", "non-finite-number", Error, Active,
-        "A generated type holds NaN or an infinity, which JSON cannot write.";
+        "A generated type holds NaN or an infinity, which JSON cannot write.",
+        fix: "Set the field to a finite number before you serialize the value: JSON has no NaN and no infinity.";
     NEWTYPE_PARSE_FAILED: "JSRS03007", "newtype-parse-failed", Error, Active,
-        "A generated newtype's string did not parse into its inner type.";
+        "A generated newtype's string did not parse into its inner type.",
+        fix: "Give a string its inner type can parse, as the schema's `format` describes: a date for `date`, a UUID for `uuid`.";
     BUILDER_MISSING_FIELD: "JSRS03008", "builder-missing-field", Error, Active,
-        "A generated builder's required field was not set.";
+        "A generated builder's required field was not set.",
+        fix: "Call the builder's method for the field the message names before you convert the builder. For a field you may leave out, take it out of the schema's `required` and generate the code again.";
     BUILDER_CONVERSION_FAILED: "JSRS03009", "builder-conversion-failed", Error, Active,
-        "A value given to a generated builder did not convert into the field's type.";
+        "A value given to a generated builder did not convert into the field's type.",
+        fix: "Give the builder method a value the field's type accepts: the message has the conversion's own error, such as a string shorter than `minLength`.";
     UNKNOWN_ENUM_VALUE: "JSRS03010", "unknown-enum-value", Error, Active,
-        "Text is not one of a generated string enum's values.";
+        "Text is not one of a generated string enum's values.",
+        fix: "Use one of the schema's `enum` values, spelled exactly the same, or add the new value to the schema and generate the code again.";
     BOOLEAN_CONVERSION_SCHEMA: "JSRS03011", "boolean-conversion-schema", Error, Active,
-        "A type conversion's schema is `true` or `false`, which has no keywords to match.";
+        "A type conversion's schema is `true` or `false`, which has no keywords to match.",
+        fix: "Give the conversion a schema with the keywords to match, such as `{\"type\": \"string\", \"format\": \"date\"}`. To change one generated type whatever its schema is, use a type replacement (`replace`, `--cgs-replace`).",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-convert 'my_types::Name=true'",
+            fixed: r#"jsonschemars generate rust user.json -o out --cgs-convert 'my_types::Name={"type": "string"}'"#,
+        };
     INVALID_CONVERSION_SCHEMA: "JSRS03012", "invalid-conversion-schema", Error, Active,
-        "A type conversion's schema does not parse.";
+        "A type conversion's schema does not parse.",
+        fix: "Correct the keyword the message names: the text after `=` in `--cgs-convert <TYPE=SCHEMA>`, or the schema given to `convert`, must be a valid JSON Schema object.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: r#"jsonschemars generate rust user.json -o out --cgs-convert 'my_types::Name={"type": "text"}'"#,
+            fixed: r#"jsonschemars generate rust user.json -o out --cgs-convert 'my_types::Name={"type": "string"}'"#,
+        };
     INVALID_REPLACEMENT_TYPE: "JSRS03013", "invalid-replacement-type", Error, Active,
         "A type replacement's Rust type is not a Rust type.",
-        fix: "Give a Rust type path, such as `crate::model::Id`.";
+        fix: "Give a Rust type path, such as `crate::model::Id`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-replace 'Address=my types::Address'",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-replace Address=my_types::Address",
+        };
     UNKNOWN_REPLACEMENT_TARGET: "JSRS03014", "unknown-replacement-target", Error, Active,
         "A type replacement names no generated type.",
-        fix: "Name a type the generator writes for this schema.";
+        fix: "Name a type the generator writes for this schema.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-replace Adress=my_types::Address",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-replace Address=my_types::Address",
+        };
     ROOT_TYPE_REPLACEMENT: "JSRS03015", "root-type-replacement", Error, Active,
         "A type replacement names a schema's root type, which cannot be replaced.",
-        fix: "Replace a type inside the schema instead, or do not generate this schema.";
+        fix: "Replace a type inside the schema instead, or do not generate this schema.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-replace User=my_types::User",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-replace Address=my_types::Address",
+        };
     INVALID_DERIVE: "JSRS03016", "invalid-derive", Error, Active,
         "An extra derive is not a Rust path.",
-        fix: "Give a Rust path, such as `Hash` or `schemars::JsonSchema`.";
+        fix: "Give a Rust path, such as `Hash` or `schemars::JsonSchema`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-derive 'Partial Ord'",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-derive PartialOrd",
+        };
     INVALID_EXTRA_ATTRIBUTE: "JSRS03017", "invalid-extra-attribute", Error, Active,
         "An extra attribute is not the text inside `#[...]`.",
-        fix: "Give what goes inside `#[...]`, such as `non_exhaustive`, without the `#[` and `]`.";
+        fix: "Give what goes inside `#[...]`, such as `non_exhaustive`, without the `#[` and `]`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-attr '#[must_use]'",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-attr must_use",
+        };
     REFUSED_SERDE_ARGUMENT: "JSRS03018", "refused-serde-argument", Error, Active,
-        "An extra attribute gives a serde container argument generated types refuse.";
+        "An extra attribute gives a serde container argument generated types refuse.",
+        fix: "Only `deny_unknown_fields` and `rename` are taken, because the others change which JSON the type reads. Remove the argument, or put it on a wrapper type of your own.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-attr 'serde(default)'",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-attr 'serde(deny_unknown_fields)'",
+        };
     INVALID_ROOT_NAME: "JSRS03019", "invalid-root-name", Error, Active,
         "The root type's name is not a Rust identifier.",
-        fix: "Give a Rust identifier, such as `Config`.";
+        fix: "Give a Rust identifier, such as `Config`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-root-name user-account",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-root-name UserAccount",
+        };
     RESERVED_ROOT_NAME: "JSRS03020", "reserved-root-name", Error, Active,
         "The root type's name is a type the generated code uses.",
-        fix: "Pick another name for the root type.";
+        fix: "Pick another name for the root type.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-root-name String",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-root-name UserAccount",
+        };
     INVALID_SHARED_PATH: "JSRS03021", "invalid-shared-path", Error, Active,
         "The shared module's path is not a Rust path.",
-        fix: "Give a Rust path, such as `crate::shared`.";
+        fix: "Give a Rust path, such as `crate::shared`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-shared-path crate::my-types",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-shared-path crate::my_types",
+        };
     INVALID_CRATE_PATH: "JSRS03022", "invalid-crate-path", Error, Active,
         "The crate path or macro crate path is not a Rust path.",
-        fix: "Give a Rust path, such as `::json_schema_rs`.";
+        fix: "Give a Rust path, such as `::json_schema_rs`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-crate-path my-sdk",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-crate-path my_sdk",
+        };
     CRATE_PATH_NOT_A_CRATE: "JSRS03023", "crate-path-not-a-crate", Error, Active,
         "The crate path or macro crate path starts with `self` or `super`, so it names no crate.",
-        fix: "Start the path with a crate name or `crate`, such as `::json_schema_rs`.";
+        fix: "Start the path with a crate name or `crate`, such as `::json_schema_rs`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-crate-path super::my_sdk",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-crate-path crate::my_sdk",
+        };
     UNKNOWN_PATCH_TARGET: "JSRS03024", "unknown-patch-target", Error, Active,
         "A type patch names no generated type.",
-        fix: "Name a type the generator writes for this schema.";
+        fix: "Name a type the generator writes for this schema.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-patch patch.json",
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            path: "patch.json",
+            failing: r#"{"Adress": {"rename": "HomeAddress"}}"#,
+            fixed: r#"{"Address": {"rename": "HomeAddress"}}"#,
+        };
     INVALID_PATCH_RENAME: "JSRS03025", "invalid-patch-rename", Error, Active,
         "A type patch's new name is not a Rust identifier.",
-        fix: "Give a Rust identifier.";
+        fix: "Give a Rust identifier.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-patch patch.json",
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            path: "patch.json",
+            failing: r#"{"Address": {"rename": "home-address"}}"#,
+            fixed: r#"{"Address": {"rename": "HomeAddress"}}"#,
+        };
     PATCH_RENAME_CLASH: "JSRS03026", "patch-rename-clash", Error, Active,
         "A type patch renames a type to a name another type in its module has.",
-        fix: "Pick a name no other type in that module has.";
+        fix: "Pick a name no other type in that module has.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-patch patch.json",
+            files: &[ExampleFile { path: "user.json", text: r##"{
+  "title": "User",
+  "type": "object",
+  "properties": {"home": {"$ref": "#/$defs/Address"}},
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}}
+    }
+  }
+}"## }],
+            path: "patch.json",
+            failing: r#"{"Address": {"rename": "User"}}"#,
+            fixed: r#"{"Address": {"rename": "HomeAddress"}}"#,
+        };
     MALFORMED_RUST_TYPE_EXTENSION: "JSRS03027", "malformed-rust-type-extension", Error, Active,
-        "An `x-rust-type` extension does not have the extension's shape.";
+        "An `x-rust-type` extension does not have the extension's shape.",
+        fix: "Make `x-rust-type` an object with the strings `crate`, `version` and `path`, and `parameters` only if the type is generic.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-crate ids@1.2.0",
+            files: &[],
+            path: "user.json",
+            failing: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "path": "ids::Id"}
+    }
+  }
+}"#,
+            fixed: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "version": "1", "path": "ids::Id"}
+    }
+  }
+}"#,
+        };
     INVALID_RUST_TYPE_VERSION: "JSRS03028", "invalid-rust-type-version", Error, Active,
         "An `x-rust-type` extension's `version` is not a semver requirement.",
-        fix: "Give a semver requirement, such as `1.2`.";
+        fix: "Give a semver requirement, such as `1.2`.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-crate ids@1.2.0",
+            files: &[],
+            path: "user.json",
+            failing: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "version": "one", "path": "ids::Id"}
+    }
+  }
+}"#,
+            fixed: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "version": "1", "path": "ids::Id"}
+    }
+  }
+}"#,
+        };
     INVALID_RUST_TYPE_PATH: "JSRS03029", "invalid-rust-type-path", Error, Active,
-        "An `x-rust-type` extension's `path` is not a Rust path in its crate.";
+        "An `x-rust-type` extension's `path` is not a Rust path in its crate.",
+        fix: "Write the full path, starting with the crate's name with `_` for `-`: `my_crate::Id` for the crate `my-crate`.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-crate ids@1.2.0",
+            files: &[],
+            path: "user.json",
+            failing: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "version": "1", "path": "Id"}
+    }
+  }
+}"#,
+            fixed: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "version": "1", "path": "ids::Id"}
+    }
+  }
+}"#,
+        };
     UNKNOWN_RUST_TYPE_CRATE: "JSRS03030", "unknown-rust-type-crate", Error, Active,
         "An `x-rust-type` extension names a crate the settings do not list, and unknown crates are denied.",
-        fix: "List the crate in the settings, or allow unknown crates.";
+        fix: "List the crate in the settings, or allow unknown crates.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {"crate": "ids", "version": "1", "path": "ids::Id"}
+    }
+  }
+}"# }],
+            failing: "jsonschemars generate rust user.json -o out --cgs-unknown-crates deny",
+            fixed: "jsonschemars generate rust user.json -o out --cgs-unknown-crates deny --cgs-crate ids@1.2.0",
+        };
     INVALID_RUST_TYPE_PARAMETERS: "JSRS03031", "invalid-rust-type-parameters", Error, Active,
         "An `x-rust-type` extension's `parameters` is not an array.",
-        fix: "Make `parameters` an array of schemas.";
+        fix: "Make `parameters` an array of schemas.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-crate ids@1.2.0",
+            files: &[],
+            path: "user.json",
+            failing: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {
+        "crate": "ids",
+        "version": "1",
+        "path": "ids::Id",
+        "parameters": {"type": "string"}
+      }
+    }
+  }
+}"#,
+            fixed: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {
+        "crate": "ids",
+        "version": "1",
+        "path": "ids::Id",
+        "parameters": [{"type": "string"}]
+      }
+    }
+  }
+}"#,
+        };
     INVALID_RUST_TYPE_PARAMETER: "JSRS03032", "invalid-rust-type-parameter", Error, Active,
-        "An `x-rust-type` extension's parameter is neither a schema object nor `true`.";
+        "An `x-rust-type` extension's parameter is neither a schema object nor `true`.",
+        fix: "Make each entry of `parameters` a schema object, such as `{\"type\": \"string\"}`, or `true` for any value.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json -o out --cgs-crate ids@1.2.0",
+            files: &[],
+            path: "user.json",
+            failing: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {
+        "crate": "ids",
+        "version": "1",
+        "path": "ids::Id",
+        "parameters": ["string"]
+      }
+    }
+  }
+}"#,
+            fixed: r#"{
+  "properties": {
+    "id": {
+      "type": "string",
+      "x-rust-type": {
+        "crate": "ids",
+        "version": "1",
+        "path": "ids::Id",
+        "parameters": [{"type": "string"}]
+      }
+    }
+  }
+}"#,
+        };
     EMBED_SERIALIZE_FAILED: "JSRS03033", "embed-serialize-failed", Error, Active,
-        "A schema document could not be serialized to embed in self-validating generated code.";
+        "A schema document could not be serialized to embed in self-validating generated code.",
+        fix: "This is a bug in json-schema-rs, not in your schema: report it at https://github.com/goddtriffin/json-schema-rs/issues with the schema. Until it is fixed, turn self-validating code off (`--cgs-self-validating false`).";
     UNSUPPORTED_SERDE_ATTRIBUTE: "JSRS03034", "unsupported-serde-attribute", Error, Active,
         "This library's `Deserialize` derive does not read this serde attribute.",
-        fix: "Remove the attribute, or derive `serde::Deserialize` instead.";
+        fix: "Remove the attribute, or derive `serde::Deserialize` instead.",
+        example: Example::Rust {
+            failing: r#"#[derive(Deserialize)]
+struct User {
+    #[serde(alias = "nick")]
+    name: String,
+}"#,
+            fixed: r#"#[derive(Deserialize)]
+struct User {
+    #[serde(rename = "nick")]
+    name: String,
+}"#,
+        };
     INVALID_FLATTEN: "JSRS03035", "invalid-flatten", Error, Active,
         "`flatten` is on a second field, or beside an attribute it excludes, under this library's `Deserialize` derive.",
-        fix: "Keep one `flatten` field, with no `rename` or `default`, in a type without `deny_unknown_fields`.";
+        fix: "Keep one `flatten` field, with no `rename` or `default`, in a type without `deny_unknown_fields`.",
+        example: Example::Rust {
+            failing: "#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct User {
+    name: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}",
+            fixed: "#[derive(Deserialize)]
+struct User {
+    name: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}",
+        };
     DUPLICATE_SERDE_NAME: "JSRS03036", "duplicate-serde-name", Error, Active,
         "Two fields or two variants have the same name in JSON.",
-        fix: "Rename one of them with `#[serde(rename = \"...\")]`.";
+        fix: "Rename one of them with `#[serde(rename = \"...\")]`.",
+        example: Example::Rust {
+            failing: r#"#[derive(Deserialize)]
+struct User {
+    name: String,
+    #[serde(rename = "name")]
+    nick: String,
+}"#,
+            fixed: r#"#[derive(Deserialize)]
+struct User {
+    name: String,
+    #[serde(rename = "nick")]
+    nick: String,
+}"#,
+        };
     UNDESERIALIZABLE_TYPE: "JSRS03037", "undeserializable-type", Error, Active,
         "This library's `Deserialize` derive cannot read this kind of type.",
-        fix: "Derive `serde::Deserialize` instead: this derive reads structs with named fields and enums of unit variants, neither generic.";
+        fix: "Derive `serde::Deserialize` instead: this derive reads structs with named fields and enums of unit variants, neither generic.",
+        example: Example::Rust {
+            failing: "#[derive(Deserialize)]
+enum Contact {
+    Email(String),
+    Phone(String),
+}",
+            fixed: "#[derive(serde::Deserialize)]
+enum Contact {
+    Email(String),
+    Phone(String),
+}",
+        };
     INVALID_MACRO_INPUT: "JSRS03038", "invalid-macro-input", Error, Active,
         "The arguments of `json_schema_to_rust!` do not parse.",
-        fix: "Give one or more string literals (paths or inline JSON), then any settings as `name = value`, separated by commas.";
+        fix: "Give one or more string literals (paths or inline JSON), then any settings as `name = value`, separated by commas.",
+        example: Example::Rust {
+            failing: r##"json_schema_to_rust!(
+    builders = true,
+    r#"{"title": "User", "type": "object"}"#,
+);"##,
+            fixed: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builders = true,
+);"##,
+        };
     UNKNOWN_MACRO_SETTING: "JSRS03039", "unknown-macro-setting", Error, Active,
         "`json_schema_to_rust!` has no setting, or `patch` no field, of this name.",
-        fix: "Use one of the names the message lists.";
+        fix: "Use one of the names the message lists.",
+        example: Example::Rust {
+            failing: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builder = true,
+);"##,
+            fixed: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builders = true,
+);"##,
+        };
     DUPLICATE_MACRO_SETTING: "JSRS03040", "duplicate-macro-setting", Error, Active,
         "A setting of `json_schema_to_rust!`, or a name inside one, is given more than once.",
-        fix: "Keep one of them.";
+        fix: "Keep one of them.",
+        example: Example::Rust {
+            failing: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builders = true,
+    builders = false,
+);"##,
+            fixed: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builders = true,
+);"##,
+        };
     INVALID_MACRO_SETTING: "JSRS03041", "invalid-macro-setting", Error, Active,
         "A setting of `json_schema_to_rust!` has a value it does not take.",
-        fix: "Give a value of the kind the message names.";
+        fix: "Give a value of the kind the message names.",
+        example: Example::Rust {
+            failing: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builders = "yes",
+);"##,
+            fixed: r##"json_schema_to_rust!(
+    r#"{"title": "User", "type": "object"}"#,
+    builders = true,
+);"##,
+        };
     MISSING_MACRO_FEATURE: "JSRS03042", "missing-macro-feature", Error, Active,
         "A setting of `json_schema_to_rust!` needs a feature `json-schema-rs-macro` is built without.",
         fix: "Turn on the feature the message names for `json-schema-rs-macro` in `Cargo.toml`.";
@@ -888,7 +1667,12 @@ registry! {
         };
     INSTANCE_DEPTH_LIMIT: "JSRS04032", "instance-depth-limit", Error, Active,
         "Evaluation went deeper than the depth limit, and stopped.",
-        fix: "Nest the instance less deeply, or check the schema for a `$ref` loop that never consumes the instance.";
+        fix: "Nest the instance less deeply, or check the schema for a `$ref` loop that never consumes the instance.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "schema.json", text: r##"{"properties": {"child": {"$ref": "#"}}}"## }, ExampleFile { path: "tree.json", text: r#"{"child": {"child": {"child": {}}}}"# }],
+            failing: "jsonschemars validate --schema schema.json --payload tree.json --max-depth 3",
+            fixed: "jsonschemars validate --schema schema.json --payload tree.json --max-depth 100",
+        };
     PATTERN_MEMORY_LIMIT: "JSRS04033", "pattern-memory-limit", Error, Active,
         "A regular expression needed more memory than its limit, and evaluation stopped.",
         fix: "Simplify the pattern: large counted repetitions (`{1000}`) and nested repetitions need the most memory.";
@@ -906,7 +1690,15 @@ registry! {
         "A custom keyword has the name of a standard keyword.",
         fix: "Register the custom keyword under a name no draft defines.";
     INVALID_ERROR_MESSAGES: "JSRS04037", "invalid-error-messages", Error, Active,
-        "An error-message template document is not valid.";
+        "An error-message template document is not valid.",
+        fix: "Make the document a JSON object whose keys are error kinds (`TooShort`, `MissingRequired`) and whose values are template strings. Use only the placeholders that kind has, and write a literal brace as `{{` or `}}`.",
+        example: Example::File {
+            command: "jsonschemars validate --schema schema.json --payload user.json --messages messages.json",
+            files: &[ExampleFile { path: "schema.json", text: r#"{"minLength": 3}"# }, ExampleFile { path: "user.json", text: r#""Ada""# }],
+            path: "messages.json",
+            failing: r#"{"minLength": "Too short."}"#,
+            fixed: r#"{"TooShort": "Too short."}"#,
+        };
     ITEMS: "JSRS04038", "items", Error, Active,
         "The array has an item `items` rejects (`items: false`, or a `false` tuple entry).",
         fix: "Remove the items `items` rejects.",
@@ -975,100 +1767,506 @@ registry! {
     // 05 reverse codegen
     DUPLICATE_SCHEMA_ID: "JSRS05001", "duplicate-schema-id", Error, Active,
         "Two generated types have one `$id`.",
-        fix: "Give each type its own `$id`.";
+        fix: "Give each type its own `$id`.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/user")]
+struct User {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/user")]
+struct Address {
+    city: String,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/user")]
+struct User {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/address")]
+struct Address {
+    city: String,
+}"#,
+        };
     DUPLICATE_SCHEMA_ANCHOR: "JSRS05002", "duplicate-schema-anchor", Error, Active,
-        "Two generated types have one anchor in one resource.";
+        "Two schemas declare one anchor in one resource.",
+        fix: "Give one of the two schemas another anchor name, or its own `$id`, which makes it a resource of its own.";
     INVALID_SCHEMA_ID: "JSRS05003", "invalid-schema-id", Error, Active,
         "A type's `$id` is not a valid URI reference.",
-        fix: "Give a valid URI reference, such as `https://example.com/user.json`.";
+        fix: "Give a valid URI reference, such as `https://example.com/user.json`.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/my user")]
+struct User {
+    name: String,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/my-user")]
+struct User {
+    name: String,
+}"#,
+        };
     INVALID_GENERATED_SCHEMA: "JSRS05004", "invalid-generated-schema", Error, Active,
-        "A schema given to the generator is not valid.";
+        "A schema given to the generator is not valid.",
+        fix: "Correct the hand-written schema the message shows: it must be a JSON object that is a valid schema of the draft its `$schema` names, or of 2020-12 without one.";
     UNREPRESENTABLE_KEYWORD: "JSRS05005", "unrepresentable-keyword", Error, Active,
-        "A type needs a keyword the target dialect does not have.";
+        "A type needs a keyword the target dialect does not have.",
+        fix: "Generate for a dialect that has the keyword, such as 2020-12 (the default), or change the type or attribute that needs it.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "types.rs", text: "#[derive(ToJsonSchema)]
+struct Point {
+    at: (f64, f64),
+}" }],
+            failing: "jsonschemars generate json-schema types.rs --rcgs-dialect openapi-3.0",
+            fixed: "jsonschemars generate json-schema types.rs --rcgs-dialect openapi-3.1",
+        };
     UNFLATTENABLE_REFERENCE: "JSRS05006", "unflattenable-reference", Error, Active,
-        "A flattened field's schema is a reference the generator cannot inline.";
+        "A flattened field's schema is a reference the generator cannot inline.",
+        fix: "Remove `#[serde(flatten)]` from the field, or write its schema by hand without the reference the message names.";
     UNFLATTENABLE_KEYWORD: "JSRS05007", "unflattenable-keyword", Error, Active,
-        "A flattened field's schema has a keyword the generator cannot merge into its parent.";
+        "A flattened field's schema has a keyword the generator cannot merge into its parent.",
+        fix: "Take the keyword out of the flattened type's schema, or remove `#[serde(flatten)]` from the field.";
     FLATTEN_KEY_ORDER: "JSRS05008", "flatten-key-order", Error, Active,
-        "Flattened fields' keys cannot be written in the order serde reads them.";
+        "Two flattened fields may read the same key, so what each gets depends on the order of the keys, which a schema cannot see.",
+        fix: "Rename the variant or the field so that no two flattened fields read the same key, or tag the enum with `#[serde(tag = \"...\")]`.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct Event {
+    #[serde(flatten)]
+    kind: Kind,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+#[derive(ToJsonSchema)]
+enum Kind {
+    Login { user: String },
+    note(String),
+}
+
+#[derive(ToJsonSchema)]
+struct Extra {
+    note: Option<String>,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct Event {
+    #[serde(flatten)]
+    kind: Kind,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+#[derive(ToJsonSchema)]
+enum Kind {
+    Login { user: String },
+}
+
+#[derive(ToJsonSchema)]
+struct Extra {
+    note: Option<String>,
+}",
+        };
     INVALID_DEFINITIONS_PATH: "JSRS05009", "invalid-definitions-path", Error, Active,
         "The definitions path is not a valid JSON Pointer to an object.",
-        fix: "Give a JSON Pointer, such as `/$defs`.";
+        fix: "Give a JSON Pointer, such as `/$defs`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "types.rs", text: "#[derive(ToJsonSchema)]
+struct User {
+    name: String,
+}" }],
+            failing: "jsonschemars generate json-schema types.rs --rcgs-definitions-path definitions",
+            fixed: "jsonschemars generate json-schema types.rs --rcgs-definitions-path /definitions",
+        };
     DEFINITIONS_PATH_OCCUPIED: "JSRS05010", "definitions-path-occupied", Error, Active,
-        "The definitions path is taken by a keyword the schema already has.";
+        "The definitions path is taken by a keyword the schema already has.",
+        fix: "Pick a definitions path no keyword of the schema uses (`/$defs` is the default), or remove the value the schema has at that path.";
     RESOURCE_OUTSIDE_DEFINITIONS: "JSRS05011", "resource-outside-definitions", Error, Active,
-        "A resource with its own `$id` cannot go under the definitions path.";
+        "A resource with its own `$id` cannot go under the definitions path.",
+        fix: "Use the default definitions path, or remove the `id` from the type the message names.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "types.rs", text: r#"#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/address")]
+struct Address {
+    city: String,
+}"# }],
+            failing: "jsonschemars generate json-schema types.rs --root User --rcgs-definitions-path /x-types",
+            fixed: "jsonschemars generate json-schema types.rs --root User",
+        };
     INVALID_META_SCHEMA_URI: "JSRS05012", "invalid-meta-schema-uri", Error, Active,
         "The `$schema` URI to write is not an absolute URI.",
-        fix: "Give an absolute URI, such as `https://json-schema.org/draft/2020-12/schema`.";
+        fix: "Give an absolute URI, such as `https://json-schema.org/draft/2020-12/schema`.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "types.rs", text: "#[derive(ToJsonSchema)]
+struct User {
+    name: String,
+}" }],
+            failing: "jsonschemars generate json-schema types.rs --rcgs-meta-schema draft-07",
+            fixed: "jsonschemars generate json-schema types.rs --rcgs-meta-schema https://json-schema.org/draft/2020-12/schema",
+        };
     DYNAMIC_ANCHOR_CLASH: "JSRS05013", "dynamic-anchor-clash", Error, Active,
-        "Two types write one `$dynamicAnchor` in one resource.";
+        "A `$dynamicAnchor` that an inlined schema needs would also capture another schema's reference.",
+        fix: "Give one of the two `$dynamicAnchor`s another name, in the hand-written schemas the message points at.";
     RECURSIVE_JSON_SCHEMA: "JSRS05014", "recursive-json-schema", Error, Active,
-        "A type's schema refers to itself where the generator cannot write a reference.";
+        "A type's schema refers to itself where the generator cannot write a reference.",
+        fix: "Implement `json_schema_with` for the type the message names, so that it can refer back to itself, and build its `json_schema` from that with `SchemaGenerator::into_root_schema_for`.";
     REF_TO_IGNORED_ID: "JSRS05015", "ref-to-ignored-id", Error, Active,
-        "A reference points at an `$id` the target dialect ignores beside `$ref`.";
+        "A reference points at an `$id` the target dialect ignores beside `$ref`.",
+        fix: "Move the `$ref` beside the `$id` into an `allOf` (`{\"$id\": \"...\", \"allOf\": [{\"$ref\": \"...\"}]}`), or generate for 2019-09 or later, which read both.";
     REF_TO_INERT_ANCHOR: "JSRS05016", "ref-to-inert-anchor", Error, Active,
-        "A reference points at an anchor the target dialect does not define.";
+        "A reference points at an anchor the target dialect does not define.",
+        fix: "Declare the anchor as the target draft does: a fragment `$id` (`\"#name\"`) in drafts 6 and 7, a fragment `id` in draft 4. Or give the hand-written schema its own `$schema`.";
     RUST_SYNTAX: "JSRS05017", "rust-syntax", Error, Active,
         "The Rust source is not valid Rust syntax.",
-        fix: "Correct the Rust syntax the message points at.";
+        fix: "Correct the Rust syntax the message points at.",
+        example: Example::Rust {
+            failing: "struct User {
+    name String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    name: String,
+}",
+        };
     RUST_ENCODING: "JSRS05018", "rust-encoding", Error, Active,
         "The Rust source is not UTF-8.",
         fix: "Save the source as UTF-8.";
     UNKNOWN_RUST_TYPE: "JSRS05019", "unknown-rust-type", Error, Active,
-        "A type is neither in the file nor one the generator knows.";
+        "A type is neither in the file nor one the generator knows.",
+        fix: "Add the type's definition to the file, with `#[derive(ToJsonSchema)]`, or use a type the generator knows, such as those of `std`, `chrono`, `uuid` or `url`.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+struct Address {
+    city: String,
+}",
+        };
     MISSING_DERIVE: "JSRS05020", "missing-derive", Error, Active,
         "A type in the file does not derive `ToJsonSchema`.",
-        fix: "Add `#[derive(ToJsonSchema)]` to the type.";
+        fix: "Add `#[derive(ToJsonSchema)]` to the type.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}
+
+struct Address {
+    city: String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+struct Address {
+    city: String,
+}",
+        };
     HAND_WRITTEN_IMPL: "JSRS05021", "hand-written-impl", Error, Active,
-        "A type implements `ToJsonSchema` by hand, which only compiled Rust can run.";
+        "A type implements `ToJsonSchema` by hand, which only compiled Rust can run.",
+        fix: "Derive `ToJsonSchema` instead of implementing it, or compile the type and call its `json_schema` to get the schema.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}
+
+struct Address {
+    city: String,
+}
+
+impl ToJsonSchema for Address {
+    fn json_schema() -> Schema {
+        address_schema()
+    }
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+struct Address {
+    city: String,
+}",
+        };
     SCHEMA_FUNCTION: "JSRS05022", "schema-function", Error, Active,
-        "`schema_with` names a Rust function, which only compiled Rust can run.";
+        "`schema_with` names a Rust function, which only compiled Rust can run.",
+        fix: "Replace `schema_with` with attributes such as `#[json_schema(minimum = 0)]`, or compile the type and call its `json_schema` to get the schema.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+struct Item {
+    #[json_schema(schema_with = "price")]
+    price: f64,
+}"#,
+            fixed: "#[derive(ToJsonSchema)]
+struct Item {
+    #[json_schema(minimum = 0)]
+    price: f64,
+}",
+        };
     SCHEMA_TRANSFORM: "JSRS05023", "schema-transform", Error, Active,
-        "`transform` is Rust code, which only compiled Rust can run.";
+        "`transform` is Rust code, which only compiled Rust can run.",
+        fix: "Remove `transform` to see the schema without it, or compile the type and call its `json_schema` to get the schema.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+#[json_schema(transform = add_owner)]
+struct User {
+    name: String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    name: String,
+}",
+        };
     UNEXPANDED_MACRO: "JSRS05024", "unexpanded-macro", Error, Active,
-        "A macro would have to be expanded.";
+        "A macro would have to be expanded.",
+        fix: "Write the type the macro expands to in place of the macro call.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    name: text_type!(),
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    name: String,
+}",
+        };
     TRAIT_DEPENDENT_TYPE: "JSRS05025", "trait-dependent-type", Error, Active,
-        "A type depends on trait resolution (`T::Item`, `dyn Trait`).";
+        "A type depends on trait resolution (`T::Item`, `dyn Trait`).",
+        fix: "Write the concrete type instead, such as `String` for `T::Item`.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    name: Box<dyn Display>,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    name: Box<str>,
+}",
+        };
     CONST_EXPRESSION: "JSRS05026", "const-expression", Error, Active,
-        "An array length or const argument is not a literal.";
+        "An array length or const argument is not a literal.",
+        fix: "Write the number itself, or define the constant in the file as a plain number, such as `const N: usize = 3;`.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct Color {
+    rgb: [u8; 2 + 1],
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct Color {
+    rgb: [u8; 3],
+}",
+        };
     GENERIC_ROOT: "JSRS05027", "generic-root", Error, Active,
         "The root type is generic and has no type arguments.",
-        fix: "Pick a concrete root, such as a type alias with its type arguments.";
+        fix: "Pick a concrete root, such as a type alias with its type arguments.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "types.rs", text: "#[derive(ToJsonSchema)]
+struct Page<T> {
+    items: Vec<T>,
+}" }],
+            failing: "jsonschemars generate json-schema types.rs --root Page",
+            fixed: "jsonschemars generate json-schema types.rs --root 'Page<String>'",
+        };
     RUST_RECURSION_LIMIT: "JSRS05028", "rust-recursion-limit", Error, Active,
-        "Text, types or generic instantiation nest too deep to read.";
+        "Text, types or generic instantiation nest too deep to read.",
+        fix: "Break the loop the message names, such as a type alias that leads back to itself. If there is no loop, split the source and read fewer or less nested types at once.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    name: Name,
+}
+
+type Name = Alias;
+type Alias = Name;",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    name: Name,
+}
+
+type Name = String;",
+        };
     INVALID_ATTRIBUTE: "JSRS05029", "invalid-attribute", Error, Active,
         "A `serde` or `json_schema` attribute does not parse: a missing value, comma or parenthesis.",
-        fix: "Write the attribute as `#[serde(key = \"value\")]` or `#[json_schema(key = value)]`, at the place the message points at.";
+        fix: "Write the attribute as `#[serde(key = \"value\")]` or `#[json_schema(key = value)]`, at the place the message points at.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length 1)]
+    name: String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = 1)]
+    name: String,
+}",
+        };
     INACTIVE_CFG_ATTR: "JSRS05030", "inactive-cfg-attr", Warning, Active,
-        "A `cfg_attr`'s condition does not hold with nothing set, so what it holds is not read.";
+        "A `cfg_attr`'s condition does not hold with nothing set, so what it holds is not read.",
+        fix: "Nothing is wrong when the condition is off in your build. To see what the attribute does to the schema, write what it holds without `cfg_attr`.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+#[cfg_attr(feature = "camel", serde(rename_all = "camelCase"))]
+struct User {
+    first_name: String,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct User {
+    first_name: String,
+}"#,
+        };
     UNKNOWN_ATTRIBUTE_KEY: "JSRS05031", "unknown-attribute-key", Error, Active,
         "A `json_schema` attribute has a key that does not exist.",
-        fix: "Use one of the keys the message lists, or remove the key.";
+        fix: "Use one of the keys the message lists, or remove the key.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_len = 1)]
+    name: String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = 1)]
+    name: String,
+}",
+        };
     MISPLACED_ATTRIBUTE_KEY: "JSRS05032", "misplaced-attribute-key", Error, Active,
         "A `json_schema` key is on an item it does not apply to.",
-        fix: "Move the key to a container, field or variant the message says it applies to.";
+        fix: "Move the key to a container, field or variant the message says it applies to.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+#[json_schema(min_length = 1)]
+struct User {
+    name: String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = 1)]
+    name: String,
+}",
+        };
     DUPLICATE_ATTRIBUTE_KEY: "JSRS05033", "duplicate-attribute-key", Error, Active,
         "A `json_schema` key is given twice on one item.",
-        fix: "Remove one of the two.";
+        fix: "Remove one of the two.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = 1, min_length = 2)]
+    name: String,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = 2)]
+    name: String,
+}",
+        };
     INVALID_ATTRIBUTE_VALUE: "JSRS05034", "invalid-attribute-value", Error, Active,
         "An attribute key's value has the wrong type or is out of range.",
-        fix: "Give a value of the kind the message names, such as a string literal or a non-negative integer.";
+        fix: "Give a value of the kind the message names, such as a string literal or a non-negative integer.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = "one")]
+    name: String,
+}"#,
+            fixed: "#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(min_length = 1)]
+    name: String,
+}",
+        };
     UNKNOWN_RENAME_RULE: "JSRS05035", "unknown-rename-rule", Error, Active,
         "A `rename_all` or `rename_all_fields` rule is not one serde has.",
-        fix: "Use one of serde's rules, such as `camelCase`, `snake_case` or `kebab-case`.";
+        fix: "Use one of serde's rules, such as `camelCase`, `snake_case` or `kebab-case`.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+#[serde(rename_all = "camel")]
+struct User {
+    first_name: String,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct User {
+    first_name: String,
+}"#,
+        };
     MALFORMED_ATTRIBUTE_STRING: "JSRS05036", "malformed-attribute-string", Error, Active,
         "A string in an attribute is not the Rust type, path or bound its key takes.",
-        fix: "Correct the Rust inside the string: `with` takes a type, `crate` and `schema_with` a path, `bound` where predicates.";
+        fix: "Correct the Rust inside the string: `with` takes a type, `crate` and `schema_with` a path, `bound` where predicates.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(with = "Vec<String")]
+    tags: Tags,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+struct User {
+    #[json_schema(with = "Vec<String>")]
+    tags: Tags,
+}"#,
+        };
     UNDERIVABLE_TYPE: "JSRS05037", "underivable-type", Error, Active,
         "`ToJsonSchema` cannot be derived for this kind of type.",
-        fix: "Derive it on a struct or an enum, or implement `ToJsonSchema` by hand.";
+        fix: "Derive it on a struct or an enum, or implement `ToJsonSchema` by hand.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+union Number {
+    int: u32,
+    float: f32,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+enum Number {
+    Int(u32),
+    Float(f32),
+}",
+        };
     INVALID_TRANSPARENT: "JSRS05038", "invalid-transparent", Error, Active,
         "`#[serde(transparent)]` is on an enum, or on a struct with no field to read.",
-        fix: "Remove `transparent`, or leave one field that is not skipped.";
+        fix: "Remove `transparent`, or leave one field that is not skipped.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+#[serde(transparent)]
+enum Name {
+    Text(String),
+}",
+            fixed: "#[derive(ToJsonSchema)]
+#[serde(transparent)]
+struct Name(String);",
+        };
     INTERNALLY_TAGGED_TUPLE: "JSRS05039", "internally-tagged-tuple", Error, Active,
         "An internally tagged enum has a tuple variant, which serde cannot deserialize.",
-        fix: "Give the variant named fields, or add `content` to tag the enum adjacently.";
+        fix: "Give the variant named fields, or add `content` to tag the enum adjacently.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+#[serde(tag = "type")]
+enum Shape {
+    Square(f64, f64),
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+#[serde(tag = "type")]
+enum Shape {
+    Square { width: f64, height: f64 },
+}"#,
+        };
     MACRO_VERSION_MISMATCH: "JSRS05040", "macro-version-mismatch", Error, Active,
         "`json-schema-rs-macro` and `json-schema-rs` are different releases.",
         fix: "Pin both crates to the same exact version with `=` in `Cargo.toml`.";
@@ -1081,23 +2279,33 @@ registry! {
         "A referenced document does not exist.",
         fix: "Correct the reference's URI, or create the document it names.";
     UNSUPPORTED_URI_SCHEME: "JSRS06003", "unsupported-uri-scheme", Error, Active,
-        "A referenced document's URI scheme is not one the retriever loads.";
+        "A referenced document's URI scheme is not one the retriever loads.",
+        fix: "Refer to the document with a `file:`, `http:` or `https:` URI, or load it yourself and give it to the registry under its URI (`--resource` in the CLI).";
     OUTSIDE_FILE_ROOT: "JSRS06004", "outside-file-root", Error, Active,
         "A referenced file is outside the directory the retriever may read.",
         fix: "Move the referenced file under the directory the retriever may read, or widen that directory.";
     FILE_ROOT_UNREADABLE: "JSRS06005", "file-root-unreadable", Error, Active,
-        "The directory the retriever may read could not be resolved.";
+        "The directory the retriever may read could not be resolved.",
+        fix: "Give the retriever a directory that exists and that you may read (`--file-root` in the CLI).";
     RETRIEVAL_IO_FAILED: "JSRS06006", "retrieval-io-failed", Error, Active,
-        "A referenced file could not be read.";
+        "A referenced file could not be read.",
+        fix: "Check that the file exists, that it is a file and not a directory, and that you may read it.";
     HTTP_RETRIEVAL_FAILED: "JSRS06007", "http-retrieval-failed", Error, Active,
-        "A referenced document could not be fetched over HTTP.";
+        "A referenced document could not be fetched over HTTP.",
+        fix: "Open the URL yourself to check it and your connection. In the CLI, `--timeout` waits longer and `--cacert` trusts your own certificate authority; or download the document and pass it with `--resource`.";
     RETRIEVED_NOT_JSON: "JSRS06008", "retrieved-not-json", Error, Active,
-        "A retrieved document is not JSON, or gives a key twice in one object.";
+        "A retrieved document is not JSON, or gives a key twice in one object.",
+        fix: "Check that the URI leads to the JSON document itself and not to an HTML page, and correct the JSON: a trailing comma, a comment, or a key given twice.";
     RETRIEVAL_FAILED: "JSRS06009", "retrieval-failed", Error, Active,
-        "A custom retriever could not load a referenced document.";
+        "The retriever could not load a referenced document, for the reason the message gives.",
+        fix: "Follow the reason in the message. If it says that remote references are off, pass `--allow-remote-refs`, or download the document and pass it with `--resource`.";
     INVALID_URI: "JSRS06010", "invalid-uri", Error, Active,
         "A `$ref`, `$id` or base URI is not a valid URI reference.",
-        fix: "Write the reference as a valid URI reference: percent-encode spaces and other characters URIs do not allow.";
+        fix: "Write the reference as a valid URI reference: percent-encode spaces and other characters URIs do not allow.",
+        example: Example::Schema {
+            failing: r#"{"$id": "https://example.com/my user"}"#,
+            fixed: r#"{"$id": "https://example.com/my-user"}"#,
+        };
     DUPLICATE_ID: "JSRS06011", "duplicate-id", Error, Active,
         "Two resources have one `$id`.",
         fix: "Give each resource its own `$id`.",
@@ -1114,7 +2322,7 @@ registry! {
         };
     UNRESOLVABLE_REF: "JSRS06013", "unresolvable-ref", Error, Active,
         "A reference resolves to no schema.",
-        fix: "Point the reference at a schema that exists, or define it.",
+        fix: "Point the reference at a schema that exists, or define it. If the message says that a document could not be retrieved, fix that first: in the CLI, pass the document with `--resource`, or allow it with `--file-root` or `--allow-remote-refs`.",
         example: Example::Schema {
             failing: r##"{"$ref": "#/$defs/missing"}"##,
             fixed: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}}}"##,
@@ -1128,16 +2336,64 @@ registry! {
         };
     REFERENCED_DOCUMENT_INVALID: "JSRS06015", "referenced-document-invalid", Error, Active,
         "A referenced document is not valid JSON or not a valid schema.",
-        fix: "Correct the referenced document: it must be valid JSON and a valid schema.";
+        fix: "Correct the referenced document: it must be valid JSON and a valid schema.",
+        example: Example::Schema {
+            failing: r##"{"$ref": "#/x-shared/name", "x-shared": {"name": {"type": "text"}}}"##,
+            fixed: r##"{"$ref": "#/x-shared/name", "x-shared": {"name": {"type": "string"}}}"##,
+        };
     UNSUPPORTED_VOCABULARY: "JSRS06016", "unsupported-vocabulary", Error, Active,
-        "A metaschema requires a vocabulary this library does not know.";
+        "A metaschema requires a vocabulary this library does not know.",
+        fix: "Set the vocabulary to `false` in the metaschema's `$vocabulary` if the schema works without it. A program that implements it can declare it with `RegistryBuilder::vocabulary`.",
+        example: Example::File {
+            command: "jsonschemars validate --schema schema.json --payload user.json --resource dialect.json",
+            files: &[ExampleFile { path: "schema.json", text: r#"{"$schema": "https://example.com/dialect", "type": "object"}"# }, ExampleFile { path: "user.json", text: r#"{"name": "Ada"}"# }],
+            path: "dialect.json",
+            failing: r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/dialect",
+  "$vocabulary": {
+    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    "https://example.com/vocab/units": true
+  }
+}"#,
+            fixed: r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/dialect",
+  "$vocabulary": {
+    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    "https://example.com/vocab/units": false
+  }
+}"#,
+        };
     MIXED_DIALECTS: "JSRS06017", "mixed-dialects", Error, Active,
-        "A reference crosses into a resource of another draft, which dereferencing cannot inline.";
+        "A reference crosses into a resource of another draft, which dereferencing cannot inline.",
+        fix: "Give both documents the same `$schema`, or use `jsonschemars bundle`, which keeps each document in its own draft.",
+        example: Example::File {
+            command: "jsonschemars dereference schema.json",
+            files: &[ExampleFile { path: "schema.json", text: r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "person.json"
+}"# }],
+            path: "person.json",
+            failing: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"}"#,
+            fixed: r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object"
+}"#,
+        };
     REF_CYCLE: "JSRS06018", "ref-cycle", Error, Active,
         "References lead back to themselves without consuming the instance.",
-        fix: "Make every loop of references go through a keyword that steps into the instance, such as `properties` or `items`.";
+        fix: "Make every loop of references go through a keyword that steps into the instance, such as `properties` or `items`.",
+        example: Example::File {
+            command: "jsonschemars validate --schema schema.json --payload user.json",
+            files: &[ExampleFile { path: "user.json", text: "{}" }],
+            path: "schema.json",
+            failing: r##"{"$ref": "#"}"##,
+            fixed: r##"{"properties": {"child": {"$ref": "#"}}}"##,
+        };
     SCHEMA_SERIALIZE_FAILED: "JSRS06019", "schema-serialize-failed", Error, Active,
-        "A transformed schema could not be serialized.";
+        "A transformed schema could not be serialized.",
+        fix: "This is a bug in json-schema-rs, not in your schema: report it at https://github.com/goddtriffin/json-schema-rs/issues with the schema.";
     REF_NEEDS_ENCODING: "JSRS06020", "ref-needs-encoding", Error, Active,
         "A reference holds characters a URI may not hold, such as `<`, `>` or a space.",
         fix: "Percent-encode them (`<` as `%3C`, `>` as `%3E`, a space as `%20`), or turn on lenient refs (`--jss-lenient-refs`, `JsonSchemaSettings::lenient_refs`, the macro's `lenient_refs = true`) to read them that way.",
@@ -1157,28 +2413,69 @@ registry! {
         };
     UNKNOWN_FORMAT: "JSRS07002", "unknown-format", Error, Active,
         "`format` names a format this library does not know, and unknown formats are rejected.",
-        fix: "Correct the format's name, register a format of that name, or let unknown formats be ignored.";
+        fix: "Correct the format's name, register a format of that name, or let unknown formats be ignored.",
+        example: Example::File {
+            command: "jsonschemars validate --schema schema.json --payload user.json --jss-format-mode assertion --jss-unknown-formats reject",
+            files: &[ExampleFile { path: "user.json", text: r#""ada@example.com""# }],
+            path: "schema.json",
+            failing: r#"{"format": "e-mail"}"#,
+            fixed: r#"{"format": "email"}"#,
+        };
 
     // 08 CLI
     USAGE: "JSRS08001", "usage", Error, Active,
         "The command line is not valid: a missing, unknown or conflicting argument.",
-        fix: "Run `jsonschemars --help`, or `jsonschemars <command> --help`, and correct the command line.";
+        fix: "Run `jsonschemars --help`, or `jsonschemars <command> --help`, and correct the command line.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "schema.json", text: r#"{"type": "object"}"# }, ExampleFile { path: "user.json", text: "{}" }],
+            failing: "jsonschemars validate --shema schema.json --payload user.json",
+            fixed: "jsonschemars validate --schema schema.json --payload user.json",
+        };
     INVALID_OPTION_VALUE: "JSRS08002", "invalid-option-value", Error, Active,
         "An option's value is not one it accepts.",
-        fix: "Run `jsonschemars <command> --help` for the values the option accepts.";
+        fix: "Run `jsonschemars <command> --help` for the values the option accepts.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: "jsonschemars generate ruby user.json -o out",
+            fixed: "jsonschemars generate rust user.json -o out",
+        };
     WRITE_FAILED: "JSRS08003", "write-failed", Error, Active,
         "Output could not be written to a file or stdout.",
-        fix: "Check that the output path is writable and the disk has room.";
+        fix: "Check that the output path is writable and the disk has room.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "types.rs", text: "#[derive(ToJsonSchema)]
+struct User {
+    name: String,
+}" }],
+            failing: "jsonschemars generate json-schema types.rs -o .",
+            fixed: "jsonschemars generate json-schema types.rs -o user.json",
+        };
     INVALID_YAML: "JSRS08004", "invalid-yaml", Error, Active,
         "A `.yaml` or `.yml` file is not valid YAML 1.2, or not JSON-compatible.",
-        fix: "Fix the YAML syntax, and use only JSON-compatible values (string keys, no anchors to non-JSON types).";
+        fix: "Fix the YAML syntax, and use only JSON-compatible values (string keys, no anchors to non-JSON types).",
+        example: Example::File {
+            command: "jsonschemars generate rust user.yaml -o out",
+            files: &[],
+            path: "user.yaml",
+            failing: "type: object
+properties: {name: {type: string}",
+            fixed: "type: object
+properties: {name: {type: string}}",
+        };
     NO_SCHEMA_FILES: "JSRS08005", "no-schema-files", Error, Active,
         "A directory given as input holds no schema files.",
-        fix: "Point the command at a directory that holds `.json`, `.yaml` or `.yml` schema files.";
+        fix: "Point the command at a directory that holds `.json`, `.yaml` or `.yml` schema files.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "docs/notes.txt", text: "Notes." }, ExampleFile { path: "schemas/user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
+            failing: "jsonschemars generate rust docs -o out",
+            fixed: "jsonschemars generate rust schemas -o out",
+        };
     INPUT_FAILED: "JSRS08006", "input-failed", Error, Active,
-        "Inputs could not be read or parsed, so the command has no result.";
+        "Inputs could not be read or parsed, so the command has no result.",
+        fix: "Fix each input by the errors listed above this line.";
     SCHEMA_UNUSABLE: "JSRS08007", "schema-unusable", Error, Active,
-        "The schema cannot be used: its references or its compilation failed.";
+        "The schema cannot be used: its references or its compilation failed.",
+        fix: "Fix the schema by the errors listed above this line.";
     PAYLOADS_INVALID: "JSRS08008", "payloads-invalid", Error, Active,
         "One or more payloads do not conform to the schema.",
         fix: "Fix each payload by the errors listed above this line.";
@@ -1186,10 +2483,16 @@ registry! {
         "Lint found likely mistakes in the schemas.",
         fix: "Fix each finding listed above this line.";
     GENERATION_FAILED: "JSRS08010", "generation-failed", Error, Active,
-        "Code or schema generation failed for one or more inputs.";
+        "Code or schema generation failed for one or more inputs.",
+        fix: "Fix each input by the errors listed above this line.";
     PAYLOAD_WITHOUT_SCHEMA: "JSRS08011", "payload-without-schema", Error, Active,
         "A payload validated without `--schema` has no `$schema` property naming its schema.",
-        fix: "Pass `--schema`, or add a `$schema` property that names the payload's schema.";
+        fix: "Pass `--schema`, or add a `$schema` property that names the payload's schema.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "schema.json", text: r#"{"type": "object"}"# }, ExampleFile { path: "user.json", text: r#"{"name": "Ada"}"# }],
+            failing: "jsonschemars validate --payload user.json",
+            fixed: "jsonschemars validate --schema schema.json --payload user.json",
+        };
 
     // 09 playground
     PLAYGROUND_TIMEOUT: "JSRS09001", "playground-timeout", Error, Active,
@@ -1238,6 +2541,13 @@ mod tests {
                     .map(HasDiagnostic::diagnostic),
             );
         }
+        // A lint error (an array `items`) is one parsing reports too, as an invalid value.
+        if reported
+            .iter()
+            .any(|d: &&Diagnostic| d.severity == Severity::Error)
+        {
+            return reported;
+        }
         match Schema::new_from_str(text, &settings) {
             Err(errors) => reported.extend(errors.problems().into_iter().map(|(d, _)| d)),
             Ok(schema) => {
@@ -1274,53 +2584,87 @@ mod tests {
         }
     }
 
-    /// Each entry's example reports it, and its fixed input reports neither it nor any error:
-    /// the pages on jsonschemars.com show these, so they must be true.
+    /// The codes `source` reports as the only Rust file of `jsonschemars generate json-schema`.
+    #[cfg(feature = "from-rust")]
+    fn rust_reports(source: &str) -> Vec<&'static Diagnostic> {
+        use crate::{
+            FromRustError, FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema,
+        };
+        let source: RustSource<'_> = RustSource::new(source);
+        let reported: Vec<SourceDiagnostic> =
+            match rust_to_json_schema(&source, &FromRustOptions::default()) {
+                Ok(read) => {
+                    let warnings: Vec<SourceDiagnostic> = read.warnings.clone();
+                    let errors: Vec<SourceDiagnostic> = read
+                        .into_schema()
+                        .map_or_else(|error: FromRustError| error.diagnostics, |_| Vec::new());
+                    [errors, warnings].concat()
+                }
+                Err(error) => [error.diagnostics, error.warnings].concat(),
+            };
+        reported.iter().map(HasDiagnostic::diagnostic).collect()
+    }
+
+    /// Unused: without `from-rust`, [`example_reports`] runs no Rust example.
+    #[cfg(not(feature = "from-rust"))]
+    fn rust_reports(_: &str) -> Vec<&'static Diagnostic> {
+        Vec::new()
+    }
+
+    /// What the failing and the fixed input of `example` report. `None` for one another test runs:
+    /// a command line (`jsonschemars/tests/cli.rs`) and Rust this library's macros refuse
+    /// (`json_schema_rs_macro/src/codegen.rs`), or a Rust file when `from-rust` is off.
+    fn example_reports(
+        diagnostic: &Diagnostic,
+        example: Example,
+    ) -> Option<[Vec<&'static Diagnostic>; 2]> {
+        match example {
+            Example::Schema { failing, fixed } => {
+                Some([schema_reports(failing), schema_reports(fixed)])
+            }
+            Example::Instance {
+                schema,
+                failing,
+                fixed,
+            }
+            | Example::InstanceText {
+                schema,
+                failing,
+                fixed,
+            } => {
+                let settings: InstanceSettings = InstanceSettings::builder()
+                    .reject_duplicate_keys(matches!(example, Example::InstanceText { .. }))
+                    .build();
+                Some([failing, fixed].map(|instance: &str| {
+                    let mut reported: Vec<&Diagnostic> = schema_reports(schema);
+                    reported.retain(|d: &&Diagnostic| d.severity == Severity::Error);
+                    reported.extend(instance_reports(schema, instance, &settings));
+                    reported
+                }))
+            }
+            Example::Rust { failing, fixed }
+                if cfg!(feature = "from-rust") && diagnostic.area == Area::ReverseCodegen =>
+            {
+                Some([failing, fixed].map(rust_reports))
+            }
+            Example::Rust { .. } | Example::Command { .. } | Example::File { .. } => None,
+        }
+    }
+
+    /// Each entry's example reports it and nothing else, and its fixed input reports neither it nor any
+    /// error: the pages on jsonschemars.com show these, so they must be true.
     #[test]
     fn examples_report_their_diagnostic_and_their_fix_does_not() {
         let expected: Vec<String> = Vec::new();
         let mut actual: Vec<String> = Vec::new();
         for diagnostic in ALL {
-            let settings: InstanceSettings = InstanceSettings::builder()
-                .reject_duplicate_keys(matches!(
-                    diagnostic.example,
-                    Some(Example::InstanceText { .. })
-                ))
-                .build();
-            let (failing, fixed): (Vec<&Diagnostic>, Vec<&Diagnostic>) = match diagnostic.example {
-                None => continue,
-                Some(Example::Schema { failing, fixed }) => {
-                    (schema_reports(failing), schema_reports(fixed))
-                }
-                Some(
-                    Example::Instance {
-                        schema,
-                        failing,
-                        fixed,
-                    }
-                    | Example::InstanceText {
-                        schema,
-                        failing,
-                        fixed,
-                    },
-                ) => {
-                    let errors: Vec<&Diagnostic> = schema_reports(schema)
-                        .into_iter()
-                        .filter(|d: &&Diagnostic| d.severity == Severity::Error)
-                        .collect();
-                    if !errors.is_empty() {
-                        actual.push(format!(
-                            "{}: the schema reports {errors:?}",
-                            diagnostic.code
-                        ));
-                    }
-                    (
-                        instance_reports(schema, failing, &settings),
-                        instance_reports(schema, fixed, &settings),
-                    )
-                }
+            let Some([failing, fixed]) = diagnostic
+                .example()
+                .and_then(|example: Example| example_reports(diagnostic, example))
+            else {
+                continue;
             };
-            if !failing.contains(diagnostic) {
+            if failing.is_empty() || failing.iter().any(|d: &&Diagnostic| d != diagnostic) {
                 let codes: Vec<&str> = failing.iter().map(|d: &&Diagnostic| d.code).collect();
                 actual.push(format!(
                     "{}: the failing example reports {codes:?}",
@@ -1339,6 +2683,108 @@ mod tests {
                 ));
             }
         }
+        assert_eq!(expected, actual);
+    }
+
+    /// The entries without an example, by what keeps an example away.
+    const WITHOUT_EXAMPLE: &[(&str, &[&str])] = &[
+        (
+            "a Rust program's own call reports it: a pointer, a type name, a document URI",
+            &["JSRS01010", "JSRS01011", "JSRS01018"],
+        ),
+        ("the input is too large to show", &["JSRS01009"]),
+        (
+            "the build needs a feature that is off by default",
+            &["JSRS03004", "JSRS03042", "JSRS04033"],
+        ),
+        (
+            "generated code reports it at run time, on a value the program gives it",
+            &[
+                "JSRS03005",
+                "JSRS03006",
+                "JSRS03007",
+                "JSRS03008",
+                "JSRS03009",
+                "JSRS03010",
+            ],
+        ),
+        (
+            "a bug or an environment without Cargo causes it, not the input",
+            &["JSRS03033", "JSRS03043", "JSRS03044", "JSRS06019"],
+        ),
+        (
+            "a program that registers custom keywords reports it",
+            &["JSRS04018", "JSRS04035", "JSRS04036"],
+        ),
+        (
+            "a hand-written `ToJsonSchema` or a transform causes it, which only a compiled program \
+             runs",
+            &[
+                "JSRS05002",
+                "JSRS05004",
+                "JSRS05006",
+                "JSRS05007",
+                "JSRS05010",
+                "JSRS05013",
+                "JSRS05014",
+                "JSRS05015",
+                "JSRS05016",
+            ],
+        ),
+        ("its input is bytes that are not text", &["JSRS05018"]),
+        ("two crates of different releases cause it", &["JSRS05040"]),
+        (
+            "a retriever returns it to a program that calls one; a `$ref` reports `unresolvable-ref` \
+             with its message",
+            &[
+                "JSRS06001",
+                "JSRS06002",
+                "JSRS06003",
+                "JSRS06004",
+                "JSRS06005",
+                "JSRS06006",
+                "JSRS06007",
+                "JSRS06008",
+                "JSRS06009",
+            ],
+        ),
+        (
+            "the command line's closing line: the errors above it have their own entries",
+            &[
+                "JSRS08006",
+                "JSRS08007",
+                "JSRS08008",
+                "JSRS08009",
+                "JSRS08010",
+            ],
+        ),
+        (
+            "the playground's page reports it, about a browser, a link or a time limit",
+            &[
+                "JSRS09001",
+                "JSRS09002",
+                "JSRS09003",
+                "JSRS09004",
+                "JSRS09005",
+                "JSRS09006",
+                "JSRS09007",
+            ],
+        ),
+    ];
+
+    /// A new entry needs an example, or a place in [`WITHOUT_EXAMPLE`].
+    #[test]
+    fn an_entry_has_an_example_unless_it_is_listed_without_one() {
+        let mut expected: Vec<&str> = WITHOUT_EXAMPLE
+            .iter()
+            .flat_map(|(_, codes): &(&str, &[&str])| codes.iter().copied())
+            .collect();
+        expected.sort_unstable();
+        let actual: Vec<&str> = ALL
+            .iter()
+            .filter(|diagnostic: &&&Diagnostic| diagnostic.example().is_none())
+            .map(|diagnostic: &&Diagnostic| diagnostic.code)
+            .collect();
         assert_eq!(expected, actual);
     }
 

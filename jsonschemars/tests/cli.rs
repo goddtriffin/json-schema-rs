@@ -1,5 +1,6 @@
 //! Integration test: the `jsonschemars` binary.
 
+use json_schema_rs::diagnostics::{Example, ExampleFile};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -26,6 +27,124 @@ fn output_with_stdin(command: &mut Command, payload: &str) -> std::process::Outp
         .stdin(Stdio::from(stdin_file))
         .output()
         .expect("run jsonschemars")
+}
+
+/// The arguments of a registry example's command line after `jsonschemars`: split at spaces, except inside
+/// single quotes, as a shell does.
+fn example_arguments(command: &str) -> Vec<String> {
+    let line: &str = command
+        .strip_prefix("jsonschemars ")
+        .unwrap_or_else(|| panic!("an example runs jsonschemars: {command}"));
+    let mut arguments: Vec<String> = vec![String::new()];
+    let mut quoted: bool = false;
+    for c in line.chars() {
+        match (c, arguments.last_mut()) {
+            ('\'', _) => quoted = !quoted,
+            (' ', _) if !quoted => arguments.push(String::new()),
+            (_, Some(argument)) => argument.push(c),
+            (_, None) => unreachable!("the list starts with one argument"),
+        }
+    }
+    arguments
+}
+
+/// Whether a command line succeeded, and the codes it reported.
+type Outcome = (bool, Vec<String>);
+
+/// Whether an example's command line succeeds among `files`, and the distinct codes it reports, in order, but
+/// for a closing line's (`input-failed`, `schema-unusable`, `payloads-invalid`, `lint-findings`,
+/// `generation-failed`), which only counts the errors above it.
+fn example_outcome(command: &str, files: &[(&str, &str)]) -> Outcome {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    for (path, text) in files {
+        let path: PathBuf = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("a file's directory")).expect("create directory");
+        fs::write(path, text).expect("write file");
+    }
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .args(example_arguments(command))
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsonschemars");
+    let mut codes: Vec<String> = Vec::new();
+    for line in String::from_utf8(output.stderr)
+        .expect("utf-8 stderr")
+        .lines()
+    {
+        let code: Option<&str> = line
+            .strip_prefix("error[")
+            .or_else(|| line.strip_prefix("warning["))
+            .and_then(|rest: &str| rest.split_once(']'))
+            .map(|(code, _): (&str, &str)| code);
+        if let Some(code) = code
+            && !matches!(
+                code,
+                "JSRS08006" | "JSRS08007" | "JSRS08008" | "JSRS08009" | "JSRS08010"
+            )
+            && !codes.iter().any(|seen: &String| seen == code)
+        {
+            codes.push(code.to_string());
+        }
+    }
+    (output.status.success(), codes)
+}
+
+/// The registry's command line examples: the failing one reports its entry and nothing else, and the fixed
+/// one succeeds and reports nothing. The pages on jsonschemars.com show these.
+#[test]
+fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
+    let mut expected: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
+    let mut actual: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
+    for diagnostic in json_schema_rs::diagnostics::ALL {
+        let (failing, fixed): (Outcome, Outcome) = match diagnostic.example() {
+            Some(Example::Command {
+                files,
+                failing,
+                fixed,
+                ..
+            }) => {
+                let files: Vec<(&str, &str)> = files
+                    .iter()
+                    .map(|file: &ExampleFile| (file.path, file.text))
+                    .collect();
+                (
+                    example_outcome(failing, &files),
+                    example_outcome(fixed, &files),
+                )
+            }
+            Some(Example::File {
+                command,
+                files,
+                path,
+                failing,
+                fixed,
+                ..
+            }) => {
+                let mut files: Vec<(&str, &str)> = files
+                    .iter()
+                    .map(|file: &ExampleFile| (file.path, file.text))
+                    .collect();
+                files.push((path, failing));
+                let failing: Outcome = example_outcome(command, &files);
+                files.pop();
+                files.push((path, fixed));
+                (failing, example_outcome(command, &files))
+            }
+            _ => continue,
+        };
+        expected.push((
+            diagnostic.code,
+            vec![diagnostic.code.to_string()],
+            (true, Vec::new()),
+        ));
+        actual.push((diagnostic.code, failing.1, fixed));
+    }
+    assert!(
+        !expected.is_empty(),
+        "the registry has command line examples"
+    );
+    assert_eq!(expected, actual);
 }
 
 /// `--version` and `-V` print the package version (installers and package managers check it).

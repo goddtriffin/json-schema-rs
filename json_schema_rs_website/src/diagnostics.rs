@@ -6,7 +6,7 @@
 
 use json_schema_rs::JsonSchemaSettings;
 use json_schema_rs::diagnostics::{
-    ALL, Area, Diagnostic, Example, Lifecycle, Severity, UNKNOWN_KEYWORD,
+    ALL, Area, Diagnostic, Example, ExampleFile, Lifecycle, Severity, UNKNOWN_KEYWORD,
 };
 use json_schema_rs::lint::{LintFinding, lint};
 use serde::Serialize;
@@ -198,10 +198,123 @@ impl IndexPage {
 /// One text of an example, with its caption.
 #[derive(Debug, Clone, Serialize)]
 struct Snippet {
-    caption: &'static str,
+    /// HTML.
+    caption: String,
     text: &'static str,
-    /// Whether this is the input that reports the diagnostic (else the input it accepts).
-    failing: bool,
+    role: Role,
+}
+
+/// What a [`Snippet`] is: `diagnostic.hbs` styles its caption by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Role {
+    /// What both inputs share: a schema, a file, the command line.
+    Context,
+    /// The input that reports the diagnostic.
+    Failing,
+    /// The input that does not.
+    Fixed,
+}
+
+impl Snippet {
+    /// `caption` may hold code spans.
+    fn new(role: Role, caption: &str, text: &'static str) -> Self {
+        Self {
+            caption: inline_html(caption),
+            text,
+            role,
+        }
+    }
+
+    /// A file of a command line example.
+    fn file(file: &ExampleFile) -> Self {
+        Self::new(Role::Context, &format!("`{}`", file.path), file.text)
+    }
+}
+
+/// The texts of `example`: what both inputs share, then the failing input and the fixed one.
+fn snippets(example: Example) -> Vec<Snippet> {
+    let (mut shared, reports, failing, accepts, fixed): (
+        Vec<Snippet>,
+        String,
+        &'static str,
+        &str,
+        &'static str,
+    ) = match example {
+        Example::Schema { failing, fixed, .. } => (
+            Vec::new(),
+            "A schema that reports it".to_owned(),
+            failing,
+            "Fixed",
+            fixed,
+        ),
+        Example::Instance {
+            schema,
+            failing,
+            fixed,
+            ..
+        } => (
+            vec![Snippet::new(Role::Context, "The schema", schema)],
+            "An instance it rejects".to_owned(),
+            failing,
+            "Fixed: an instance it accepts",
+            fixed,
+        ),
+        Example::InstanceText {
+            schema,
+            failing,
+            fixed,
+            ..
+        } => (
+            vec![Snippet::new(Role::Context, "The schema", schema)],
+            "An instance it refuses, with `reject_duplicate_keys` on".to_owned(),
+            failing,
+            "Fixed: an instance it accepts",
+            fixed,
+        ),
+        Example::Rust { failing, fixed, .. } => (
+            Vec::new(),
+            "Rust source that reports it".to_owned(),
+            failing,
+            "Fixed",
+            fixed,
+        ),
+        Example::Command {
+            files,
+            failing,
+            fixed,
+            ..
+        } => (
+            files.iter().map(Snippet::file).collect(),
+            "A command line that reports it".to_owned(),
+            failing,
+            "Fixed",
+            fixed,
+        ),
+        Example::File {
+            command,
+            files,
+            path,
+            failing,
+            fixed,
+            ..
+        } => {
+            let mut shared: Vec<Snippet> =
+                vec![Snippet::new(Role::Context, "The command line", command)];
+            shared.extend(files.iter().map(Snippet::file));
+            (
+                shared,
+                format!("A `{path}` that reports it"),
+                failing,
+                "Fixed",
+                fixed,
+            )
+        }
+        _ => return Vec::new(),
+    };
+    shared.push(Snippet::new(Role::Failing, &reports, failing));
+    shared.push(Snippet::new(Role::Fixed, accepts, fixed));
+    shared
 }
 
 /// One entry's page data.
@@ -216,74 +329,15 @@ struct DiagnosticPage {
     removed: bool,
     /// How the CLI and the playground print it, before the message.
     label: String,
-    /// HTML, or empty.
+    /// HTML.
     fix: String,
-    /// The schema an instance example validates against (empty for a schema example).
-    example_schema: &'static str,
+    /// The example's texts, or none.
     snippets: Vec<Snippet>,
 }
 
 impl DiagnosticPage {
     fn new(diagnostic: &Diagnostic) -> Self {
         let (area, area_anchor, _) = area_names(diagnostic.area);
-        let (example_schema, snippets): (&'static str, Vec<Snippet>) = match diagnostic.example {
-            Some(Example::Schema { failing, fixed, .. }) => (
-                "",
-                vec![
-                    Snippet {
-                        caption: "A schema that reports it",
-                        text: failing,
-                        failing: true,
-                    },
-                    Snippet {
-                        caption: "Fixed",
-                        text: fixed,
-                        failing: false,
-                    },
-                ],
-            ),
-            Some(Example::Instance {
-                schema,
-                failing,
-                fixed,
-                ..
-            }) => (
-                schema,
-                vec![
-                    Snippet {
-                        caption: "An instance it rejects",
-                        text: failing,
-                        failing: true,
-                    },
-                    Snippet {
-                        caption: "Fixed: an instance it accepts",
-                        text: fixed,
-                        failing: false,
-                    },
-                ],
-            ),
-            Some(Example::InstanceText {
-                schema,
-                failing,
-                fixed,
-                ..
-            }) => (
-                schema,
-                vec![
-                    Snippet {
-                        caption: "An instance it refuses, with reject_duplicate_keys on",
-                        text: failing,
-                        failing: true,
-                    },
-                    Snippet {
-                        caption: "Fixed: an instance it accepts",
-                        text: fixed,
-                        failing: false,
-                    },
-                ],
-            ),
-            _ => ("", Vec::new()),
-        };
         Self {
             entry: Entry::new(diagnostic),
             error: diagnostic.severity == Severity::Error,
@@ -295,9 +349,8 @@ impl DiagnosticPage {
                 "{}[{}] {}:",
                 diagnostic.severity, diagnostic.code, diagnostic.name
             ),
-            fix: diagnostic.fix.map_or_else(String::new, inline_html),
-            example_schema,
-            snippets,
+            fix: inline_html(diagnostic.fix()),
+            snippets: diagnostic.example().map_or_else(Vec::new, snippets),
         }
     }
 
@@ -347,7 +400,7 @@ pub(crate) struct Finding {
 /// What the linter reports for the registry's example of `unknown-keyword`: run, not written
 /// down, so the home page shows what the tool really says. `None` if it reports nothing.
 pub(crate) fn finding() -> Option<Finding> {
-    let Some(Example::Schema { failing, .. }) = UNKNOWN_KEYWORD.example else {
+    let Some(Example::Schema { failing, .. }) = UNKNOWN_KEYWORD.example() else {
         return None;
     };
     let schema: serde_json::Value = serde_json::from_str(failing).ok()?;
@@ -373,8 +426,8 @@ pub fn pages(pages: Pages) -> Pages {
     let pages: Pages = pages.static_page(
         PageTemplateData::new("diagnostics", "Diagnostic codes", INDEX_PATH).with_description(
             "Every error and warning code json-schema-rs, the jsonschemars CLI and the \
-             playgrounds report (JSRS01001 and on), by area: what each means and, where known, \
-             how to fix it.",
+             playgrounds report (JSRS01001 and on), by area: what each means and how to \
+             fix it.",
         ),
         IndexPage::new(ALL),
     );
