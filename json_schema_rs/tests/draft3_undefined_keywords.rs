@@ -953,3 +953,25 @@ fn the_forms_of_a_definition_apply_with_either_setting() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+/// A name in `disallow` that forbids every value leaves the schemas beside it reachable.
+#[test]
+fn a_reference_into_a_disallow_beside_any_reaches_the_schema_as_written() {
+    let document: Value = in_draft(
+        DRAFT3,
+        json!({
+            "definitions": {"x": {"disallow": [{"type": "string"}, "any"]}},
+            "properties": {
+                "a": {"$ref": "#/definitions/x/disallow/0"},
+                "b": {"$ref": "#/definitions/x"}
+            }
+        }),
+    );
+    let instances: [Value; 3] = [json!({"a": "s"}), json!({"a": 1}), json!({"b": 1})];
+    let expected: Vec<Result<bool, String>> = vec![Ok(true), Ok(false), Ok(false)];
+    let actual: Vec<Result<bool, String>> = instances
+        .iter()
+        .map(|instance| accepts(&document, instance, &default()))
+        .collect();
+    assert_eq!(expected, actual);
+}

@@ -338,6 +338,9 @@ struct Schemas<'a> {
     nodes: Vec<SchemaNode<'a>>,
     /// Index in `nodes` by the object's address.
     by_map: HashMap<*const Map<String, Value>, usize>,
+    /// Index in `nodes` of the first schema object of the document's own resource: the document
+    /// itself, unless that is an `OpenAPI` one.
+    of_document: Option<usize>,
 }
 
 impl<'a> Schemas<'a> {
@@ -349,6 +352,9 @@ impl<'a> Schemas<'a> {
                 .enumerate()
                 .map(|(index, node)| (std::ptr::from_ref(node.map), index))
                 .collect(),
+            of_document: nodes
+                .iter()
+                .position(|node: &SchemaNode<'a>| std::ptr::eq(node.resource.start, document)),
             nodes,
         }
     }
@@ -358,6 +364,16 @@ impl<'a> Schemas<'a> {
         let map: &Map<String, Value> = value.as_object()?;
         let index: usize = *self.by_map.get(&std::ptr::from_ref(map))?;
         self.nodes.get(index)
+    }
+
+    /// A schema object whose draft and resource apply at `start`, a resource's start, and below it
+    /// down to the next schema object.
+    fn node_of_resource(&self, start: &Value) -> Option<&SchemaNode<'a>> {
+        if std::ptr::eq(start, self.document) {
+            self.nodes.get(self.of_document?)
+        } else {
+            self.node(start)
+        }
     }
 }
 
@@ -448,19 +464,36 @@ impl<'a> Surroundings<'a> {
             .pointer(fragment_pointer(reference)?.as_str())
     }
 
-    /// What `reference`, written in `resource`, names.
-    fn resolve(&self, reference: &str, resource: &Resource<'a>) -> RefEnd<'a> {
-        let found = |value: Option<&'a Value>| value.map_or(RefEnd::Nowhere, RefEnd::Schema);
+    /// What `reference`, written in `resource`, names, and the nearest schema object on the way to
+    /// it, itself included, whose draft and resource apply there. That depends only on where the
+    /// value is, never on which schema refers to it.
+    fn resolve(
+        &self,
+        reference: &str,
+        resource: &Resource<'a>,
+    ) -> (RefEnd<'a>, Option<&'a SchemaNode<'a>>) {
+        let found = |start: &'a Value, pointer: &JsonPointer| {
+            let mut value: &'a Value = start;
+            let mut near: Option<&'a SchemaNode<'a>> = self.schemas.node_of_resource(start);
+            for segment in pointer.segments() {
+                let Some(child) = child_at(value, segment) else {
+                    return (RefEnd::Nowhere, None);
+                };
+                value = child;
+                near = self.schemas.node(value).or(near);
+            }
+            (RefEnd::Schema(value), near)
+        };
         if reference.starts_with('#')
             && let Some(pointer) = fragment_pointer(reference)
         {
-            return found(resource.start.pointer(pointer.as_str()));
+            return found(resource.start, &pointer);
         }
         let Some(base) = &resource.uri else {
-            return RefEnd::Unsure;
+            return (RefEnd::Unsure, None);
         };
         let Ok(uri) = resolve_ref(base, reference, true) else {
-            return RefEnd::Nowhere;
+            return (RefEnd::Nowhere, None);
         };
         let pointer: Option<JsonPointer> = fragment_pointer(uri.as_str());
         let name: &str = if pointer.is_some() {
@@ -469,12 +502,9 @@ impl<'a> Surroundings<'a> {
             uri.as_str()
         };
         match self.named.get(name) {
-            None => RefEnd::Nowhere,
-            Some(None) => RefEnd::Unsure,
-            Some(Some(value)) => found(match pointer {
-                Some(pointer) => value.pointer(pointer.as_str()),
-                None => Some(value),
-            }),
+            None => (RefEnd::Nowhere, None),
+            Some(None) => (RefEnd::Unsure, None),
+            Some(Some(value)) => found(value, &pointer.unwrap_or_else(JsonPointer::root)),
         }
     }
 
@@ -494,14 +524,17 @@ impl<'a> Surroundings<'a> {
             // Until the end is known, so a circle ends here.
             self.ends.insert(map, RefEnd::Nowhere);
             passed.push(map);
-            let end: RefEnd<'a> = self.resolve(reference, &context.resource);
-            let RefEnd::Schema(value @ Value::Object(target)) = end else {
+            let (end, near) = self.resolve(reference, &context.resource);
+            let RefEnd::Schema(Value::Object(target)) = end else {
                 break end;
             };
-            context = self.schemas.node(value).unwrap_or(context);
             if !target.get("$ref").is_some_and(Value::is_string) {
                 break end;
             }
+            let Some(near) = near else {
+                break RefEnd::Unsure;
+            };
+            context = near;
             if context.dialect.ref_siblings != RefSiblings::Ignored {
                 // Both its own keywords and those behind its `$ref` apply.
                 break RefEnd::Unsure;
@@ -1822,7 +1855,7 @@ impl<'a> Walk<'a> {
             })
             .map(|node: &SchemaNode<'a>| (node.value, Some(node)));
         let resources: Vec<(&'a Value, Option<&'a SchemaNode<'a>>)> =
-            std::iter::once((schemas.document, schemas.node(schemas.document)))
+            std::iter::once((schemas.document, schemas.node_of_resource(schemas.document)))
                 .chain(embedded)
                 .collect();
         Walk {
@@ -1889,7 +1922,8 @@ impl<'a> Walk<'a> {
     }
 
     /// Passes every value on the way from `base` along `pointer`, and reads what `pointer` ends
-    /// at. `context` applies until a schema object is on the way.
+    /// at. `context` applies when no schema object is on the way and the document has none of its
+    /// own.
     fn follow_from(
         &mut self,
         base: &'a Value,
@@ -1897,17 +1931,10 @@ impl<'a> Walk<'a> {
         mut context: &'a SchemaNode<'a>,
     ) {
         let mut value: &'a Value = base;
+        context = self.schemas.node_of_resource(base).unwrap_or(context);
         for segment in pointer.segments() {
             context = self.schemas.node(value).unwrap_or(context);
-            let child: Option<&'a Value> = match value {
-                Value::Object(map) => map.get(segment),
-                Value::Array(items) => segment
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index: usize| items.get(index)),
-                _ => None,
-            };
-            let Some(child) = child else {
+            let Some(child) = child_at(value, segment) else {
                 return;
             };
             value = child;
@@ -2002,6 +2029,15 @@ fn references_in(map: &Map<String, Value>, dialect: Dialect) -> impl Iterator<It
 fn fragment_pointer(reference: &str) -> Option<JsonPointer> {
     let (_, fragment) = reference.split_once('#')?;
     JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
+}
+
+/// The entry of `value`, an object or array, a JSON Pointer's `segment` names.
+fn child_at<'a>(value: &'a Value, segment: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map.get(segment),
+        Value::Array(items) => items.get(segment.parse::<usize>().ok()?),
+        _ => None,
+    }
 }
 
 /// `uri` up to its `#`.
@@ -3698,6 +3734,84 @@ mod tests {
             ("/properties/x/minProperties", "ignored-ref-sibling"),
         ]);
         let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// `x-s/n`, which is no schema of the draft, names `#/definitions/t` of the document, whichever
+    /// schema refers to it first. The embedded resource's own `t` is another schema, which nothing
+    /// refers to.
+    #[test]
+    fn a_ref_outside_the_schemas_leads_to_the_same_place_from_every_resource() {
+        let reference = json!({"$ref": "http://example.com/root#/x-s/n", "minLength": 1});
+        let embedded = json!({
+            "$id": "http://example.com/embedded",
+            "definitions": {"t": {"minLength": 2}},
+            "properties": {"r": reference}
+        });
+        let schema = |first: &serde_json::Value, last: &serde_json::Value| {
+            json!({
+                "$schema": DRAFT7,
+                "$id": "http://example.com/root",
+                "definitions": {"t": {"minLength": 1}},
+                "properties": {"a": first, "b": last},
+                "x-s": {"n": {"$ref": "#/definitions/t"}}
+            })
+        };
+        let expected: [Found; 2] = [
+            pairs(&[("/properties/a/definitions/t", "unreachable-definition")]),
+            pairs(&[("/properties/b/definitions/t", "unreachable-definition")]),
+        ];
+        let actual: [Found; 2] = [
+            found(&schema(&embedded, &reference)),
+            found(&schema(&reference, &embedded)),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_outside_the_schemas_of_an_openapi_document_leads_to_the_same_place_from_every_resource()
+     {
+        let reference =
+            json!({"$ref": "http://example.com/api#/components/x-s/n", "nullable": true});
+        let embedded = json!({
+            "id": "http://example.com/embedded",
+            "components": {"schemas": {"T": {"enum": [null]}}},
+            "properties": {"r": reference}
+        });
+        let document = |first: &serde_json::Value, last: &serde_json::Value| {
+            json!({
+                "openapi": "3.0.3",
+                "paths": {},
+                "components": {
+                    "schemas": {"A": first, "B": last, "T": {"type": "string"}},
+                    "x-s": {"n": {"$ref": "#/components/schemas/T"}}
+                }
+            })
+        };
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_document_uri("http://example.com/api".to_string())
+            .build();
+        let expected: [Found; 2] = [
+            pairs(&[
+                (
+                    "/components/schemas/A/properties/r/nullable",
+                    "ignored-ref-sibling",
+                ),
+                ("/components/schemas/B/nullable", "ignored-ref-sibling"),
+            ]),
+            pairs(&[
+                ("/components/schemas/A/nullable", "ignored-ref-sibling"),
+                (
+                    "/components/schemas/B/properties/r/nullable",
+                    "ignored-ref-sibling",
+                ),
+            ]),
+        ];
+        let actual: [Found; 2] = [
+            found_with(&document(&embedded, &reference), &settings),
+            found_with(&document(&reference, &embedded), &settings),
+        ];
         assert_eq!(expected, actual);
     }
 

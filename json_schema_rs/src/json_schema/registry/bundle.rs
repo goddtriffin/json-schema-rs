@@ -3,8 +3,8 @@
 
 use super::{
     Document, Entered, Node, ReferenceTargets, Registry, Resource, Scope, Segment, Uri,
-    encoded_spelling, is_schema_content, raw_entries_mut, raw_get, resolve_ref, resolve_uri,
-    without_fragment,
+    encoded_spelling, holds_subschemas, is_schema_content, raw_entries_mut, raw_get, resolve_ref,
+    resolve_uri, without_fragment,
 };
 use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
@@ -457,8 +457,9 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
 ///
 /// Outside the schema positions, only what a `$ref` entered is a schema ([`Entered`]): under an
 /// unknown keyword it entered, each object whose content says so ([`is_schema_content`]), as
-/// discovery found them; in the value of any other keyword, the object it names. A value no
-/// `$ref` entered stays as written, even where it is spelled like a reference elsewhere.
+/// discovery found them; in the value of any other keyword, or in a value of the wrong kind for
+/// its keyword (`{"not": [..]}`), the object it names. A value no `$ref` entered stays as written,
+/// even where it is spelled like a reference elsewhere.
 ///
 /// The value of a keyword that holds instances ([`INSTANCE_KEYWORDS`]) stays as written even
 /// where a `$ref` names it: rewriting it would change the instance. An object under an unknown
@@ -523,26 +524,26 @@ pub(super) fn rewrite_refs(
         let map: bool =
             !known_schema && !entered.is_target(entry) && is_schema_map(object, dialect);
         for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
-            if !read || (keyword != "$ref" && dialect.keyword(keyword).is_none()) {
-                continue;
+            if read
+                && (keyword == "$ref" || dialect.keyword(keyword).is_some())
+                && let Some(Value::String(reference)) = object.get_mut(keyword)
+            {
+                rewrite_reference(registry, scope, reference, renamed);
             }
-            let Some(Value::String(reference)) = object.get_mut(keyword) else {
-                continue;
-            };
-            rewrite_reference(registry, scope, reference, renamed);
         }
         for (key, child) in object.iter_mut() {
             let entry: Entry = entered.below(entry, Segment::Key(key));
+            // Its entry where only what a `$ref` names is a schema.
+            let data: Entry = Entry {
+                in_unknown: false,
+                ..entry
+            };
             let typed: bool = typed && is_typed_field(key, child, dialect);
             let position: SubschemaPosition = match dialect.keyword(key) {
                 Some(keyword) => {
                     let Some(position) = keyword.subschemas else {
                         if map || !INSTANCE_KEYWORDS.contains(&key.as_str()) {
-                            let entry: Entry = Entry {
-                                in_unknown: false,
-                                ..entry
-                            };
-                            entered.push(&mut stack, child, scope, entry);
+                            entered.push(&mut stack, child, scope, data);
                         }
                         continue;
                     };
@@ -555,11 +556,20 @@ pub(super) fn rewrite_refs(
                     continue;
                 }
             };
-            push_position(position, child, |segment, child| {
-                // An array where one schema goes holds none.
-                if segment.is_none() && child.is_array() {
-                    return;
+            // In a schema the registry did not read, a `$ref` that names a map of schemas makes the
+            // map a schema.
+            if !read && entered.is_schema(entry) {
+                entered.push(&mut stack, child, scope, data);
+                continue;
+            }
+            // Nor did it read a value of the wrong kind, a container whatever its content.
+            if !holds_subschemas(position, child) {
+                for (segment, child) in raw_entries_mut(child) {
+                    entered.push(&mut stack, child, scope, entered.below(data, segment));
                 }
+                continue;
+            }
+            push_position(position, child, |segment, child| {
                 let entry: Entry = segment.map_or(entry, |segment| entered.below(entry, segment));
                 if read || entered.is_entered(entry) {
                     stack.push(Visit {
@@ -3591,6 +3601,48 @@ mod tests {
         let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false]);
         let actual: Rewritten =
             rewritten(&root("other.json"), &[json!({"a": "s"}), json!({"a": 1})]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn schemas_a_reference_names_where_a_keyword_of_an_unread_schema_holds_none_are_rewritten() {
+        let root = |reference: &str| {
+            json!({
+                "properties": {
+                    "a": {"$ref": "#/x-defs/default/not/0"},
+                    "b": {"$ref": "#/x-defs/default/items/0"},
+                    "c": {"$ref": "#/x-defs/default/allOf/key"},
+                    "d": {"$ref": "#/x-defs/default/definitions"},
+                    "e": {"$ref": "#/x-lists/allOf/key/additionalProperties"},
+                    "f": {"$ref": "#/x-lists/dependencies/0/x-map/key"},
+                    "g": {"$ref": "#/x-lists/anyOf/definitions/key"}
+                },
+                "x-defs": {"default": {
+                    "not": [{"$ref": reference}, {"$ref": "other.json"}],
+                    "items": [{"$ref": reference}],
+                    "allOf": {"key": {"$ref": reference}},
+                    "definitions": {"allOf": [{"$ref": reference}]}
+                }},
+                "x-lists": {
+                    "allOf": {"key": {
+                        "additionalProperties": {"$ref": reference},
+                        "not": {"$ref": "other.json"}
+                    }},
+                    "anyOf": {"definitions": {"key": {"$ref": reference}}},
+                    "dependencies": [{
+                        "x-map": {"key": {"$ref": reference}},
+                        "not": {"$ref": "other.json"}
+                    }]
+                }
+            })
+        };
+        let names: [&str; 7] = ["a", "b", "c", "d", "e", "f", "g"];
+        let instances: Vec<Value> = names
+            .iter()
+            .flat_map(|name: &&str| [json!({*name: "s"}), json!({*name: 1})])
+            .collect();
+        let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false].repeat(7));
+        let actual: Rewritten = rewritten(&root("other.json"), &instances);
         assert_eq!(expected, actual);
     }
 

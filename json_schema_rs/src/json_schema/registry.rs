@@ -904,7 +904,8 @@ enum Entered {
     /// [`Builder::discover_unknown`]). One inside another is not listed.
     Unknown(Vec<String>),
     /// The value of a keyword that holds no schema, or a value in it, which a `$ref` names, so it
-    /// is read as a schema: an entry named `type` in a map under an unknown keyword.
+    /// is read as a schema: an entry named `type` in a map under an unknown keyword, or an item of
+    /// a list where one schema goes (`{"not": [..]}`).
     Data(Vec<String>),
 }
 
@@ -2684,6 +2685,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut step: Step<'_> = Step::Typed(root.schema_ref());
         // Whether `step` lies inside an unknown keyword, whose schemas are all discovered.
         let mut in_unknown: bool = false;
+        // Whether `step` lies inside a value of the wrong kind for its keyword, where only what a
+        // `$ref` names is a schema.
+        let mut unread: bool = false;
         let mut i: usize = 0;
         while i < pointer.len() {
             step = self.classify(step, scope_before);
@@ -2703,12 +2707,19 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             {
                 let at: &[String] = &pointer[..i + consumed];
                 // One inside another was discovered with it.
-                if self.discover_unknown(document, at, value, scope) && !in_unknown {
+                if self.discover_unknown(document, at, value, scope) && (!in_unknown || unread) {
                     self.registry.documents[document]
                         .entered
                         .push(Entered::Unknown(at.to_vec()));
                 }
                 in_unknown = true;
+                unread = false;
+            }
+            if let Step::RawContainer(value) = next
+                && let Some(position) = dialect.keyword(&pointer[i]).and_then(|k| k.subschemas)
+                && !holds_subschemas(position, value)
+            {
+                unread = true;
             }
             scope_before = scope;
             step = next;
@@ -2739,7 +2750,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     target_uri,
                     !discovered,
                 )?;
-                if index == known && matches!(step, Step::RawData(_)) {
+                if index == known && (unread || matches!(step, Step::RawData(_))) {
                     self.registry.documents[document]
                         .entered
                         .push(Entered::Data(pointer.clone()));
@@ -3412,6 +3423,17 @@ fn raw_keyword_step<'r>(value: &'r Value, keyword: &str, dialect: Dialect) -> St
         Some(Some(_)) => Step::RawContainer(value),
         Some(None) => Step::RawData(value),
         None => Step::RawUnknown(value),
+    }
+}
+
+/// Whether `value` is of the kind that holds subschemas at `position`: an array where one schema
+/// goes, or one schema where a list goes, holds none.
+fn holds_subschemas(position: SubschemaPosition, value: &Value) -> bool {
+    match position {
+        SubschemaPosition::Single => !value.is_array(),
+        SubschemaPosition::SingleOrArray => true,
+        SubschemaPosition::Array => value.is_array(),
+        SubschemaPosition::Map => value.is_object(),
     }
 }
 

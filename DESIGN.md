@@ -514,15 +514,14 @@ stack, pre-order):
 - **What it costs.** The errors of an invalid instance name the draft 4 counterpart (`/allOf/0`, `/anyOf`,
   `/not`), with one `not` for each `disallow` entry that matches. A JSON Pointer `$ref` into a form that was
   one schema (`#/extends`, `#/disallow`) does not resolve, since the form is an array now; one into an array
-  of schemas (`#/extends/0`, `#/type/1`) does, unless a name beside them allows any value (`"any"`, or in
-  `type` an unknown name): that `type` is dropped, and that `disallow` becomes one empty schema. Rejected:
-  keeping an empty schema in the name's place, since codegen would then write an enum of `Value` and each
-  schema's type for a field that holds any value. Under the lenient setting neither kind resolves. A boolean
-  `required` beside `$ref` is lifted anyway (as python-jsonschema does).
+  of schemas (`#/extends/0`, `#/type/1`, `#/disallow/0`) does, unless a name beside them in a `type` allows any
+  value (`"any"` or an unknown name): that `type` is dropped. Rejected: keeping an empty schema in the name's
+  place, since codegen would then write an enum of `Value` and each schema's type for a field that holds any
+  value. A `disallow` does keep one (`"any"` forbids everything), as codegen reads no type from it. Under the
+  lenient setting neither kind resolves. A boolean `required` beside `$ref` is lifted anyway (as
+  python-jsonschema does).
 - **Dereferencing** rewrites a target that parsing left as written (below an unknown keyword) before it takes
-  the reference's place, where its boolean `required` would name the property that refers to it. It removes
-  `definitions`, though draft 3 lacks the keyword: the model reads the schemas there, and their references
-  would name places the output does not have.
+  the reference's place, where its boolean `required` would name the property that refers to it.
 - **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords and
   draft 4's in their fields, without the mark. The registry and codegen rewrite and check a copy of it
   ([Keyword values](#keyword-values)), so it means and is refused what the parsed document is. The copy is
@@ -1186,12 +1185,12 @@ documents the validator uses.
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
-  it) and of each value of a data keyword a `$ref` names, and only there are references rewritten. The walk
-  follows those pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`,
-  `const`, `default` and `examples` values are kept even where a `$ref` names one: they are instances, and
-  rewriting one would change what it accepts or documents. The cost is that such a `$ref` may not resolve in the
-  bundle. Rejected: keeping the pointer of every reference found, which grows with each schema in a large
-  `components/schemas`.
+  it) and of each value a `$ref` names in a data keyword, or in a value that holds no schemas for its keyword
+  (`{"not": [...]}`), and only there are references rewritten. The walk follows those pointers as a tree, so it
+  stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
+  values are kept even where a `$ref` names one: they are instances, and rewriting one would change what it
+  accepts or documents. The cost is that such a `$ref` may not resolve in the bundle. Rejected: keeping the
+  pointer of every reference found, which grows with each schema in a large `components/schemas`.
 - **A map whose entries have keyword names holds no instances.** Under an unknown keyword the content rule reads
   `{"default": {"$ref": ...}, "enum": {"$ref": ...}}` as a schema, but it is as likely a map of schemas (an
   OpenAPI `responses` has a `default` entry). It is taken for a map when no `$ref` names the object itself and
@@ -1258,7 +1257,9 @@ suite gate dereferences every group's schema and fails any case whose verdict ch
   per distinct scope and recursion is detected per scope; the scope is bounded by the number of
   anchor-declaring resources, so the walk terminates. jsonschema-rs leaves dynamic references in place.
 - **Dropped:** `$defs` / `definitions`, every anchor keyword, and the `$id` and `$schema` of every schema but
-  the root.
+  the root. Both definitions keywords go in every draft, also where it lacks one (draft 3 `definitions`,
+  draft 7 `$defs`): the model reads the schemas there, and their references would name places the output does
+  not have.
 - **Mixed dialects are an error** (`DereferenceError::MixedDialects`): an inlined schema would be read in the
   root's dialect. Bundling keeps each document's dialect.
 

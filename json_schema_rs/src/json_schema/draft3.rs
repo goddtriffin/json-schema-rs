@@ -194,10 +194,13 @@ fn rewrite_in_place(map: &mut Map<String, Value>) {
         *extends = Value::Array(vec![schema]);
     }
     if let Some(disallow) = map.get_mut("disallow") {
+        let holds_schemas: bool = disallow
+            .as_array()
+            .is_some_and(|items| items.iter().any(Value::is_object));
         let schemas: Vec<Value> = match classify(disallow, Unknown::MatchesNothing) {
-            Types::Any => vec![json!({})],
+            Types::Any if !holds_schemas => vec![json!({})],
             Types::Names => vec![json!({ "type": disallow.take() })],
-            Types::Union(_) => match disallow.take() {
+            Types::Any | Types::Union(_) => match disallow.take() {
                 Value::Array(items) => items.into_iter().map(disallowed_schema).collect(),
                 schema => vec![schema],
             },
@@ -215,6 +218,7 @@ fn rewrite_in_place(map: &mut Map<String, Value>) {
 /// entry gives one, so a `$ref` to a schema in the array still names it.
 fn disallowed_schema(item: Value) -> Value {
     match item {
+        Value::String(name) if name == "any" => json!({}),
         Value::String(name) if JsonType::from_str(&name).is_ok() => json!({ "type": name }),
         // An unknown name matches nothing.
         Value::String(_) => json!({"disallow": [{}]}),
@@ -808,6 +812,7 @@ mod tests {
             {"disallow": [{"type": "string"}]},
             {"disallow": [{"type": ["integer", "null"]}]},
             {"disallow": [{"type": "string"}, {"minimum": 3}, {"disallow": [{}]}]},
+            {"disallow": [{"type": "string"}, {}, {"type": "null"}]},
             {"disallow": [{}]},
             {},
             {"divisibleBy": 2}
@@ -821,6 +826,7 @@ mod tests {
             normalized_strict(json!({"disallow": "string"})),
             normalized_strict(json!({"disallow": ["integer", "null"]})),
             normalized_strict(json!({"disallow": ["string", {"minimum": 3}, "custom"]})),
+            normalized_strict(json!({"disallow": [{"type": "string"}, "any", "null"]})),
             normalized_strict(json!({"disallow": "any"})),
             normalized_strict(json!({"disallow": "custom"})),
             normalized_strict(json!({"divisibleBy": 2}))

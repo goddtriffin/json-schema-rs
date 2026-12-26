@@ -121,9 +121,9 @@ impl Registry<'_> {
     ///   becomes a JSON Pointer reference to where that schema is in the output
     ///   (`{"$ref": "#/properties/children/items"}`). Dereferencing a recursive schema
     ///   therefore keeps those references; every other reference is gone.
-    /// - `$defs` / `definitions` are dropped (nothing in the output references them), and so are
-    ///   every `$id` but the root's, `$anchor`, `$dynamicAnchor` and `$recursiveAnchor`: the
-    ///   output is one schema resource.
+    /// - `$defs` / `definitions` are dropped in every draft (nothing in the output references
+    ///   them), and so are every `$id` but the root's, `$anchor`, `$dynamicAnchor` and
+    ///   `$recursiveAnchor`: the output is one schema resource.
     /// - A `$dynamicRef` or `$recursiveRef` is resolved in the dynamic scope that reaches it
     ///   and inlined as `$ref` is. A schema reached through different dynamic scopes that
     ///   resolve its dynamic references differently is copied once per scope, so the output
@@ -495,24 +495,20 @@ impl Registry<'_> {
 
 /// Removes what names a resource or a location inside one, which the single-resource output
 /// does not need: `$id` (kept on the root, with `$schema`), the anchors, and `$defs` /
-/// `definitions`. Draft 3 does not define `definitions`, but the model reads the schemas in it, and
-/// their references would name places the output no longer has.
+/// `definitions`. Those two go in every draft: where a draft lacks one (`$defs` in drafts 3 to 7),
+/// the model still reads the schemas in it, and their references would name places the output no
+/// longer has.
 fn strip_identifiers(object: &mut Map<String, Value>, dialect: Dialect, root: bool) {
     if !root {
         object.remove("$schema");
         object.remove("$id");
         object.remove(dialect.id_keyword());
     }
-    for keyword in [
-        "$anchor",
-        "$dynamicAnchor",
-        "$recursiveAnchor",
-        "$defs",
-        "definitions",
-    ] {
-        if dialect.keyword(keyword).is_some()
-            || (keyword == "definitions" && dialect.draft3_forms())
-        {
+    for keyword in ["$defs", "definitions"] {
+        object.remove(keyword);
+    }
+    for keyword in ["$anchor", "$dynamicAnchor", "$recursiveAnchor"] {
+        if dialect.keyword(keyword).is_some() {
             object.remove(keyword);
         }
     }
@@ -717,6 +713,36 @@ mod tests {
         let expected: Value = json!({"items": {"type": "integer"}});
         let actual: Value = dereference(&root, &[]).expect("dereference");
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_reference_between_definitions_a_draft_lacks_and_has_goes_with_both() {
+        for uri in [
+            "http://json-schema.org/draft-03/schema#",
+            "http://json-schema.org/draft-04/schema#",
+            "http://json-schema.org/draft-07/schema#",
+            "https://json-schema.org/draft/2019-09/schema",
+            "https://json-schema.org/draft/2020-12/schema",
+        ] {
+            for (held, named) in [("$defs", "definitions"), ("definitions", "$defs")] {
+                let root: Value = json!({
+                    "$schema": uri,
+                    "properties": {"a": {"$ref": format!("#/{held}/x")}},
+                    held: {"x": {"$ref": format!("#/{named}/y")}},
+                    named: {"y": {"type": "string"}}
+                });
+                let instances: [Value; 2] = [json!({"a": 1}), json!({"a": "s"})];
+                let expected: (Value, (Vec<bool>, Vec<bool>)) = (
+                    json!({"$schema": uri, "properties": {"a": {"type": "string"}}}),
+                    (vec![false, true], vec![false, true]),
+                );
+                let actual: (Value, (Vec<bool>, Vec<bool>)) = (
+                    dereference(&root, &[]).expect("dereference"),
+                    verdicts(&root, &[], &instances),
+                );
+                assert_eq!(expected, actual, "{uri} {held}");
+            }
+        }
     }
 
     #[test]
