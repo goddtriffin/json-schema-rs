@@ -59,8 +59,7 @@ use crate::json_schema::json_schema::opens_embedded_resource;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use crate::json_schema::{
     DEFAULT_BASE_URI, InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, OpenApiKeywords,
-    SchemaObjects, SpecVersion, enum_allows_null, is_reference_schema, schema_objects,
-    type_and_enum_allow_null,
+    SchemaObjects, SpecVersion, enum_allows_null, schema_objects,
 };
 use crate::number::json_equal;
 use crate::shown::shown_key;
@@ -1130,7 +1129,7 @@ fn ignored_ref_siblings<'a>(
             rule: LintRule::IgnoredRefSibling,
             location: node.at.push(key),
             message: if is_nullable {
-                ignored_nullable_message(end)
+                IGNORED_NULLABLE_MESSAGE.to_string()
             } else {
                 format!(
                     "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"{}\"",
@@ -1141,24 +1140,10 @@ fn ignored_ref_siblings<'a>(
     }
 }
 
-/// The message for a `nullable` beside a `$ref` that ends at `end`. The rewrite it gives allows
-/// `null` whatever the `$ref` names. `nullable` on that schema would not: it needs a `type` beside
-/// it, and leaves `enum`, `allOf`, `anyOf` and `oneOf` as they are. The setting is left out where
-/// it may not help: it takes a schema whose `type` and `enum` allow `null`, or a reference to one,
-/// to allow it already.
-fn ignored_nullable_message(end: RefEnd<'_>) -> String {
-    let setting: &'static str = match end {
-        RefEnd::Schema(Value::Object(map))
-            if type_and_enum_allow_null(map) || is_reference_schema(map) =>
-        {
-            ""
-        }
-        _ => ", or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"",
-    };
-    format!(
-        "\"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {{\"enum\": [null]}}{setting}"
-    )
-}
+/// The message for a `nullable` beside a `$ref`. Both ways it gives allow `null` whatever the
+/// `$ref` names. `nullable` on that schema would not: it needs a `type` beside it, and leaves
+/// `enum`, `allOf`, `anyOf` and `oneOf` as they are.
+const IGNORED_NULLABLE_MESSAGE: &str = "\"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {\"enum\": [null]}, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"";
 
 /// What `dialect` writes in place of `key`, another draft's keyword, when it has one.
 fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
@@ -2871,30 +2856,20 @@ mod tests {
     }
 
     #[test]
-    fn the_setting_named_for_a_nullable_ref_allows_null() {
+    fn the_setting_for_a_nullable_ref_allows_null() {
         let pet = json!({"$ref": "#/components/schemas/Name", "nullable": true});
         let expected: Vec<serde_json::Value> = Vec::new();
         let actual: Vec<serde_json::Value> = nullable_ref_targets()
             .into_iter()
             .map(|(target, _)| target)
             .filter(|target: &serde_json::Value| {
-                nullable_message(target).is_some_and(|m: String| m.contains("AllowsNull"))
-                    && !accepts_null(
-                        &target_document(target, &pet),
-                        "Pet",
-                        NullableRef::AllowsNull,
-                    )
+                !accepts_null(
+                    &target_document(target, &pet),
+                    "Pet",
+                    NullableRef::AllowsNull,
+                )
             })
             .collect();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn the_setting_is_not_named_where_it_does_not_allow_null() {
-        let expected: Option<String> = Some("/components/schemas/Pet/nullable: \"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {\"enum\": [null]} [ignored-ref-sibling]".to_string());
-        let actual: Option<String> = nullable_message(
-            &json!({"type": "string", "nullable": true, "allOf": [{"type": "string"}]}),
-        );
         assert_eq!(expected, actual);
     }
 
@@ -2984,13 +2959,22 @@ mod tests {
             3 => json!({}),
             4..=6 => {
                 let name: usize = names[random.below(4)];
-                json!({"$ref": format!("#/components/schemas/S{name}")})
+                let target: String = format!("#/components/schemas/S{name}");
+                match random.below(4) {
+                    0 => json!({"$ref": target, "nullable": true}),
+                    _ => json!({"$ref": target}),
+                }
             }
             kind => {
                 let parts: Vec<serde_json::Value> = (0..=random.below(3))
                     .map(|_| random_schema(random, names, depth - 1))
                     .collect();
-                json!({["allOf", "allOf", "anyOf", "oneOf"][kind % 4]: parts})
+                let key: &str = ["allOf", "allOf", "anyOf", "oneOf"][kind % 4];
+                match random.below(4) {
+                    0 => json!({"type": "string", "nullable": true, key: parts}),
+                    1 => json!({"nullable": true, key: parts}),
+                    _ => json!({key: parts}),
+                }
             }
         }
     }
@@ -3057,6 +3041,25 @@ mod tests {
                     .filter(|name: &usize| {
                         reports[*name]
                             && accepts_null(&document, &format!("P{name}"), NullableRef::Ignored)
+                    })
+                    .map(|name: usize| (seed, name)),
+            );
+        }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_setting_allows_null_beside_every_ref_on_circular_schemas_too() {
+        let names: [usize; 4] = [0, 1, 2, 3];
+        let expected: Vec<(u64, usize)> = Vec::new();
+        let mut actual: Vec<(u64, usize)> = Vec::new();
+        for seed in 1..=2000 {
+            let document: serde_json::Value = random_document(seed, names);
+            actual.extend(
+                names
+                    .into_iter()
+                    .filter(|name: &usize| {
+                        !accepts_null(&document, &format!("P{name}"), NullableRef::AllowsNull)
                     })
                     .map(|name: usize| (seed, name)),
             );

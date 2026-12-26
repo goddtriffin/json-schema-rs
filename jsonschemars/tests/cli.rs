@@ -10070,6 +10070,28 @@ fn cli_validate_openapi_nullable_ref_allows_null_with_the_flag() {
     assert_eq!(expected, actual);
 }
 
+/// A 3.0 document whose `Pet.name` is `nullable` beside a `$ref` to a component that is `nullable`
+/// itself, but whose `allOf` rejects `null`.
+const NULLABLE_REF_TO_ALL_OF_30: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Name":{"type":"string","nullable":true,"allOf":[{"type":"string"}]},"Pet":{"type":"object","properties":{"name":{"$ref":"#/components/schemas/Name","nullable":true}},"required":["name"]}}}}"##;
+
+#[test]
+fn cli_validate_openapi_nullable_ref_allows_null_where_the_component_does_not() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        NULLABLE_REF_TO_ALL_OF_30,
+        r#"{"name":null}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+            "--jss-openapi-nullable-ref",
+            "allows-null",
+        ],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_openapi_nullable_ref_requires_input_format() {
     let (_path, actual): (String, (i32, String)) = run_cli_validate(

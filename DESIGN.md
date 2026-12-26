@@ -228,10 +228,9 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   does. Anything else that may reject null (`not`, a `oneOf` with two branches that match it) counts as
   unsure, so it is not reported. Nor is a `$ref` that ends at no schema here: lint does not read other
   documents, whose schema may allow null, a circle of `$ref`s names no schema, and a missing target has its
-  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, which allows null whatever
-  the target is; `nullable` on the target would not (no `type` beside it, an `enum` without null, an
-  `allOf`). It names `openapi_nullable_ref` only where that surely helps: the setting skips a target whose
-  own `type` and `enum` allow null, though its `allOf` may not. The rule is silent under that setting, and
+  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, or `openapi_nullable_ref`,
+  which both allow null whatever the target is; `nullable` on the target would not (no `type` beside it, an
+  `enum` without null, an `allOf`). The rule is silent under that setting, and
   when `ref_siblings` evaluates the siblings: the author chose how to read them, though `nullable` still has
   no effect without a `type` beside it. `nullable: false` is the default, so nothing is lost.
 - **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
@@ -601,10 +600,12 @@ validation and codegen then see only JSON Schema.
   `openapi_nullable_ref = AllowsNull` (`--jss-openapi-nullable-ref allows-null`, macro
   `openapi_nullable_ref = AllowsNull`) such a schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`, as
   many generators read it; codegen then types it `Option<T>`. An `allOf` with more than one entry is not
-  wrapped, and neither is a ref to a component that already allows null (its `type` includes null, it
-  has `nullable: true` and an `enum`, if any, that lists `null`, or it is itself such a nullable ref or a ref
-  to one), so codegen gives `Option<T>`,
-  never `Option<Option<T>>`. 3.1+ has no `nullable`, so the setting there is
+  wrapped, and neither is a ref to a component that already allows null, so codegen gives `Option<T>`, never
+  `Option<Option<T>>`. A component does when its `type` shows it (the `type` includes null or has
+  `nullable: true` beside it, or the component is itself such a nullable ref or a ref to one) and nothing
+  that applies in place rejects null: its `enum`, `allOf`, `anyOf`, `oneOf` and `not`, followed through refs.
+  Where that is not sure (a ref out of `components/schemas`, a circle of refs) the ref is wrapped: a spare
+  null branch does no harm, a missing one rejects null. 3.1+ has no `nullable`, so the setting there is
   `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
   `OpenApiError::NullableRefWithoutOpenApi`.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
