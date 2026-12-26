@@ -816,7 +816,7 @@ fn a_reference_into_a_newer_resource_below_a_draft_3_form_reaches_its_target() {
     assert_eq!(expected, actual);
 }
 
-/// `document` accepts `instances` as `expected` says, before and after it is dereferenced.
+/// Whether `document` accepts each of `instances`, before and after it is dereferenced.
 fn dereferenced_accepts(
     document: &Value,
     instances: &[Value],
