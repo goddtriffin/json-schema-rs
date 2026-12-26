@@ -1794,7 +1794,43 @@ struct Address {
         };
     DUPLICATE_SCHEMA_ANCHOR: "JSRS05002", "duplicate-schema-anchor", Error, Active,
         "Two schemas declare one anchor in one resource.",
-        fix: "Give one of the two schemas another anchor name, or its own `$id`, which makes it a resource of its own.";
+        fix: "Give one of the two schemas another anchor name, or its own `$id`, which makes it a resource of its own.",
+        example: Example::Rust {
+            failing: r##"#[derive(ToJsonSchema)]
+struct User {
+    home: Home,
+    work: Work,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "#home")]
+struct Home {
+    city: String,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "#home")]
+struct Work {
+    city: String,
+}"##,
+            fixed: r##"#[derive(ToJsonSchema)]
+struct User {
+    home: Home,
+    work: Work,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "#home")]
+struct Home {
+    city: String,
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "#work")]
+struct Work {
+    city: String,
+}"##,
+        };
     INVALID_SCHEMA_ID: "JSRS05003", "invalid-schema-id", Error, Active,
         "A type's `$id` is not a valid URI reference.",
         fix: "Give a valid URI reference, such as `https://example.com/user.json`.",
@@ -1826,10 +1862,76 @@ struct Point {
         };
     UNFLATTENABLE_REFERENCE: "JSRS05006", "unflattenable-reference", Error, Active,
         "A flattened field's schema is a reference the generator cannot inline.",
-        fix: "Remove `#[serde(flatten)]` from the field, or write its schema by hand without the reference the message names.";
+        fix: "Remove `#[serde(flatten)]` from the field, or the `id` of the type the reference names. If the schema is hand-written, write it without the reference.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/node")]
+struct Node {
+    name: String,
+    meta: Option<Box<Meta>>,
+}
+
+#[derive(ToJsonSchema)]
+struct Meta {
+    note: String,
+    #[serde(flatten)]
+    node: Option<Box<Node>>,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/node")]
+struct Node {
+    name: String,
+    meta: Option<Box<Meta>>,
+}
+
+#[derive(ToJsonSchema)]
+struct Meta {
+    note: String,
+    node: Option<Box<Node>>,
+}"#,
+        };
     UNFLATTENABLE_KEYWORD: "JSRS05007", "unflattenable-keyword", Error, Active,
         "A flattened field's schema has a keyword the generator cannot merge into its parent.",
-        fix: "Take the keyword out of the flattened type's schema, or remove `#[serde(flatten)]` from the field.";
+        fix: "Take the keyword out of the flattened type's schema, or remove `#[serde(flatten)]` from the field.",
+        example: Example::Rust {
+            failing: r#"#[derive(ToJsonSchema)]
+struct Event {
+    note: Option<String>,
+    #[serde(flatten)]
+    kind: Kind,
+}
+
+#[derive(ToJsonSchema)]
+#[serde(untagged)]
+enum Kind {
+    Known(Known),
+    Other { name: String },
+}
+
+#[derive(ToJsonSchema)]
+enum Known {
+    #[json_schema(value = {"kind": "login"})]
+    Login,
+}"#,
+            fixed: r#"#[derive(ToJsonSchema)]
+struct Event {
+    note: Option<String>,
+    kind: Kind,
+}
+
+#[derive(ToJsonSchema)]
+#[serde(untagged)]
+enum Kind {
+    Known(Known),
+    Other { name: String },
+}
+
+#[derive(ToJsonSchema)]
+enum Known {
+    #[json_schema(value = {"kind": "login"})]
+    Login,
+}"#,
+        };
     FLATTEN_KEY_ORDER: "JSRS05008", "flatten-key-order", Error, Active,
         "Two flattened fields may read the same key, so what each gets depends on the order of the keys, which a schema cannot see.",
         fix: "Rename the variant or the field so that no two flattened fields read the same key, or tag the enum with `#[serde(tag = \"...\")]`.",
@@ -2683,10 +2785,7 @@ mod tests {
             "a hand-written `ToJsonSchema` or a transform causes it, which only a compiled program \
              runs",
             &[
-                "JSRS05002",
                 "JSRS05004",
-                "JSRS05006",
-                "JSRS05007",
                 "JSRS05010",
                 "JSRS05013",
                 "JSRS05014",

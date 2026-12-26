@@ -5984,8 +5984,10 @@ Every error and warning the library, the CLI and the playground report has an en
   and instances; the macro crate's run the Rust its derive and `json_schema_to_rust!` refuse; the CLI's run the
   command lines and the Rust that reverse codegen reads, as the CLI always has `from-rust` and the library may not.
 - **An entry without an example is on a list with the reason** (`WITHOUT_EXAMPLE` in the registry's tests): it needs
-  a compiled program, a feature that is off by default, a retriever, a browser, or a bug. The test fails for an
-  entry in neither place and for one in both.
+  a compiled program (its own calls, generated code at run time, custom keywords, a hand-written `ToJsonSchema` or
+  a transform), crates of two releases, a feature that is off by default, a retriever, the playground's page, or a
+  bug or missing Cargo; its input is too large to show or is not text; or it is the CLI's closing line. The test
+  fails for an entry in neither place and for one in both.
 - **Help text is not in a program that doesn't ask for it.** `Diagnostic` holds only what a message needs. Fixes and
   examples are in a table of their own that only `fix`, `example` and the entry's serialization read, so the linker
   drops it from the CLI, the playground's wasm and any program that only reports diagnostics. Rejected: fields of
