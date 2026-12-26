@@ -50,6 +50,8 @@ pub struct CodegenSettings {
     pub lenient_refs: bool,
     /// As [`Settings::lenient_booleans`].
     pub lenient_booleans: bool,
+    /// As [`Settings::lenient_draft3_keywords`].
+    pub lenient_draft3_keywords: bool,
 }
 
 impl Default for CodegenSettings {
@@ -65,6 +67,7 @@ impl Default for CodegenSettings {
             schema_defaults: library.schema_defaults,
             lenient_refs: schema.lenient_refs,
             lenient_booleans: schema.lenient_booleans,
+            lenient_draft3_keywords: schema.lenient_draft3_keywords,
         }
     }
 }
@@ -76,6 +79,7 @@ impl CodegenSettings {
             dialect: self.dialect,
             lenient_refs: self.lenient_refs,
             lenient_booleans: self.lenient_booleans,
+            lenient_draft3_keywords: self.lenient_draft3_keywords,
             ..Settings::default()
         }
         .schema_settings()

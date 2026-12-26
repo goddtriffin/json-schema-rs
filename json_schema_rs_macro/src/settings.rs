@@ -220,7 +220,7 @@ fn json_text(tree: TokenTree) -> String {
 }
 
 /// Every setting name, in the order the error for an unknown name lists them.
-const SETTING_NAMES: [&str; 42] = [
+const SETTING_NAMES: [&str; 43] = [
     "model_name_source",
     "dedupe_mode",
     "unknown_properties",
@@ -249,6 +249,7 @@ const SETTING_NAMES: [&str; 42] = [
     "disallow_unknown_fields",
     "lenient_refs",
     "lenient_booleans",
+    "lenient_draft3_keywords",
     "forced_spec_version",
     "default_spec_version",
     "format_mode",
@@ -410,6 +411,7 @@ struct Overrides {
     disallow_unknown_fields: Option<bool>,
     lenient_refs: Option<bool>,
     lenient_booleans: Option<bool>,
+    lenient_draft3_keywords: Option<bool>,
     forced_spec_version: Option<SpecVersion>,
     default_spec_version: Option<SpecVersion>,
     format_mode: Option<FormatMode>,
@@ -499,6 +501,9 @@ impl Overrides {
                 lenient_booleans: self
                     .lenient_booleans
                     .unwrap_or(json_schema_default.lenient_booleans),
+                lenient_draft3_keywords: self
+                    .lenient_draft3_keywords
+                    .unwrap_or(json_schema_default.lenient_draft3_keywords),
                 forced_spec_version: self
                     .forced_spec_version
                     .or(json_schema_default.forced_spec_version),
@@ -981,6 +986,10 @@ fn apply_json_schema(overrides: &mut Overrides, setting: &str, arg: &SettingArg)
         ),
         "lenient_refs" => set(&mut overrides.lenient_refs, boolean(setting, value)),
         "lenient_booleans" => set(&mut overrides.lenient_booleans, boolean(setting, value)),
+        "lenient_draft3_keywords" => set(
+            &mut overrides.lenient_draft3_keywords,
+            boolean(setting, value),
+        ),
         "forced_spec_version" => set(
             &mut overrides.forced_spec_version,
             variant(setting, value, SPEC_VERSIONS),
@@ -1174,6 +1183,7 @@ mod tests {
                 .disallow_unknown_fields(true)
                 .lenient_refs(true)
                 .lenient_booleans(true)
+                .lenient_draft3_keywords(true)
                 .forced_spec_version(SpecVersion::Draft07)
                 .default_spec_version(SpecVersion::Draft04)
                 .format_mode(FormatMode::Assertion)
@@ -1200,7 +1210,7 @@ mod tests {
              patch = { Veg = { rename = \"Vegetable\", derives = [Hash], attrs = [must_use] }, Fruit = {} }, \
              root_name = \"Config\", visibility = Crate, crate_path = \"crate::facade::jsr\", \
              macro_crate_path = \"crate::facade::jsr_macro\", disallow_unknown_fields = true, \
-             lenient_refs = true, lenient_booleans = true, \
+             lenient_refs = true, lenient_booleans = true, lenient_draft3_keywords = true, \
              forced_spec_version = Draft07, default_spec_version = Draft04, \
              format_mode = Assertion, content_mode = Annotation, unknown_formats = Reject, integer_semantics = Lexical, \
              exclusive_bounds = BooleanModifier, ref_siblings = Evaluated, \
@@ -1236,6 +1246,7 @@ mod tests {
                 .disallow_unknown_fields(false)
                 .lenient_refs(false)
                 .lenient_booleans(false)
+                .lenient_draft3_keywords(false)
                 .forced_spec_version(SpecVersion::Draft201909)
                 .default_spec_version(SpecVersion::Draft06)
                 .format_mode(FormatMode::Annotation)
@@ -1254,7 +1265,7 @@ mod tests {
              unknown_properties = Capture, unique_items = HashSet, map_type = BTreeMap, \
              flatten_single_entry_combinators = false, self_validating = true, \
              constrained_newtypes = true, builders = false, string_enum_impls = true, schema_defaults = false, format_types = Typed, discriminators = Ignored, read_write_only = FollowRequired, visibility = Public, disallow_unknown_fields = false, \
-             lenient_refs = false, lenient_booleans = false, \
+             lenient_refs = false, lenient_booleans = false, lenient_draft3_keywords = false, \
              forced_spec_version = Draft201909, default_spec_version = Draft06, \
              format_mode = Annotation, content_mode = Assertion, unknown_formats = Ignore, integer_semantics = Numeric, \
              exclusive_bounds = Numeric, ref_siblings = Ignored, \
@@ -1309,7 +1320,7 @@ mod tests {
             "[JSRS03039] unknown-macro-setting: unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
              `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
              `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, \
-             `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
+             `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
              `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                 .to_string(),
             1,
@@ -1452,7 +1463,7 @@ mod tests {
                 "[JSRS03039] unknown-macro-setting: unknown setting `colour`; expected `model_name_source`, `dedupe_mode`, \
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, \
-                 `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
+                 `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
                  `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                     .to_string(),
                 1,

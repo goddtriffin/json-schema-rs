@@ -8,15 +8,17 @@
 //! such a schema is rewritten into the 2020-12 schema that reads as its own draft does:
 //!
 //! - a keyword its own draft does not define, but another draft does, is dropped: it is an
-//!   unknown keyword there, so it never changes a verdict (`$defs` is kept, since refs may
-//!   point into it as into `definitions`);
+//!   unknown keyword there, so it never changes a verdict (`$defs` and `definitions` are
+//!   kept, since refs may point into them);
 //! - in a draft that ignores the siblings of `$ref` (4, 6 and 7), every sibling of a `$ref`
 //!   that the draft or 2020-12 defines is dropped, except `definitions` and `$defs`;
 //! - an array `items` becomes `prefixItems` and its `additionalItems` becomes `items`; an
 //!   `additionalItems` beside a single `items` (or none) has no effect and is dropped;
 //! - in draft 4 to 7, `dependencies` becomes `dependentRequired` (its array entries) and
 //!   `dependentSchemas` (its schema entries);
-//! - in draft 4, a string `id` becomes `$id`, and a `$id` is dropped (it is not a keyword there).
+//! - in draft 3, its own forms (`extends`, `disallow`, a `type` of schemas, `divisibleBy`) become
+//!   draft 4's keywords, once the draft 4 keywords it does not define are dropped;
+//! - in draft 3 and 4, a string `id` becomes `$id`, and a `$id` is dropped (it is not a keyword there).
 //!
 //! A dropped location that a ref still names is moved into the `$defs` of its schema resource
 //! instead (and read in the same draft), so the ref keeps naming the schema it named. Every ref to
@@ -60,6 +62,7 @@ use super::settings::TargetDialect;
 use super::unknown_keywords::is_opaque;
 use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::draft3;
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
     Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
@@ -529,7 +532,10 @@ fn rewrite(
 }
 
 /// The error for a standalone `schema` that does not convert into the model.
-fn invalid_schema(schema: &JsonSchema, error: &serde_json::Error) -> ReverseCodeGenError {
+pub(super) fn invalid_schema(
+    schema: &JsonSchema,
+    error: &serde_json::Error,
+) -> ReverseCodeGenError {
     ReverseCodeGenError::InvalidSchema {
         json: crate::json_schema::to_value_unchecked(schema)
             .map_or_else(|_| String::new(), |json: Value| json.to_string()),
@@ -1339,6 +1345,7 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
             let unknown_here: bool = Dialect::is_standard_keyword(key)
                 && dialect.keyword(key).is_none()
                 && key != "$defs"
+                && key != "definitions"
                 && !(legacy_id && key == "$id");
             let ignored_beside_ref: bool = ignores_ref_siblings
                 && (dialect.keyword(key).is_some() || model.keyword(key).is_some())
@@ -1358,6 +1365,9 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
         };
         changes.renamed.insert(original.clone(), None);
         changes.dropped.push((original, value));
+    }
+    if dialect.strict_draft3() {
+        draft3_forms_to_draft4(object, &mut changes);
     }
     if object.get("items").is_some_and(Value::is_array) {
         array_items_to_prefix_items(object, &mut changes);
@@ -1395,6 +1405,24 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
         }
     }
     changes
+}
+
+/// Rewrites the draft-3 forms of `object` into draft 4's keywords ([`draft3::spell_as_draft4`]),
+/// recording in `changes` where the schemas of an `extends` array and of a `type` of schemas
+/// went. The other forms hold schemas that get a new place each; a ref to one names nothing there.
+fn draft3_forms_to_draft4(object: &mut Map<String, Value>, changes: &mut Changes) {
+    let forms: Vec<(&str, &str, Value)> = [("extends", "allOf"), ("type", "anyOf")]
+        .into_iter()
+        .filter_map(|(form, name)| Some((form, name, object.get(form)?.clone())))
+        .collect();
+    draft3::spell_as_draft4(object);
+    for (form, name, value) in forms {
+        if object.get(name) == Some(&value) {
+            changes
+                .renamed
+                .insert(form.to_string(), Some(name.to_string()));
+        }
+    }
 }
 
 /// Rewrites the schema object `object` as `pass` says: wholly into

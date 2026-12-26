@@ -127,6 +127,7 @@ async function validateUrl(): Promise<string> {
       formats: "draft",
       lenient_refs: false,
       lenient_booleans: false,
+      lenient_draft3_keywords: false,
       reject_duplicate_keys: false,
     },
   };

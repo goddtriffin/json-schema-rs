@@ -66,8 +66,8 @@ setting. Each draft's keyword table is the single answer to "does this draft def
 | `exclusive_bounds` | `BooleanModifier` | `Numeric` | `Numeric` | `Numeric` | `Numeric` |
 | vocabularies | — | — | — | metaschema's six (`format` optional) | metaschema's seven (all required) |
 
-- Draft 3 has draft 4's rules and keywords plus its own forms, rewritten at parse time into draft 4's
-  ([Draft 3](#draft-3)). Drafts 00 to 02 use draft 4's rules with a `DialectWarning::UnsupportedDraft`;
+- Draft 3 has draft 4's rules and a keyword table of its own, and its forms are given one shape at parse
+  time ([Draft 3](#draft-3)). Drafts 00 to 02 use draft 4's rules with a `DialectWarning::UnsupportedDraft`;
   draft 5 is draft 4 (editorial changes only).
 - Draft 7 asserts the content keywords because its validation spec allows it and its optional suite
   expects it; 2019-09 and later must not decode by default
@@ -258,7 +258,7 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   of the schema has no effect. The CLI exits 1 on either, so lint fails a CI step by default.
 - **Draft** follows [Choosing the draft](#choosing-the-draft) and switches at an embedded resource
   with its own `$schema`, as parsing does. Where the draft is not known (an unrecognised `$schema`, a
-  custom metaschema's own keywords, drafts 0 to 3), the keyword rules (`unknown-keyword`,
+  custom metaschema's own keywords, drafts 0 to 2, and draft 3 under `lenient_draft3_keywords`), the keyword rules (`unknown-keyword`,
   `other-draft-keyword`, `items-array`), `ignored-ref-sibling`, `required-unevaluated` and
   `unreachable-definition` do not run, so a custom vocabulary never reads as typos. Drafts 0 to 3
   have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
@@ -320,8 +320,7 @@ keywords.
   descends only into marked typed subschemas (raw ones are always walked). A stale address of an object
   freed during the read can only add a visit, never skip one. The three keywords only draft 3 defines
   (`divisibleBy`, `extends`, `disallow`) have a mark of their own, which counts only when the document
-  holds a draft-3 schema: there one still raw has a wrong value ([Draft 3](#draft-3)), and elsewhere it is
-  an unknown key that must not cost a walk.
+  holds a draft-3 schema ([Draft 3](#draft-3)); elsewhere it is an unknown key that must not cost a walk.
   Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
   entry, then kept whole as written, so the usual case costs no extra copy.
 - **Draft 4 has no boolean schemas.** Only `additionalProperties` and `additionalItems` take a boolean
@@ -466,45 +465,72 @@ goes through a `Value`, because the dialect must be known before unknown keys ar
 
 #### Draft 3
 
-Draft 3 (`Draft::Draft3`) has draft 4's flags and keyword table plus `extends`, `disallow` and
-`divisibleBy`, with `type` holding subschemas. Draft 4's other keywords (`allOf`, `definitions`, ...)
-stay defined in draft 3 too: a draft-3 document that uses them parses as before. Draft 3's own forms
-are rewritten once on the `Value` (`json_schema/draft3.rs`, explicit stack, pre-order) into forms the
-model holds, so the validator and codegen see draft 4:
+Draft 3 (`Draft::Draft3`) has draft 4's flags and a keyword table of its own: draft 4's without the
+keywords draft 4 added (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`,
+`definitions`), with `extends`, `disallow` and `divisibleBy`, and with `type` holding subschemas. A
+draft-3 schema that writes one of draft 4's gets what any draft does with a keyword it does not define:
+nothing is asserted, its value may be anything, strict parsing refuses it, and lint reports it
+(`other-draft-keyword`). A `$ref` into `#/definitions/X` still resolves, as `#/$defs/X` does in draft 4,
+and what it names is checked when it is used. Draft 3's own forms are rewritten there, and in `$defs`, with
+or without the setting below.
 
-| Draft 3 ([draft-03](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-03)) | Becomes |
-|---|---|
-| `"required": true` on a property schema (§5.7) | the name joins the parent's `required` array; `false`, or a boolean elsewhere, is dropped |
-| `"any"` in `type` (§5.1) | `type` dropped |
-| a type name draft 3 does not define (§5.1: a validator may allow any value) | as `type`, any value; in `disallow`, no value |
-| `type` holding schemas | `anyOf` of one branch per entry (`{"type": name}` or the schema) |
-| a string `dependencies` value (§5.8) | a one-name array |
-| `extends` (§5.26), one schema or an array | joins `allOf` |
-| `disallow` (§5.25) | `not` of what the same value allows as `type` |
-| `divisibleBy` (§5.24) | `multipleOf` |
+Draft 3's own forms are given one shape each, once, on the `Value` (`json_schema/draft3.rs`, explicit
+stack, pre-order):
 
-- **A keyword already there.** When the keyword a form becomes is in the object already (`anyOf`, `not`,
-  `multipleOf`), the form joins `allOf` as a schema of its own, so both apply.
+| Draft 3 ([draft-03](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-03)) | Becomes | Field of the model |
+|---|---|---|
+| `"required": true` on a property schema (§5.7) | the name joins the parent's `required` array; `false`, or a boolean elsewhere, is dropped | `required` |
+| `"any"` in `type` (§5.1) | `type` dropped | |
+| a type name draft 3 does not define (§5.1: a validator may allow any value) | as `type`, any value; in `disallow`, no value | |
+| `type` holding schemas | a `type` of one schema per entry (`{"type": name}` or the schema) | `any_of` |
+| a string `dependencies` value (§5.8) | a one-name array | `extensions` |
+| `extends` (§5.26), one schema or an array | an array | `all_of` |
+| `disallow` (§5.25) | an array of schemas, each forbidden | `extensions` |
+| `divisibleBy` (§5.24) | as written | `multiple_of` |
+
+- **The fields hold what a form means, the mark says how it is written.** The validator and codegen read
+  `all_of`, `any_of` and `multiple_of` and need no draft-3 case. An object whose fields came from draft 3's
+  forms is marked (`JsonSchema::draft3_forms`), and serialising it writes `extends`, `type` and
+  `divisibleBy` again, so a parsed schema written out means the same when it is read. A draft 4 keyword the
+  document wrote is an unknown one and stays in `extensions` as written; that is how it is told from ours,
+  also in a model read through serde and in a schema already rewritten. Rejected: rewriting into draft 4's
+  keywords and renaming the user's (the written schema would then have names nobody wrote), and rewriting
+  in place without a mark (a model could not say which `allOf` counts).
+- **The setting `lenient_draft3_keywords` (opt-in)** makes draft 3 a superset: draft 4's keywords apply as
+  well, and `definitions` is a keyword. The forms then become draft 4's keywords themselves (`anyOf`,
+  `allOf`, `not`, `multipleOf`), and one whose keyword is there already joins `allOf` as a schema of its
+  own, so both apply. Schemas that name draft 3 but were written for draft 4 need it. It is a dialect
+  setting, so documents a `$ref` loads inherit it. Lint judges no draft-3 keyword under it.
+- **Drafts mix by resource.** A draft-3 resource in a newer root, or a document reached by `$ref` without
+  `$schema`, ignores what draft 3 lacks; a newer resource in a draft-3 root keeps its keywords. A pointer
+  that crosses from one into the other takes each step in the draft of the schema it is in.
 - **Wrong shapes stay.** A value without its keyword's draft-3 shape is left as written, and the
   [keyword-value check](#keyword-values) reports it ("a boolean or an array of strings" for `required`).
-  Under `lenient_booleans`, a boolean as a schema in `extends` or `disallow` is still wrong: the forms are
-  rewritten before booleans are, so the validator would ignore what the model says.
+  Under `lenient_booleans`, a boolean as a schema in `extends` or `disallow` is still wrong.
 - **When it runs.** After the keyword checks (which read the forms as written) and before the model is
   built. Lenient parsing takes the `Value` path for a draft-3 root, or when the text names draft 3; a
   borrowed `Value` is copied only when a draft-3 object is in it. Documents the registry loads go through
   the same parse.
-- **What it costs.** Error and keyword locations point at the rewritten keywords (`/allOf/0`, `/anyOf/1`,
-  `/not`); serialising the model writes draft 4's forms; a JSON Pointer `$ref` into `/extends`, `/type/1`
-  or `/disallow` no longer resolves; a boolean `required` beside `$ref` is lifted anyway (as
-  python-jsonschema does).
-- **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords. The
-  registry and codegen rewrite and check a copy of it ([Keyword values](#keyword-values)), so it means and
-  is refused what the parsed document is. The copy is written with its empty lists and maps, which
-  serialising a schema otherwise leaves out: an `anyOf` of `[]` allows nothing. The registry looks for the
-  forms only in a document with a draft-3 resource, so other documents pay one look at each resource's
-  flags. A count written `2.0` is lost before that: the typed model holds 2. In a model read with lenient
-  booleans, a `type` holding `{}` or `{"not": {}}` is left as it is: the parser may have written it for a
-  boolean.
+- **What it costs.** The errors of an invalid instance name the draft 4 counterpart (`/allOf/0`, `/anyOf`,
+  `/not`), with one `not` for each `disallow` entry that matches. A JSON Pointer `$ref` into a form that was
+  one schema (`#/extends`, `#/disallow`) does not resolve, since the form is an array now; one into an array
+  of schemas (`#/extends/0`, `#/type/1`) does, unless a name beside them allows any value (`"any"`, or in
+  `type` an unknown name): that `type` is dropped, and that `disallow` becomes one empty schema. Rejected:
+  keeping an empty schema in the name's place, since codegen would then write an enum of `Value` and each
+  schema's type for a field that holds any value. Under the lenient setting neither kind resolves. A boolean
+  `required` beside `$ref` is lifted anyway (as python-jsonschema does).
+- **Dereferencing** rewrites a target that parsing left as written (below an unknown keyword) before it takes
+  the reference's place, where its boolean `required` would name the property that refers to it. It removes
+  `definitions`, though draft 3 lacks the keyword: the model reads the schemas there, and their references
+  would name places the output does not have.
+- **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords and
+  draft 4's in their fields, without the mark. The registry and codegen rewrite and check a copy of it
+  ([Keyword values](#keyword-values)), so it means and is refused what the parsed document is. The copy is
+  written with its empty lists and maps, which serialising a schema otherwise leaves out: an `anyOf` of `[]`
+  allows nothing. The registry looks for the forms only in a document with a draft-3 resource, so other
+  documents pay one look at each resource's flags. A count written `2.0` in a typed field is lost before
+  that: the model holds 2. In a model read with lenient booleans, a `type` holding `{}` or `{"not": {}}` is
+  left as it is: the parser may have written it for a boolean.
 - **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
   field is `serde_json::Value`.
 
@@ -840,7 +866,7 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
   becomes "rerun with --jss-lenient-refs" in the CLI, "add `lenient_refs = true`" in the macro, and the
   toggle in the playgrounds (`diagnostics::spell_fixes`); likewise for `lenient_booleans`. The home page's demo
   has no Settings panel, so its message sends the reader to the full playground.
-- **`lint` takes both flags** so a schema's flags work on every command that reads it, but they change no
+- **`lint` takes these flags** so a schema's flags work on every command that reads it, but they change no
   finding: lint reads a `$ref` leniently as it is and refuses no value.
 
 **Siblings.** The registry follows the draft: in drafts 4–7 a sibling `$id` does not move the base URI. The
@@ -1325,7 +1351,7 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
 - **Schema generation:** no Rust construct emits `allOf`, so an `allOf` does not survive a codegen →
   derive round trip (see [Schema generation (reverse codegen)](#schema-generation-reverse-codegen)).
 
-Draft differences: none from draft 4. Draft 3's `extends` joins `allOf` ([Draft 3](#draft-3)); drafts
+Draft differences: none from draft 4. Draft 3 has no `allOf`; its `extends` means the same ([Draft 3](#draft-3)); drafts
 00–02 take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)).
 
 #### anyOf
@@ -1694,7 +1720,7 @@ Draft differences:
 | Drafts | `type` |
 |---|---|
 | 00 – 02 | Allow schema objects and `"any"` in the array. Both are parse errors: these drafts take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)). |
-| 3 | Schema objects in the array become `anyOf`; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
+| 3 | Schema objects in the array work as `anyOf`'s; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
 | 4 | `integer` is lexical (no fraction or exponent written). |
 | 6 – 2020-12 | `integer` is any number with a zero fractional part. |
 
@@ -2052,8 +2078,8 @@ The test is exact, never an epsilon:
   strictly greater than 0"), so parsing rejects `0` and negatives in lenient and strict mode alike. A
   hand-built model that bypasses parsing still gets a defined answer: only `0` is a multiple of `0`, and
   signs are ignored.
-- **Draft differences:** drafts 2 and 3 call it `divisibleBy`; draft 3's becomes `multipleOf` at parse
-  time ([Draft 3](#draft-3)); draft 2's is not modelled (draft 2 uses draft 4's rules).
+- **Draft differences:** drafts 2 and 3 call it `divisibleBy`; draft 3's fills the
+  same field ([Draft 3](#draft-3)); draft 2's is not modelled (draft 2 uses draft 4's rules).
 - **Codegen.** `multipleOf` does not change the emitted type; the generated type checks it (see
   [Self-validating types](#self-validating-types)). A constrained newtype's `#[json_schema(...)]`
   attributes carry one value: across a conjunction, the least common multiple of its values, in the same
@@ -4691,7 +4717,7 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   `multipleOf: 1`: every integer field would become a float. Rejected: that rewrite always, for this reason;
   an opt-in setting for it, which makes the caller choose between exact verdicts and integer client types.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
-  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms rewritten) is converted
+  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms spelled as draft 4's) is converted
   from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
   convert one in another draft, dropping its `$schema` (it reads as the target's). Every rule reads the source
   draft: keywords move only where the source defines them, siblings are wrapped only where the source
@@ -4767,8 +4793,14 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   writes the draft-04 document byte for byte, `$schema` `http://json-schema.org/draft-04/schema#` included.
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
+- **A draft-3 schema given to the generator** (a type's `json_schema()` or a root body that names draft 3 or
+  carries the parser's mark) is first spelled in draft 4's keywords, and the draft 4 keywords it wrote, which
+  draft 3 ignores, are dropped (`draft3::read_as_draft4`): the generator's own model has draft 4's.
+  A `$ref` by JSON Pointer into a keyword respelled or dropped there (`#/extends/0`, `#/allOf/0`) is an
+  `UnrepresentableKeyword`: it would name nothing, or the schema another keyword puts at that place.
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
-  (`draft_03.rs`, explicit stack) over the draft-4 JSON. Its tests read it back through a test-only
+  (`draft_03.rs`, explicit stack) over the draft-4 JSON. What it writes uses only keywords draft 3 defines, so
+  it reads back the same with the default settings. Its tests read it back through a test-only
   translator into draft 4 (the parser's own reading is in [Draft 3](#draft-3)):
   the draft-03 metaschema, translated, checks each document (every unit-test golden too), and the
   translated document must accept and reject what the model does.
@@ -6009,7 +6041,7 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   with the shared items in `mod shared` and each schema in a module named after its file, as the macro lays
   them out, so there is one text to copy and one `.rs` to download. The page offers the dialect, the four
   settings that change what a reader sees most (self-validating types, constrained newtypes, builders,
-  schema defaults) and the two leniencies an error can name (`lenient_refs`, `lenient_booleans`), starting at
+  schema defaults) and the leniencies (`lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`), starting at
   the library's defaults; the rest keep the library's defaults. The output is
   highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
   numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter

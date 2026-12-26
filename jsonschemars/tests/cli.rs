@@ -11522,6 +11522,42 @@ fn cli_validate_lenient_booleans_flag_reads_false_as_a_schema() {
     assert_eq!(expected, actual);
 }
 
+const DRAFT_3_ALL_OF: &str =
+    r#"{"$schema":"http://json-schema.org/draft-03/schema#","allOf":[{"type":"string"}]}"#;
+
+#[test]
+fn cli_validate_ignores_a_draft_4_keyword_in_draft_3() {
+    let (_, actual): (String, (i32, String)) = run_cli_validate(DRAFT_3_ALL_OF, "5", &[]);
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_lenient_draft3_keywords_flag_applies_a_draft_4_keyword() {
+    let (_, actual): (String, (i32, String)) =
+        run_cli_validate(DRAFT_3_ALL_OF, "5", &["--jss-lenient-draft3-keywords"]);
+    let expected: (i32, String) = (
+        1,
+        "error[JSRS04001] type: root: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_lenient_draft3_keywords_flag_accepts_a_draft_4_keyword() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("schema.json"), DRAFT_3_ALL_OF).expect("write schema");
+    let expected: Vec<i32> = vec![1, 0];
+    let actual: Vec<i32> = [
+        ["schema.json"].as_slice(),
+        ["--jss-lenient-draft3-keywords", "schema.json"].as_slice(),
+    ]
+    .into_iter()
+    .map(|args| cli_lint_from(dir.path(), args, "").0)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_lint_findings_are_the_same_with_each_lenient_flag() {
     // Lint reads references leniently and refuses no value, so it accepts both flags and finds the

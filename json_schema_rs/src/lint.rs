@@ -15,7 +15,7 @@
 //! | `JSRS02006` | `items-array` | error | `{"items": [{}, {}]}` (2020-12) | 2020-12 writes a tuple as `prefixItems`. |
 //! | `JSRS02007` | `enum-with-const` | warning | `{"enum": [1, 2], "const": 1}` | `const` alone decides; `enum` is redundant or contradicts it. |
 //! | `JSRS02008` | `empty-combinator` | error | `{"anyOf": []}` | No draft allows an empty `allOf`, `anyOf` or `oneOf`. |
-//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 4 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
+//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 3 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
 //! | `JSRS02010` | `dependent-required-undeclared` | warning | `{"dependentRequired": {"a": ["b"]}, "properties": {"a": {}}, "additionalProperties": false}` | An object with `a` needs `b`, which is forbidden. |
 //! | `JSRS02011` | `required-unevaluated` | error | `{"required": ["b"], "unevaluatedProperties": false}` | The property is required, and nothing evaluates it, so it is forbidden: no object is valid. |
 //! | `JSRS02012` | `inapplicable-format` | warning | `{"type": "integer", "format": "email"}` | The format describes a type that `type` excludes, so it never applies. |
@@ -94,7 +94,7 @@ pub enum LintRule {
     EnumWithConst,
     /// An empty `allOf`, `anyOf` or `oneOf`.
     EmptyCombinator,
-    /// A keyword beside a `$ref` whose siblings are ignored: drafts 4 to 7, unless
+    /// A keyword beside a `$ref` whose siblings are ignored: drafts 3 to 7, unless
     /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
     /// a keyword a reference points into and one that only restates the target's are not reported.
     /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` whose target, in the same document, surely
@@ -246,7 +246,8 @@ impl fmt::Display for LintFinding {
 /// (`forced_spec_version`, then the root's `$schema`, then `default_spec_version`, then
 /// 2020-12); an embedded resource with its own `$schema` is read in that draft. Where the
 /// draft is not known (an unrecognised `$schema`, which may name a custom metaschema with
-/// keywords of its own, or drafts 0 to 3), the rules that depend on it (`unknown-keyword`,
+/// keywords of its own, or drafts 0 to 2, or draft 3 with
+/// [`JsonSchemaSettings::lenient_draft3_keywords`]), the rules that depend on it (`unknown-keyword`,
 /// `other-draft-keyword`, `items-array`, `ignored-ref-sibling`, `required-unevaluated` and
 /// `unreachable-definition`) do not run. Only the schema positions the draft defines are walked:
 /// values of unknown keywords and data (`enum`, `const`, `default`) are not schemas. Where a
@@ -743,29 +744,27 @@ fn root_dialect(schema_uri: Option<&str>, settings: &JsonSchemaSettings) -> (Dia
         .default_spec_version
         .unwrap_or(SpecVersion::Draft202012);
     let (version, known): (SpecVersion, bool) = match (settings.forced_spec_version, schema_uri) {
-        (Some(version), _) => (version, judges_keywords(version)),
+        (Some(version), _) => (version, true),
         (None, Some(uri)) => {
-            SpecVersion::from_schema_uri(uri).map_or((fallback, false), |v| (v, judges_keywords(v)))
+            SpecVersion::from_schema_uri(uri).map_or((fallback, false), |v| (v, true))
         }
-        (None, None) => (fallback, judges_keywords(fallback)),
+        (None, None) => (fallback, true),
     };
-    (
-        settings
-            .dialect_settings()
-            .apply_overrides(Dialect::for_spec_version(version)),
-        known,
-    )
+    let dialect: Dialect = settings
+        .dialect_settings()
+        .apply_overrides(Dialect::for_spec_version(version));
+    (dialect, known && judges_keywords(dialect))
 }
 
-/// Whether the keyword rules judge `version`: drafts 4 to 2020-12. Drafts 0 to 2 are read with
-/// draft 4's keyword table, which does not describe them, and `other-draft-keyword` names only
-/// drafts 4 to 2020-12, so draft 3's own keywords (`extends`, `disallow`, `divisibleBy`) would
-/// read as unknown or as another draft's.
-const fn judges_keywords(version: SpecVersion) -> bool {
-    !matches!(
-        version,
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 | SpecVersion::Draft03
-    )
+/// Whether the keyword rules judge a schema read in `dialect`: drafts 3 to 2020-12. The others are
+/// read with a keyword table no draft describes: drafts 0 to 2 with draft 4's, and draft 3 with
+/// [`JsonSchemaSettings::lenient_draft3_keywords`] with its own and draft 4's.
+fn judges_keywords(dialect: Dialect) -> bool {
+    match dialect.spec_version {
+        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 => false,
+        SpecVersion::Draft03 => dialect.strict_draft3(),
+        _ => true,
+    }
 }
 
 /// One schema object the walk reached.
@@ -911,12 +910,10 @@ fn embedded(
         return (parent, parent_known);
     }
     SpecVersion::from_schema_uri(uri).map_or((parent, false), |version: SpecVersion| {
-        (
-            settings
-                .dialect_settings()
-                .apply_overrides(Dialect::for_spec_version(version)),
-            judges_keywords(version),
-        )
+        let dialect: Dialect = settings
+            .dialect_settings()
+            .apply_overrides(Dialect::for_spec_version(version));
+        (dialect, judges_keywords(dialect))
     })
 }
 
@@ -934,10 +931,8 @@ fn lint_node<'a>(
         return;
     }
     // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though drafts 0 to 2 are read
-    // with draft 4's keyword table.
-    let defined = |key: &str| {
-        judges_keywords(node.dialect.spec_version) && node.dialect.keyword(key).is_some()
-    };
+    // with draft 4's keyword table, and draft 3 may be.
+    let defined = |key: &str| judges_keywords(node.dialect) && node.dialect.keyword(key).is_some();
     if node.known
         && let Some(Value::Array(_)) = node.map.get("items")
         && node.dialect.keyword("items").and_then(|k| k.subschemas)
@@ -1105,7 +1100,8 @@ fn ignored_ref_siblings<'a>(
                 ignored_nullable_message(end)
             } else {
                 format!(
-                    "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\""
+                    "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"{}\"",
+                    node.dialect.all_of_keyword()
                 )
             },
         });
@@ -1146,6 +1142,10 @@ fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
         "$dynamicAnchor" => "\"$recursiveAnchor\"",
         "dependentRequired" | "dependentSchemas" => "\"dependencies\"",
         "const" => "a one-value \"enum\"",
+        "allOf" => "\"extends\"",
+        "anyOf" => "an array \"type\" of schemas",
+        "not" => "\"disallow\"",
+        "multipleOf" => "\"divisibleBy\"",
         _ => return None,
     };
     // Only a replacement this draft has: `$dynamicRef` in draft 7 has none.
@@ -1156,6 +1156,9 @@ fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
         "additionalItems" => "prefixItems",
         "prefixItems" => "items",
         "const" => "enum",
+        "allOf" | "anyOf" => "extends",
+        "not" => "disallow",
+        "multipleOf" => "divisibleBy",
         "$recursiveRef" => "$dynamicRef",
         "$recursiveAnchor" => "$dynamicAnchor",
         "$dynamicRef" => "$recursiveRef",
@@ -2355,7 +2358,54 @@ mod tests {
     }
 
     #[test]
-    fn draft_3_is_not_judged_for_keywords() {
+    fn draft_3_reports_the_keywords_it_does_not_define() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "extends": {},
+            "required": true,
+            "allOf": [],
+            "anyOf": [],
+            "oneOf": [],
+            "not": {},
+            "multipleOf": 2,
+            "minProperties": 1,
+            "maxProperties": 2,
+            "definitions": {},
+            "const": 1
+        });
+        let expected: Vec<(String, &str)> = [
+            "/allOf",
+            "/anyOf",
+            "/const",
+            "/definitions",
+            "/maxProperties",
+            "/minProperties",
+            "/multipleOf",
+            "/not",
+            "/oneOf",
+        ]
+        .into_iter()
+        .map(|path: &str| (path.to_string(), "other-draft-keyword"))
+        .collect();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// `definitions` a `$ref` points into is where the schema keeps its shared parts.
+    #[test]
+    fn draft_3_definitions_in_use_have_no_finding() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "definitions": {"a": {"type": "string"}},
+            "properties": {"b": {"$ref": "#/definitions/a"}}
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_draft_3_is_not_judged_for_keywords() {
         let schema = json!({
             "$schema": "http://json-schema.org/draft-03/schema#",
             "extends": {},
@@ -2366,7 +2416,12 @@ mod tests {
             "const": 1
         });
         let expected: Vec<(String, &str)> = Vec::new();
-        let actual: Vec<(String, &str)> = found(&schema);
+        let actual: Vec<(String, &str)> = found_with(
+            &schema,
+            &JsonSchemaSettings::builder()
+                .lenient_draft3_keywords(true)
+                .build(),
+        );
         assert_eq!(expected, actual);
     }
 

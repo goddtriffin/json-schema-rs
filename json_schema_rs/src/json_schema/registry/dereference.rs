@@ -3,7 +3,9 @@
 
 use super::{Registry, Resolved, Scope};
 use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
+use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
+use crate::json_schema::settings::JsonSchemaSettings;
 use crate::shown::escaped;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -249,13 +251,15 @@ impl Registry<'_> {
                 })
                 .collect();
             // A schema with several references keeps the first; each other moves into an
-            // `allOf` entry of its own, visited as a subschema.
+            // `allOf` (draft 3: `extends`) entry of its own, visited as a subschema.
             // `allOf` entries this visit queues itself, which the walk over subschemas skips.
+            let all_of: &str = dialect.all_of_keyword();
             let mut queued: Vec<usize> = Vec::new();
             for (keyword, reference) in references.drain(1.min(references.len())..) {
                 object.remove(keyword);
                 let index: usize = push_all_of(
                     object,
+                    all_of,
                     Value::Object(Map::from_iter([(
                         keyword.to_string(),
                         Value::String(reference),
@@ -265,7 +269,7 @@ impl Registry<'_> {
                 let mut source: Vec<String> = visit.source.clone();
                 source.push(keyword.to_string());
                 stack.push(Step::Visit(Visit {
-                    out: child(&visit.out, &["allOf", &index.to_string()]),
+                    out: child(&visit.out, &[all_of, &index.to_string()]),
                     document: visit.document,
                     source,
                     scope,
@@ -309,11 +313,14 @@ impl Registry<'_> {
                     }
                     object.insert("$ref".to_string(), Value::String(pointer));
                 } else {
-                    let target: Value = self
+                    let mut target: Value = self
                         .document_value(&mut documents, target_document)?
                         .pointer(&pointer_string(resolved.pointer))
                         .cloned()
                         .ok_or_else(unknown)?;
+                    if dialect.draft3_forms() {
+                        self.read_draft3_forms(&mut target, &resolved);
+                    }
                     let target_visit = |out: Vec<String>| -> Step {
                         Step::Visit(Visit {
                             out,
@@ -351,16 +358,16 @@ impl Registry<'_> {
                         }
                         continue;
                     }
-                    let index: usize = push_all_of(object, target);
+                    let index: usize = push_all_of(object, all_of, target);
                     queued.push(index);
                     stack.push(target_visit(child(
                         &visit.out,
-                        &["allOf", &index.to_string()],
+                        &[all_of, &index.to_string()],
                     )));
                 }
             }
             for path in subschema_paths(object, dialect) {
-                if path[0] == "allOf" && queued.iter().any(|index| path[1] == index.to_string()) {
+                if path[0] == all_of && queued.iter().any(|index| path[1] == index.to_string()) {
                     continue;
                 }
                 let mut source: Vec<String> = visit.source.clone();
@@ -388,6 +395,20 @@ impl Registry<'_> {
             *object = out;
         }
         Ok(output)
+    }
+
+    /// Rewrites draft 3's own forms in `target`, the JSON of `resolved`, as parsing does. Below an
+    /// unknown keyword they are still as the document wrote them, and where the target goes one
+    /// may mean something else: a boolean `required` would make a property required.
+    fn read_draft3_forms(&self, target: &mut Value, resolved: &Resolved<'_>) {
+        let Value::Object(object) = &*target else {
+            return;
+        };
+        let dialect: Dialect = self.dialect(self.enter_raw(resolved.scope, object));
+        let mut settings: JsonSchemaSettings =
+            JsonSchemaSettings::from_dialect_settings(self.dialect_settings(resolved.scope));
+        settings.lenient_draft3_keywords = dialect.lenient_draft3_keywords;
+        draft3::normalize(target, dialect, &settings);
     }
 
     /// Whether the resource `scope` declares a `$dynamicAnchor`, or is a `$recursiveAnchor:
@@ -474,7 +495,8 @@ impl Registry<'_> {
 
 /// Removes what names a resource or a location inside one, which the single-resource output
 /// does not need: `$id` (kept on the root, with `$schema`), the anchors, and `$defs` /
-/// `definitions`.
+/// `definitions`. Draft 3 does not define `definitions`, but the model reads the schemas in it, and
+/// their references would name places the output no longer has.
 fn strip_identifiers(object: &mut Map<String, Value>, dialect: Dialect, root: bool) {
     if !root {
         object.remove("$schema");
@@ -488,19 +510,28 @@ fn strip_identifiers(object: &mut Map<String, Value>, dialect: Dialect, root: bo
         "$defs",
         "definitions",
     ] {
-        if dialect.keyword(keyword).is_some() {
+        if dialect.keyword(keyword).is_some()
+            || (keyword == "definitions" && dialect.draft3_forms())
+        {
             object.remove(keyword);
         }
     }
 }
 
-/// Appends `schema` to `object`'s `allOf` (creating it) and returns its index.
-fn push_all_of(object: &mut Map<String, Value>, schema: Value) -> usize {
+/// Appends `schema` to `object`'s `keyword`, `allOf` or draft 3's `extends` (creating it), and
+/// returns its index. An `extends` of one schema becomes an array of it.
+fn push_all_of(object: &mut Map<String, Value>, keyword: &str, schema: Value) -> usize {
     let all_of: &mut Value = object
-        .entry("allOf")
+        .entry(keyword)
         .or_insert_with(|| Value::Array(Vec::new()));
     if !all_of.is_array() {
-        *all_of = Value::Array(Vec::new());
+        let single: Value = std::mem::take(all_of);
+        *all_of = Value::Array(
+            Some(single)
+                .filter(|single| keyword == "extends" && single.is_object())
+                .into_iter()
+                .collect(),
+        );
     }
     let Value::Array(items) = all_of else {
         unreachable!("made an array above");

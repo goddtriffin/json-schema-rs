@@ -86,6 +86,10 @@ pub enum OperationSchemas {
 /// The draft decides behaviour that differs between drafts (see [`Dialect`]); the `Option`
 /// settings below override one piece of it and are `None` (follow the draft) by default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent on/off setting, mirrored by a CLI flag and a macro argument"
+)]
 pub struct JsonSchemaSettings {
     /// When `true` (strict), schema ingestion fails with
     /// [`JsonSchemaParseError::UnknownField`] if any schema object has a key that the document's
@@ -214,6 +218,13 @@ pub struct JsonSchemaSettings {
     /// [`MetaschemaCheck::Validate`] a document is checked as written, so the boolean still fails:
     /// the draft 4 metaschema takes only objects there.
     pub lenient_booleans: bool,
+
+    /// Whether draft 3 applies the draft 4 keywords it does not define: `allOf`, `anyOf`,
+    /// `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf` and `definitions`. When
+    /// `false` (the default) draft 3 ignores them, as every draft ignores a keyword it does not
+    /// define; a `$ref` into `#/definitions/...` resolves either way. The other drafts are not
+    /// affected. Documents a `$ref` loads inherit it.
+    pub lenient_draft3_keywords: bool,
 }
 
 /// Builder for [`JsonSchemaSettings`].
@@ -237,6 +248,7 @@ pub struct JsonSchemaSettingsBuilder {
     openapi_operation_schemas: Option<OperationSchemas>,
     lenient_refs: Option<bool>,
     lenient_booleans: Option<bool>,
+    lenient_draft3_keywords: Option<bool>,
 }
 
 impl JsonSchemaSettingsBuilder {
@@ -389,6 +401,14 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
+    /// Apply the draft 4 keywords draft 3 does not define (see
+    /// [`JsonSchemaSettings::lenient_draft3_keywords`]).
+    #[must_use]
+    pub fn lenient_draft3_keywords(mut self, value: bool) -> Self {
+        self.lenient_draft3_keywords = Some(value);
+        self
+    }
+
     /// Build the settings. Any option not set uses its per-option default.
     #[must_use]
     pub fn build(self) -> JsonSchemaSettings {
@@ -411,6 +431,7 @@ impl JsonSchemaSettingsBuilder {
             openapi_operation_schemas: self.openapi_operation_schemas.unwrap_or_default(),
             lenient_refs: self.lenient_refs.unwrap_or(false),
             lenient_booleans: self.lenient_booleans.unwrap_or(false),
+            lenient_draft3_keywords: self.lenient_draft3_keywords.unwrap_or(false),
         }
     }
 }
@@ -418,7 +439,8 @@ impl JsonSchemaSettingsBuilder {
 /// The settings that decide how a document's schema resources are read: the draft overrides and
 /// the per-flag overrides of [`JsonSchemaSettings`], and its leniencies
 /// ([`lenient_refs`](JsonSchemaSettings::lenient_refs),
-/// [`lenient_booleans`](JsonSchemaSettings::lenient_booleans)). Parsing records them on the root
+/// [`lenient_booleans`](JsonSchemaSettings::lenient_booleans),
+/// [`lenient_draft3_keywords`](JsonSchemaSettings::lenient_draft3_keywords)). Parsing records them on the root
 /// ([`JsonSchema::dialect_settings`](super::JsonSchema::dialect_settings)) so the registry can
 /// apply them to every schema resource of the document.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -443,6 +465,8 @@ pub struct DialectSettings {
     pub lenient_refs: bool,
     /// See [`JsonSchemaSettings::lenient_booleans`].
     pub lenient_booleans: bool,
+    /// See [`JsonSchemaSettings::lenient_draft3_keywords`].
+    pub lenient_draft3_keywords: bool,
 }
 
 impl DialectSettings {
@@ -467,6 +491,7 @@ impl DialectSettings {
         if let Some(ref_siblings) = self.ref_siblings {
             dialect.ref_siblings = ref_siblings;
         }
+        dialect.lenient_draft3_keywords = self.lenient_draft3_keywords && dialect.draft3_forms();
         dialect
     }
 }
@@ -486,6 +511,7 @@ impl JsonSchemaSettings {
             ref_siblings: self.ref_siblings,
             lenient_refs: self.lenient_refs,
             lenient_booleans: self.lenient_booleans,
+            lenient_draft3_keywords: self.lenient_draft3_keywords,
         }
     }
 
@@ -511,6 +537,7 @@ impl JsonSchemaSettings {
             openapi_operation_schemas: OperationSchemas::Ignored,
             lenient_refs: dialect.lenient_refs,
             lenient_booleans: dialect.lenient_booleans,
+            lenient_draft3_keywords: dialect.lenient_draft3_keywords,
         }
     }
 
@@ -663,6 +690,7 @@ mod tests {
             openapi_operation_schemas: OperationSchemas::Included,
             lenient_refs: true,
             lenient_booleans: true,
+            lenient_draft3_keywords: true,
         };
         let actual: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
@@ -683,6 +711,7 @@ mod tests {
             .openapi_operation_schemas(OperationSchemas::Included)
             .lenient_refs(true)
             .lenient_booleans(true)
+            .lenient_draft3_keywords(true)
             .build();
         assert_eq!(expected, actual);
     }

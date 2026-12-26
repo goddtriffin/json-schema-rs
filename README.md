@@ -399,7 +399,7 @@ Rust, every error type implements
 and [`json_schema_rs::diagnostics::ALL`](https://docs.rs/json-schema-rs/latest/json_schema_rs/diagnostics/constant.ALL.html)
 lists the registry.
 
-Two opt-in leniencies read schemas other generators accept, on every front end (library
+Three opt-in leniencies read schemas other generators accept, on every front end (library
 `JsonSchemaSettings`, CLI `--jss-*`, the `json_schema_to_rust!` setting, Settings in the validator and codegen
 playgrounds):
 
@@ -407,8 +407,11 @@ playgrounds):
 |---|---|---|
 | `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<`, `>`, `[` or `]` (`#/$defs/Line Item`) as if percent-encoded; `bundle` and `canonicalize` write it encoded |
 | `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}` |
+| `lenient_draft3_keywords` | `--jss-lenient-draft3-keywords` | in draft 3, the draft 4 keywords it does not define (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`, `definitions`) as draft 4 does |
 
-Without them such a schema is an error that names the setting. A `$ref` spelled another non-standard way
+Without the first two such a schema is an error that names the setting. Without the third the keywords are
+ignored, as every draft ignores a keyword it does not define; `lint` reports them, and a `$ref` into
+`#/definitions/...` resolves either way. A `$ref` spelled another non-standard way
 (`#definitions/x`, `a.json#/`, `#/a//b`) is always an error, with "did you mean …?" and the standard
 spelling.
 

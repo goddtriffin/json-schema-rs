@@ -550,6 +550,25 @@ mod tests {
     }
 
     #[test]
+    fn lenient_draft3_keywords_reads_a_draft4_keyword_in_draft3() {
+        let expected: [Vec<(String, usize, usize)>; 2] = [
+            Vec::new(),
+            vec![(
+                "[JSRS01003] invalid-keyword-value: invalid \"multipleOf\" value 0 at root: expected a number strictly greater than 0".to_string(),
+                1,
+                0,
+            )],
+        ];
+        let actual: [Vec<(String, usize, usize)>; 2] = ["", ", lenient_draft3_keywords = true"]
+            .map(|setting: &str| {
+                expansion_errors(&format!(
+                    r##"r#"{{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","multipleOf":0}}"#{setting}"##
+                ))
+            });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn every_unknown_key_is_its_own_error() {
         let expected: Vec<(String, usize, usize)> = vec![
             (r#"[JSRS01002] disallowed-unknown-keyword: unknown keyword "colour" at root"#.to_string(), 1, 0),
@@ -755,7 +774,7 @@ mod tests {
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
-                 `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
+                 `lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
                  `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                     .to_string(),
                 1,

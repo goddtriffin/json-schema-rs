@@ -176,6 +176,7 @@ fn detach(schema: &mut JsonSchema, sink: &mut impl FnMut(Detached)) {
         one_of,
         extensions,
         dialect_settings: _,
+        draft3_forms: _,
         openapi: _,
     } = schema;
     let is_object = |schema: &Schema| matches!(schema, Schema::Object(_));
@@ -287,6 +288,7 @@ fn clone_with(
         any_of,
         one_of,
         extensions,
+        draft3_forms,
         dialect_settings,
         openapi,
     } = schema;
@@ -335,6 +337,7 @@ fn clone_with(
             .iter()
             .map(|(key, data)| (key.clone(), value(data)))
             .collect(),
+        draft3_forms: *draft3_forms,
         dialect_settings: *dialect_settings,
         openapi: openapi.clone(),
     }
@@ -488,6 +491,7 @@ fn fields_eq<'a>(
         any_of,
         one_of,
         extensions,
+        draft3_forms,
         dialect_settings,
         openapi,
     } = a;
@@ -512,6 +516,7 @@ fn fields_eq<'a>(
         && *pattern == b.pattern
         && *format == b.format
         && *deprecated == b.deprecated
+        && *draft3_forms == b.draft3_forms
         && *dialect_settings == b.dialect_settings
         && *openapi == b.openapi
         && options_eq(enum_values.as_ref(), b.enum_values.as_ref(), |a, b| {
@@ -699,6 +704,7 @@ impl fmt::Debug for JsonSchema {
             any_of,
             one_of,
             extensions,
+            draft3_forms,
             dialect_settings,
             openapi,
         } = self;
@@ -737,6 +743,7 @@ impl fmt::Debug for JsonSchema {
             .field("any_of", any_of)
             .field("one_of", one_of)
             .field("extensions", &DebugExtensions(extensions))
+            .field("draft3_forms", draft3_forms)
             .field("dialect_settings", dialect_settings)
             .field("openapi", openapi)
             .finish()
@@ -769,6 +776,57 @@ pub(crate) fn to_value_as_held(schema: &JsonSchema) -> Result<Value, serde_json:
     serde_json::to_value(schema)
 }
 
+/// `value`, a part of a model already bounded, as [`to_value_as_held`] writes one.
+///
+/// # Errors
+///
+/// `value` holds something JSON cannot.
+pub(crate) fn held_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, serde_json::Error> {
+    let _serializing: Option<Serializing> = Serializing::enter(Writing::AsHeld);
+    serde_json::to_value(value)
+}
+
+/// The names a schema object writes its `all_of`, `any_of` and `multiple_of` under.
+struct FormNames {
+    every: &'static str,
+    any: &'static str,
+    divisor: &'static str,
+}
+
+impl FormNames {
+    /// Draft 3's own for one marked with [`JsonSchema::draft3_forms`].
+    const fn of(draft3_forms: bool) -> FormNames {
+        if draft3_forms {
+            FormNames {
+                every: "extends",
+                any: "type",
+                divisor: "divisibleBy",
+            }
+        } else {
+            FormNames {
+                every: "allOf",
+                any: "anyOf",
+                divisor: "multipleOf",
+            }
+        }
+    }
+}
+
+/// A schema object of one draft-3 `type` that holds schemas.
+#[derive(Serialize)]
+struct TypeUnion<'a> {
+    #[serde(rename = "type")]
+    any_of: &'a [Schema],
+}
+
+/// An entry of draft 3's `extends`.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Extended<'a> {
+    Schema(&'a Schema),
+    Union(TypeUnion<'a>),
+}
+
 /// Writes `key: value` into `map` when `value` is present.
 fn entry<M: SerializeMap, T: Serialize + ?Sized>(
     map: &mut M,
@@ -778,6 +836,29 @@ fn entry<M: SerializeMap, T: Serialize + ?Sized>(
     match value {
         Some(value) => map.serialize_entry(key, value),
         None => Ok(()),
+    }
+}
+
+/// Writes `all_of` and `any_of` under their `names`. Draft 3 writes a union of schemas as `type`:
+/// when that holds type names already (`beside_type`), the union is one more schema to extend.
+fn combined<M: SerializeMap>(
+    map: &mut M,
+    names: &FormNames,
+    all_of: Option<&Vec<Schema>>,
+    any_of: Option<&Vec<Schema>>,
+    beside_type: bool,
+) -> Result<(), M::Error> {
+    if let Some(any_of) = any_of.filter(|_| beside_type) {
+        let extends: Vec<Extended<'_>> = all_of
+            .into_iter()
+            .flatten()
+            .map(Extended::Schema)
+            .chain([Extended::Union(TypeUnion { any_of })])
+            .collect();
+        entry(map, names.every, Some(&extends))
+    } else {
+        entry(map, names.every, all_of)?;
+        entry(map, names.any, any_of)
     }
 }
 
@@ -819,6 +900,7 @@ impl Drop for Serializing {
 /// deeper than [`SCHEMA_NESTING_LIMIT`] (which no parser of this library would read back):
 /// the outermost schema checks the whole tree first, so the recursion below it is bounded.
 impl Serialize for JsonSchema {
+    #[expect(clippy::too_many_lines, reason = "one line per field")]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let _serializing: Option<Serializing> = match Serializing::enter(Writing::Schema) {
             Some(serializing) => {
@@ -862,10 +944,12 @@ impl Serialize for JsonSchema {
             any_of,
             one_of,
             extensions,
+            draft3_forms,
             dialect_settings: _,
             openapi: _,
         } = self;
         let as_held: bool = SERIALIZING.with(|writing| writing.get() == Writing::AsHeld);
+        let names: FormNames = FormNames::of(*draft3_forms);
         let mut map: S::SerializeMap = serializer.serialize_map(None)?;
         let defs: Option<&BTreeMap<String, Schema>> =
             defs.as_ref().filter(|m| as_held || !m.is_empty());
@@ -903,7 +987,7 @@ impl Serialize for JsonSchema {
         entry(&mut map, "maximum", maximum.as_ref())?;
         entry(&mut map, "exclusiveMinimum", exclusive_minimum.as_ref())?;
         entry(&mut map, "exclusiveMaximum", exclusive_maximum.as_ref())?;
-        entry(&mut map, "multipleOf", multiple_of.as_ref())?;
+        entry(&mut map, names.divisor, multiple_of.as_ref())?;
         entry(&mut map, "minLength", min_length.as_ref())?;
         entry(&mut map, "maxLength", max_length.as_ref())?;
         entry(&mut map, "pattern", pattern.as_ref())?;
@@ -911,8 +995,13 @@ impl Serialize for JsonSchema {
         entry(&mut map, "default", default_value.as_ref())?;
         entry(&mut map, "deprecated", deprecated.as_ref())?;
         entry(&mut map, "examples", examples.as_ref())?;
-        entry(&mut map, "allOf", all_of)?;
-        entry(&mut map, "anyOf", any_of)?;
+        combined(
+            &mut map,
+            &names,
+            all_of,
+            any_of,
+            *draft3_forms && type_.is_some(),
+        )?;
         entry(&mut map, "oneOf", one_of)?;
         for (key, value) in extensions {
             map.serialize_entry(key, value)?;

@@ -13,6 +13,7 @@ export interface Settings {
   formats: string;
   lenient_refs: boolean;
   lenient_booleans: boolean;
+  lenient_draft3_keywords: boolean;
   reject_duplicate_keys: boolean;
 }
 
@@ -66,6 +67,7 @@ export function readRequest(value: unknown, choices: Choices): Request | null {
       formats: oneOf(settings.formats, choices.formats, DEFAULT_FORMATS),
       lenient_refs: settings.lenient_refs === true,
       lenient_booleans: settings.lenient_booleans === true,
+      lenient_draft3_keywords: settings.lenient_draft3_keywords === true,
       reject_duplicate_keys: settings.reject_duplicate_keys === true,
     },
   };
@@ -80,6 +82,7 @@ export interface CodegenSettings {
   schema_defaults: boolean;
   lenient_refs: boolean;
   lenient_booleans: boolean;
+  lenient_draft3_keywords: boolean;
 }
 
 /** What the codegen playground's core generates from; `tool` boots the core as codegen. */
@@ -121,6 +124,7 @@ export function readCodegenRequest(
       schema_defaults: flag(settings.schema_defaults, defaults.schema_defaults),
       lenient_refs: flag(settings.lenient_refs, defaults.lenient_refs),
       lenient_booleans: flag(settings.lenient_booleans, defaults.lenient_booleans),
+      lenient_draft3_keywords: flag(settings.lenient_draft3_keywords, defaults.lenient_draft3_keywords),
     },
   };
 }

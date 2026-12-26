@@ -1928,6 +1928,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             let root: DialectSettings = self.dialect_settings(0);
             settings.lenient_refs |= root.lenient_refs;
             settings.lenient_booleans |= root.lenient_booleans;
+            settings.lenient_draft3_keywords |= root.lenient_draft3_keywords;
         }
         settings.unknown_schema_uri = super::settings::UnknownSchemaUri::Fallback;
         // A loaded document is JSON Schema, whatever the root was read as.
@@ -2891,6 +2892,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         settings.forced_spec_version = recorded.forced_spec_version;
         settings.lenient_refs |= recorded.lenient_refs;
         settings.lenient_booleans |= recorded.lenient_booleans;
+        settings.lenient_draft3_keywords |= recorded.lenient_draft3_keywords;
         let schema: Schema = Schema::new_from_serde_value_in_dialect(value, dialect, &settings)
             .map_err(|e| RegistryError::Parse {
                 uri: target_uri.to_string(),
@@ -3045,8 +3047,8 @@ fn push_children<'r>(
                 );
             }
             let lists: [(&'r str, Option<&'r Vec<Schema>>); 3] = [
-                ("allOf", schema.all_of.as_ref()),
-                ("anyOf", schema.any_of.as_ref()),
+                (schema.all_of_keyword(), schema.all_of.as_ref()),
+                (schema.any_of_keyword(), schema.any_of.as_ref()),
                 ("oneOf", schema.one_of.as_ref()),
             ];
             for (keyword, list) in lists {
@@ -3110,6 +3112,7 @@ fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
         examples,
         // Checked as they are walked.
         extensions: _,
+        draft3_forms: _,
         dialect_settings: _,
         openapi: _,
     } = schema;
@@ -3349,9 +3352,13 @@ fn typed_step<'r>(
         "properties" => in_map(Some(&s.properties)),
         "$defs" => in_map(s.defs.as_ref()),
         "definitions" => in_map(s.definitions.as_ref()),
-        "allOf" => in_list(s.all_of.as_ref()),
-        "anyOf" => in_list(s.any_of.as_ref()),
-        "oneOf" => in_list(s.one_of.as_ref()),
+        // Strict draft 3 has its own forms in those fields, and the draft 4 keywords, which it
+        // does not know, in `extensions`.
+        "extends" if s.draft3_forms && s.all_of.is_some() => in_list(s.all_of.as_ref()),
+        "type" if s.draft3_forms && s.any_of.is_some() => in_list(s.any_of.as_ref()),
+        "allOf" if !dialect.strict_draft3() => in_list(s.all_of.as_ref()),
+        "anyOf" if !dialect.strict_draft3() => in_list(s.any_of.as_ref()),
+        "oneOf" if !dialect.strict_draft3() => in_list(s.one_of.as_ref()),
         // The tuple form of `items` is kept raw in `extensions`.
         "items" => match (s.items.as_ref(), s.extensions.get("items")) {
             (None, Some(array)) => (Step::RawContainer(array), 1),
@@ -3620,7 +3627,6 @@ impl<'a> Registry<'a> {
     }
 
     /// The dialect settings the document `scope` is in was parsed with.
-    #[cfg(feature = "codegen")]
     pub(crate) fn dialect_settings(&self, scope: Scope) -> DialectSettings {
         self.documents[self.resources[scope.0].document].dialect_settings()
     }
@@ -3688,14 +3694,13 @@ impl<'a> Registry<'a> {
     /// Returns [`UnknownRef`] when the registry has no such `$ref` in that scope: the schema
     /// being evaluated is not one the registry was built from.
     pub fn resolve(&self, scope: Scope, ref_str: &str) -> Result<Resolved<'_>, UnknownRef> {
-        let target: &Target =
-            self.resources[scope.0]
-                .refs
-                .get(ref_str)
-                .ok_or_else(|| UnknownRef {
-                    ref_str: ref_str.to_string(),
-                })?;
-        Ok(self.resolved(target))
+        self.resources[scope.0]
+            .refs
+            .get(ref_str)
+            .and_then(|target| self.resolved(target))
+            .ok_or_else(|| UnknownRef {
+                ref_str: ref_str.to_string(),
+            })
     }
 
     /// The target of every `$ref` the registry resolved (one per resource and reference string,
@@ -3704,7 +3709,7 @@ impl<'a> Registry<'a> {
         self.resources
             .iter()
             .flat_map(|resource| resource.refs.values())
-            .map(|target| self.resolved(target))
+            .filter_map(|target| self.resolved(target))
     }
 
     /// Every document but the embedded standard metaschemas, in the order they were added: the
@@ -3864,37 +3869,40 @@ impl<'a> Registry<'a> {
         self.resources[scope.0].dynamic_anchors.contains_key(name)
     }
 
-    fn resolved<'s>(&'s self, target: &'s Target) -> Resolved<'s> {
+    /// The schema `target` names, found by the steps [`Builder::locate`] took: each in the
+    /// dialect of the resource its schema is in, which need not be the target's (a draft-3
+    /// resource may sit below the `allOf` of a newer one). `None` when a step fails, which is
+    /// never for a target `locate` made: no other schema stands in for it.
+    fn resolved<'s>(&'s self, target: &'s Target) -> Option<Resolved<'s>> {
         let schema: SchemaRef<'_> = match target.schema {
             TargetSchema::Detached(index) => self.detached[index].as_schema_ref(),
             TargetSchema::Typed { document } => {
-                let mut current: SchemaRef<'_> = self.documents[document].root.schema_ref();
-                let mut i: usize = 0;
-                while i < target.pointer.len() {
+                let document: &Document<'a> = &self.documents[document];
+                let mut scope: Scope = document.scope;
+                let mut current: SchemaRef<'_> = document.root.schema_ref();
+                let mut left: &[String] = &target.pointer;
+                while let [segment, below @ ..] = left {
                     let SchemaRef::Object(s) = current else {
-                        break;
+                        return None;
                     };
-                    let (next, consumed) = typed_step(
-                        s,
-                        &target.pointer[i],
-                        target.pointer.get(i + 1).map(String::as_str),
-                        self.resources[target.scope.0].dialect,
-                    );
-                    match next {
-                        Step::Typed(next) => current = next,
-                        // Build-time `locate` only stores typed targets reached by typed steps.
-                        _ => break,
-                    }
-                    i += consumed;
+                    scope = self.enter_node(scope, Node::Typed(s));
+                    let dialect: Dialect = self.resources[scope.0].dialect;
+                    let next: Option<&str> = below.first().map(String::as_str);
+                    let (Step::Typed(found), consumed) = typed_step(s, segment, next, dialect)
+                    else {
+                        return None;
+                    };
+                    current = found;
+                    left = left.get(consumed..)?;
                 }
                 current
             }
         };
-        Resolved {
+        Some(Resolved {
             schema,
             scope: target.scope,
             pointer: &target.pointer,
-        }
+        })
     }
 }
 

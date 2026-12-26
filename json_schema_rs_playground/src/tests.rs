@@ -1074,6 +1074,28 @@ fn lenient_booleans_toggle_reads_false_as_a_schema() {
 }
 
 #[test]
+fn lenient_draft3_keywords_toggle_applies_a_draft_4_keyword() {
+    let expected: [bool; 2] = [true, false];
+    let actual: [bool; 2] = [false, true].map(|lenient_draft3_keywords: bool| {
+        is_valid(
+            &validate(&request(
+                &[(
+                    "s.json",
+                    r#"{"$schema": "http://json-schema.org/draft-03/schema#", "allOf": [{"type": "string"}]}"#,
+                )],
+                &["5"],
+                Settings {
+                    lenient_draft3_keywords,
+                    ..Settings::default()
+                },
+            )),
+            0,
+        )
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn demo_problems_send_the_reader_to_the_full_playground() {
     let message = |schema: &str| -> Vec<String> {
         let request: Request = Request {

@@ -769,7 +769,7 @@ fn dialect_settings_tokens(rt: &str, settings: Option<DialectSettings>) -> Strin
         value.map_or_else(|| "None".to_string(), |v| format!("Some({v})"))
     };
     format!(
-        "Some({rt}::DialectSettings {{ forced_spec_version: {}, default_spec_version: {}, format_mode: {}, content_mode: {}, unknown_formats: {}, integer_semantics: {}, exclusive_bounds: {}, ref_siblings: {}, lenient_refs: {}, lenient_booleans: {} }})",
+        "Some({rt}::DialectSettings {{ forced_spec_version: {}, default_spec_version: {}, format_mode: {}, content_mode: {}, unknown_formats: {}, integer_semantics: {}, exclusive_bounds: {}, ref_siblings: {}, lenient_refs: {}, lenient_booleans: {}, lenient_draft3_keywords: {} }})",
         field(
             s.forced_spec_version
                 .map(|v| format!("{rt}::SpecVersion::{v:?}"))
@@ -795,6 +795,7 @@ fn dialect_settings_tokens(rt: &str, settings: Option<DialectSettings>) -> Strin
         field(s.ref_siblings.map(|v| format!("{rt}::RefSiblings::{v:?}"))),
         s.lenient_refs,
         s.lenient_booleans,
+        s.lenient_draft3_keywords,
     )
 }
 

@@ -21,6 +21,7 @@ use super::recursion;
 use super::simple_pattern::SimplePattern;
 use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
+use crate::json_schema::draft3;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, JsonSchema, JsonType,
     Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef, Scope, SpecVersion,
@@ -2086,11 +2087,43 @@ struct Parts<'r> {
     any_of: Option<Vec<Source<'r>>>,
     one_of: Option<Vec<Source<'r>>>,
     not: Option<Source<'r>>,
+    /// Draft 3's `disallow`: each of them must fail.
+    disallow: Vec<Source<'r>>,
+    /// Whether `all_of` and `any_of` were read from draft 3's `extends` and `type`.
+    draft3_names: bool,
     if_: Option<Source<'r>>,
     then: Option<Source<'r>>,
     else_: Option<Source<'r>>,
     unevaluated_properties: Option<Source<'r>>,
     unevaluated_items: Option<Source<'r>>,
+}
+
+/// The draft-3 forms of a schema object that hold schemas, as [`draft3::normalize`] writes them.
+struct Draft3Forms<'r> {
+    extends: Option<Vec<Source<'r>>>,
+    /// A `type` of schemas.
+    union: Option<Vec<Source<'r>>>,
+    disallow: Vec<Source<'r>>,
+}
+
+impl<'r> Draft3Forms<'r> {
+    /// Reads them with `get`. A `type` of schemas is one only in a raw object (`is_raw`): a typed
+    /// one holds it in its `any_of`.
+    fn read(get: &impl Fn(&str) -> Option<&'r Value>, is_raw: bool) -> Draft3Forms<'r> {
+        let schemas = |value: &'r Value| -> Option<Vec<Source<'r>>> {
+            draft3::are_schemas(value)
+                .then(|| value.as_array())
+                .flatten()
+                .map(|items| items.iter().filter_map(Source::from_value).collect())
+        };
+        Draft3Forms {
+            extends: get("extends").and_then(schemas),
+            union: get("type")
+                .filter(|types| is_raw && draft3::is_union(types))
+                .and_then(schemas),
+            disallow: get("disallow").and_then(schemas).unwrap_or_default(),
+        }
+    }
 }
 
 /// `dependentRequired` as read: each property and the names it requires.
@@ -2631,6 +2664,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
             ..
         } = self.facts(dialect);
 
+        // Strict draft 3 has its own forms in place of `allOf`, `anyOf`, `oneOf`, `not` and
+        // `multipleOf`, and the typed fields of those count when they hold the forms.
+        let strict_draft3: bool = dialect.strict_draft3();
+        let typed_forms: bool = matches!(source, Source::Typed(s) if s.draft3_forms);
+        let typed_lists: bool = !strict_draft3 || typed_forms;
+        parts.draft3_names = strict_draft3 || typed_forms;
+
         // Keywords the typed model holds.
         if let Source::Typed(s) = source {
             parts.ref_ = s.ref_.as_deref();
@@ -2648,7 +2688,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.maximum = s.maximum.as_ref();
                 parts.exclusive_minimum = s.exclusive_minimum.as_ref();
                 parts.exclusive_maximum = s.exclusive_maximum.as_ref();
-                parts.multiple_of = s.multiple_of.as_ref();
+                parts.multiple_of = s.multiple_of.as_ref().filter(|_| typed_lists);
                 parts.min_length = s.min_length;
                 parts.max_length = s.max_length;
                 parts.pattern = s.pattern.as_deref();
@@ -2671,9 +2711,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     l.as_ref()
                         .map(|l| l.iter().map(Source::from_schema).collect::<Vec<_>>())
                 };
-                parts.all_of = list(&s.all_of);
-                parts.any_of = list(&s.any_of);
-                parts.one_of = list(&s.one_of);
+                if typed_lists {
+                    parts.all_of = list(&s.all_of);
+                    parts.any_of = list(&s.any_of);
+                }
+                if !strict_draft3 {
+                    parts.one_of = list(&s.one_of);
+                }
             }
         }
 
@@ -2802,7 +2846,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 }
             }
             if raw_fields {
-                match get("type").map(TypeSet::deserialize) {
+                let type_names: Option<&'r Value> = get("type")
+                    .filter(|types| !(is_raw && strict_draft3 && draft3::is_union(types)));
+                match type_names.map(TypeSet::deserialize) {
                     Some(Ok(types)) => parts.types = Some(types),
                     Some(Err(_)) => errors.push(("type", "a type name or an array of type names")),
                     None => {}
@@ -2826,6 +2872,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.minimum = number("minimum", &mut errors).or(parts.minimum);
                 parts.maximum = number("maximum", &mut errors).or(parts.maximum);
                 parts.multiple_of = number("multipleOf", &mut errors).or(parts.multiple_of);
+                if strict_draft3 {
+                    parts.multiple_of = get("divisibleBy")
+                        .filter(|divisor| draft3::is_divisor(divisor))
+                        .and_then(Value::as_number)
+                        .or(parts.multiple_of);
+                }
                 let boolean_bounds: bool =
                     dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
                 for (modifier, bound, exclusive) in [
@@ -2910,6 +2962,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.all_of = list_at("allOf", &mut errors).or(parts.all_of.take());
                 parts.any_of = list_at("anyOf", &mut errors).or(parts.any_of.take());
                 parts.one_of = list_at("oneOf", &mut errors).or(parts.one_of.take());
+                if strict_draft3 {
+                    let forms: Draft3Forms<'r> = Draft3Forms::read(&get, is_raw);
+                    parts.all_of = forms.extends.or(parts.all_of.take());
+                    parts.any_of = forms.union.or(parts.any_of.take());
+                    parts.disallow = forms.disallow;
+                }
             }
             // `items`: 2020-12 splits the tuple form out as `prefixItems`; earlier drafts take
             // an array (with `additionalItems` for the rest) or one schema.
@@ -3368,9 +3426,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
 
         // In-place applicators.
+        let (all_of, any_of): (&'static str, &'static str) = if parts.draft3_names {
+            ("extends", "type")
+        } else {
+            ("allOf", "anyOf")
+        };
         let lists: [ListKeyword<'_, 'r>; 3] = [
-            ("allOf", &parts.all_of, Keyword::AllOf),
-            ("anyOf", &parts.any_of, |nodes| {
+            (all_of, &parts.all_of, Keyword::AllOf),
+            (any_of, &parts.any_of, |nodes| {
                 Keyword::AnyOf(Union::boxed(nodes))
             }),
             ("oneOf", &parts.one_of, |nodes| {
@@ -3392,6 +3455,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
         if let Some(source) = parts.not {
             let node: NodeId = self.child((source, "not", None), scope, location);
             out.push(Keyword::Not(node));
+        }
+        for (i, source) in parts.disallow.iter().enumerate() {
+            let child: Child<'r> = (*source, "disallow", Some(Step::Index(i)));
+            out.push(Keyword::Not(self.child(child, scope, location)));
         }
         if let Some(source) = parts.if_ {
             let condition: NodeId = self.child((source, "if", None), scope, location);

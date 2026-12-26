@@ -8,6 +8,7 @@ use super::{
 };
 use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
+use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -249,7 +250,12 @@ fn embedded(
     let mut object: Map<String, Value> = match value {
         Value::Object(object) => object,
         Value::Bool(true) => Map::new(),
-        Value::Bool(false) => Map::from_iter([("not".to_string(), Value::Object(Map::new()))]),
+        Value::Bool(false) => {
+            match super::super::json_schema::boolean_as_value(false, dialect.strict_draft3()) {
+                Value::Object(object) => object,
+                other => return other,
+            }
+        }
         other => return other,
     };
     if dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref") {
@@ -302,9 +308,9 @@ fn embedded(
     Value::Object(out)
 }
 
-/// A draft 4–7 document whose root has `$ref`, which makes every sibling ignored (`$id` and
-/// the bundle's container included), as `{"$schema", id, "allOf": [{"$ref"}], "definitions"}`:
-/// the same schema, with `$ref` in a subschema of its own. The other siblings are dropped (they
+/// A draft 3–7 document whose root has `$ref`, which makes every sibling ignored (`$id` and
+/// the bundle's container included), as `{"$schema", id, "allOf": [{"$ref"}], "definitions"}`
+/// (`extends` in draft 3): the same schema, with `$ref` in a subschema of its own. The other siblings are dropped (they
 /// had no effect), except `definitions`, which references may point into. Any other object is
 /// returned as is.
 fn ref_into_all_of(value: Value, id: Option<&str>, dialect: Dialect) -> Value {
@@ -325,7 +331,7 @@ fn ref_into_all_of(value: Value, id: Option<&str>, dialect: Dialect) -> Value {
         );
     }
     out.insert(
-        "allOf".to_string(),
+        dialect.all_of_keyword().to_string(),
         Value::Array(vec![Value::Object(Map::from_iter([(
             "$ref".to_string(),
             reference,
@@ -527,7 +533,7 @@ pub(super) fn rewrite_refs(
         }
         for (key, child) in object.iter_mut() {
             let entry: Entry = entered.below(entry, Segment::Key(key));
-            let typed: bool = typed && is_typed_field(key, child);
+            let typed: bool = typed && is_typed_field(key, child, dialect);
             let position: SubschemaPosition = match dialect.keyword(key) {
                 Some(keyword) => {
                     let Some(position) = keyword.subschemas else {
@@ -784,13 +790,18 @@ impl EnteredValues {
 }
 
 /// Whether the model holds `value`, the value of `keyword` in a schema it holds typed, as typed
-/// subschemas: it does for these keywords whatever the draft, unless a value among them is not a
+/// subschemas: it does for these keywords whatever the draft (but in strict draft 3 `extends` and
+/// `type` in place of draft 4's `allOf`, `anyOf` and `oneOf`), unless a value among them is not a
 /// schema.
-fn is_typed_field(keyword: &str, value: &Value) -> bool {
+fn is_typed_field(keyword: &str, value: &Value, dialect: Dialect) -> bool {
     let schema = |value: &Value| matches!(value, Value::Object(_) | Value::Bool(_));
     match (keyword, value) {
         ("$defs" | "definitions" | "properties", Value::Object(map)) => map.values().all(schema),
-        ("allOf" | "anyOf" | "oneOf", Value::Array(items)) => items.iter().all(schema),
+        ("allOf" | "anyOf" | "oneOf", Value::Array(items)) => {
+            !dialect.strict_draft3() && items.iter().all(schema)
+        }
+        ("extends", value) => dialect.strict_draft3() && draft3::are_schemas(value),
+        ("type", value) => dialect.strict_draft3() && draft3::is_union(value),
         ("items" | "additionalProperties", value) => schema(value),
         _ => false,
     }
