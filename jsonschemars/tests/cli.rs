@@ -1,6 +1,6 @@
 //! Integration test: the `jsonschemars` binary.
 
-use json_schema_rs::diagnostics::{Example, ExampleFile};
+use json_schema_rs::diagnostics::{Area, Example, ExampleFile};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -90,7 +90,8 @@ fn example_outcome(command: &str, files: &[(&str, &str)]) -> Outcome {
     (output.status.success(), codes)
 }
 
-/// The registry's command line examples: the failing one reports its entry and nothing else, and the fixed
+/// The registry's command line examples, and its Rust ones that `generate json-schema` reads (the macro
+/// crate's tests run the others): the failing one reports its entry and nothing else, and the fixed
 /// one succeeds and reports nothing. The pages on jsonschemars.com show these.
 #[test]
 fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
@@ -131,6 +132,15 @@ fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
                 files.push((path, fixed));
                 (failing, example_outcome(command, &files))
             }
+            Some(Example::Rust { failing, fixed, .. })
+                if diagnostic.area == Area::ReverseCodegen =>
+            {
+                let command: &str = "jsonschemars generate json-schema types.rs";
+                (
+                    example_outcome(command, &[("types.rs", failing)]),
+                    example_outcome(command, &[("types.rs", fixed)]),
+                )
+            }
             _ => continue,
         };
         expected.push((
@@ -142,7 +152,7 @@ fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
     }
     assert!(
         !expected.is_empty(),
-        "the registry has command line examples"
+        "the registry has examples the CLI runs"
     );
     assert_eq!(expected, actual);
 }

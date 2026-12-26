@@ -5980,9 +5980,9 @@ Every error and warning the library, the CLI and the playground report has an en
   `Example::Rust`; `Example::Command`, a `jsonschemars` command line and the files it reads, where the options are
   at fault; and `Example::File`, one of those files, where the options only make the problem reachable.
 - **Every example is run.** The failing input reports its entry and nothing else, and the fixed one neither it nor
-  any error, so the website never shows an example that stopped working. The library's tests run schemas,
-  instances and Rust read by reverse codegen; the macro crate's run the Rust its derive and
-  `json_schema_to_rust!` refuse; the CLI's run the command lines.
+  any error, so the website never shows an example that stopped working. The library's tests run schemas
+  and instances; the macro crate's run the Rust its derive and `json_schema_to_rust!` refuse; the CLI's run the
+  command lines and the Rust that reverse codegen reads, as the CLI always has `from-rust` and the library may not.
 - **An entry without an example is on a list with the reason** (`WITHOUT_EXAMPLE` in the registry's tests): it needs
   a compiled program, a feature that is off by default, a retriever, a browser, or a bug. The test fails for an
   entry in neither place and for one in both.

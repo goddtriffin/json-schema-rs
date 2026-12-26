@@ -2584,40 +2584,11 @@ mod tests {
         }
     }
 
-    /// The codes `source` reports as the only Rust file of `jsonschemars generate json-schema`.
-    #[cfg(feature = "from-rust")]
-    fn rust_reports(source: &str) -> Vec<&'static Diagnostic> {
-        use crate::{
-            FromRustError, FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema,
-        };
-        let source: RustSource<'_> = RustSource::new(source);
-        let reported: Vec<SourceDiagnostic> =
-            match rust_to_json_schema(&source, &FromRustOptions::default()) {
-                Ok(read) => {
-                    let warnings: Vec<SourceDiagnostic> = read.warnings.clone();
-                    let errors: Vec<SourceDiagnostic> = read
-                        .into_schema()
-                        .map_or_else(|error: FromRustError| error.diagnostics, |_| Vec::new());
-                    [errors, warnings].concat()
-                }
-                Err(error) => [error.diagnostics, error.warnings].concat(),
-            };
-        reported.iter().map(HasDiagnostic::diagnostic).collect()
-    }
-
-    /// Unused: without `from-rust`, [`example_reports`] runs no Rust example.
-    #[cfg(not(feature = "from-rust"))]
-    fn rust_reports(_: &str) -> Vec<&'static Diagnostic> {
-        Vec::new()
-    }
-
     /// What the failing and the fixed input of `example` report. `None` for one another test runs:
-    /// a command line (`jsonschemars/tests/cli.rs`) and Rust this library's macros refuse
-    /// (`json_schema_rs_macro/src/codegen.rs`), or a Rust file when `from-rust` is off.
-    fn example_reports(
-        diagnostic: &Diagnostic,
-        example: Example,
-    ) -> Option<[Vec<&'static Diagnostic>; 2]> {
+    /// a command line and Rust that reverse codegen reads (`jsonschemars/tests/cli.rs`: this library
+    /// may be built without `from-rust`), and Rust this library's macros refuse
+    /// (`json_schema_rs_macro/src/codegen.rs`).
+    fn example_reports(example: Example) -> Option<[Vec<&'static Diagnostic>; 2]> {
         match example {
             Example::Schema { failing, fixed } => {
                 Some([schema_reports(failing), schema_reports(fixed)])
@@ -2642,11 +2613,6 @@ mod tests {
                     reported
                 }))
             }
-            Example::Rust { failing, fixed }
-                if cfg!(feature = "from-rust") && diagnostic.area == Area::ReverseCodegen =>
-            {
-                Some([failing, fixed].map(rust_reports))
-            }
             Example::Rust { .. } | Example::Command { .. } | Example::File { .. } => None,
         }
     }
@@ -2658,10 +2624,7 @@ mod tests {
         let expected: Vec<String> = Vec::new();
         let mut actual: Vec<String> = Vec::new();
         for diagnostic in ALL {
-            let Some([failing, fixed]) = diagnostic
-                .example()
-                .and_then(|example: Example| example_reports(diagnostic, example))
-            else {
+            let Some([failing, fixed]) = diagnostic.example().and_then(example_reports) else {
                 continue;
             };
             if failing.is_empty() || failing.iter().any(|d: &&Diagnostic| d != diagnostic) {

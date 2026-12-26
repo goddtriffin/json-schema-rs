@@ -420,7 +420,7 @@ mod tests {
         found
     }
 
-    /// The registry's Rust examples of this crate's compile errors: the library's tests run the others
+    /// The registry's Rust examples of this crate's compile errors: the CLI's tests run the others
     /// (reverse codegen's).
     #[test]
     fn registry_examples_report_their_diagnostic_and_their_fix_does_not() {
