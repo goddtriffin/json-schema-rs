@@ -990,8 +990,9 @@ there and reach them by `$ref`.
 - `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other, but a `$ref`
   into an `examples` list reads only the item it enters (a `const` list is read whole);
 - the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target;
-- a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but those a `$ref`
-  names, each discovered when one does.
+- a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but the entries a
+  `$ref` leads into. The first `$ref` that names one or passes through it discovers it, so its `$id` is the
+  base of the `$ref`s below it whichever `$ref` comes first.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).
@@ -1188,9 +1189,9 @@ documents the validator uses.
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
-  it) and of each value a `$ref` names in a data keyword, or in a value that holds no schemas for its keyword
-  (`{"not": [...]}`), and only there are references rewritten. The walk follows those pointers as a tree, so it
-  stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
+  it), of each value a `$ref` names in a data keyword, and of each entry one leads into in a value of the wrong
+  kind for its keyword (`{"allOf": {...}}`), and only there are references rewritten. The walk follows those
+  pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
   values are kept even where a `$ref` names one: they are instances, and rewriting one would change what it
   accepts or documents. The cost is that such a `$ref` may not resolve in the bundle. Rejected: keeping the
   pointer of every reference found, which grows with each schema in a large `components/schemas`.

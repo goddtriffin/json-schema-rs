@@ -567,9 +567,9 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
 ///
 /// Outside the schema positions, only what a `$ref` entered is a schema ([`Entered`]): under an
 /// unknown keyword it entered, each object whose content says so ([`is_schema_content`]), as
-/// discovery found them; in the value of any other keyword, or in a value of the wrong kind for
-/// its keyword (`{"not": [..]}`), the object it names. A value no `$ref` entered stays as written,
-/// even where it is spelled like a reference elsewhere.
+/// discovery found them; in the value of any other keyword, the object it names; in a value of the
+/// wrong kind for its keyword (`{"allOf": {..}}`), the entry it leads into. A value no `$ref`
+/// entered stays as written, even where it is spelled like a reference elsewhere.
 ///
 /// The value of a keyword that holds instances ([`INSTANCE_KEYWORDS`]) stays as written even
 /// where a `$ref` names it: rewriting it would change the instance. An object under an unknown
@@ -2493,6 +2493,51 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The verdicts on a string and a number, original and bundle, of a draft 7 `root` that
+    /// references `other.json`.
+    fn draft7_verdicts_beside_other(mut root: Value) -> (Verdicts, Verdicts) {
+        root["$schema"] = json!(DRAFT7);
+        verdicts(
+            &root,
+            &[(
+                "https://example.com/schemas/other.json",
+                json!({"$schema": DRAFT7, "type": "null"}),
+            )],
+            ROOT_URI,
+            &[json!("a"), json!(1)],
+        )
+    }
+
+    #[test]
+    fn reference_back_to_a_resource_in_a_wrong_kind_value_keeps_its_verdicts_in_the_bundle() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = draft7_verdicts_beside_other(json!({
+            "$ref": "#/x/allOf/a/x-u/p",
+            "x": {"allOf": {"a": {
+                "$id": "n1.json",
+                "x-u": {"p": {"$ref": "#/definitions/s"}},
+                "definitions": {"s": {"type": "string"}}
+            }}},
+            "definitions": {"e": {"$ref": "other.json"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_naming_the_resource_it_is_in_in_a_wrong_kind_value_is_rewritten() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = draft7_verdicts_beside_other(json!({
+            "$ref": "#/x/allOf/a/x-u/p",
+            "x": {"allOf": {"a": {
+                "$id": "n1.json",
+                "type": "string",
+                "x-u": {"p": {"$ref": "root.json#/x/allOf/a"}}
+            }}},
+            "definitions": {"e": {"$ref": "other.json"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
     /// The bundle [`renamed_draft_bundle`] gives for a draft 4–7 `schema`, which moves the
     /// root's `$ref` into `allOf`.
     fn expected_ref_into_all_of_bundle(schema: &str, id_keyword: &str) -> Value {
@@ -4225,12 +4270,12 @@ mod tests {
                 "x-lists": {
                     "allOf": {"key": {
                         "additionalProperties": {"$ref": reference},
-                        "not": {"$ref": "other.json"}
+                        "not": {"$ref": reference}
                     }},
                     "anyOf": {"definitions": {"key": {"$ref": reference}}},
                     "dependencies": [{
                         "x-map": {"key": {"$ref": reference}},
-                        "not": {"$ref": "other.json"}
+                        "not": {"$ref": reference}
                     }]
                 }
             })
