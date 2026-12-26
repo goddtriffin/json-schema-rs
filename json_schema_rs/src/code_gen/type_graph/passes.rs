@@ -4,16 +4,18 @@
 //!    value.
 //! 1. [`order_variants`]: integers before numbers in every union (serde tries untagged variants
 //!    in order, and a number variant would capture integers).
-//! 2. [`dedup`]: structurally identical nodes become one (partition refinement, so it is exact
+//! 2. [`record_variant_targets`]: what each union validates its variants against, as built.
+//! 3. [`flatten_options`]: an `Option` of an `Option` becomes one `Option`.
+//! 4. [`dedup`]: structurally identical nodes become one (partition refinement, so it is exact
 //!    on recursive types too).
-//! 3. [`name_container_cycles`]: a name for one node of each cycle that has no named node (an
+//! 5. [`name_container_cycles`]: a name for one node of each cycle that has no named node (an
 //!    array of itself), so its Rust type does not contain itself.
-//! 4. [`break_cycles`]: a `Box` on each back-edge that would make a type contain itself by value.
-//! 5. [`in_place_loops`]: marks the unions that reach themselves through their variants, whose
+//! 6. [`break_cycles`]: a `Box` on each back-edge that would make a type contain itself by value.
+//! 7. [`in_place_loops`]: marks the unions that reach themselves through their variants, whose
 //!    reading guards against reading the same value again.
-//! 6. [`box_large_values`]: a `Box` on each field or union variant holding a large struct or
+//! 8. [`box_large_values`]: a `Box` on each field or union variant holding a large struct or
 //!    union by value.
-//! 7. [`reachable`]: which nodes each schema uses, for placement in shared or per-schema output.
+//! 9. [`reachable`]: which nodes each schema uses, for placement in shared or per-schema output.
 //!
 //! Every pass is iterative (explicit stacks and work lists).
 
@@ -98,6 +100,28 @@ pub(crate) fn collapse_wrapper_cycles(graph: &mut TypeGraph) {
         }
         for i in chain {
             state[i] = 2;
+        }
+    }
+}
+
+/// Makes every `Option` of an `Option` one `Option` of the innermost value: "`X` or null" for an
+/// `X` that allows null itself (`{"anyOf": [{"$ref": "#/$defs/Name"}, {"type": "null"}]}` with a
+/// nullable `Name`). Both levels hold only JSON `null`, and reading never gives `Some(None)`.
+/// Runs after [`record_variant_targets`], since a union validates such a branch at the outer
+/// `Option`'s own schemas, and relies on [`collapse_wrapper_cycles`], which left every `Option`
+/// chain an end. Linear: a flattened `Option` holds the innermost value directly, so a later walk
+/// that meets it takes one more step.
+pub(crate) fn flatten_options(graph: &mut TypeGraph) {
+    let mut chain: Vec<usize> = Vec::new();
+    for start in 0..graph.nodes.len() {
+        let mut current: usize = start;
+        while let TypeNode::Option(inner) = graph.nodes[current] {
+            chain.push(current);
+            current = inner.index();
+        }
+        let value: TypeId = TypeId(u32::try_from(current).expect("fewer than 2^32 nodes"));
+        for i in chain.drain(..) {
+            graph.nodes[i] = TypeNode::Option(value);
         }
     }
 }
@@ -252,7 +276,6 @@ pub(crate) fn dedup(
     local: &[u32],
     validation_keys: &[Option<String>],
 ) -> Vec<TypeId> {
-    record_variant_targets(graph);
     if local.is_empty() {
         return Vec::new();
     }
@@ -324,7 +347,7 @@ pub(crate) fn dedup(
 /// registry resolves them and its compiled branches are their entries. Merging may give a
 /// variant's type the target of an equivalent schema elsewhere, even in another document; the
 /// union keeps validating its variants at its own branches.
-fn record_variant_targets(graph: &mut TypeGraph) {
+pub(crate) fn record_variant_targets(graph: &mut TypeGraph) {
     let mut recorded: HashMap<TypeId, Vec<VariantTarget>> = HashMap::new();
     for (i, node) in graph.nodes.iter().enumerate() {
         if let TypeNode::Union(union) = node

@@ -1631,6 +1631,8 @@ const SCENARIOS: &[&str] = &[
     "crate_visibility",
     "crate_path",
     "openapi_components",
+    "openapi_nullable_of_nullable",
+    "nullable_of_nullable_shapes",
     "openapi_discriminator_tagged",
     "read_write_only_optional",
 ];
@@ -3878,6 +3880,100 @@ fn main() {
         compile_test::Pet::try_from(serde_json::json!({"id": 0})).is_ok(),
         compile_test::Pet::try_from(serde_json::json!({"id": 1, "tag": 5})).is_ok(),
         compile_test::Pet::try_from(serde_json::json!({"id": 1.0})).is_ok(),
+    );
+    assert_eq!(expected, actual);
+}
+"#;
+            (output.per_schema[0].clone(), vec![], main_rs)
+        }
+        "openapi_nullable_of_nullable" => {
+            // A nullable ref to a component that allows null itself, where the reading is not
+            // sure of it (a ref below a component, a `not`): one `Option`, or `Nullable` for an
+            // optional field, which keeps null, absent and a value apart.
+            let settings: json_schema_rs::JsonSchemaSettings =
+                json_schema_rs::JsonSchemaSettings::builder()
+                    .input_format(json_schema_rs::InputFormat::OpenApi)
+                    .openapi_schema("Pet")
+                    .openapi_nullable_ref(json_schema_rs::NullableRef::AllowsNull)
+                    .build();
+            let schema: Schema = Schema::new_from_str(
+                r##"{"openapi":"3.0.3","components":{"schemas":{"O":{"type":"object","properties":{"o":{"type":"object","nullable":true,"properties":{"id":{"type":"string"}}},"x":{"type":"string","nullable":true}}},"Address":{"type":"object","nullable":true,"allOf":[{"$ref":"#/components/schemas/O/properties/o"},{"properties":{"zip":{"type":"string"}}}]},"Code":{"type":"string","nullable":true,"not":{"enum":[null]}},"Pet":{"type":"object","required":["home","code","x"],"properties":{"home":{"$ref":"#/components/schemas/Address","nullable":true},"work":{"$ref":"#/components/schemas/Address","nullable":true},"code":{"$ref":"#/components/schemas/Code","nullable":true},"x":{"$ref":"#/components/schemas/O/properties/x","nullable":true}}}}}}"##,
+                &settings,
+            )
+            .expect("parse");
+            let output = generate_rust(&[schema], default_code_gen).expect("generate");
+            let main_rs = r#"use compile_test::{Address, Pet};
+use json_schema_rs::Nullable;
+
+fn main() {
+    let null: serde_json::Value =
+        serde_json::json!({"home": null, "code": null, "x": null, "work": null});
+    let absent: serde_json::Value = serde_json::json!({"home": null, "code": null, "x": null});
+    let value: serde_json::Value = serde_json::json!({
+        "home": {"zip": "1"}, "code": "c", "x": "y", "work": {"zip": "2"},
+    });
+    let read = |json: &serde_json::Value| Pet::try_from(json.clone()).unwrap();
+    let homes: [Option<Address>; 2] = [read(&null).home, read(&value).home];
+    let works: [Nullable<Address>; 3] = [read(&null).work, read(&absent).work, read(&value).work];
+    let expected: (Vec<serde_json::Value>, [bool; 2], [bool; 3], bool) = (
+        vec![null.clone(), absent.clone(), value.clone()],
+        [false, true],
+        [true, true, true],
+        false,
+    );
+    let actual: (Vec<serde_json::Value>, [bool; 2], [bool; 3], bool) = (
+        [&null, &absent, &value]
+            .map(|json| serde_json::to_value(read(json)).unwrap())
+            .to_vec(),
+        homes.map(|home| home.is_some()),
+        [
+            matches!(works[0], Nullable::Null),
+            matches!(works[1], Nullable::Absent),
+            matches!(works[2], Nullable::Value(_)),
+        ],
+        Pet::try_from(serde_json::json!({"home": {"zip": 1}, "code": null, "x": null})).is_ok(),
+    );
+    assert_eq!(expected, actual);
+}
+"#;
+            (output.per_schema[0].clone(), vec![], main_rs)
+        }
+        "nullable_of_nullable_shapes" => {
+            // "`X` or null" for an `X` that allows null itself is one `Option` in a field, array
+            // items, map values, a recursive type and a union's variant; each still validates as
+            // its schema says (a null `variant` matches both `oneOf` branches).
+            let schema: Schema = Schema::new_from_str(
+                r##"{"title":"Root","type":"object","required":["one","list","map"],"properties":{"one":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]},"with_default":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}],"default":"a"},"list":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]}},"map":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]}},"node":{"anyOf":[{"$ref":"#/$defs/Node"},{"type":"null"}]},"variant":{"anyOf":[{"oneOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]},{"type":"integer"}]}},"$defs":{"Name":{"type":["string","null"],"minLength":2},"Node":{"type":["object","null"],"properties":{"next":{"anyOf":[{"$ref":"#/$defs/Node"},{"type":"null"}]}}}}}"##,
+                &json_schema_rs::JsonSchemaSettings::default(),
+            )
+            .expect("parse");
+            let output = generate_rust(&[schema], default_code_gen).expect("generate");
+            let main_rs = r#"use compile_test::Root;
+
+fn main() {
+    let valid: Vec<serde_json::Value> = vec![
+        serde_json::json!({"one": null, "list": [null, "ab"], "map": {"a": null, "b": "cd"}}),
+        serde_json::json!({
+            "one": "ab", "with_default": null, "list": [], "map": {}, "variant": "ab",
+            "node": {"next": {"next": null}},
+        }),
+        serde_json::json!({"one": "ab", "with_default": "cd", "list": [], "map": {}, "node": null, "variant": 1}),
+    ];
+    let expected: (Vec<serde_json::Value>, Vec<bool>) = (valid.clone(), vec![false; 4]);
+    let actual: (Vec<serde_json::Value>, Vec<bool>) = (
+        valid
+            .into_iter()
+            .map(|json| serde_json::to_value(Root::try_from(json).unwrap()).unwrap())
+            .collect(),
+        [
+            serde_json::json!({"one": "a", "list": [], "map": {}}),
+            serde_json::json!({"list": [], "map": {}}),
+            serde_json::json!({"one": null, "list": ["a"], "map": {}}),
+            serde_json::json!({"one": null, "list": [], "map": {}, "variant": null}),
+        ]
+        .into_iter()
+        .map(|json| Root::try_from(json).is_ok())
+        .collect(),
     );
     assert_eq!(expected, actual);
 }

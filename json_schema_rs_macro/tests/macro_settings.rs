@@ -929,6 +929,14 @@ mod openapi_nullable_ref_to_component_whose_all_of_rejects_null {
     );
 }
 
+mod openapi_nullable_ref_to_component_not_known_to_allow_null {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"openapi":"3.0.3","components":{"schemas":{"O":{"type":"object","properties":{"x":{"type":"string","nullable":true}}},"Name":{"type":"string","nullable":true,"allOf":[{"$ref":"#/components/schemas/O/properties/x"}]},"Pet":{"type":"object","properties":{"name":{"$ref":"#/components/schemas/Name","nullable":true}},"required":["name"]}}}}"##,
+        input_format = OpenApi,
+        openapi_nullable_ref = AllowsNull
+    );
+}
+
 mod openapi_operation_schemas_included {
     json_schema_rs_macro::json_schema_to_rust!(
         r#"{"openapi":"3.0.3","paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}"#,
@@ -1042,6 +1050,15 @@ fn openapi_nullable_ref_to_a_component_whose_all_of_rejects_null_is_an_option() 
     use openapi_nullable_ref_to_component_whose_all_of_rejects_null::schema_0::Pet;
     let expected: Option<String> = None;
     let pet: Pet = serde_json::from_value(serde_json::json!({"name": null})).expect("null");
+    let actual: Option<String> = pet.name;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn openapi_nullable_ref_to_a_component_not_known_to_allow_null_is_one_option() {
+    use openapi_nullable_ref_to_component_not_known_to_allow_null::schema_0::Pet;
+    let expected: Option<String> = Some("Ann".to_string());
+    let pet: Pet = serde_json::from_value(serde_json::json!({"name": "Ann"})).expect("name");
     let actual: Option<String> = pet.name;
     assert_eq!(expected, actual);
 }
