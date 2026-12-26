@@ -82,8 +82,8 @@ impl Registry<'_> {
     ///   documents beside it, so the `$ref` moves into `allOf` (`extends` in draft 3): `{"$id":
     ///   ..., "allOf": [{"$ref": ...}], "definitions": ...}`. The schema means the same; error
     ///   locations gain `/allOf/0`. The other keywords beside the `$ref`, ignored too, are left
-    ///   out, unless a reference in use leads into them, or into an unknown keyword that one in
-    ///   them enters too: then they become one more definition, so they still apply to nothing, and `#/properties/a` becomes
+    ///   out, unless a reference in use leads into them or one in them leads into an unknown
+    ///   keyword: then they become one more definition, so they still apply to nothing, and `#/properties/a` becomes
     ///   `#/definitions/ref-siblings/properties/a` (`ref-siblings_2` when the name is taken).
     /// - A 2019-09 or later document whose root has `$ref`, embedded in a draft 4, 6 or 7 root
     ///   (which ignores every sibling of a `$ref`, the embedded `$id` and `$schema` included),
@@ -208,18 +208,17 @@ impl Registry<'_> {
     }
 
     /// The documents whose root `$ref` moves ([`moves_root_ref`]) and whose keywords beside it the
-    /// references in use need: one leads into them, or into a value ([`Entered`]) that a reference
-    /// in them enters too, which may be the only one that makes it declare its ids and anchors.
-    /// `values` and `references` are those of `parts`. In use is each reference the bundle holds:
-    /// any but those in such keywords of a document whose keywords no reference in use needs, since
-    /// nothing reads those.
-    fn used_siblings<'r>(
-        &'r self,
+    /// bundle needs: a reference in use leads into them, or one in them enters a value
+    /// ([`Entered`]), which without it might not declare the ids and anchors the references in use
+    /// name. `values` and `references` are those of `parts`. In use is each reference the bundle
+    /// holds: any but those in such keywords the bundle does not need, since nothing reads those.
+    fn used_siblings(
+        &self,
         parts: &[Part],
         values: &[Value],
-        references: &[Vec<Reference<'r>>],
+        references: &[Vec<Reference<'_>>],
     ) -> HashSet<usize> {
-        let entered: HashSet<(usize, &'r [String])> = parts
+        let entered: HashSet<(usize, &[String])> = parts
             .iter()
             .flat_map(|part| {
                 self.documents[part.document]
@@ -228,48 +227,36 @@ impl Registry<'_> {
                     .map(|entered| (part.document, entered.pointer()))
             })
             .collect();
-        // The entered values `target` is in.
-        let values_around = |target: &'r Target| -> Vec<(usize, &'r [String])> {
+        let enters_value = |target: &Target| -> bool {
             let document: usize = self.resources[target.scope.0].document;
             (0..=target.pointer.len())
-                .filter_map(|end| entered.get(&(document, &target.pointer[..end])).copied())
-                .collect()
+                .any(|end| entered.contains(&(document, &target.pointer[..end])))
         };
-        // The documents whose references beside the root `$ref` enter a value.
-        let mut entering: HashMap<(usize, &'r [String]), Vec<usize>> = HashMap::new();
-        // What the references beside each root `$ref` name, until one in use needs them.
-        let mut waiting: HashMap<usize, Vec<&'r Target>> = HashMap::new();
-        let mut in_use: Vec<&'r Target> = Vec::new();
+        // What the references beside each root `$ref` name, until the bundle needs them.
+        let mut waiting: HashMap<usize, Vec<&Target>> = HashMap::new();
+        let mut in_use: Vec<&Target> = Vec::new();
+        let mut used: HashSet<usize> = HashSet::new();
         for ((part, value), references) in parts.iter().zip(values).zip(references) {
-            if moves_root_ref(value, part.dialect) {
-                waiting.insert(part.document, Vec::new());
-            }
-            for reference in references {
-                match waiting.get_mut(&part.document) {
-                    Some(waiting) if reference.sibling => {
-                        waiting.push(reference.target);
-                        for value in values_around(reference.target) {
-                            entering.entry(value).or_default().push(part.document);
-                        }
-                    }
-                    _ => in_use.push(reference.target),
-                }
+            let moves: bool = moves_root_ref(value, part.dialect);
+            let (beside, others): (Vec<&Reference<'_>>, Vec<&Reference<'_>>) = references
+                .iter()
+                .partition(|reference| moves && reference.sibling);
+            let beside: Vec<&Target> = beside.iter().map(|reference| reference.target).collect();
+            in_use.extend(others.iter().map(|reference| reference.target));
+            if beside.iter().any(|&target| enters_value(target)) {
+                used.insert(part.document);
+                in_use.extend(beside);
+            } else if moves {
+                waiting.insert(part.document, beside);
             }
         }
-        let mut used: HashSet<usize> = HashSet::new();
         while let Some(target) = in_use.pop() {
-            let mut needed: Vec<usize> = Vec::new();
-            if leads_to_sibling(&target.pointer) {
-                needed.push(self.resources[target.scope.0].document);
-            }
-            for value in values_around(target) {
-                needed.extend(entering.remove(&value).into_iter().flatten());
-            }
-            for document in needed {
-                if let Some(references) = waiting.remove(&document) {
-                    used.insert(document);
-                    in_use.extend(references);
-                }
+            let document: usize = self.resources[target.scope.0].document;
+            if leads_to_sibling(&target.pointer)
+                && let Some(references) = waiting.remove(&document)
+            {
+                used.insert(document);
+                in_use.extend(references);
             }
         }
         used
@@ -2563,8 +2550,9 @@ mod tests {
 
     #[test]
     fn keywords_beside_a_root_ref_stay_when_only_they_enter_what_it_names() {
-        // By anchor, by id, and in a data value: the pointer in `properties` declares each.
-        let roots: [Value; 3] = [
+        // By anchor, by id, in a data value, and through a second unknown keyword: the pointer in
+        // `properties` leads to what declares each.
+        let roots: [Value; 4] = [
             json!({
                 "$ref": "#foo",
                 "definitions": {
@@ -2589,28 +2577,19 @@ mod tests {
                 },
                 "properties": {"b": {"$ref": "#/definitions/b/default"}}
             }),
+            json!({
+                "$ref": "#foo",
+                "definitions": {
+                    "e": {"$ref": "other.json"},
+                    "b": {"x-u": {"T": {"$id": "#foo", "type": "string"}}},
+                    "c": {"x-v": {"$ref": "#/definitions/b/x-u/T"}}
+                },
+                "properties": {"b": {"$ref": "#/definitions/c/x-v"}}
+            }),
         ];
-        let expected: [(Verdicts, Verdicts); 3] =
+        let expected: [(Verdicts, Verdicts); 4] =
             std::array::from_fn(|_| (Ok(vec![true, false]), Ok(vec![true, false])));
-        let actual: [(Verdicts, Verdicts); 3] = roots.map(draft7_verdicts_beside_other);
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn keywords_beside_a_root_ref_are_dropped_when_nothing_in_use_needs_what_they_enter() {
-        let definitions: Value = json!({
-            "a": {"$ref": "other.json"},
-            "b": {"x-u": {"T": {"$id": "#foo", "type": "string"}}}
-        });
-        let mut bundled: Value = definitions.clone();
-        bundled["other.json"] = other_entry();
-        let expected: Value =
-            json!({"allOf": [{"$ref": "#/definitions/a"}], "definitions": bundled});
-        let actual: Value = draft7_bundle_beside_other(json!({
-            "$ref": "#/definitions/a",
-            "definitions": definitions,
-            "properties": {"b": {"$ref": "#/definitions/b/x-u/T"}}
-        }));
+        let actual: [(Verdicts, Verdicts); 4] = roots.map(draft7_verdicts_beside_other);
         assert_eq!(expected, actual);
     }
 
