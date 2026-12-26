@@ -183,7 +183,9 @@ pub struct JsonSchemaSettings {
     /// when it is [`NullableRef::AllowsNull`] under [`InputFormat::JsonSchema`], and with
     /// [`OpenApiError::NullableRefOutsideOpenApi30`](super::error::OpenApiError::NullableRefOutsideOpenApi30)
     /// for an `OpenAPI` 3.1 or 3.2 document, which has no `nullable`. A `$ref` to a component
-    /// that already allows `null` is left as written.
+    /// known to allow `null` already is left as written. Where that is not sure (say, the
+    /// component's `allOf` holds a `$ref` to another file), the `$ref` gets the null branch too,
+    /// which changes nothing for a component that allows `null`.
     pub openapi_nullable_ref: NullableRef,
 
     /// Under [`InputFormat::OpenApi`], whether the inline schemas of each operation's request
