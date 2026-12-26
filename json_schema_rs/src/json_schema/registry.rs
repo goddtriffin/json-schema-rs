@@ -2726,9 +2726,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             i += consumed;
         }
         step = self.classify(step, scope_before);
-        // A schema inside an unknown keyword was discovered with its subtree; anything else the
-        // `$ref` makes a schema is discovered by `detach`.
-        let discovered: bool = in_unknown && matches!(step, Step::RawSchema(_));
+        // A schema inside an unknown keyword was discovered with its subtree, but for a value of
+        // the wrong kind for its keyword, never read; `detach` discovers that, and anything else
+        // the `$ref` makes a schema.
+        let discovered: bool = in_unknown && !unread && matches!(step, Step::RawSchema(_));
         if let Step::RawUnknown(value @ (Value::Object(_) | Value::Bool(_))) = step {
             step = Step::RawSchema(value);
         }
@@ -5357,6 +5358,48 @@ mod tests {
         let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
         let expected: Result<Vec<bool>, Vec<RegistryError>> =
             Err(vec![not_retrieved("https://example.com/w", "/allOf/2")]);
+        assert_eq!(expected, actual);
+    }
+
+    /// `other` under `allOf`, which should be a list, in an entry of an unknown keyword.
+    fn entry_with_a_misplaced_schema(other: &Value, refs: &[&str]) -> Value {
+        let all_of: Vec<Value> = refs.iter().map(|r| json!({"$ref": r})).collect();
+        json!({
+            "$defs": {"s": {"type": "string"}},
+            "x": {"A": {"allOf": {"title": other}}},
+            "allOf": all_of
+        })
+    }
+
+    #[test]
+    fn refs_in_a_wrong_kind_value_under_an_unknown_keyword_are_resolved() {
+        let schema: Value = entry_with_a_misplaced_schema(
+            &json!({"properties": {"p": {"$ref": "#/$defs/s"}}}),
+            &["#/x/A/allOf/title"],
+        );
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!({"p": "s"}), json!({"p": 1})]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn refs_to_a_schema_in_a_wrong_kind_value_and_below_it_share_its_ids() {
+        let other: Value = json!({"properties": {"p": {
+            "$id": "https://example.com/p",
+            "properties": {"q": {"$ref": "#/items"}},
+            "items": {"type": "string"}
+        }}});
+        let [outer, inner]: [&str; 2] = ["#/x/A/allOf/title", "#/x/A/allOf/title/properties/p"];
+        let actual: [Result<Vec<bool>, Vec<RegistryError>>; 2] = [[outer, inner], [inner, outer]]
+            .map(|refs| {
+                unknown_keyword_verdicts(
+                    &entry_with_a_misplaced_schema(&other, &refs),
+                    &[json!({"q": "s"}), json!({"q": 1})],
+                )
+            });
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 2] =
+            [Ok(vec![true, false]), Ok(vec![true, false])];
         assert_eq!(expected, actual);
     }
 

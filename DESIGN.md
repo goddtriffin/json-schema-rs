@@ -989,7 +989,9 @@ there and reach them by `$ref`.
 - any other object, and any array, is a container whose values are classified;
 - `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other, but a `$ref`
   into an `examples` list reads only the item it enters (a `const` list is read whole);
-- the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target.
+- the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target;
+- a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but those a `$ref`
+  names, each discovered when one does.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).
