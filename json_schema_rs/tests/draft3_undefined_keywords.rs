@@ -815,3 +815,86 @@ fn a_reference_into_a_newer_resource_below_a_draft_3_form_reaches_its_target() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+/// `document` accepts `instances` as `expected` says, before and after it is dereferenced.
+fn dereferenced_accepts(
+    document: &Value,
+    instances: &[Value],
+    settings: &JsonSchemaSettings,
+) -> [Vec<Result<bool, String>>; 2] {
+    let dereferenced: Value = {
+        let schema: Schema = parsed(document, settings);
+        let registry: Registry<'_> = Registry::new(&schema).expect("registry");
+        registry.dereference().expect("dereference")
+    };
+    [document, &dereferenced].map(|document: &Value| {
+        instances
+            .iter()
+            .map(|instance| accepts(document, instance, settings))
+            .collect()
+    })
+}
+
+/// A schema below an unknown keyword is not rewritten when the document is parsed, so its boolean
+/// `required` is still there when it takes the place of a reference to it.
+#[test]
+fn dereferencing_leaves_the_boolean_required_of_an_unread_target_behind() {
+    let documents: [Value; 3] = [
+        json!({"allOf": [{"type": "integer", "required": true}],
+            "properties": {"a": {"$ref": "#/allOf/0"}}}),
+        json!({"foo": {"type": "integer", "required": true},
+            "properties": {"a": {"$ref": "#/foo"}}}),
+        json!({"foo": {"extends": {"type": "integer", "required": true}},
+            "properties": {"a": {"$ref": "#/foo"}}}),
+    ];
+    let instances: [Value; 3] = [json!({}), json!({"a": 1}), json!({"a": "x"})];
+    let both: [Vec<Result<bool, String>>; 2] =
+        [(); 2].map(|()| vec![Ok(true), Ok(true), Ok(false)]);
+    let expected: Vec<[Vec<Result<bool, String>>; 2]> = vec![both; 4];
+    let actual: Vec<[Vec<Result<bool, String>>; 2]> = documents
+        .iter()
+        .map(|document| (document, default()))
+        .chain([(&documents[1], lenient())])
+        .map(|(document, settings)| {
+            dereferenced_accepts(&in_draft(DRAFT3, document.clone()), &instances, &settings)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// A property that is required in the target of a reference still is.
+#[test]
+fn dereferencing_keeps_the_required_properties_of_an_unread_target() {
+    let document: Value = in_draft(
+        DRAFT3,
+        json!({"foo": {"properties": {"b": {"required": true}}},
+            "properties": {"a": {"$ref": "#/foo"}}}),
+    );
+    let expected: Value = in_draft(
+        DRAFT3,
+        json!({"foo": {"properties": {"b": {"required": true}}},
+            "properties": {"a": {"properties": {"b": {}}, "required": ["b"]}}}),
+    );
+    let [_, actual, _]: [Value; 3] = rewritten(&document, &default());
+    assert_eq!(expected, actual);
+}
+
+/// What `definitions` holds is reached by reference only, so nothing needs it once each reference
+/// is replaced, and a reference in it would name a place the output lacks.
+#[test]
+fn dereferencing_removes_definitions() {
+    let document: Value = in_draft(
+        DRAFT3,
+        json!({"definitions": {"x": {"$ref": "#/disallow/1/properties/a"}},
+            "disallow": ["null", {"properties": {"a": {"type": "string"}}, "type": "object"}],
+            "properties": {"b": {"$ref": "#/definitions/x"}}}),
+    );
+    let expected: Value = in_draft(
+        DRAFT3,
+        json!({"disallow": [{"type": "null"},
+                {"properties": {"a": {"type": "string"}}, "type": "object"}],
+            "properties": {"b": {"type": "string"}}}),
+    );
+    let [_, actual, _]: [Value; 3] = rewritten(&document, &default());
+    assert_eq!(expected, actual);
+}

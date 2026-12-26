@@ -3627,7 +3627,6 @@ impl<'a> Registry<'a> {
     }
 
     /// The dialect settings the document `scope` is in was parsed with.
-    #[cfg(feature = "codegen")]
     pub(crate) fn dialect_settings(&self, scope: Scope) -> DialectSettings {
         self.documents[self.resources[scope.0].document].dialect_settings()
     }

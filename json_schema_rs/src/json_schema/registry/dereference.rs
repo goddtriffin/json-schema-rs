@@ -3,7 +3,9 @@
 
 use super::{Registry, Resolved, Scope};
 use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
+use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
+use crate::json_schema::settings::JsonSchemaSettings;
 use crate::shown::escaped;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -311,11 +313,14 @@ impl Registry<'_> {
                     }
                     object.insert("$ref".to_string(), Value::String(pointer));
                 } else {
-                    let target: Value = self
+                    let mut target: Value = self
                         .document_value(&mut documents, target_document)?
                         .pointer(&pointer_string(resolved.pointer))
                         .cloned()
                         .ok_or_else(unknown)?;
+                    if dialect.draft3_forms() {
+                        self.read_draft3_forms(&mut target, &resolved);
+                    }
                     let target_visit = |out: Vec<String>| -> Step {
                         Step::Visit(Visit {
                             out,
@@ -390,6 +395,20 @@ impl Registry<'_> {
             *object = out;
         }
         Ok(output)
+    }
+
+    /// Rewrites draft 3's own forms in `target`, the JSON of `resolved`, as parsing does. Below an
+    /// unknown keyword they are still as the document wrote them, and where the target goes one
+    /// may mean something else: a boolean `required` would make a property required.
+    fn read_draft3_forms(&self, target: &mut Value, resolved: &Resolved<'_>) {
+        let Value::Object(object) = &*target else {
+            return;
+        };
+        let dialect: Dialect = self.dialect(self.enter_raw(resolved.scope, object));
+        let mut settings: JsonSchemaSettings =
+            JsonSchemaSettings::from_dialect_settings(self.dialect_settings(resolved.scope));
+        settings.lenient_draft3_keywords = dialect.lenient_draft3_keywords;
+        draft3::normalize(target, dialect, &settings);
     }
 
     /// Whether the resource `scope` declares a `$dynamicAnchor`, or is a `$recursiveAnchor:
@@ -476,7 +495,8 @@ impl Registry<'_> {
 
 /// Removes what names a resource or a location inside one, which the single-resource output
 /// does not need: `$id` (kept on the root, with `$schema`), the anchors, and `$defs` /
-/// `definitions`.
+/// `definitions`. Draft 3 does not define `definitions`, but the model reads the schemas in it, and
+/// their references would name places the output no longer has.
 fn strip_identifiers(object: &mut Map<String, Value>, dialect: Dialect, root: bool) {
     if !root {
         object.remove("$schema");
@@ -490,7 +510,9 @@ fn strip_identifiers(object: &mut Map<String, Value>, dialect: Dialect, root: bo
         "$defs",
         "definitions",
     ] {
-        if dialect.keyword(keyword).is_some() {
+        if dialect.keyword(keyword).is_some()
+            || (keyword == "definitions" && dialect.draft3_forms())
+        {
             object.remove(keyword);
         }
     }
