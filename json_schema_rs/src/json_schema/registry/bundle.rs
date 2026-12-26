@@ -8,6 +8,7 @@ use super::{
 };
 use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
+use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -789,8 +790,9 @@ impl EnteredValues {
 }
 
 /// Whether the model holds `value`, the value of `keyword` in a schema it holds typed, as typed
-/// subschemas: it does for these keywords whatever the draft (but draft 4's `allOf`, `anyOf` and
-/// `oneOf` not in strict draft 3), unless a value among them is not a schema.
+/// subschemas: it does for these keywords whatever the draft (but in strict draft 3 `extends` and
+/// `type` in place of draft 4's `allOf`, `anyOf` and `oneOf`), unless a value among them is not a
+/// schema.
 fn is_typed_field(keyword: &str, value: &Value, dialect: Dialect) -> bool {
     let schema = |value: &Value| matches!(value, Value::Object(_) | Value::Bool(_));
     match (keyword, value) {
@@ -798,6 +800,8 @@ fn is_typed_field(keyword: &str, value: &Value, dialect: Dialect) -> bool {
         ("allOf" | "anyOf" | "oneOf", Value::Array(items)) => {
             !dialect.strict_draft3() && items.iter().all(schema)
         }
+        ("extends", value) => dialect.strict_draft3() && draft3::are_schemas(value),
+        ("type", value) => dialect.strict_draft3() && draft3::is_union(value),
         ("items" | "additionalProperties", value) => schema(value),
         _ => false,
     }

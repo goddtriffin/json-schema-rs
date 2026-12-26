@@ -898,3 +898,23 @@ fn dereferencing_removes_definitions() {
     let [_, actual, _]: [Value; 3] = rewritten(&document, &default());
     assert_eq!(expected, actual);
 }
+
+/// The model holds the schemas of `extends` and `type` typed, so a reference below them that is
+/// not written as RFC 3986 has it is spelled out.
+#[test]
+fn bundling_encodes_a_reference_below_a_draft_3_form() {
+    let bundled = |reference: &str| -> Value {
+        let below = || json!({"$defs": {"x": {"$ref": reference}}});
+        let document: Value = in_draft(
+            DRAFT3,
+            json!({"extends": [below()], "type": [below()],
+                "properties": {"a b": {"type": "string"}}}),
+        );
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_refs(true).build();
+        let [_, _, bundle]: [Value; 3] = rewritten(&document, &settings);
+        bundle
+    };
+    let expected: Value = bundled("#/properties/a%20b");
+    let actual: Value = bundled("#/properties/a b");
+    assert_eq!(expected, actual);
+}
