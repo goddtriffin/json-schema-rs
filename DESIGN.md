@@ -521,9 +521,7 @@ stack, pre-order):
   lenient setting neither kind resolves. A boolean `required` beside `$ref` is lifted anyway (as
   python-jsonschema does).
 - **Dereferencing** rewrites a target that parsing left as written (below an unknown keyword) before it takes
-  the reference's place, where its boolean `required` would name the property that refers to it. It removes
-  `definitions`, though draft 3 lacks the keyword: the model reads the schemas there, and their references
-  would name places the output does not have.
+  the reference's place, where its boolean `required` would name the property that refers to it.
 - **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords and
   draft 4's in their fields, without the mark. The registry and codegen rewrite and check a copy of it
   ([Keyword values](#keyword-values)), so it means and is refused what the parsed document is. The copy is
@@ -1259,7 +1257,9 @@ suite gate dereferences every group's schema and fails any case whose verdict ch
   per distinct scope and recursion is detected per scope; the scope is bounded by the number of
   anchor-declaring resources, so the walk terminates. jsonschema-rs leaves dynamic references in place.
 - **Dropped:** `$defs` / `definitions`, every anchor keyword, and the `$id` and `$schema` of every schema but
-  the root.
+  the root. Both definitions keywords go in every draft, also where it lacks one (draft 3 `definitions`,
+  draft 7 `$defs`): the model reads the schemas there, and their references would name places the output does
+  not have.
 - **Mixed dialects are an error** (`DereferenceError::MixedDialects`): an inlined schema would be read in the
   root's dialect. Bundling keeps each document's dialect.
 
