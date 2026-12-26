@@ -1239,8 +1239,9 @@ documents the validator uses.
   (or another value only a `$ref` makes a schema): `"$ref": "#foo"` finds `foo` in `definitions/b/x-u` only
   because `properties` holds a pointer into `x-u`. The second rule does not ask whether another reference
   enters the same value, or whether its ids are used: that may keep siblings nothing needs, which costs size.
-  A reference is in use unless it is beside a root `$ref` whose siblings are not needed. A document keeps all of them or none: which nested ids and anchors the registry knows can depend on the
-  references in any of them (*Schemas inside unknown keywords*).
+  A reference is in use unless it is beside a root `$ref` whose siblings are not needed. A document keeps all
+  of them or none: which nested ids and anchors the registry knows can depend on the references in any of them
+  (*Schemas inside unknown keywords*).
   `definitions` stays where it is, and so do the references into it. Rejected: leaving the root document as it
   is, since a reader that ignores every sibling of `$ref` does not see the embedded documents.
 - **Boolean documents** become `{"$id": …}` or `{"$id": …, "not": {}}`.
