@@ -2,16 +2,16 @@
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
 use super::{
-    Document, Entered, Node, ReferenceTargets, Registry, Resource, Scope, Segment, Uri,
+    Document, Entered, Node, ReferenceTargets, Registry, Resource, Scope, Segment, Target, Uri,
     encoded_spelling, holds_subschemas, is_schema_content, raw_entries_mut, raw_get, resolve_ref,
     resolve_uri, without_fragment,
 };
-use crate::json_pointer::{push_fragment_char, push_percent_encoded};
+use crate::json_pointer::{fragment_to_pointer, push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
 use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// One document of the bundle: where its value goes, what it is called there, and how its
 /// references read.
@@ -28,6 +28,22 @@ struct Part {
     anchor: Option<String>,
 }
 
+/// Where the bundle holds what the references to a document's URI name.
+pub(super) enum Moved {
+    /// The document is a resource of this URI: its root `$id` names it so.
+    Renamed(Uri),
+    /// The keywords beside the document's root `$ref` are under this name in its `definitions`
+    /// ([`ref_into_all_of`]), all but `definitions` itself.
+    Siblings(String),
+}
+
+/// A resolved reference [`rewrite_refs`] came upon.
+pub(super) struct Reference<'r> {
+    /// Whether it is in a keyword of the document's root other than `definitions`.
+    sibling: bool,
+    target: &'r Target,
+}
+
 impl Registry<'_> {
     /// One document holding the root schema and, embedded in it, every document its
     /// references reach: a schema that needs no retrieval and no other files (2020-12 core
@@ -40,11 +56,12 @@ impl Registry<'_> {
     /// - An embedded document's `$id` is its URI written relative to the root's base URI
     ///   (`types/address.json`) when they share a scheme and authority, or else absolute, so a
     ///   bundle of local files names no absolute path and reads the same wherever it is moved.
-    /// - References are kept as written, as §9.3.1 requires, with three exceptions: a reference
+    /// - References are kept as written, as §9.3.1 requires, with four exceptions: a reference
     ///   to a document by the URI it was retrieved from, when its root `$id` names it otherwise,
     ///   is rewritten to that `$id` (the bundle has no resource at the retrieval URI); one from
     ///   a loaded `OpenAPI` document back into an `OpenAPI` root names where the bundle holds the
-    ///   schema (`api.json#/definitions/Pet`); and one read under
+    ///   schema (`api.json#/definitions/Pet`); one to a keyword beside a draft 3–7 root `$ref`
+    ///   names where the bundle keeps it (below); and one read under
     ///   [`JsonSchemaSettings::lenient_refs`](crate::JsonSchemaSettings::lenient_refs)
     ///   is percent-encoded as it was read (`#/$defs/A<B>` as `#/$defs/A%3CB%3E`), so the bundle
     ///   needs no setting.
@@ -61,9 +78,13 @@ impl Registry<'_> {
     ///   anchor in the fragment of its own draft's id keyword, and of the root's when the root is
     ///   draft 4–7 too (a 2019-09 or later `$id` allows no fragment): a draft-4 document in a
     ///   2020-12 root is embedded as `{"$schema": ..., "$id": "x.json", "id": "x.json#a", ...}`.
-    /// - A draft 4, 6 or 7 document whose root has `$ref` ignores the `$id` beside it, so the
-    ///   `$ref` moves into `allOf` (`{"$id": ..., "allOf": [{"$ref": ...}], "definitions":
-    ///   ...}`). The schema means the same; error locations gain `/allOf/0`.
+    /// - A draft 3, 4, 6 or 7 document whose root has `$ref` ignores the `$id` and the embedded
+    ///   documents beside it, so the `$ref` moves into `allOf` (`extends` in draft 3): `{"$id":
+    ///   ..., "allOf": [{"$ref": ...}], "definitions": ...}`. The schema means the same; error
+    ///   locations gain `/allOf/0`. The other keywords beside the `$ref`, ignored too, are left
+    ///   out, unless a reference in use leads into them or one in them leads into an unknown
+    ///   keyword: then they become one more definition, so they still apply to nothing, and `#/properties/a` becomes
+    ///   `#/definitions/ref-siblings/properties/a` (`ref-siblings_2` when the name is taken).
     /// - A 2019-09 or later document whose root has `$ref`, embedded in a draft 4, 6 or 7 root
     ///   (which ignores every sibling of a `$ref`, the embedded `$id` and `$schema` included),
     ///   has its `$ref` appended to `allOf`, its siblings kept: the same verdicts and
@@ -106,29 +127,44 @@ impl Registry<'_> {
     /// Returns the [`serde_json::Error`] of a document that cannot be serialized to JSON.
     pub fn bundle(&self) -> Result<Value, serde_json::Error> {
         let parts: Vec<Part> = self.bundle_parts();
-        // A document reached by its retrieval URI, which its root `$id` names otherwise.
-        let renamed: HashMap<Uri, Uri> = parts
-            .iter()
-            .filter_map(|part| {
-                let retrieval: Uri =
-                    without_fragment(&self.resources[self.documents[part.document].scope.0].uri);
-                (retrieval != part.canonical).then(|| (retrieval, part.canonical.clone()))
-            })
-            .collect();
+        // Where references by a document's retrieval URI go when not to that URI.
+        let mut moved: HashMap<Uri, Moved> = HashMap::new();
         let targets: ReferenceTargets<'_> = self.reference_targets();
         let root: &Part = &parts[0];
         let mut values: Vec<Value> = Vec::with_capacity(parts.len());
         for part in &parts {
-            let mut value: Value = match self.documents[part.document].root.schema_ref() {
+            let document: &Document<'_> = &self.documents[part.document];
+            let mut value: Value = match document.root.schema_ref() {
                 SchemaRef::Bool(b) => Value::Bool(b),
                 SchemaRef::Object(schema) => serde_json::to_value(schema)?,
             };
             restore_draft4_bounds(&mut value, part.dialect);
-            let document: &Document<'_> = &self.documents[part.document];
-            if !renamed.is_empty() || document.lenient_refs || document.loaded_openapi {
-                rewrite_refs(self, &mut value, document.scope, Some(&renamed), &targets);
+            let retrieval: Uri = without_fragment(&self.resources[document.scope.0].uri);
+            if retrieval != part.canonical {
+                moved.insert(retrieval, Moved::Renamed(part.canonical.clone()));
+            } else if parts.len() > 1 && moves_root_ref(&value, part.dialect) {
+                moved.insert(retrieval, Moved::Siblings(siblings_name(&value)));
             }
             values.push(value);
+        }
+        let mut references: Vec<Vec<Reference<'_>>> = Vec::with_capacity(parts.len());
+        for (part, value) in parts.iter().zip(&mut values) {
+            let document: &Document<'_> = &self.documents[part.document];
+            references.push(
+                if !moved.is_empty() || document.lenient_refs || document.loaded_openapi {
+                    rewrite_refs(self, value, document.scope, Some(&moved), &targets)
+                } else {
+                    Vec::new()
+                },
+            );
+        }
+        if parts.len() > 1 {
+            let used: HashSet<usize> = self.used_siblings(&parts, &values, &references);
+            for (part, value) in parts.iter().zip(&mut values) {
+                if moves_root_ref(value, part.dialect) {
+                    ref_into_all_of(value, part.dialect, used.contains(&part.document));
+                }
+            }
         }
         let mut values = values.into_iter();
         let Some(mut bundle) = values.next() else {
@@ -136,9 +172,6 @@ impl Registry<'_> {
         };
         if parts.len() == 1 {
             return Ok(bundle);
-        }
-        if root.dialect.ref_siblings == RefSiblings::Ignored {
-            bundle = ref_into_all_of(bundle, None, root.dialect);
         }
         let container_key: &str = if root.dialect.keyword("$defs").is_some() {
             "$defs"
@@ -172,6 +205,61 @@ impl Registry<'_> {
             container.insert(key, value);
         }
         Ok(bundle)
+    }
+
+    /// The documents whose root `$ref` moves ([`moves_root_ref`]) and whose keywords beside it the
+    /// bundle needs: a reference in use leads into them, or one in them enters a value
+    /// ([`Entered`]), which without it might not declare the ids and anchors the references in use
+    /// name. `values` and `references` are those of `parts`. In use is each reference the bundle
+    /// holds: any but those in such keywords the bundle does not need, since nothing reads those.
+    fn used_siblings(
+        &self,
+        parts: &[Part],
+        values: &[Value],
+        references: &[Vec<Reference<'_>>],
+    ) -> HashSet<usize> {
+        let entered: HashSet<(usize, &[String])> = parts
+            .iter()
+            .flat_map(|part| {
+                self.documents[part.document]
+                    .entered
+                    .iter()
+                    .map(|entered| (part.document, entered.pointer()))
+            })
+            .collect();
+        let enters_value = |target: &Target| -> bool {
+            let document: usize = self.resources[target.scope.0].document;
+            (0..=target.pointer.len())
+                .any(|end| entered.contains(&(document, &target.pointer[..end])))
+        };
+        // What the references beside each root `$ref` name, until the bundle needs them.
+        let mut waiting: HashMap<usize, Vec<&Target>> = HashMap::new();
+        let mut in_use: Vec<&Target> = Vec::new();
+        let mut used: HashSet<usize> = HashSet::new();
+        for ((part, value), references) in parts.iter().zip(values).zip(references) {
+            let moves: bool = moves_root_ref(value, part.dialect);
+            let (beside, others): (Vec<&Reference<'_>>, Vec<&Reference<'_>>) = references
+                .iter()
+                .partition(|reference| moves && reference.sibling);
+            let beside: Vec<&Target> = beside.iter().map(|reference| reference.target).collect();
+            in_use.extend(others.iter().map(|reference| reference.target));
+            if beside.iter().any(|&target| enters_value(target)) {
+                used.insert(part.document);
+                in_use.extend(beside);
+            } else if moves {
+                waiting.insert(part.document, beside);
+            }
+        }
+        while let Some(target) = in_use.pop() {
+            let document: usize = self.resources[target.scope.0].document;
+            if leads_to_sibling(&target.pointer)
+                && let Some(references) = waiting.remove(&document)
+            {
+                used.insert(document);
+                in_use.extend(references);
+            }
+        }
+        used
     }
 
     /// The documents of the bundle, in order: the root, then each document a reference
@@ -258,14 +346,9 @@ fn embedded(
         }
         other => return other,
     };
-    if dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref") {
-        // The `$ref` made the root's id, and its anchor, ignored: `anchor` is `None`.
-        let Value::Object(wrapped) = ref_into_all_of(Value::Object(object), Some(id), dialect)
-        else {
-            unreachable!("an object stays an object");
-        };
-        object = wrapped;
-    } else if root_dialect.ref_siblings == RefSiblings::Ignored {
+    // A document of a draft that ignores the siblings of `$ref` has none at its root by now
+    // ([`ref_into_all_of`]).
+    if root_dialect.ref_siblings == RefSiblings::Ignored {
         sibling_ref_into_all_of(&mut object);
     }
     // The id keyword of each draft: both name the embedded resource.
@@ -308,39 +391,77 @@ fn embedded(
     Value::Object(out)
 }
 
-/// A draft 3–7 document whose root has `$ref`, which makes every sibling ignored (`$id` and
-/// the bundle's container included), as `{"$schema", id, "allOf": [{"$ref"}], "definitions"}`
-/// (`extends` in draft 3): the same schema, with `$ref` in a subschema of its own. The other siblings are dropped (they
-/// had no effect), except `definitions`, which references may point into. Any other object is
-/// returned as is.
-fn ref_into_all_of(value: Value, id: Option<&str>, dialect: Dialect) -> Value {
-    let Value::Object(mut object) = value else {
-        return value;
-    };
-    let Some(reference) = object.remove("$ref") else {
-        return Value::Object(object);
-    };
-    let mut out: Map<String, Value> = Map::new();
-    if let Some(schema) = object.remove("$schema") {
-        out.insert("$schema".to_string(), schema);
+/// Whether `value`, a document of `dialect`, has a root `$ref` that makes every keyword beside it
+/// ignored, `$id` and the bundle's container included, so the bundle moves it
+/// ([`ref_into_all_of`]).
+fn moves_root_ref(value: &Value, dialect: Dialect) -> bool {
+    dialect.ref_siblings == RefSiblings::Ignored && value.get("$ref").is_some()
+}
+
+/// Whether `pointer` leads into a keyword at the root of a document other than `definitions`, which
+/// stays in place when the root `$ref` moves ([`ref_into_all_of`]).
+fn leads_to_sibling(pointer: &[String]) -> bool {
+    pointer
+        .first()
+        .is_some_and(|keyword| keyword != "definitions")
+}
+
+/// The name in the `definitions` of `document` for the keywords beside its root `$ref`: the first
+/// of `ref-siblings`, `ref-siblings_2`, ... it does not have.
+fn siblings_name(document: &Value) -> String {
+    let definitions: Option<&Value> = document.get("definitions");
+    let mut name: String = "ref-siblings".to_string();
+    let mut suffix: usize = 2;
+    while definitions.is_some_and(|definitions| definitions.get(&name).is_some()) {
+        name = format!("ref-siblings_{suffix}");
+        suffix += 1;
     }
-    if let Some(id) = id {
-        out.insert(
-            dialect.id_keyword().to_string(),
-            Value::String(id.to_string()),
-        );
+    name
+}
+
+/// Moves the root `$ref` of `value`, a draft 3–7 document ([`moves_root_ref`]), into a subschema
+/// of its own, so the keywords beside it count: `{"$schema", "allOf": [{"$ref"}], "definitions"}`
+/// (`extends` in draft 3) is the same schema. Its other siblings had no effect: they are dropped,
+/// or when `used`, since references lead into them, become (without the ignored id) one more entry
+/// of `definitions` ([`siblings_name`]), a schema that applies to nothing, as before.
+fn ref_into_all_of(value: &mut Value, dialect: Dialect, used: bool) {
+    let name: String = siblings_name(value);
+    let Value::Object(object) = value else {
+        return;
+    };
+    let mut siblings: Map<String, Value> = std::mem::take(object);
+    let Some(reference) = siblings.remove("$ref") else {
+        return;
+    };
+    if let Some(schema) = siblings.remove("$schema") {
+        object.insert("$schema".to_string(), schema);
     }
-    out.insert(
+    object.insert(
         dialect.all_of_keyword().to_string(),
         Value::Array(vec![Value::Object(Map::from_iter([(
             "$ref".to_string(),
             reference,
         )]))]),
     );
-    if let Some(definitions) = object.remove("definitions") {
-        out.insert("definitions".to_string(), definitions);
+    if let Some(definitions) = siblings.remove("definitions") {
+        object.insert("definitions".to_string(), definitions);
     }
-    Value::Object(out)
+    if !used {
+        return;
+    }
+    // An id would name the definition.
+    for keyword in ["$id", "id"] {
+        if siblings.get(keyword).is_some_and(Value::is_string) {
+            siblings.remove(keyword);
+        }
+    }
+    let definitions: &mut Value = object
+        .entry("definitions")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(definitions) = definitions else {
+        unreachable!("the model holds `definitions` as a map");
+    };
+    definitions.insert(name, Value::Object(siblings));
 }
 
 /// Moves the root `$ref` of a 2019-09 or later document embedded in a draft 4–7 root into a
@@ -457,33 +578,27 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
 ///
 /// Outside the schema positions, only what a `$ref` entered is a schema ([`Entered`]): under an
 /// unknown keyword it entered, each object whose content says so ([`is_schema_content`]), as
-/// discovery found them; in the value of any other keyword, or in a value of the wrong kind for
-/// its keyword (`{"not": [..]}`), the object it names. A value no `$ref` entered stays as written,
-/// even where it is spelled like a reference elsewhere.
+/// discovery found them; in the value of any other keyword, the object it names; in a value of the
+/// wrong kind for its keyword (`{"allOf": {..}}`), the entry it leads into. A value no `$ref`
+/// entered stays as written, even where it is spelled like a reference elsewhere.
 ///
 /// The value of a keyword that holds instances ([`INSTANCE_KEYWORDS`]) stays as written even
 /// where a `$ref` names it: rewriting it would change the instance. An object under an unknown
 /// keyword that reads as a schema only because its entries have the names of keywords is a map of
 /// schemas instead ([`is_schema_map`]), and holds none. The content decides this on the way to an
 /// object a `$ref` names too, where the registry read no schema: those references stay as written.
-/// Iterative.
-pub(super) fn rewrite_refs(
-    registry: &Registry<'_>,
+/// Returns the references it came upon, resolved as the registry did. Iterative.
+pub(super) fn rewrite_refs<'r>(
+    registry: &'r Registry<'_>,
     value: &mut Value,
     scope: Scope,
-    renamed: Option<&HashMap<Uri, Uri>>,
+    moved: Option<&HashMap<Uri, Moved>>,
     targets: &ReferenceTargets<'_>,
-) {
+) -> Vec<Reference<'r>> {
+    let mut references: Vec<Reference<'r>> = Vec::new();
     let document: usize = registry.resources[scope.0].document;
     let entered: EnteredValues = EnteredValues::new(registry, document, value, targets);
-    let mut stack: Vec<Visit<'_>> = vec![Visit {
-        node: value,
-        parent: scope,
-        schema_position: true,
-        read: true,
-        typed: true,
-        entry: EnteredValues::root(),
-    }];
+    let mut stack: Vec<Visit<'_>> = vec![Visit::root(value, scope)];
     while let Some(visit) = stack.pop() {
         let Visit {
             node,
@@ -523,16 +638,20 @@ pub(super) fn rewrite_refs(
         let dialect: Dialect = registry.dialect(scope);
         let map: bool =
             !known_schema && !entered.is_target(entry) && is_schema_map(object, dialect);
-        for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
-            if read
-                && (keyword == "$ref" || dialect.keyword(keyword).is_some())
-                && let Some(Value::String(reference)) = object.get_mut(keyword)
-            {
-                rewrite_reference(registry, scope, reference, renamed);
-            }
+        if read {
+            references.extend(rewrite_references(
+                registry,
+                scope,
+                object,
+                entry.sibling == Some(true),
+                moved,
+            ));
         }
         for (key, child) in object.iter_mut() {
-            let entry: Entry = entered.below(entry, Segment::Key(key));
+            let entry: Entry = Entry {
+                sibling: entry.sibling.or(Some(key != "definitions")),
+                ..entered.below(entry, Segment::Key(key))
+            };
             // Its entry where only what a `$ref` names is a schema.
             let data: Entry = Entry {
                 in_unknown: false,
@@ -584,19 +703,45 @@ pub(super) fn rewrite_refs(
             });
         }
     }
+    references
+}
+
+/// Rewrites the references of the schema `object` itself, in `scope` ([`rewrite_reference`]), and
+/// returns them, each with `sibling`.
+fn rewrite_references<'r>(
+    registry: &'r Registry<'_>,
+    scope: Scope,
+    object: &mut Map<String, Value>,
+    sibling: bool,
+    moved: Option<&HashMap<Uri, Moved>>,
+) -> Vec<Reference<'r>> {
+    let dialect: Dialect = registry.dialect(scope);
+    let mut references: Vec<Reference<'r>> = Vec::new();
+    for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
+        if (keyword == "$ref" || dialect.keyword(keyword).is_some())
+            && let Some(Value::String(reference)) = object.get_mut(keyword)
+        {
+            if let Some(target) = registry.resources[scope.0].refs.get(reference.as_str()) {
+                references.push(Reference { sibling, target });
+            }
+            rewrite_reference(registry, scope, reference, moved);
+        }
+    }
+    references
 }
 
 /// Rewrites `reference`, of a schema in `scope`: one from a loaded `OpenAPI` document back into
 /// the root as written, to where the converted root holds the schema
-/// ([`Registry::converted_reference`]). With `renamed`, for a strict reader, also one whose URI
-/// without fragment is a key of it to the URI it maps to, written relative to the base the
-/// reference is resolved against, and one read leniently ([`encoded_spelling`]) to its encoded
-/// spelling.
+/// ([`Registry::converted_reference`]). With `moved`, for a strict reader, also one read leniently
+/// ([`encoded_spelling`]) to its encoded spelling, and one whose URI without fragment is a key of
+/// it to where the bundle holds what it names: a [`Moved::Renamed`] URI is written relative to the
+/// base the reference is resolved against, and a JSON Pointer into [`Moved::Siblings`] gains their
+/// place in front (an anchor still names its schema there).
 fn rewrite_reference(
     registry: &Registry<'_>,
     scope: Scope,
     reference: &mut String,
-    renamed: Option<&HashMap<Uri, Uri>>,
+    moved: Option<&HashMap<Uri, Moved>>,
 ) {
     let base: &Uri = &registry.resources[scope.0].uri;
     let lenient: bool = registry.lenient_refs(scope);
@@ -610,18 +755,30 @@ fn rewrite_reference(
         };
         resolved = moved;
     }
-    let Some(renamed) = renamed else {
+    let Some(moved) = moved else {
         return;
     };
-    if let Some(target) = renamed.get(&without_fragment(&resolved)) {
+    let place: Option<&Moved> = moved.get(&without_fragment(&resolved));
+    if let Some(Moved::Renamed(target)) = place {
         let mut rewritten: String = relative_uri(&without_fragment(base), target);
         if let Some(fragment) = resolved.fragment() {
             rewritten.push('#');
             rewritten.push_str(fragment.as_str());
         }
         *reference = strict_reference(rewritten);
-    } else if let Some(encoded) = encoded_spelling(reference) {
+        return;
+    }
+    if let Some(encoded) = encoded_spelling(reference) {
         *reference = strict_reference(encoded);
+    }
+    if let Some(Moved::Siblings(name)) = place
+        && let Some((uri, fragment)) = reference.split_once('#')
+        && let Some(pointer) = fragment_to_pointer(fragment)
+        && pointer.starts_with('/')
+        && pointer != "/definitions"
+        && !pointer.starts_with("/definitions/")
+    {
+        *reference = strict_reference(format!("{uri}#/definitions/{name}{fragment}"));
     }
 }
 
@@ -637,6 +794,20 @@ struct Visit<'v> {
     /// Whether the value is a schema the model holds typed (see [`is_typed_field`]).
     typed: bool,
     entry: Entry,
+}
+
+impl<'v> Visit<'v> {
+    /// The root of a document entered from `scope`.
+    fn root(node: &'v mut Value, scope: Scope) -> Visit<'v> {
+        Visit {
+            node,
+            parent: scope,
+            schema_position: true,
+            read: true,
+            typed: true,
+            entry: EnteredValues::root(),
+        }
+    }
 }
 
 /// The keywords whose values are instances, or hold them.
@@ -658,6 +829,8 @@ struct Entry {
     in_unknown: bool,
     /// Its node in [`EnteredValues`], when one is or lies below it.
     node: Option<usize>,
+    /// Whether it is in a keyword of the root other than `definitions`; `None` for the root itself.
+    sibling: Option<bool>,
 }
 
 /// The [`Entered`] values of one document and the targets of the references into it, as a tree of
@@ -694,8 +867,7 @@ impl EnteredValues {
         let mut tree: EnteredValues = EnteredValues(vec![EnteredNode::default()]);
         let mut unknown: bool = false;
         for entered in &registry.documents[document].entered {
-            let (Entered::Unknown(pointer) | Entered::Data(pointer)) = entered;
-            let at: usize = tree.insert(pointer, value, true);
+            let at: usize = tree.insert(entered.pointer(), value, true);
             match entered {
                 Entered::Unknown(_) => {
                     tree.0[at].unknown = true;
@@ -743,6 +915,7 @@ impl EnteredValues {
         Entry {
             in_unknown: false,
             node: Some(0),
+            sibling: None,
         }
     }
 
@@ -759,6 +932,7 @@ impl EnteredValues {
         Entry {
             in_unknown: entry.in_unknown || node.is_some_and(|at| self.0[at].unknown),
             node,
+            sibling: entry.sibling,
         }
     }
 
@@ -1892,6 +2066,531 @@ mod tests {
                 }),
             )],
         )
+    }
+
+    // --- References into the keywords beside a draft 3–7 root `$ref` ---
+
+    const DRAFT3: &str = "http://json-schema.org/draft-03/schema#";
+
+    /// Documents of the draft `schema` whose root `$ref` leads, some through another reference,
+    /// into the keywords beside it, to a schema that takes strings only.
+    fn root_ref_shapes(schema: &str) -> Vec<Value> {
+        let string: Value = json!({"type": "string"});
+        let id: &str = if [DRAFT3, DRAFT4].contains(&schema) {
+            "id"
+        } else {
+            "$id"
+        };
+        let all_of: &str = if schema == DRAFT3 { "extends" } else { "allOf" };
+        let mut shapes: Vec<Value> = vec![
+            json!({"$ref": "#/definitions/X", "definitions": {"X": string}}),
+            json!({"$ref": "#/$defs/X", "$defs": {"X": string}}),
+            json!({"$ref": "#/properties/X", "properties": {"X": string}}),
+            json!({"$ref": "#%2Fproperties/X", "properties": {"X": string}}),
+            json!({"$ref": "#/x-d/X", "x-d": {"X": string}}),
+            json!({"$ref": "#/x-d", "x-d": string}),
+            json!({"$ref": "#/x-a%20b/c~1d", "x-a b": {"c/d": string}}),
+            json!({"$ref": "#a", "properties": {"X": {id: "#a", "type": "string"}}}),
+            json!({"$ref": "n.json", "properties": {"X": {id: "n.json", "type": "string"}}}),
+            json!({"$ref": "n.json#/items", "properties": {"X": {id: "n.json", "items": string}}}),
+            json!({
+                "$ref": "#/definitions/X",
+                "definitions": {"X": {"$ref": "#/properties/z"}},
+                "properties": {"z": {"$ref": "#/items"}},
+                "items": string
+            }),
+            json!({
+                "$ref": "#/definitions/ref-siblings",
+                "definitions": {"ref-siblings": {"$ref": "#/properties/X"}},
+                "properties": {"X": string}
+            }),
+            json!({"$ref": format!("#/{all_of}/0"), all_of: [string]}),
+            json!({"$ref": "#/default", "default": string}),
+            json!({"$ref": "#/x-d/allOf/X", "x-d": {"allOf": {"X": string}}}),
+            json!({
+                "$ref": "#/properties/X",
+                id: "https://example.org/ignored.json",
+                "properties": {"X": string}
+            }),
+        ];
+        for shape in &mut shapes {
+            shape["$schema"] = json!(schema);
+        }
+        shapes
+    }
+
+    /// The instances for [`root_ref_shapes`], the first alone valid.
+    fn shape_instances() -> Vec<Value> {
+        vec![json!("a"), json!(1), json!({"X": 1, "z": 1})]
+    }
+
+    /// The verdicts, original and bundle, that every one of `count` shapes should have.
+    fn shape_verdicts(count: usize) -> Vec<(Verdicts, Verdicts)> {
+        let verdicts: Verdicts = Ok(vec![true, false, false]);
+        vec![(verdicts.clone(), verdicts); count]
+    }
+
+    /// The verdicts of each shape of `schema` as the root, beside an embedded document.
+    fn root_shape_verdicts(schema: &str) -> Vec<(Verdicts, Verdicts)> {
+        root_ref_shapes(schema)
+            .into_iter()
+            .map(|mut root| {
+                root["definitions"]["other"] = json!({"$ref": "other.json"});
+                let documents: [(&str, Value); 1] = [(
+                    "https://example.com/schemas/other.json",
+                    json!({"$schema": schema, "type": "integer"}),
+                )];
+                verdicts(&root, &documents, ROOT_URI, &shape_instances())
+            })
+            .collect()
+    }
+
+    /// The verdicts of each shape of `schema` as a document embedded in a root of `root_schema`.
+    fn embedded_shape_verdicts(root_schema: &str, schema: &str) -> Vec<(Verdicts, Verdicts)> {
+        let root: Value = json!({
+            "$schema": root_schema,
+            "properties": {"a": {"$ref": "types/alias.json"}}
+        });
+        let instances: Vec<Value> = shape_instances()
+            .into_iter()
+            .map(|instance| json!({"a": instance}))
+            .collect();
+        root_ref_shapes(schema)
+            .into_iter()
+            .map(|alias| {
+                let documents: [(&str, Value); 1] =
+                    [("https://example.com/schemas/types/alias.json", alias)];
+                verdicts(&root, &documents, ROOT_URI, &instances)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn draft3_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = root_shape_verdicts(DRAFT3);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft3_embedded_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT3, DRAFT3);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = root_shape_verdicts(DRAFT4);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_embedded_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT4, DRAFT4);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = root_shape_verdicts(DRAFT6);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_embedded_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT6, DRAFT6);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = root_shape_verdicts(DRAFT7);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_embedded_root_ref_into_its_own_document_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT7, DRAFT7);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_ref_embedded_in_a_draft2020_root_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT2020, DRAFT7);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_ref_embedded_in_a_draft4_root_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT4, DRAFT7);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_root_ref_embedded_in_a_draft7_root_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT7, DRAFT4);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft3_root_ref_embedded_in_a_draft2020_root_keeps_its_verdicts_in_the_bundle() {
+        let actual: Vec<(Verdicts, Verdicts)> = embedded_shape_verdicts(DRAFT2020, DRAFT3);
+        let expected: Vec<(Verdicts, Verdicts)> = shape_verdicts(actual.len());
+        assert_eq!(expected, actual);
+    }
+
+    /// The bundle of a draft 7 `root`, `$schema` left out of `root` and of the bundle, that
+    /// references `other.json`, a string schema.
+    fn draft7_bundle_beside_other(mut root: Value) -> Value {
+        root["$schema"] = json!(DRAFT7);
+        let mut bundled: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/other.json",
+                json!({"$schema": DRAFT7, "type": "string"}),
+            )],
+        );
+        if let Value::Object(object) = &mut bundled {
+            object.remove("$schema");
+        }
+        bundled
+    }
+
+    /// The entry of `other.json` in [`draft7_bundle_beside_other`].
+    fn other_entry() -> Value {
+        json!({"$id": "other.json", "$schema": DRAFT7, "type": "string"})
+    }
+
+    #[test]
+    fn keywords_beside_a_root_ref_become_a_definition_when_a_reference_leads_into_one() {
+        let expected: Value = json!({
+            "allOf": [{"$ref": "#/definitions/ref-siblings/allOf/0"}],
+            "definitions": {
+                "ref-siblings": {
+                    "allOf": [{"$ref": "#/definitions/ref-siblings/properties/a"}],
+                    "properties": {"a": {"$ref": "other.json"}},
+                    "minLength": 3
+                },
+                "other.json": other_entry()
+            }
+        });
+        let actual: Value = draft7_bundle_beside_other(json!({
+            "$id": "https://example.com/ignored.json",
+            "$ref": "#/allOf/0",
+            "allOf": [{"$ref": "#/properties/a"}],
+            "properties": {"a": {"$ref": "other.json"}},
+            "minLength": 3
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keywords_only_unused_references_lead_into_beside_a_root_ref_are_dropped() {
+        let expected: Value = json!({
+            "allOf": [{"$ref": "#/definitions/a"}],
+            "definitions": {"a": {"$ref": "other.json"}, "other.json": other_entry()}
+        });
+        let actual: Value = draft7_bundle_beside_other(json!({
+            "$ref": "#/definitions/a",
+            "definitions": {"a": {"$ref": "other.json"}},
+            "properties": {"b": {"$ref": "#/items"}},
+            "items": {"$ref": "#/properties/b"}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn definition_for_the_keywords_beside_a_root_ref_takes_a_free_name() {
+        let expected: Value = json!({
+            "allOf": [{"$ref": "#/definitions/ref-siblings_3/properties/a"}],
+            "definitions": {
+                "ref-siblings": {},
+                "ref-siblings_2": {},
+                "ref-siblings_3": {"properties": {"a": {"$ref": "other.json"}}},
+                "other.json": other_entry()
+            }
+        });
+        let actual: Value = draft7_bundle_beside_other(json!({
+            "$ref": "#/properties/a",
+            "definitions": {"ref-siblings": {}, "ref-siblings_2": {}},
+            "properties": {"a": {"$ref": "other.json"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn document_named_like_the_definition_for_the_keywords_beside_a_root_ref_takes_a_suffix() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$ref": "#/properties/a",
+            "properties": {"a": {"$ref": "ref-siblings"}}
+        });
+        let expected: Value = json!({
+            "$schema": DRAFT7,
+            "allOf": [{"$ref": "#/definitions/ref-siblings/properties/a"}],
+            "definitions": {
+                "ref-siblings": {"properties": {"a": {"$ref": "ref-siblings"}}},
+                "ref-siblings_2": {"$id": "ref-siblings", "$schema": DRAFT7}
+            }
+        });
+        let actual: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/ref-siblings",
+                json!({"$schema": DRAFT7}),
+            )],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_from_outside_reach_the_keywords_beside_an_embedded_root_ref() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "a": {"$ref": "alias.json#/properties/p"},
+                "b": {"$ref": "https://example.com/schemas/alias.json#/definitions/d"},
+                "c": {"$ref": "alias.json#a"},
+                "d": {"$ref": "alias.json"}
+            }
+        });
+        let alias: Value = json!({
+            "$schema": DRAFT7,
+            "$ref": "#/definitions/d",
+            "properties": {"p": {"type": "string"}, "q": {"$id": "#a", "type": "null"}},
+            "definitions": {"d": {"type": "integer"}}
+        });
+        let expected: Value = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "a": {"$ref": "alias.json#/definitions/ref-siblings/properties/p"},
+                "b": {"$ref": "https://example.com/schemas/alias.json#/definitions/d"},
+                "c": {"$ref": "alias.json#a"},
+                "d": {"$ref": "alias.json"}
+            },
+            "definitions": {
+                "alias.json": {
+                    "$schema": DRAFT7,
+                    "$id": "alias.json",
+                    "allOf": [{"$ref": "#/definitions/d"}],
+                    "definitions": {
+                        "d": {"type": "integer"},
+                        "ref-siblings": {
+                            "properties": {
+                                "p": {"type": "string"},
+                                "q": {"$id": "#a", "type": "null"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let actual: Value = bundle(&root, &[("https://example.com/schemas/alias.json", alias)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_from_outside_keep_their_verdicts_in_the_bundle() {
+        let root: Value = json!({
+            "$schema": DRAFT2020,
+            "properties": {
+                "a": {"$ref": "alias.json#/properties/p"},
+                "b": {"$ref": "alias.json#/definitions/d"},
+                "c": {"$dynamicRef": "alias.json#a"},
+                "d": {"$ref": "alias.json"}
+            }
+        });
+        let alias: Value = json!({
+            "$schema": DRAFT7,
+            "$ref": "#/definitions/d",
+            "properties": {"p": {"type": "string"}, "q": {"$id": "#a", "type": "null"}},
+            "definitions": {"d": {"type": "integer"}}
+        });
+        let instances: [Value; 8] = [
+            json!({"a": "s"}),
+            json!({"a": 1}),
+            json!({"b": 1}),
+            json!({"b": "s"}),
+            json!({"c": null}),
+            json!({"c": 1}),
+            json!({"d": 1}),
+            json!({"d": "s"}),
+        ];
+        let expected: (Verdicts, Verdicts) = {
+            let verdicts: Verdicts = Ok([true, false].repeat(4));
+            (verdicts.clone(), verdicts)
+        };
+        let actual: (Verdicts, Verdicts) = verdicts(
+            &root,
+            &[("https://example.com/schemas/alias.json", alias)],
+            ROOT_URI,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_reference_into_the_keywords_beside_a_root_ref_is_encoded() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_refs(true).build();
+        let root: Schema = Schema::new_from_serde_value(
+            &json!({
+                "$schema": DRAFT7,
+                "$ref": "#/properties/A<B>",
+                "properties": {"A<B>": {"$ref": "other.json"}}
+            }),
+            &settings,
+        )
+        .expect("parse root");
+        let registry: Registry<'_> = Registry::builder()
+            .base_uri(ROOT_URI)
+            .settings(settings)
+            .document(
+                "https://example.com/schemas/other.json",
+                json!({"$schema": DRAFT7, "type": "string"}),
+            )
+            .build(&root)
+            .expect("build registry");
+        let expected: Value = json!({
+            "$schema": DRAFT7,
+            "allOf": [{"$ref": "#/definitions/ref-siblings/properties/A%3CB%3E"}],
+            "definitions": {
+                "ref-siblings": {"properties": {"A<B>": {"$ref": "other.json"}}},
+                "other.json": other_entry()
+            }
+        });
+        let actual: Value = registry.bundle().expect("bundle");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn root_ref_and_its_siblings_stay_when_nothing_is_embedded() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$ref": "#/properties/a",
+            "properties": {"a": {"type": "string"}}
+        });
+        let expected: Value = root.clone();
+        let actual: Value = bundle(&root, &[]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn document_reached_through_a_wrong_kind_value_under_an_unknown_keyword_is_embedded() {
+        let root: Value = json!({
+            "$ref": "#/x-a/allOf/title",
+            "x-a": {"allOf": {"title": {"$ref": "other.json"}}}
+        });
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = verdicts(
+            &root,
+            &[(
+                "https://example.com/schemas/other.json",
+                json!({"type": "string"}),
+            )],
+            ROOT_URI,
+            &[json!("a"), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The verdicts on a string and a number, original and bundle, of a draft 7 `root` that
+    /// references `other.json`.
+    fn draft7_verdicts_beside_other(mut root: Value) -> (Verdicts, Verdicts) {
+        root["$schema"] = json!(DRAFT7);
+        verdicts(
+            &root,
+            &[(
+                "https://example.com/schemas/other.json",
+                json!({"$schema": DRAFT7, "type": "null"}),
+            )],
+            ROOT_URI,
+            &[json!("a"), json!(1)],
+        )
+    }
+
+    #[test]
+    fn reference_back_to_a_resource_in_a_wrong_kind_value_keeps_its_verdicts_in_the_bundle() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = draft7_verdicts_beside_other(json!({
+            "$ref": "#/x/allOf/a/x-u/p",
+            "x": {"allOf": {"a": {
+                "$id": "n1.json",
+                "x-u": {"p": {"$ref": "#/definitions/s"}},
+                "definitions": {"s": {"type": "string"}}
+            }}},
+            "definitions": {"e": {"$ref": "other.json"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_naming_the_resource_it_is_in_in_a_wrong_kind_value_is_rewritten() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = draft7_verdicts_beside_other(json!({
+            "$ref": "#/x/allOf/a/x-u/p",
+            "x": {"allOf": {"a": {
+                "$id": "n1.json",
+                "type": "string",
+                "x-u": {"p": {"$ref": "root.json#/x/allOf/a"}}
+            }}},
+            "definitions": {"e": {"$ref": "other.json"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keywords_beside_a_root_ref_stay_when_only_they_enter_what_it_names() {
+        // By anchor, by id, in a data value, and through a second unknown keyword: the pointer in
+        // `properties` leads to what declares each.
+        let roots: [Value; 4] = [
+            json!({
+                "$ref": "#foo",
+                "definitions": {
+                    "e": {"$ref": "other.json"},
+                    "b": {"x-u": {"T": {"$id": "#foo", "type": "string"}}}
+                },
+                "properties": {"b": {"$ref": "#/definitions/b/x-u/T"}}
+            }),
+            json!({
+                "$ref": "n.json",
+                "definitions": {
+                    "e": {"$ref": "other.json"},
+                    "b": {"x-u": {"T": {"$id": "n.json", "type": "string"}, "U": {}}}
+                },
+                "properties": {"b": {"$ref": "#/definitions/b/x-u/U"}}
+            }),
+            json!({
+                "$ref": "#foo",
+                "definitions": {
+                    "e": {"$ref": "other.json"},
+                    "b": {"default": {"$id": "#foo", "type": "string"}}
+                },
+                "properties": {"b": {"$ref": "#/definitions/b/default"}}
+            }),
+            json!({
+                "$ref": "#foo",
+                "definitions": {
+                    "e": {"$ref": "other.json"},
+                    "b": {"x-u": {"T": {"$id": "#foo", "type": "string"}}},
+                    "c": {"x-v": {"$ref": "#/definitions/b/x-u/T"}}
+                },
+                "properties": {"b": {"$ref": "#/definitions/c/x-v"}}
+            }),
+        ];
+        let expected: [(Verdicts, Verdicts); 4] =
+            std::array::from_fn(|_| (Ok(vec![true, false]), Ok(vec![true, false])));
+        let actual: [(Verdicts, Verdicts); 4] = roots.map(draft7_verdicts_beside_other);
+        assert_eq!(expected, actual);
     }
 
     /// The bundle [`renamed_draft_bundle`] gives for a draft 4–7 `schema`, which moves the
@@ -3626,12 +4325,12 @@ mod tests {
                 "x-lists": {
                     "allOf": {"key": {
                         "additionalProperties": {"$ref": reference},
-                        "not": {"$ref": "other.json"}
+                        "not": {"$ref": reference}
                     }},
                     "anyOf": {"definitions": {"key": {"$ref": reference}}},
                     "dependencies": [{
                         "x-map": {"key": {"$ref": reference}},
-                        "not": {"$ref": "other.json"}
+                        "not": {"$ref": reference}
                     }]
                 }
             })

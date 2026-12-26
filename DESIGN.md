@@ -989,7 +989,10 @@ there and reach them by `$ref`.
 - any other object, and any array, is a container whose values are classified;
 - `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other, but a `$ref`
   into an `examples` list reads only the item it enters (a `const` list is read whole);
-- the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target.
+- the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target;
+- a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but the entries a
+  `$ref` leads into. The first `$ref` that names one or passes through it discovers it, so its `$id` is the
+  base of the `$ref`s below it whichever `$ref` comes first.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).
@@ -1177,17 +1180,18 @@ its root URI. It reads the built registry instead of re-resolving, so the bundle
 documents the validator uses.
 
 - **References stay as written** (§9.3.1), except a lenient one (see *Lenient `$ref` spelling*), one from a
-  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*) and one rewrite: a
-  reference by retrieval URI to a document whose root `$id` names it otherwise becomes that `$id`, since the
-  bundle has no resource at the retrieval URI. The rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
-  touches only the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09,
-  `$dynamicRef` in 2020-12).
+  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*), one to a keyword beside a draft
+  3–7 root `$ref` (below) and one by a stale URI: a reference by retrieval URI to a document whose root `$id`
+  names it otherwise becomes that `$id`, since the bundle has no resource at the retrieval URI. The rewrite
+  resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It touches only
+  the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in
+  2020-12).
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
-  it) and of each value a `$ref` names in a data keyword, or in a value that holds no schemas for its keyword
-  (`{"not": [...]}`), and only there are references rewritten. The walk follows those pointers as a tree, so it
-  stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
+  it), of each value a `$ref` names in a data keyword, and of each entry one leads into in a value of the wrong
+  kind for its keyword (`{"allOf": {...}}`), and only there are references rewritten. The walk follows those
+  pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
   values are kept even where a `$ref` names one: they are instances, and rewriting one would change what it
   accepts or documents. The cost is that such a `$ref` may not resolve in the bundle. Rejected: keeping the
   pointer of every reference found, which grows with each schema in a large `components/schemas`.
@@ -1219,9 +1223,28 @@ documents the validator uses.
   alike, so `#ä` and `#%C3%A4` name one anchor. A fragment that declares no anchor (2019-09+ `$id`, an id
   ignored beside a draft 4–7 `$ref`, one not decoding to UTF-8 such as `#%FF`) is dropped. `#%FF` declares
   none because no `$ref` can name it, and keeping it would collide with `#%25FF`.
-- **Draft 4–7 root with `$ref`.** It ignores the `$id` beside it, so the `$ref` moves into `allOf`: same
-  verdict, error locations gain `/allOf/0`. A boolean document becomes `{"$id": …}` or `{"$id": …, "not":
-  {}}`.
+- **Draft 3–7 root with `$ref`.** It ignores what is beside it, the `$id` and the `definitions` that hold the
+  embedded documents included, so the `$ref` moves into `allOf` (`extends` in draft 3): same verdict, error
+  locations gain `/allOf/0`. The other siblings must stay ignored: they are dropped, or, when needed, become
+  a schema of their own in `definitions`, which applies to nothing yet reads as before (same base URI, anchors
+  and nested ids; their ignored `$id` goes), and a JSON Pointer into them gains its place:
+
+  ```
+  {"$ref": "#/allOf/0", "allOf": [{"type": "string"}]}
+  {"allOf": [{"$ref": "#/definitions/ref-siblings/allOf/0"}],
+   "definitions": {"ref-siblings": {"allOf": [{"type": "string"}]}, …}}
+  ```
+
+  They are needed when a reference in use leads into one, or when one of theirs leads into an unknown keyword
+  (or another value only a `$ref` makes a schema): `"$ref": "#foo"` finds `foo` in `definitions/b/x-u` only
+  because `properties` holds a pointer into `x-u`. The second rule does not ask whether another reference
+  enters the same value, or whether its ids are used: that may keep siblings nothing needs, which costs size.
+  A reference is in use unless it is beside a root `$ref` whose siblings are not needed. A document keeps all
+  of them or none: which nested ids and anchors the registry knows can depend on the references in any of them
+  (*Schemas inside unknown keywords*).
+  `definitions` stays where it is, and so do the references into it. Rejected: leaving the root document as it
+  is, since a reader that ignores every sibling of `$ref` does not see the embedded documents.
+- **Boolean documents** become `{"$id": …}` or `{"$id": …, "not": {}}`.
 - **2019-09+ document with root `$ref` in a draft 4–7 root.** The root's draft reads the embedded object
   first and ignores every sibling of its `$ref`, the `$id` and `$schema` that make it a resource included, so
   the `$ref` is appended to `allOf` and the siblings stay. In the document's own draft `$ref` applies in place
