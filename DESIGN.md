@@ -1179,11 +1179,12 @@ its root URI. It reads the built registry instead of re-resolving, so the bundle
 documents the validator uses.
 
 - **References stay as written** (§9.3.1), except a lenient one (see *Lenient `$ref` spelling*), one from a
-  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*) and one rewrite: a
-  reference by retrieval URI to a document whose root `$id` names it otherwise becomes that `$id`, since the
-  bundle has no resource at the retrieval URI. The rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
-  touches only the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09,
-  `$dynamicRef` in 2020-12).
+  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*), one to a keyword beside a draft
+  3–7 root `$ref` (below) and one by a stale URI: a reference by retrieval URI to a document whose root `$id`
+  names it otherwise becomes that `$id`, since the bundle has no resource at the retrieval URI. The rewrite
+  resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It touches only
+  the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in
+  2020-12).
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
@@ -1221,9 +1222,25 @@ documents the validator uses.
   alike, so `#ä` and `#%C3%A4` name one anchor. A fragment that declares no anchor (2019-09+ `$id`, an id
   ignored beside a draft 4–7 `$ref`, one not decoding to UTF-8 such as `#%FF`) is dropped. `#%FF` declares
   none because no `$ref` can name it, and keeping it would collide with `#%25FF`.
-- **Draft 4–7 root with `$ref`.** It ignores the `$id` beside it, so the `$ref` moves into `allOf`: same
-  verdict, error locations gain `/allOf/0`. A boolean document becomes `{"$id": …}` or `{"$id": …, "not":
-  {}}`.
+- **Draft 3–7 root with `$ref`.** It ignores what is beside it, the `$id` and the `definitions` that hold the
+  embedded documents included, so the `$ref` moves into `allOf` (`extends` in draft 3): same verdict, error
+  locations gain `/allOf/0`. The other siblings must stay ignored: they are dropped, or, when a reference in
+  use leads into one, become a schema of their own in `definitions`, which applies to nothing yet reads as
+  before (same base URI, anchors and nested ids; their ignored `$id` goes), and a JSON Pointer into them gains
+  its place:
+
+  ```
+  {"$ref": "#/allOf/0", "allOf": [{"type": "string"}]}
+  {"allOf": [{"$ref": "#/definitions/ref-siblings/allOf/0"}],
+   "definitions": {"ref-siblings": {"allOf": [{"type": "string"}]}, …}}
+  ```
+
+  A reference is in use unless it is beside a root `$ref` whose siblings no reference in use leads into, so a
+  bundle holds no siblings it does not need. A document keeps all of them or none: which nested ids and
+  anchors the registry knows can depend on the references in any of them (*Schemas inside unknown keywords*).
+  `definitions` stays where it is, and so do the references into it. Rejected: leaving the root document as it
+  is, since a reader that ignores every sibling of `$ref` does not see the embedded documents.
+- **Boolean documents** become `{"$id": …}` or `{"$id": …, "not": {}}`.
 - **2019-09+ document with root `$ref` in a draft 4–7 root.** The root's draft reads the embedded object
   first and ignores every sibling of its `$ref`, the `$id` and `$schema` that make it a resource included, so
   the `$ref` is appended to `allOf` and the siblings stay. In the document's own draft `$ref` applies in place
