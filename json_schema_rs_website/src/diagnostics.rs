@@ -304,7 +304,7 @@ fn snippets(example: Example) -> Vec<Snippet> {
             shared.extend(files.iter().map(Snippet::file));
             (
                 shared,
-                format!("A `{path}` that reports it"),
+                format!("The `{path}` that reports it"),
                 failing,
                 "Fixed",
                 fixed,

@@ -1705,7 +1705,7 @@ async fn a_diagnostic_page_says_what_each_text_of_its_example_is() {
             vec![
                 "context: The command line",
                 "context: <code>user.json</code>",
-                "failing: A <code>schema.json</code> that reports it",
+                "failing: The <code>schema.json</code> that reports it",
                 "fixed: Fixed",
             ],
         ),
