@@ -474,8 +474,8 @@ pub(crate) struct TypeGraph {
     /// Per input schema, the root and its definitions.
     pub(crate) schemas: Vec<SchemaRoots>,
     /// Per `anyOf` / `oneOf` union with a variant target, its branches' targets as the union's
-    /// walk built them, each with the position of the variant it reads (recorded by `dedup`,
-    /// which may merge a variant with an equivalent type of another location).
+    /// walk built them, each with the position of the variant it reads (recorded before
+    /// `dedup`, which may merge a variant with an equivalent type of another location).
     pub(crate) variant_targets: HashMap<TypeId, Vec<VariantTarget>>,
     /// The `Option` nodes of a plain nullable union (`{"anyOf": [X, {"type": "null"}]}` with
     /// nothing else that asserts, and for `oneOf` an `X` that rejects `null`): as a union's

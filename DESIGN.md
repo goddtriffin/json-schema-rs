@@ -228,10 +228,9 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   does. Anything else that may reject null (`not`, a `oneOf` with two branches that match it) counts as
   unsure, so it is not reported. Nor is a `$ref` that ends at no schema here: lint does not read other
   documents, whose schema may allow null, a circle of `$ref`s names no schema, and a missing target has its
-  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, which allows null whatever
-  the target is; `nullable` on the target would not (no `type` beside it, an `enum` without null, an
-  `allOf`). It names `openapi_nullable_ref` only where that surely helps: the setting skips a target whose
-  own `type` and `enum` allow null, though its `allOf` may not. The rule is silent under that setting, and
+  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, or `openapi_nullable_ref`,
+  which both allow null whatever the target is; `nullable` on the target would not (no `type` beside it, an
+  `enum` without null, an `allOf`). The rule is silent under that setting, and
   when `ref_siblings` evaluates the siblings: the author chose how to read them, though `nullable` still has
   no effect without a `type` beside it. `nullable: false` is the default, so nothing is lost.
 - **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
@@ -601,11 +600,14 @@ validation and codegen then see only JSON Schema.
   `openapi_nullable_ref = AllowsNull` (`--jss-openapi-nullable-ref allows-null`, macro
   `openapi_nullable_ref = AllowsNull`) such a schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`, as
   many generators read it; codegen then types it `Option<T>`. An `allOf` with more than one entry is not
-  wrapped, and neither is a ref to a component that already allows null (its `type` includes null, it
-  has `nullable: true` and an `enum`, if any, that lists `null`, or it is itself such a nullable ref or a ref
-  to one), so codegen gives `Option<T>`,
-  never `Option<Option<T>>`. 3.1+ has no `nullable`, so the setting there is
-  `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
+  wrapped, and neither is a ref to a component known to allow null already: its `type` shows it (the `type`
+  includes null or has `nullable: true` beside it, or the component is itself such a nullable ref or a ref to
+  one) and nothing that applies in place (its `enum`, `allOf`, `anyOf`, `oneOf` and `not`, followed through
+  refs) rejects null. Where that is not sure (a ref out of `components/schemas`, a circle of refs) the ref is
+  wrapped: a spare null branch changes nothing, since codegen gives one `Option` either way (`flatten_options`
+  in [Passes](#passes)), while a missing one rejects null. Known limit: a forced draft 3 has no `anyOf` and
+  ignores the wrapper, so a wrapped ref accepts any value there (unless `lenient_draft3_keywords`). 3.1+ has no
+  `nullable`, so the setting there is `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
   `OpenApiError::NullableRefWithoutOpenApi`.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
   registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error
@@ -3662,27 +3664,32 @@ Run in this order, each for a reason the next one needs:
    can peel wrappers without looping.
 2. **`order_variants`.** Integers come before numbers in every union, since serde tries untagged variants in
    order.
-3. **`dedup`** (see *Deduplication*).
-4. **`name_option_inners`.** A nullable definition (`{"anyOf": [X, {"type": "null"}]}`) is an `Option` node
+3. **`record_variant_targets`.** Each union records the schemas it validates its variants against, before the
+   next two passes change what a variant's type holds.
+4. **`flatten_options`.** "`X` or null" for an `X` that allows null itself (a ref to a nullable definition) is
+   an `Option` of an `Option`, which becomes one. Both levels mean JSON `null`, and reading never gives
+   `Some(None)`. It is a pass because `X` may still be unbuilt when the union around it is.
+5. **`dedup`** (see *Deduplication*).
+6. **`name_option_inners`.** A nullable definition (`{"anyOf": [X, {"type": "null"}]}`) is an `Option` node
    holding the definition's key and title; the node for `X` comes from `X`'s own location, which proposes no
    name. When it has none of its own, it takes the `Option`'s proposals, so it is named after the key as
    `"type": ["object", "null"]` is, not `Unnamed`. A node that proposes a name keeps it, so a `$ref` branch
    keeps its target's name.
-5. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
+7. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
    `{"items": {"$ref": "#"}}`) has no Rust type, since `type A = Vec<A>` is not valid Rust. One node of each such
    cycle becomes a recursive newtype, `pub struct A(pub Vec<A>);` (`#[serde(transparent)]`, so the JSON is
    unchanged; with an entry, it validates itself like a root newtype). A depth-first walk over unnamed nodes names
    the node at each back-edge, below any `Option` / `Box` (a nullable definition is `Option<A>` with
    `A(Vec<Option<A>>)`), and gives it those wrappers' name proposals. Every cycle holds a back-edge, and each
    node is visited once. Every later step stops at named nodes, so this keeps them finite.
-6. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
+8. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
    through `Option`); `Vec`, maps and `Box` already give indirection. It starts from each root, then its
    definitions, so the same edges are boxed on every run.
-7. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
+9. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
    with a cycle, over the edges from a union to the unions its variants are (through `Option` and `Box`; a
    struct's fields and an array's items are other values). Only these unions guard their reads against an
    in-place loop (see *Self-validating types*).
-8. **`box_large_values`** (see *Large values are boxed*).
+10. **`box_large_values`** (see *Large values are boxed*).
 
 **Deduplication.** Structurally identical named types merge, within a schema and across schemas, unless
 `DedupeMode::Disabled`. The pass refines a partition (start with classes by own content, split by children's

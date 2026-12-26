@@ -6333,6 +6333,26 @@ mod tests {
     }
 
     #[test]
+    fn loaded_openapi_30_nullable_ref_allows_null_where_the_component_does_not() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .openapi_nullable_ref(crate::json_schema::settings::NullableRef::AllowsNull)
+            .build();
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {
+                "Code": {"$ref": "#/components/schemas/Number", "nullable": true},
+                "Number": {"type": "integer", "nullable": true, "allOf": [{"type": "integer"}]}
+            }}
+        });
+        let expected: bool = true;
+        let actual: bool =
+            validate_with_loaded_openapi(&settings, common, &json!({"code": null})).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn loaded_openapi_31_document_reads_as_2020_12_under_an_openapi_30_root() {
         // Draft 4 has no `const`; read as Draft 2020-12, the loaded document's `const` holds.
         let common: Value = json!({
