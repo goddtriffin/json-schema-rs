@@ -1257,12 +1257,13 @@ impl SchemaGenerator {
     ///   in a draft 4-7 target's draft.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
-        self.read_draft3_forms(&mut body);
+        if self.resolve_self_refs(&mut body) || draft3::names_draft3(&body) {
+            self.read_draft3_forms(&mut body);
+        }
         // Dropping first: a draft-04 `$schema` dropped beside a `$ref` leaves the `id`s it held to
         // be read in the target's draft.
         self.drop_hand_written_ids_beside_refs(&mut body, spec);
         self.read_ids_in_target_draft_in_place(&mut body, spec);
-        self.resolve_self_refs(&mut body);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
         self.document
@@ -1454,13 +1455,14 @@ impl SchemaGenerator {
     }
 
     /// Writes every [`SELF_RESOURCE_REF`] as `#`, before anything reads the refs: each one sits in
-    /// the body or a definition of the resource it names, which `#` resolves to.
-    fn resolve_self_refs(&mut self, body: &mut JsonSchema) {
+    /// the body or a definition of the resource it names, which `#` resolves to. Returns whether
+    /// `body` holds draft 3's own forms (see [`rewrite_refs`]).
+    fn resolve_self_refs(&mut self, body: &mut JsonSchema) -> bool {
         let resolve = |reference: &str| -> Option<String> {
             (reference == SELF_RESOURCE_REF).then(|| "#".to_string())
         };
         let target: Option<SpecVersion> = self.settings.target().spec_version();
-        self.document.rewrite_refs(body, target, &resolve);
+        let holds_draft3_forms: bool = self.document.rewrite_refs(body, target, &resolve);
         for (resource_body, scope) in self
             .resources
             .iter_mut()
@@ -1468,6 +1470,7 @@ impl SchemaGenerator {
         {
             scope.rewrite_refs(resource_body, target, &resolve);
         }
+        holds_draft3_forms
     }
 
     /// Reads the identifiers of every schema the document holds in a draft 4-7 `target`'s
@@ -2498,14 +2501,15 @@ impl SchemaGenerator {
 }
 
 impl Scope {
-    /// Rewrites the provisional resource refs in `body` and in this scope's definitions.
+    /// Rewrites the provisional resource refs in `body` and in this scope's definitions. Returns
+    /// whether `body` holds draft 3's own forms (see the function `rewrite_refs`).
     fn rewrite_refs(
         &mut self,
         body: &mut JsonSchema,
         target: Option<SpecVersion>,
         resolve: &impl Fn(&str) -> Option<String>,
-    ) {
-        rewrite_refs(body, target, resolve);
+    ) -> bool {
+        let holds_draft3_forms: bool = rewrite_refs(body, target, resolve);
         for reference in self.kept_resource_refs.values_mut() {
             if let Some(resolved) = resolve(reference) {
                 *reference = resolved;
@@ -2516,6 +2520,7 @@ impl Scope {
                 rewrite_refs(object, target, resolve);
             }
         }
+        holds_draft3_forms
     }
 
     /// Drops the definitions that flattened positions leave unused, and writes each payload held
@@ -4951,17 +4956,18 @@ fn provisional_targets(schema: &mut JsonSchema, target: Option<SpecVersion>) -> 
 }
 
 /// Replaces every reference ([`REFERENCE_KEYWORDS`]) in `schema` (at any depth) for which
-/// `resolve` returns a new value.
+/// `resolve` returns a new value. Returns whether a typed schema in it holds draft 3's own forms
+/// (see [`for_each_ref_of`]).
 fn rewrite_refs(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
     resolve: &impl Fn(&str) -> Option<String>,
-) {
+) -> bool {
     for_each_ref(schema, target, false, &mut |reference: &mut String| {
         if let Some(resolved) = resolve(reference) {
             *reference = resolved;
         }
-    });
+    })
 }
 
 /// Like [`rewrite_refs`], but leaves every subschema that is a resource (its `$id` is not
@@ -6077,14 +6083,15 @@ fn inlined_reference_keywords(target: Option<SpecVersion>) -> &'static [&'static
 /// `additionalItems`, the array form of `items`, `dependencies`), or by an embedded `$schema`'s
 /// own table. The converter writes those raw keywords as they are, so on a target that reads
 /// them as schemas their refs are refs. With `skip_resources`, a subschema that is a resource
-/// ([`resource_uri::starts_resource`]) and everything inside it is not visited.
+/// ([`resource_uri::starts_resource`]) and everything inside it is not visited. Returns what
+/// [`for_each_ref_of`] does.
 fn for_each_ref(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
     skip_resources: bool,
     visit: &mut impl FnMut(&mut String),
-) {
-    for_each_ref_of(schema, target, skip_resources, &REFERENCE_KEYWORDS, visit);
+) -> bool {
+    for_each_ref_of(schema, target, skip_resources, &REFERENCE_KEYWORDS, visit)
 }
 
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
@@ -6095,13 +6102,17 @@ fn for_each_ref(
 /// writes them into the schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so
 /// they resolve and keep their definitions alive like any other. A ref a user wrote there may be
 /// data, so it is not visited.
+///
+/// Returns whether a typed schema it visited holds draft 3's own forms
+/// ([`JsonSchema::draft3_forms`]), so a caller that needs to know walks the schema once.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
     skip_resources: bool,
     keywords: &[&str],
     visit: &mut impl FnMut(&mut String),
-) {
+) -> bool {
+    let mut holds_draft3_forms: bool = false;
     let top: Reading = Reading {
         dialect: target.map(Dialect::for_spec_version),
         tables: anchors::Tables::for_model(target),
@@ -6114,6 +6125,7 @@ fn for_each_ref_of(
                 if skip_resources && resource_uri::is_resource(current) {
                     continue;
                 }
+                holds_draft3_forms |= current.draft3_forms;
                 if let Some(reference) = current.ref_.as_mut() {
                     visit(reference);
                 }
@@ -6176,6 +6188,7 @@ fn for_each_ref_of(
         }
     }
     visit_generator_refs(unknown, skip_resources, keywords, visit);
+    holds_draft3_forms
 }
 
 /// Visits the generator's own refs (provisional and resource refs, of `keywords`) in the raw

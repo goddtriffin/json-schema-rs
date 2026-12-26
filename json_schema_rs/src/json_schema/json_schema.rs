@@ -2690,8 +2690,7 @@ fn check_model(
                     (DEFINITIONS, "definitions", definitions.as_mut()),
                     (PROPERTIES, "properties", Some(properties)),
                 ] {
-                    let (Some(map), Some(inner)) =
-                        (map, frame.under_map(index, marks.is_none(), settings))
+                    let (Some(map), Some(inner)) = (map, frame.under_map(index, marks.is_none()))
                     else {
                         continue;
                     };
@@ -2870,37 +2869,34 @@ fn unread_values(root: &JsonSchema, frame: Frame, settings: &JsonSchemaSettings)
     // The root's own `$schema` is already in `frame`.
     let mut next: Option<(&JsonSchema, Frame)> = Some((root, frame));
     loop {
-        let own: Unread =
-            if let Some((schema, frame)) = next.take() {
-                for_each_typed_subschema(schema, frame, settings, |keyword, child, inner| {
-                    match child {
-                        Schema::Object(child) => typed.push((child, inner)),
-                        Schema::Bool(_) => {
-                            if (inner.checks() || (settings.lenient_booleans && inner.rewrites()))
-                                && refuses_booleans(keyword, frame)
-                            {
-                                found = Unread::Values;
-                            }
-                        }
+        let own: Unread = if let Some((schema, frame)) = next.take() {
+            for_each_typed_subschema(schema, frame, |keyword, child, inner| match child {
+                Schema::Object(child) => typed.push((child, inner)),
+                Schema::Bool(_) => {
+                    if (inner.checks() || (settings.lenient_booleans && inner.rewrites()))
+                        && refuses_booleans(keyword, frame)
+                    {
+                        found = Unread::Values;
                     }
-                });
-                if frame.dialect.strict_draft3() && draft3::is_unadopted(schema) {
-                    Unread::Draft3Forms
-                } else if schema.extensions.is_empty() {
-                    Unread::Nothing
-                } else {
-                    let get = |key: &str| schema.extensions.get(key);
-                    unread_entries(&schema.extensions, get, frame, settings, &mut raw)
                 }
-            } else if let Some((map, parent)) = raw.pop() {
-                let frame: Frame = parent.raw_resource(map, settings);
-                unread_entries(map, |key| map.get(key), frame, settings, &mut raw)
-            } else if let Some((schema, parent)) = typed.pop() {
-                next = Some((schema, parent.typed_resource(schema, settings)));
-                continue;
+            });
+            if frame.dialect.strict_draft3() && draft3::is_unadopted(schema) {
+                Unread::Draft3Forms
+            } else if schema.extensions.is_empty() {
+                Unread::Nothing
             } else {
-                return found;
-            };
+                let get = |key: &str| schema.extensions.get(key);
+                unread_entries(&schema.extensions, get, frame, settings, &mut raw)
+            }
+        } else if let Some((map, parent)) = raw.pop() {
+            let frame: Frame = parent.raw_resource(map, settings);
+            unread_entries(map, |key| map.get(key), frame, settings, &mut raw)
+        } else if let Some((schema, parent)) = typed.pop() {
+            next = Some((schema, parent.typed_resource(schema, settings)));
+            continue;
+        } else {
+            return found;
+        };
         match own {
             Unread::Nothing => {}
             Unread::Values => found = Unread::Values,
@@ -2997,7 +2993,6 @@ fn refuses_booleans(keyword: &str, frame: Frame) -> bool {
 fn for_each_typed_subschema<'a>(
     schema: &'a JsonSchema,
     frame: Frame,
-    settings: &JsonSchemaSettings,
     mut visit: impl FnMut(&'static str, &'a Schema, Frame),
 ) {
     for (index, keyword, map) in [
@@ -3005,7 +3000,7 @@ fn for_each_typed_subschema<'a>(
         (DEFINITIONS, "definitions", schema.definitions.as_ref()),
         (PROPERTIES, "properties", Some(&schema.properties)),
     ] {
-        if let (Some(map), Some(inner)) = (map, frame.under_map(index, true, settings)) {
+        if let (Some(map), Some(inner)) = (map, frame.under_map(index, true)) {
             for child in map.values() {
                 visit(keyword, child, inner);
             }
@@ -3121,16 +3116,16 @@ impl Frame {
     /// visited: the dialect does not define the keyword. With `all`, those of `$defs` and
     /// `definitions` are visited anyway for the draft-3 objects in them, as
     /// [`draft3::subschemas_under`] says.
-    fn under_map(self, index: u8, all: bool, settings: &JsonSchemaSettings) -> Option<Frame> {
+    fn under_map(self, index: u8, all: bool) -> Option<Frame> {
         if self.defines(index) || (self.components && index == DEFINITIONS) {
             return Some(Frame {
                 components: false,
                 ..self
             });
         }
-        (all && index != PROPERTIES && !settings.lenient_draft3_keywords).then(|| Frame {
+        (all && index != PROPERTIES).then(|| Frame {
             reading: match self.reading {
-                Reading::Checked | Reading::Rewritten if self.dialect.strict_draft3() => {
+                Reading::Checked | Reading::Rewritten if self.dialect.draft3_forms() => {
                     Reading::Rewritten
                 }
                 Reading::Rewritten => Reading::Rewritten,
@@ -3177,7 +3172,7 @@ impl Frame {
                     .apply_overrides(Dialect::for_spec_version(version));
                 Frame {
                     reading: match self.reading {
-                        Reading::Passed if dialect.strict_draft3() => Reading::Rewritten,
+                        Reading::Passed if dialect.draft3_forms() => Reading::Rewritten,
                         reading => reading,
                     },
                     ..Frame::of(dialect, true)

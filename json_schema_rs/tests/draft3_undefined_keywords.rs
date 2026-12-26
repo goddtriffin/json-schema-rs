@@ -918,3 +918,38 @@ fn bundling_encodes_a_reference_below_a_draft_3_form() {
     let actual: Value = bundled("#/properties/a b");
     assert_eq!(expected, actual);
 }
+
+/// Neither setting makes `$defs` a keyword of draft 3, but a reference reads what it names there
+/// as draft 3 does.
+#[test]
+fn the_forms_of_a_definition_apply_with_either_setting() {
+    let instances: [Value; 3] = [json!("x"), json!(3), json!(4)];
+    let expected: Vec<[Result<Vec<bool>, String>; 2]> =
+        vec![[Ok(vec![false, false, true]), Ok(vec![false, false, true])]; 4];
+    let actual: Vec<[Result<Vec<bool>, String>; 2]> = ["$defs", "definitions"]
+        .into_iter()
+        .flat_map(|keyword| [default(), lenient()].map(|settings| (keyword, settings)))
+        .map(|(keyword, settings)| {
+            let document: Value = in_draft(
+                DRAFT3,
+                json!({"$ref": format!("#/{keyword}/x"),
+                    keyword: {"x": {"disallow": "string", "extends": {"divisibleBy": 2}}}}),
+            );
+            let schema: Schema = parsed(&document, &settings);
+            let by_parsing: Result<Vec<bool>, String> = instances
+                .iter()
+                .map(|instance| accepts(&document, instance, &settings))
+                .collect();
+            let mut unparsed: Schema = serde_json::from_value(document).expect("serde reads it");
+            if let (Schema::Object(unparsed), Schema::Object(schema)) = (&mut unparsed, &schema) {
+                unparsed.dialect_settings = schema.dialect_settings;
+            }
+            let unparsed: Vec<bool> = instances
+                .iter()
+                .map(|instance| validate(&unparsed, instance).is_ok())
+                .collect();
+            [by_parsing, Ok(unparsed)]
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}

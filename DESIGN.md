@@ -471,7 +471,8 @@ keywords draft 4 added (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxP
 draft-3 schema that writes one of draft 4's gets what any draft does with a keyword it does not define:
 nothing is asserted, its value may be anything, strict parsing refuses it, and lint reports it
 (`other-draft-keyword`). A `$ref` into `#/definitions/X` still resolves, as `#/$defs/X` does in draft 4,
-and what it names is checked when it is used.
+and what it names is checked when it is used. Draft 3's own forms are rewritten there, and in `$defs`, with
+or without the setting below.
 
 Draft 3's own forms are given one shape each, once, on the `Value` (`json_schema/draft3.rs`, explicit
 stack, pre-order):

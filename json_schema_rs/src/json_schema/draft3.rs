@@ -41,16 +41,11 @@ use std::str::FromStr;
 /// Where the subschemas in the value of `key` sit, for a walk that finds the draft-3 objects of a
 /// document of `dialect`: as `dialect` says, and in `$defs` and `definitions` even where it does
 /// not define them. The model reads the schemas in those two whatever the draft, and a `$ref`
-/// may name one. With `lenient_draft3_keywords`, only as `dialect` says.
-pub(crate) fn subschemas_under(
-    key: &str,
-    dialect: Dialect,
-    settings: &JsonSchemaSettings,
-) -> Option<SubschemaPosition> {
+/// may name one.
+pub(crate) fn subschemas_under(key: &str, dialect: Dialect) -> Option<SubschemaPosition> {
     match dialect.keyword(key) {
         Some(keyword) => keyword.subschemas,
-        None => (matches!(key, "$defs" | "definitions") && !settings.lenient_draft3_keywords)
-            .then_some(SubschemaPosition::Map),
+        None => matches!(key, "$defs" | "definitions").then_some(SubschemaPosition::Map),
     }
 }
 
@@ -75,7 +70,7 @@ pub(crate) fn has_draft3_object(
             return true;
         }
         for (key, child) in map {
-            let Some(position) = subschemas_under(key, dialect, settings) else {
+            let Some(position) = subschemas_under(key, dialect) else {
                 continue;
             };
             match (position, child) {
@@ -115,7 +110,7 @@ pub(crate) fn normalize(root: &mut Value, dialect: Dialect, settings: &JsonSchem
             rewrite(map, dialect, settings);
         }
         for (key, child) in map.iter_mut() {
-            let Some(position) = subschemas_under(key, dialect, settings) else {
+            let Some(position) = subschemas_under(key, dialect) else {
                 continue;
             };
             match (position, child) {
@@ -410,6 +405,15 @@ pub(crate) fn spell_as_draft4(map: &mut Map<String, Value>) {
     rewrite(map, lenient, &settings);
 }
 
+/// Whether the `$schema` of `schema` names draft 3.
+pub(crate) fn names_draft3(schema: &JsonSchema) -> bool {
+    let named: Option<SpecVersion> = schema
+        .schema
+        .as_deref()
+        .and_then(SpecVersion::from_schema_uri);
+    named == Some(SpecVersion::Draft03)
+}
+
 /// Makes `schema`, built from a draft-3 document, read the same where the model's own draft is
 /// read: its draft-3 forms become draft 4's keywords, and the draft 4 keywords draft 3 ignores are
 /// dropped. That is when its `$schema` names draft 3, or an object in it is marked
@@ -425,12 +429,7 @@ pub(crate) fn spell_as_draft4(map: &mut Map<String, Value>) {
 pub(crate) fn read_as_draft4(
     schema: &mut JsonSchema,
 ) -> Result<Vec<JsonPointer>, serde_json::Error> {
-    let names_draft3: bool = schema
-        .schema
-        .as_deref()
-        .and_then(SpecVersion::from_schema_uri)
-        == Some(SpecVersion::Draft03);
-    if !names_draft3 && !holds_marked(schema) {
+    if !names_draft3(schema) && !holds_marked(schema) {
         return Ok(Vec::new());
     }
     let mut value: Value = to_value_unchecked(&*schema)?;
@@ -452,7 +451,7 @@ pub(crate) fn read_as_draft4(
             if matches!(key.as_str(), "disallow" | "extends" | "type") {
                 continue;
             }
-            match (model_subschemas_under(key, dialect, &settings), child) {
+            match (model_subschemas_under(key, dialect), child) {
                 (None, _) => {}
                 (Some(SubschemaPosition::Map), Value::Object(entries)) => {
                     stack.extend(entries.values_mut().map(|entry| (entry, false)));
@@ -470,12 +469,8 @@ pub(crate) fn read_as_draft4(
 
 /// [`subschemas_under`], and where the model, which reads the keywords of newer drafts too, has
 /// subschemas.
-fn model_subschemas_under(
-    key: &str,
-    dialect: Dialect,
-    settings: &JsonSchemaSettings,
-) -> Option<SubschemaPosition> {
-    subschemas_under(key, dialect, settings).or_else(|| {
+fn model_subschemas_under(key: &str, dialect: Dialect) -> Option<SubschemaPosition> {
+    subschemas_under(key, dialect).or_else(|| {
         Dialect::default()
             .keyword(key)
             .and_then(|keyword| keyword.subschemas)
@@ -514,7 +509,7 @@ fn refs_into_respelled(
             .get("$ref")
             .and_then(Value::as_str)
             .and_then(|reference: &str| fragment_to_pointer(reference.strip_prefix('#')?))
-            .is_some_and(|pointer| enters_respelled(resource, &pointer, dialect, settings))
+            .is_some_and(|pointer| enters_respelled(resource, &pointer, dialect))
         {
             found.push(at.clone());
         }
@@ -523,7 +518,7 @@ fn refs_into_respelled(
                 continue;
             }
             let below: JsonPointer = at.push(key);
-            match (model_subschemas_under(key, dialect, settings), child) {
+            match (model_subschemas_under(key, dialect), child) {
                 (None, _) => {}
                 (Some(SubschemaPosition::Map), Value::Object(entries)) => stack.extend(
                     entries
@@ -546,12 +541,7 @@ fn refs_into_respelled(
 
 /// Whether `pointer`, from the schema `resource`, goes through a keyword [`is_respelled`] says of
 /// a schema object that has it.
-fn enters_respelled(
-    resource: &Value,
-    pointer: &str,
-    dialect: Dialect,
-    settings: &JsonSchemaSettings,
-) -> bool {
+fn enters_respelled(resource: &Value, pointer: &str, dialect: Dialect) -> bool {
     let mut node: &Value = resource;
     let mut tokens = pointer.split('/').skip(1);
     while let Some(key) = tokens.next().and_then(|token| decode_token(token).ok()) {
@@ -561,7 +551,7 @@ fn enters_respelled(
         if is_respelled(&key) {
             return true;
         }
-        let entry: Option<&Value> = match (model_subschemas_under(&key, dialect, settings), value) {
+        let entry: Option<&Value> = match (model_subschemas_under(&key, dialect), value) {
             (None, _) => None,
             (Some(SubschemaPosition::Map), Value::Object(entries)) => tokens
                 .next()
