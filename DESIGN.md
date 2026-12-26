@@ -1185,12 +1185,12 @@ documents the validator uses.
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
-  it) and of each value of a data keyword a `$ref` names, and only there are references rewritten. The walk
-  follows those pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`,
-  `const`, `default` and `examples` values are kept even where a `$ref` names one: they are instances, and
-  rewriting one would change what it accepts or documents. The cost is that such a `$ref` may not resolve in the
-  bundle. Rejected: keeping the pointer of every reference found, which grows with each schema in a large
-  `components/schemas`.
+  it) and of each value a `$ref` names in a data keyword, or in a value that holds no schemas for its keyword
+  (`{"not": [...]}`), and only there are references rewritten. The walk follows those pointers as a tree, so it
+  stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
+  values are kept even where a `$ref` names one: they are instances, and rewriting one would change what it
+  accepts or documents. The cost is that such a `$ref` may not resolve in the bundle. Rejected: keeping the
+  pointer of every reference found, which grows with each schema in a large `components/schemas`.
 - **A map whose entries have keyword names holds no instances.** Under an unknown keyword the content rule reads
   `{"default": {"$ref": ...}, "enum": {"$ref": ...}}` as a schema, but it is as likely a map of schemas (an
   OpenAPI `responses` has a `default` entry). It is taken for a map when no `$ref` names the object itself and
