@@ -1667,7 +1667,7 @@ enum Contact {
         };
     INSTANCE_DEPTH_LIMIT: "JSRS04032", "instance-depth-limit", Error, Active,
         "Evaluation went deeper than the depth limit, and stopped.",
-        fix: "Nest the instance less deeply, or check the schema for a `$ref` loop that never consumes the instance.",
+        fix: "Nest the instance less deeply, or raise the limit (`--max-depth` in the CLI). If neither helps, check the schema for a `$ref` loop that never consumes the instance.",
         example: Example::Command {
             files: &[ExampleFile { path: "schema.json", text: r##"{"properties": {"child": {"$ref": "#"}}}"## }, ExampleFile { path: "tree.json", text: r#"{"child": {"child": {"child": {}}}}"# }],
             failing: "jsonschemars validate --schema schema.json --payload tree.json --max-depth 3",
@@ -1848,7 +1848,7 @@ struct User {
         };
     INVALID_GENERATED_SCHEMA: "JSRS05004", "invalid-generated-schema", Error, Active,
         "A schema given to the generator is not valid.",
-        fix: "Correct the hand-written schema the message shows: it must be a JSON object that is a valid schema of the draft its `$schema` names, or of 2020-12 without one.";
+        fix: "Correct the hand-written schema or the `transform` result the message shows: it must be a JSON object that is a valid schema of the draft its `$schema` names, or of 2020-12 without one.";
     UNREPRESENTABLE_KEYWORD: "JSRS05005", "unrepresentable-keyword", Error, Active,
         "A type needs a keyword the target dialect does not have.",
         fix: "Generate for a dialect that has the keyword, such as 2020-12 (the default), or change the type or attribute that needs it.",
@@ -1934,7 +1934,7 @@ enum Known {
         };
     FLATTEN_KEY_ORDER: "JSRS05008", "flatten-key-order", Error, Active,
         "Two flattened fields may read the same key, so what each gets depends on the order of the keys, which a schema cannot see.",
-        fix: "Rename the variant or the field so that no two flattened fields read the same key, or tag the enum with `#[serde(tag = \"...\")]`.",
+        fix: "Rename the variant or the field so that no two flattened fields read the same key, or tag the enum with `#[serde(tag = \"...\", content = \"...\")]`. Beside a flattened map, which reads every key, only tagging works.",
         example: Example::Rust {
             failing: "#[derive(ToJsonSchema)]
 struct Event {
@@ -1965,6 +1965,7 @@ struct Event {
 #[derive(ToJsonSchema)]
 enum Kind {
     Login { user: String },
+    Note(String),
 }
 
 #[derive(ToJsonSchema)]
@@ -2016,13 +2017,13 @@ struct User {
         };
     DYNAMIC_ANCHOR_CLASH: "JSRS05013", "dynamic-anchor-clash", Error, Active,
         "A `$dynamicAnchor` that an inlined schema needs would also capture another schema's reference.",
-        fix: "Give one of the two `$dynamicAnchor`s another name, in the hand-written schemas the message points at.";
+        fix: "Rename the `$dynamicAnchor` at the first place the message gives, and the `$dynamicRef`s meant for it.";
     RECURSIVE_JSON_SCHEMA: "JSRS05014", "recursive-json-schema", Error, Active,
         "A type's schema refers to itself where the generator cannot write a reference.",
         fix: "Implement `json_schema_with` for the type the message names, so that it can refer back to itself, and build its `json_schema` from that with `SchemaGenerator::into_root_schema_for`.";
     REF_TO_IGNORED_ID: "JSRS05015", "ref-to-ignored-id", Error, Active,
         "A reference points at an `$id` the target dialect ignores beside `$ref`.",
-        fix: "Move the `$ref` beside the `$id` into an `allOf` (`{\"$id\": \"...\", \"allOf\": [{\"$ref\": \"...\"}]}`), or generate for 2019-09 or later, which read both.";
+        fix: "Move the `$ref` beside the `$id` (`id` in draft 4) into an `allOf` (`{\"$id\": \"...\", \"allOf\": [{\"$ref\": \"...\"}]}`), or generate for 2019-09 or later, which read both.";
     REF_TO_INERT_ANCHOR: "JSRS05016", "ref-to-inert-anchor", Error, Active,
         "A reference points at an anchor the target dialect does not define.",
         fix: "Declare the anchor as the target draft does: a fragment `$id` (`\"#name\"`) in drafts 6 and 7, a fragment `id` in draft 4. Or give the hand-written schema its own `$schema`.";
@@ -2382,7 +2383,7 @@ enum Shape {
         fix: "Correct the reference's URI, or create the document it names.";
     UNSUPPORTED_URI_SCHEME: "JSRS06003", "unsupported-uri-scheme", Error, Active,
         "A referenced document's URI scheme is not one the retriever loads.",
-        fix: "Refer to the document with a `file:`, `http:` or `https:` URI, or load it yourself and give it to the registry under its URI (`--resource` in the CLI).";
+        fix: "Refer to the document with a `file:`, `http:` or `https:` URI, or load it yourself and give it to the registry under its URI. In the CLI, set the document's `$id` to that URI and pass it with `--resource` (to `generate rust`, as another input file).";
     OUTSIDE_FILE_ROOT: "JSRS06004", "outside-file-root", Error, Active,
         "A referenced file is outside the directory the retriever may read.",
         fix: "Move the referenced file under the directory the retriever may read, or widen that directory.";
@@ -2394,13 +2395,13 @@ enum Shape {
         fix: "Check that the file exists, that it is a file and not a directory, and that you may read it.";
     HTTP_RETRIEVAL_FAILED: "JSRS06007", "http-retrieval-failed", Error, Active,
         "A referenced document could not be fetched over HTTP.",
-        fix: "Open the URL yourself to check it and your connection. In the CLI, `--timeout` waits longer and `--cacert` trusts your own certificate authority; or download the document and pass it with `--resource`.";
+        fix: "Open the URL yourself to check it and your connection; in the CLI, `--timeout` waits longer and `--cacert` trusts your own certificate authority. Or download the document, set its `$id` to the URL, and pass it with `--resource` (to `generate rust`, as another input file).";
     RETRIEVED_NOT_JSON: "JSRS06008", "retrieved-not-json", Error, Active,
         "A retrieved document is not JSON, or gives a key twice in one object.",
         fix: "Check that the URI leads to the JSON document itself and not to an HTML page, and correct the JSON: a trailing comma, a comment, or a key given twice.";
     RETRIEVAL_FAILED: "JSRS06009", "retrieval-failed", Error, Active,
         "The retriever could not load a referenced document, for the reason the message gives.",
-        fix: "Follow the reason in the message. If it says that remote references are off, pass `--allow-remote-refs`, or download the document and pass it with `--resource`.";
+        fix: "Follow the reason in the message. If remote references are off, download the document, set its `$id` to the URL, and pass it with `--resource` (to `generate rust`, as another input file); or pass `--allow-remote-refs`, which needs a build with the `http` feature.";
     INVALID_URI: "JSRS06010", "invalid-uri", Error, Active,
         "A `$ref`, `$id` or base URI is not a valid URI reference.",
         fix: "Write the reference as a valid URI reference: percent-encode spaces and other characters URIs do not allow.",
@@ -2424,7 +2425,7 @@ enum Shape {
         };
     UNRESOLVABLE_REF: "JSRS06013", "unresolvable-ref", Error, Active,
         "A reference resolves to no schema.",
-        fix: "Point the reference at a schema that exists, or define it. If the message says that a document could not be retrieved, fix that first: in the CLI, pass the document with `--resource`, or allow it with `--file-root` or `--allow-remote-refs`.",
+        fix: "Point the reference at a schema that exists, or define it. If the message says that a document could not be retrieved, pass it to the CLI with `--resource` (to `generate rust`, as another input file), with the URI in the message as its `$id` unless that is a `file:` one; or allow `--file-root` or, in a build with the `http` feature, `--allow-remote-refs`.",
         example: Example::Schema {
             failing: r##"{"$ref": "#/$defs/missing"}"##,
             fixed: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}}}"##,
