@@ -604,9 +604,10 @@ validation and codegen then see only JSON Schema.
   includes null or has `nullable: true` beside it, or the component is itself such a nullable ref or a ref to
   one) and nothing that applies in place (its `enum`, `allOf`, `anyOf`, `oneOf` and `not`, followed through
   refs) rejects null. Where that is not sure (a ref out of `components/schemas`, a circle of refs) the ref is
-  wrapped: a spare null branch changes nothing, since codegen gives one `Option` either way
-  (`flatten_options` in [Passes](#passes)), while a missing one rejects null. 3.1+ has no `nullable`, so the setting there is
-  `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
+  wrapped: a spare null branch changes nothing, since codegen gives one `Option` either way (`flatten_options`
+  in [Passes](#passes)), while a missing one rejects null. Known limit: a forced draft 3 has no `anyOf` and
+  ignores the wrapper, so a wrapped ref accepts any value there (unless `lenient_draft3_keywords`). 3.1+ has no
+  `nullable`, so the setting there is `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
   `OpenApiError::NullableRefWithoutOpenApi`.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
   registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error

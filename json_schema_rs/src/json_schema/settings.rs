@@ -186,6 +186,8 @@ pub struct JsonSchemaSettings {
     /// known to allow `null` already is left as written. Where that is not sure (say, the
     /// component's `allOf` holds a `$ref` to another file), the `$ref` gets the null branch too,
     /// which changes nothing for a component that allows `null`.
+    /// Known limit: a forced draft 3 has no `anyOf`, so without
+    /// [`lenient_draft3_keywords`](Self::lenient_draft3_keywords) a wrapped `$ref` accepts any value.
     pub openapi_nullable_ref: NullableRef,
 
     /// Under [`InputFormat::OpenApi`], whether the inline schemas of each operation's request
