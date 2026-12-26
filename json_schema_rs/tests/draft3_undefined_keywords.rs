@@ -722,3 +722,96 @@ fn each_own_form_of_a_piece_of_a_draft_3_schema_keeps_its_meaning() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+/// Whether `document`, parsed and as a model built with serde, accepts each of `instances`, or
+/// why it does not load.
+fn accepts_either_way(
+    document: &Value,
+    instances: &[Value],
+    settings: &JsonSchemaSettings,
+) -> [Result<Vec<bool>, String>; 2] {
+    let verdicts = |schema: &Schema| -> Result<Vec<bool>, String> {
+        let registry: Registry<'_> = Registry::new(schema).map_err(|error| error.to_string())?;
+        let compiled: CompiledSchema =
+            CompiledSchema::new(&registry).map_err(|error| error.to_string())?;
+        Ok(instances
+            .iter()
+            .map(|instance| compiled.is_valid(instance))
+            .collect())
+    };
+    [
+        verdicts(&parsed(document, settings)),
+        verdicts(&serde_json::from_value(document.clone()).expect("serde reads it")),
+    ]
+}
+
+/// A `$ref` into a draft-3 resource goes through the keywords of the document around it in that
+/// document's draft.
+#[test]
+fn a_reference_into_a_draft_3_resource_below_a_newer_keyword_reaches_its_target() {
+    let instances: [Value; 2] = [json!({"z": 3}), json!({"z": []})];
+    let expected: Vec<[Result<Vec<bool>, String>; 2]> =
+        vec![[Ok(vec![false, true]), Ok(vec![false, true])]; 6];
+    let actual: Vec<[Result<Vec<bool>, String>; 2]> = [DRAFT4, DRAFT202012]
+        .into_iter()
+        .zip(["id", "$id"])
+        .flat_map(|(draft, id)| ["allOf", "anyOf", "oneOf"].map(|keyword| (draft, id, keyword)))
+        .map(|(draft, id, keyword)| {
+            let resource: Value = in_draft(
+                DRAFT3,
+                json!({id: "http://example.com/a", "properties": {"a": {"type": "array"}}}),
+            );
+            let document: Value = in_draft(
+                draft,
+                json!({keyword: [resource],
+                    "properties": {"z": {"$ref": "http://example.com/a#/properties/a"}}}),
+            );
+            accepts_either_way(&document, &instances, &default())
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_reference_beside_the_draft_3_resource_it_enters_reaches_its_target() {
+    let document: Value = in_draft(
+        DRAFT202012,
+        json!({"allOf": [
+            in_draft(DRAFT3,
+                json!({"$id": "http://example.com/a", "properties": {"a": {"type": "array"}}})),
+            {"$ref": "http://example.com/a#/properties/a"},
+        ]}),
+    );
+    let expected: [Result<Vec<bool>, String>; 2] = [Ok(vec![false, true]), Ok(vec![false, true])];
+    let actual: [Result<Vec<bool>, String>; 2] =
+        accepts_either_way(&document, &[json!(3), json!([])], &default());
+    assert_eq!(expected, actual);
+}
+
+/// The other way round: the steps down to the newer resource are draft 3's, those in it its own.
+#[test]
+fn a_reference_into_a_newer_resource_below_a_draft_3_form_reaches_its_target() {
+    let instances: [Value; 2] = [json!({"z": 3}), json!({"z": []})];
+    let expected: Vec<[Result<Vec<bool>, String>; 2]> =
+        vec![[Ok(vec![false, true]), Ok(vec![false, true])]; 9];
+    let actual: Vec<[Result<Vec<bool>, String>; 2]> = ["extends", "type", "disallow"]
+        .into_iter()
+        .flat_map(|form| ["allOf", "anyOf", "oneOf"].map(|keyword| (form, keyword)))
+        .map(|(form, keyword)| {
+            let mut resource: Value = in_draft(
+                DRAFT202012,
+                json!({"id": "http://example.com/a", keyword: [{"$defs": {"a": {"type": "array"}}}]}),
+            );
+            if form == "disallow" {
+                resource["type"] = json!("string");
+            }
+            let document: Value = in_draft(
+                DRAFT3,
+                json!({form: [resource],
+                    "properties": {"z": {"$ref": format!("http://example.com/a#/{keyword}/0/$defs/a")}}}),
+            );
+            accepts_either_way(&document, &instances, &default())
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}

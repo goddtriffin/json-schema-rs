@@ -501,7 +501,8 @@ stack, pre-order):
   own, so both apply. Schemas that name draft 3 but were written for draft 4 need it. It is a dialect
   setting, so documents a `$ref` loads inherit it. Lint judges no draft-3 keyword under it.
 - **Drafts mix by resource.** A draft-3 resource in a newer root, or a document reached by `$ref` without
-  `$schema`, ignores what draft 3 lacks; a newer resource in a draft-3 root keeps its keywords.
+  `$schema`, ignores what draft 3 lacks; a newer resource in a draft-3 root keeps its keywords. A pointer
+  that crosses from one into the other takes each step in the draft of the schema it is in.
 - **Wrong shapes stay.** A value without its keyword's draft-3 shape is left as written, and the
   [keyword-value check](#keyword-values) reports it ("a boolean or an array of strings" for `required`).
   Under `lenient_booleans`, a boolean as a schema in `extends` or `disallow` is still wrong.

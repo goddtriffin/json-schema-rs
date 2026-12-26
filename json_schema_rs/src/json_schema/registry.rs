@@ -3695,14 +3695,13 @@ impl<'a> Registry<'a> {
     /// Returns [`UnknownRef`] when the registry has no such `$ref` in that scope: the schema
     /// being evaluated is not one the registry was built from.
     pub fn resolve(&self, scope: Scope, ref_str: &str) -> Result<Resolved<'_>, UnknownRef> {
-        let target: &Target =
-            self.resources[scope.0]
-                .refs
-                .get(ref_str)
-                .ok_or_else(|| UnknownRef {
-                    ref_str: ref_str.to_string(),
-                })?;
-        Ok(self.resolved(target))
+        self.resources[scope.0]
+            .refs
+            .get(ref_str)
+            .and_then(|target| self.resolved(target))
+            .ok_or_else(|| UnknownRef {
+                ref_str: ref_str.to_string(),
+            })
     }
 
     /// The target of every `$ref` the registry resolved (one per resource and reference string,
@@ -3711,7 +3710,7 @@ impl<'a> Registry<'a> {
         self.resources
             .iter()
             .flat_map(|resource| resource.refs.values())
-            .map(|target| self.resolved(target))
+            .filter_map(|target| self.resolved(target))
     }
 
     /// Every document but the embedded standard metaschemas, in the order they were added: the
@@ -3871,37 +3870,40 @@ impl<'a> Registry<'a> {
         self.resources[scope.0].dynamic_anchors.contains_key(name)
     }
 
-    fn resolved<'s>(&'s self, target: &'s Target) -> Resolved<'s> {
+    /// The schema `target` names, found by the steps [`Builder::locate`] took: each in the
+    /// dialect of the resource its schema is in, which need not be the target's (a draft-3
+    /// resource may sit below the `allOf` of a newer one). `None` when a step fails, which is
+    /// never for a target `locate` made: no other schema stands in for it.
+    fn resolved<'s>(&'s self, target: &'s Target) -> Option<Resolved<'s>> {
         let schema: SchemaRef<'_> = match target.schema {
             TargetSchema::Detached(index) => self.detached[index].as_schema_ref(),
             TargetSchema::Typed { document } => {
-                let mut current: SchemaRef<'_> = self.documents[document].root.schema_ref();
-                let mut i: usize = 0;
-                while i < target.pointer.len() {
+                let document: &Document<'a> = &self.documents[document];
+                let mut scope: Scope = document.scope;
+                let mut current: SchemaRef<'_> = document.root.schema_ref();
+                let mut left: &[String] = &target.pointer;
+                while let [segment, below @ ..] = left {
                     let SchemaRef::Object(s) = current else {
-                        break;
+                        return None;
                     };
-                    let (next, consumed) = typed_step(
-                        s,
-                        &target.pointer[i],
-                        target.pointer.get(i + 1).map(String::as_str),
-                        self.resources[target.scope.0].dialect,
-                    );
-                    match next {
-                        Step::Typed(next) => current = next,
-                        // Build-time `locate` only stores typed targets reached by typed steps.
-                        _ => break,
-                    }
-                    i += consumed;
+                    scope = self.enter_node(scope, Node::Typed(s));
+                    let dialect: Dialect = self.resources[scope.0].dialect;
+                    let next: Option<&str> = below.first().map(String::as_str);
+                    let (Step::Typed(found), consumed) = typed_step(s, segment, next, dialect)
+                    else {
+                        return None;
+                    };
+                    current = found;
+                    left = left.get(consumed..)?;
                 }
                 current
             }
         };
-        Resolved {
+        Some(Resolved {
             schema,
             scope: target.scope,
             pointer: &target.pointer,
-        }
+        })
     }
 }
 
