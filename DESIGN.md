@@ -513,8 +513,15 @@ stack, pre-order):
 - **What it costs.** The errors of an invalid instance name the draft 4 counterpart (`/allOf/0`, `/anyOf`,
   `/not`), with one `not` for each `disallow` entry that matches. A JSON Pointer `$ref` into a form that was
   one schema (`#/extends`, `#/disallow`) does not resolve, since the form is an array now; one into an array
-  of schemas (`#/extends/0`, `#/type/1`) does. Under the lenient setting neither does. A boolean `required`
-  beside `$ref` is lifted anyway (as python-jsonschema does).
+  of schemas (`#/extends/0`, `#/type/1`) does, unless a name beside them allows any value (`"any"`, or in
+  `type` an unknown name): that `type` is dropped, and that `disallow` becomes one empty schema. Rejected:
+  keeping an empty schema in the name's place, since codegen would then write an enum of `Value` and each
+  schema's type for a field that holds any value. Under the lenient setting neither kind resolves. A boolean
+  `required` beside `$ref` is lifted anyway (as python-jsonschema does).
+- **Dereferencing** rewrites a target that parsing left as written (below an unknown keyword) before it takes
+  the reference's place, where its boolean `required` would name the property that refers to it. It removes
+  `definitions`, though draft 3 lacks the keyword: the model reads the schemas there, and their references
+  would name places the output does not have.
 - **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords and
   draft 4's in their fields, without the mark. The registry and codegen rewrite and check a copy of it
   ([Keyword values](#keyword-values)), so it means and is refused what the parsed document is. The copy is
