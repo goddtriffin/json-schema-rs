@@ -668,6 +668,15 @@ json_schema_rs_macro/tests/derive_internal_tag_index.rs	Flattening	2844	fb410085
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	Direct	2734	0c6886a002e0215f
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	WithOther	6156	5e521a5810a3d585
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlatteningOther	2904	b78055240624798d
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	Borrowed	15027	35eefc8af896034d
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	BorrowedTuple	3864	b9e3925cba2ae935
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	External	3934	9fea3285e730b08c
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	UntaggedVariant	4552	6c62623844d90d35
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	OwnedBorrowed	4911	59d8511a86b69d85
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlattenedMap	2993	f5f7a37af7d642f6
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlattenedFlattening	2990	c6f19e3de2e1708a
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	OwnField	3680	59584f9de4981776
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	BorrowedOwned	5721	d3520df248fed24c
 json_schema_rs_macro/tests/derive_recursive_from.rs	TreeSet	1410	bb1a99554dae9ff4
 json_schema_rs_macro/tests/derive_recursive_from.rs	Checked	1375	c530c53b62afc987
 json_schema_rs_macro/tests/derive_recursive_from.rs	Forest	3337	b3fda4e5fed14bef
@@ -1097,6 +1106,7 @@ json_schema_rs_macro/tests/derive_unknown_keys.rs	HoldsEntries	2637	f401ef0a6860
 json_schema_rs_macro/tests/derive_unknown_keys.rs	FlattensHoldsEntries	3566	df9d7585ee8a0988
 json_schema_rs_macro/tests/macro_conversions.rs	Tag	2526	61d1cf0ccab28f70
 json_schema_rs_macro/tests/macro_rust_types.rs	Item	2775	a14e5bcfe127513e
+json_schema_rs/tests/from_rust.rs	Both	2929	d1e8bdf2e46ca264
 json_schema_rs_website/reverse/basic.rs	ServerConfig	4087	66e54674729c163c
 json_schema_rs_website/reverse/collections.rs	Order	4969	d8554589a9cc9e85
 json_schema_rs_website/reverse/enums.rs	Drawing	3968	a955deb15887143d
