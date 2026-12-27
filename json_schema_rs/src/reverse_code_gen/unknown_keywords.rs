@@ -28,6 +28,8 @@
 
 use crate::json_pointer::{decode_token, fragment_to_pointer};
 use crate::json_schema::Dialect;
+use crate::json_schema::registry::INSTANCE_KEYWORDS;
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 
@@ -80,10 +82,10 @@ pub(super) struct RefPointers {
     /// Each data keyword, by the same keys as `waiting`: unlike an unknown keyword, it keeps
     /// waiting once a ref names it, since each ref names a value of its own there.
     data_waiting: HashMap<u64, Vec<usize>>,
-    /// The values refs name inside data keywords, not yet handed out by
+    /// The values refs name inside data keywords, not yet read by
     /// [`RefPointers::next_data_target`]: the keyword's number and the tokens past it.
     data_targets: VecDeque<(usize, Vec<String>)>,
-    /// Every value handed to `data_targets`, so each is handed out once.
+    /// Every value [`RefPointers::next_data_target`] handed out, so each is handed out once.
     data_seen: HashSet<(usize, Vec<String>)>,
 }
 
@@ -150,10 +152,8 @@ impl RefPointers {
                 for &id in waiting {
                     let (location, name) = &self.data[id];
                     if name == token && location.ends_with(&tokens[..index]) {
-                        let target: (usize, Vec<String>) = (id, tokens[index + 1..].to_vec());
-                        if self.data_seen.insert(target.clone()) {
-                            self.data_targets.push_back(target);
-                        }
+                        self.data_targets
+                            .push_back((id, tokens[index + 1..].to_vec()));
                     }
                 }
             }
@@ -251,10 +251,9 @@ impl RefPointers {
     /// Adds the data keyword `keyword` (one whose value the registry reads as data, such as
     /// `examples` or `enum`) of the schema at `location`, numbered by the order of these calls
     /// apart from the unknown keywords. Unlike an unknown keyword's, its value is no schema as a
-    /// whole: only a value a ref names exactly inside it is one, since the registry reads a ref's
-    /// target as a schema whatever holds it. Each such value, named by a ref matched as
-    /// [`RefPointers::add_keyword`] matches (its pointer names `keyword` right after tokens that
-    /// end `location`), is queued once for [`RefPointers::next_data_target`].
+    /// whole: only what a ref leads to inside it is one ([`data_schema_depth`]). Each value named
+    /// by a ref matched as [`RefPointers::add_keyword`] matches (its pointer names `keyword` right
+    /// after tokens that end `location`) is queued for [`RefPointers::next_data_target`].
     pub(super) fn add_data_keyword(&mut self, location: Vec<String>, keyword: String) {
         let id: usize = self.data.len();
         let name: u64 = self.token_hash(&keyword);
@@ -269,10 +268,8 @@ impl RefPointers {
             for &(pointer, index) in self.prefixes.get(&key).into_iter().flatten() {
                 let tokens: &[String] = &self.pointers[pointer];
                 if tokens[index] == keyword && location.ends_with(&tokens[..index]) {
-                    let target: (usize, Vec<String>) = (id, tokens[index + 1..].to_vec());
-                    if self.data_seen.insert(target.clone()) {
-                        self.data_targets.push_back(target);
-                    }
+                    self.data_targets
+                        .push_back((id, tokens[index + 1..].to_vec()));
                 }
             }
             self.data_waiting.entry(key).or_default().push(id);
@@ -280,10 +277,22 @@ impl RefPointers {
         self.data.push((location, keyword));
     }
 
-    /// The next value a ref names inside a data keyword: the keyword's number and the JSON
-    /// Pointer tokens of the value within the keyword's value. Each is handed out once.
-    pub(super) fn next_data_target(&mut self) -> Option<(usize, Vec<String>)> {
-        self.data_targets.pop_front()
+    /// The next value a ref makes a schema inside a data keyword: the keyword's number and the
+    /// JSON Pointer tokens of the value within the keyword's value. `depth` tells, of the keyword
+    /// with a number, how many of the tokens of the value a ref names lead to that schema
+    /// ([`data_schema_depth`]). Each is handed out once.
+    pub(super) fn next_data_target(
+        &mut self,
+        depth: impl Fn(usize, &[String]) -> usize,
+    ) -> Option<(usize, Vec<String>)> {
+        while let Some((id, mut tokens)) = self.data_targets.pop_front() {
+            tokens.truncate(depth(id, &tokens));
+            let target: (usize, Vec<String>) = (id, tokens);
+            if self.data_seen.insert(target.clone()) {
+                return Some(target);
+            }
+        }
+        None
     }
 
     /// The next keyword entered (by its number), each once.
@@ -345,24 +354,63 @@ pub(super) fn tokens_of(pointer: &str) -> Vec<String> {
         .collect()
 }
 
-/// The value at the JSON Pointer tokens `tokens` in `value`, if any.
-pub(super) fn value_in<'v>(
-    value: &'v serde_json::Value,
+/// How many of `tokens`, the JSON Pointer tokens a ref names in `value`, the value of the data
+/// keyword `keyword`, lead to what the ref makes a schema. The registry reads as one the outermost
+/// object on the way whose id takes effect (`has_id`), as the refs below it resolve against that
+/// id, else the value the ref names. Below a keyword that holds instances ([`INSTANCE_KEYWORDS`])
+/// it is always the latter.
+pub(super) fn data_schema_depth(
+    keyword: &str,
+    value: &Value,
     tokens: &[String],
-) -> Option<&'v serde_json::Value> {
-    tokens.iter().try_fold(
-        value,
-        |value: &serde_json::Value, token: &String| match value {
-            serde_json::Value::Object(map) => map.get(token.as_str()),
-            serde_json::Value::Array(items) => items.get(token.parse::<usize>().ok()?),
-            _ => None,
-        },
-    )
+    has_id: impl Fn(&Map<String, Value>) -> bool,
+) -> usize {
+    let mut value: Option<&Value> = Some(value);
+    let mut keyword: &str = keyword;
+    for (depth, token) in tokens.iter().enumerate() {
+        if INSTANCE_KEYWORDS.contains(&keyword) {
+            break;
+        }
+        if value.and_then(Value::as_object).is_some_and(&has_id) {
+            return depth;
+        }
+        value = value.and_then(|value: &Value| value_at(value, token));
+        keyword = token;
+    }
+    tokens.len()
+}
+
+/// The value at the JSON Pointer tokens `tokens` in `value`, if any.
+pub(super) fn value_in<'v>(value: &'v Value, tokens: &[String]) -> Option<&'v Value> {
+    tokens
+        .iter()
+        .try_fold(value, |value: &Value, token: &String| {
+            value_at(value, token)
+        })
+}
+
+/// The value at the JSON Pointer token `token` in `value`, if any.
+fn value_at<'v>(value: &'v Value, token: &str) -> Option<&'v Value> {
+    match value {
+        Value::Object(map) => map.get(token),
+        Value::Array(items) => items.get(token.parse::<usize>().ok()?),
+        _ => None,
+    }
+}
+
+/// [`value_at`], to change it.
+pub(super) fn value_at_mut<'v>(value: &'v mut Value, token: &str) -> Option<&'v mut Value> {
+    match value {
+        Value::Object(map) => map.get_mut(token),
+        Value::Array(items) => items.get_mut(token.parse::<usize>().ok()?),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RefPointers;
+    use super::{RefPointers, data_schema_depth};
+    use serde_json::{Map, Value};
 
     fn tokens(pointer: &[&str]) -> Vec<String> {
         pointer
@@ -456,7 +504,7 @@ mod tests {
 
     /// Every value named inside a data keyword, in the order they were.
     fn drain_targets(refs: &mut RefPointers) -> Vec<(usize, Vec<String>)> {
-        std::iter::from_fn(|| refs.next_data_target()).collect()
+        std::iter::from_fn(|| refs.next_data_target(|_, tokens: &[String]| tokens.len())).collect()
     }
 
     /// Each value a ref names inside a data keyword is handed out once, with the tokens past
@@ -493,6 +541,45 @@ mod tests {
         refs.add("#/examples");
         let actual: (Vec<usize>, Vec<(usize, Vec<String>)>) =
             (drain(&mut refs), drain_targets(&mut refs));
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref through an object with an id makes that object the schema, handed out once however many
+    /// refs lead through it; below a keyword that holds instances, only the value a ref names is one.
+    #[test]
+    fn a_ref_through_an_object_with_an_id_in_data_names_that_object() {
+        let value: Value = serde_json::json!({
+            "a": {"$id": "x", "b": {"$id": "y", "c": {}}},
+            "default": {"$id": "z", "d": {}}
+        });
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add_data_keyword(Vec::new(), "type".to_string());
+        refs.add_data_keyword(Vec::new(), "examples".to_string());
+        for keyword in ["type", "examples"] {
+            for rest in ["a/b/c", "a/b", "default/d", "default"] {
+                refs.add(&format!("#/{keyword}/{rest}"));
+            }
+        }
+        let expected: Vec<(usize, Vec<String>)> = vec![
+            (0, tokens(&["a"])),
+            (0, tokens(&["default", "d"])),
+            (0, tokens(&["default"])),
+            (1, tokens(&["a", "b", "c"])),
+            (1, tokens(&["a", "b"])),
+            (1, tokens(&["default", "d"])),
+            (1, tokens(&["default"])),
+        ];
+        let actual: Vec<(usize, Vec<String>)> = std::iter::from_fn(|| {
+            refs.next_data_target(|id: usize, tokens: &[String]| {
+                data_schema_depth(
+                    ["type", "examples"][id],
+                    &value,
+                    tokens,
+                    |object: &Map<String, Value>| object.contains_key("$id"),
+                )
+            })
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 

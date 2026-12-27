@@ -1,10 +1,10 @@
 //! Integration test: public API for schema parsing and code generation.
 
 use json_schema_rs::{
-    CodeGenInput, CodeGenSettings, CompileError, CompileErrors, DedupeMode, FormatTypes,
-    JsonSchema, JsonType, MapType, ModelNameSource, RegistryError, RegistryErrors, Schema,
-    SchemaError, SpecVersion, UniqueItemsType, UnknownProperties, ValidateError, Visibility,
-    generate_rust, validate,
+    CodeGenInput, CodeGenSettings, CompileError, CompileErrors, CompiledSchema, DedupeMode,
+    FormatTypes, GenerateRustOutput, JsonSchema, JsonType, MapType, ModelNameSource, Registry,
+    RegistryError, RegistryErrors, Schema, SchemaError, SpecVersion, UniqueItemsType,
+    UnknownProperties, ValidateError, Visibility, generate_rust, validate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -180,6 +180,73 @@ pub struct Root {
 }
 
 ";
+    assert_eq!(expected, actual);
+}
+
+/// A component that an unknown map names like a keyword with no schema in it (`title`, `format`,
+/// `type`) is a schema with its own `$id` once a ref passes through it: every tool reads the refs
+/// in it against that `$id`, where `$defs` is the component's own.
+#[test]
+fn integration_component_named_like_a_keyword_keeps_its_own_defs_in_every_tool() {
+    const NAMES: [&str; 4] = ["pet", "title", "format", "type"];
+
+    let document = |name: &str| {
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/root",
+            "$defs": {"kind": {"type": "integer"}},
+            "components": {name: {
+                "$id": "https://example.com/component",
+                "$defs": {"kind": {"type": "string"}},
+                "properties": {"kind": {"$ref": "#/$defs/kind"}}
+            }},
+            "type": "object",
+            "properties": {
+                "kind": {"$ref": format!("#/components/{name}/properties/kind")}
+            },
+            "required": ["kind"]
+        })
+    };
+    let instances: [serde_json::Value; 2] = [
+        serde_json::json!({"kind": "cat"}),
+        serde_json::json!({"kind": 1}),
+    ];
+    let verdicts = |registry: &Registry<'_>| -> Vec<bool> {
+        let compiled: CompiledSchema = CompiledSchema::new(registry).expect("compile");
+        instances.iter().map(|i| compiled.is_valid(i)).collect()
+    };
+    let rewritten_verdicts = |rewritten: &serde_json::Value| -> Vec<bool> {
+        let schema: Schema = Schema::try_from(rewritten).expect("parse the rewritten schema");
+        verdicts(&Registry::new(&schema).expect("registry of the rewritten schema"))
+    };
+    let settings: CodeGenSettings = CodeGenSettings::builder().self_validating(false).build();
+
+    let actual: Vec<([Vec<bool>; 3], bool)> = NAMES
+        .into_iter()
+        .map(|name: &str| {
+            let schema: Schema = Schema::try_from(&document(name)).expect("parse");
+            let registry: Registry<'_> = Registry::new(&schema).expect("registry");
+            let output: GenerateRustOutput =
+                generate_rust(std::slice::from_ref(&schema), &settings).expect("generate");
+            (
+                [
+                    verdicts(&registry),
+                    rewritten_verdicts(&registry.bundle().expect("bundle")),
+                    rewritten_verdicts(&registry.dereference().expect("dereference")),
+                ],
+                String::from_utf8(output.per_schema.concat())
+                    .expect("utf8")
+                    .contains("pub kind: String,"),
+            )
+        })
+        .collect();
+    let expected: Vec<([Vec<bool>; 3], bool)> = vec![
+        (
+            [vec![true, false], vec![true, false], vec![true, false]],
+            true
+        );
+        NAMES.len()
+    ];
     assert_eq!(expected, actual);
 }
 

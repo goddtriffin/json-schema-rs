@@ -6550,6 +6550,23 @@ pub struct Root {
     }
 
     #[test]
+    fn openapi_nullable_reference_is_the_same_option_when_draft3_is_forced() {
+        let document: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object","properties":{"name":{"type":"string"}}},"Tag":{"type":"string","nullable":true},"Pet":{"type":"object","properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true},"tag":{"$ref":"#/components/schemas/Tag","nullable":true}}}}}}"##;
+        let expected: String = generate_allowing_null_references(document);
+        let settings: crate::json_schema::JsonSchemaSettings =
+            crate::json_schema::JsonSchemaSettings::builder()
+                .input_format(crate::json_schema::InputFormat::OpenApi)
+                .openapi_nullable_ref(crate::json_schema::NullableRef::AllowsNull)
+                .forced_spec_version(crate::json_schema::SpecVersion::Draft03)
+                .build();
+        let schema: Schema = Schema::new_from_str(document, &settings).unwrap();
+        let output: super::GenerateRustOutput =
+            generate_rust(&[schema], &default_settings()).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn openapi_nullable_reference_is_an_option() {
         let actual: String = generate_allowing_null_references(
             r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object","properties":{"name":{"type":"string"}}},"Pet":{"type":"object","required":["owner"],"properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true}}}}}}"##,

@@ -478,8 +478,9 @@ pub(crate) fn to_json_schema(
     let mut locations: Locations = Locations::of_components(container, &schemas);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
-        read_in: (schema_object == SchemaObject::Draft202012
-            && dialect.spec_version != schema_object.spec_version())
+        read_in: (dialect.strict_draft3()
+            || schema_object == SchemaObject::Draft202012
+                && dialect.spec_version != schema_object.spec_version())
         .then_some(dialect),
         container,
         names: schemas.keys().cloned().collect(),
@@ -1603,7 +1604,8 @@ fn component_reference(container: &str, name: &str) -> String {
 struct Rewrite {
     schema_object: SchemaObject,
     /// The dialect the schemas are read in when the document's `jsonSchemaDialect` or the settings
-    /// make it another draft than the Schema Object's: the positions it reads schemas at are
+    /// make it another draft than the Schema Object's (for `OpenAPI` 3.0 only strict draft 3,
+    /// whose `type`, `extends` and `disallow` hold schemas): the positions it reads schemas at are
     /// rewritten too, and it decides which id is a base.
     read_in: Option<Dialect>,
     /// Where the components are after the rewrite (`definitions`, `$defs`, or
@@ -1908,11 +1910,15 @@ impl Rewrite {
                 continue;
             };
             if self.schema_object == SchemaObject::Draft04 {
+                // Strict draft 3 has other keywords that reject `null` than 3.0's
+                // (`extends`, `disallow`), so there every nullable reference is wrapped: a spare
+                // `null` branch changes nothing.
                 let wrap_reference: bool = self.nullable_ref == NullableRef::AllowsNull
                     && map.get("nullable") == Some(&Value::Bool(true))
                     && is_reference_schema(map)
-                    && !self.reference_allows_null(map, base.map(|index| &bases[index]));
-                apply_nullable(map, wrap_reference);
+                    && (self.dialect.strict_draft3()
+                        || !self.reference_allows_null(map, base.map(|index| &bases[index])));
+                apply_nullable(map, wrap_reference.then(|| self.dialect.any_of_keyword()));
             }
             // OAS 3.1 §4.8.24.5: a Schema Object may name the OAS dialect in `$schema`; it is
             // Draft 2020-12 with the OAS vocabulary's annotations, which strict parsing accepts.
@@ -2235,12 +2241,12 @@ fn references(parts: &[InPlace<'_>], names: &BTreeSet<String>) -> bool {
 /// Reads `OpenAPI` 3.0's boolean `nullable` into `schema`'s `type`: `true` adds `"null"` to an
 /// explicit `type` (`OpenAPI` 3.0.3 §4.7.24.1: without `type` it has no effect). `enum` is left as
 /// written, so a nullable enum allows `null` only when it lists it. A `nullable` that is not a
-/// boolean is left as an unknown keyword. With `wrap_reference` (under
-/// [`NullableRef::AllowsNull`], for a reference that does not already allow `null`:
-/// [`Rewrite::reference_allows_null`]), `nullable: true` beside a `$ref` (whose siblings 3.0
-/// ignores) or beside an `allOf` holding only one `$ref` wraps the schema as
+/// boolean is left as an unknown keyword. With `wrap_reference`, a keyword whose schemas are
+/// alternatives (under [`NullableRef::AllowsNull`], for a reference that may not already allow
+/// `null`: [`Rewrite::reference_allows_null`]), `nullable: true` beside a `$ref` (whose siblings
+/// 3.0 ignores) or beside an `allOf` holding only one `$ref` wraps the schema as
 /// `{"anyOf": [<schema>, {"type": "null"}]}` instead.
-fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
+fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: Option<&str>) {
     let Some(&Value::Bool(nullable)) = schema.get("nullable") else {
         return;
     };
@@ -2248,12 +2254,14 @@ fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
     if !nullable {
         return;
     }
-    if wrap_reference && is_reference_schema(schema) {
+    if let Some(any_of) = wrap_reference
+        && is_reference_schema(schema)
+    {
         let inner: Map<String, Value> = std::mem::take(schema);
         let mut null: Map<String, Value> = Map::new();
         null.insert("type".to_string(), Value::String("null".to_string()));
         schema.insert(
-            "anyOf".to_string(),
+            any_of.to_string(),
             Value::Array(vec![Value::Object(inner), Value::Object(null)]),
         );
         return;
@@ -2322,12 +2330,15 @@ mod tests {
     };
     use crate::RefSiblings;
     use crate::json_pointer::JsonPointer;
+    use crate::json_schema::SpecVersion;
     use crate::json_schema::dialect::IntegerSemantics;
     use crate::json_schema::error::OpenApiError;
-    use crate::json_schema::registry::{Uri, parse_uri};
+    use crate::json_schema::json_schema::Schema;
+    use crate::json_schema::registry::{Registry, Uri, parse_uri};
     use crate::json_schema::settings::{
         InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
     };
+    use crate::validator::CompiledSchema;
     use serde_json::{Map, Value, json};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
@@ -2375,6 +2386,15 @@ mod tests {
 
     fn convert_error(document: Value, settings: &JsonSchemaSettings) -> OpenApiError {
         to_json_schema(document, settings).expect_err("not convertible")
+    }
+
+    /// [`allows_null`] with draft 3 forced on the document.
+    fn allows_null_draft_03() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_nullable_ref(NullableRef::AllowsNull)
+            .forced_spec_version(SpecVersion::Draft03)
+            .build()
     }
 
     #[test]
@@ -5757,6 +5777,67 @@ mod tests {
         .expect("converts");
         let expected: Value = json!({"$ref": "my api.json#/$defs/A%3CB%3E"});
         let actual: Value = document["components"]["schemas"]["P"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn forced_draft3_wraps_a_nullable_ref_in_its_type() {
+        let pet: Value = json!({"$ref": "#/components/schemas/Cat", "nullable": true});
+        let expected: Value = json!({"type": [{"$ref": "#/definitions/Cat"}, {"type": "null"}]});
+        let actual: Value = pet_30(&pet, &allows_null_draft_03());
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether `null`, `5` and `"s"` are valid against a nullable `$ref` to `target` with draft 3
+    /// forced on the document, then against its bundle.
+    fn nullable_ref_verdicts_in_draft3(target: &Value) -> [Vec<bool>; 2] {
+        let verdicts = |document: &Value, settings: &JsonSchemaSettings| {
+            let schema: Schema = Schema::new_from_serde_value(document, settings).expect("parse");
+            let registry: Registry<'_> = Registry::new(&schema).expect("build registry");
+            let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile");
+            let verdicts: Vec<bool> = [json!(null), json!(5), json!("s")]
+                .iter()
+                .map(|instance: &Value| compiled.is_valid(instance))
+                .collect();
+            (verdicts, registry.bundle().expect("bundle"))
+        };
+        let document: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "N": {"$ref": "#/components/schemas/T", "nullable": true},
+            "S": {"type": "string"},
+            "T": target
+        }}});
+        let mut settings: JsonSchemaSettings = allows_null_draft_03();
+        settings.openapi_schema = Some("N".to_string());
+        let (original, bundle): (Vec<bool>, Value) = verdicts(&document, &settings);
+        let plain: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .forced_spec_version(SpecVersion::Draft03)
+            .build();
+        [original, verdicts(&bundle, &plain).0]
+    }
+
+    #[test]
+    fn forced_draft3_nullable_ref_keeps_the_rules_of_its_target_and_allows_null() {
+        let string: Value = json!({"$ref": "#/components/schemas/S"});
+        // Every one accepts a string and not 5, and only some accept null.
+        let targets: [Value; 9] = [
+            json!({"type": "string"}),
+            json!({"type": "string", "nullable": true}),
+            json!({"type": ["string", "null"]}),
+            json!({"type": ["null", string]}),
+            json!({"enum": ["s"]}),
+            json!({"extends": [string]}),
+            json!({"type": "string", "nullable": true, "extends": string}),
+            json!({"disallow": ["integer", "null"]}),
+            json!({"$ref": "#/components/schemas/S", "nullable": true}),
+        ];
+        let expected: Vec<(&Value, [Vec<bool>; 2])> = targets
+            .iter()
+            .map(|target: &Value| (target, [(); 2].map(|()| vec![true, false, true])))
+            .collect();
+        let actual: Vec<(&Value, [Vec<bool>; 2])> = targets
+            .iter()
+            .map(|target: &Value| (target, nullable_ref_verdicts_in_draft3(target)))
+            .collect();
         assert_eq!(expected, actual);
     }
 }

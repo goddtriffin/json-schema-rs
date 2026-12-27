@@ -10,8 +10,9 @@
 //!
 //! A data keyword (`examples`, `enum`, `const`, `default`) is never entered as a whole, yet the
 //! registry reads a ref's target as a schema whatever holds it: the value a ref names exactly
-//! inside one (`#/examples/0`) is a schema, whose refs are refs too. The rest of the keyword,
-//! which no ref names, stays data and is left as written.
+//! inside one (`#/examples/0`) is a schema, whose refs are refs too, and so is an object with an
+//! id a ref passes through in any other data keyword ([`data_schema_depth`]). The rest of the
+//! keyword stays data and is left as written.
 //!
 //! The standalone has two readers, the 2020-12 model and the document in the target's dialect,
 //! and a `$ref` either one follows is rewritten ([`Reading`]). Refs and keywords inside nested
@@ -22,8 +23,8 @@ use super::REFERENCE_KEYWORDS;
 use super::dialect::{holds_list, subschema_position, table_defines, written_as};
 use super::ref_tails::is_kept;
 use super::resource_uri;
-use super::unknown_keywords::{RefPointers, is_opaque, value_in};
-use crate::json_schema::registry::is_schema_content;
+use super::unknown_keywords::{RefPointers, data_schema_depth, is_opaque, value_in};
+use crate::json_schema::registry::{has_id_in_effect, is_schema_content};
 use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -478,7 +479,14 @@ fn enter<'a>(
                 );
                 let place: usize = walk.child(holder, name);
                 (value, false, Found::Keyword(id), place, root)
-            } else if let Some((id, rest)) = refs.next_data_target() {
+            } else if let Some((id, rest)) =
+                refs.next_data_target(|id: usize, tokens: &[String]| {
+                    let keyword = &walk.data[id];
+                    data_schema_depth(&keyword.name, &keyword.value, tokens, |object| {
+                        has_id_in_effect(object, reading.model)
+                    })
+                })
+            {
                 let Some(value) = value_in(&walk.data[id].value, &rest).filter(|v| v.is_object())
                 else {
                     continue;
