@@ -4518,7 +4518,10 @@ as a separate document.
   so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
   value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
   conversion, which knows them all from the start, writes the result, since the definitions' names depend on
-  the order they are moved in. Rejected: one conversion for each link of the chain, which is quadratic.
+  the order they are moved in. Of several hidden resources or anchors with one name, a ref names the one the
+  second conversion meets first, so the first conversion keeps that order (`upgrade::Order`) for what it finds
+  out of turn. Otherwise it would move a schema the result has no ref to, and with it a second resource with
+  the same `$id`. Rejected: one conversion for each link of the chain, which is quadratic.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword

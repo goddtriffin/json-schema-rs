@@ -72,6 +72,7 @@ use crate::json_schema::{
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{Bound, Range};
+use std::rc::Rc;
 
 /// The prefix of the key under which the model holds a keyword of a standalone read in a draft
 /// 4-7 or 2019-09 target that the target's draft does not define, while 2020-12 does: an unknown
@@ -170,6 +171,34 @@ struct Pass {
     target: TargetDialect,
 }
 
+/// When a conversion that knows every lift from the start would walk something. Of several
+/// resources or anchors with one name, the first is the one named.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    /// Even for the standalone and then for each round of what its refs enter, and one more for
+    /// what is lifted out of those.
+    turn: usize,
+    /// How many lifts it is inside. The lifts of one turn are walked in the order they are queued,
+    /// so those inside another come after all that are not.
+    depth: usize,
+    /// Those lifts, the outermost first: the [`DroppedKeyword::index`] of each, and its location as
+    /// written.
+    lifts: Vec<(usize, Rc<str>)>,
+}
+
+impl Order {
+    /// The order of the lift of `location` out of the keyword dropped here at `index`.
+    fn lifted(&self, index: usize, location: &str) -> Rc<Self> {
+        let mut lifts: Vec<(usize, Rc<str>)> = self.lifts.clone();
+        lifts.push((index, Rc::from(location)));
+        Rc::new(Order {
+            turn: self.turn | 1,
+            depth: lifts.len(),
+            lifts,
+        })
+    }
+}
+
 /// One schema resource of the standalone (the standalone itself, or a nested `$id`).
 struct Unit {
     /// JSON Pointer of its root in the standalone as written.
@@ -178,8 +207,8 @@ struct Unit {
     converted: String,
     /// The resource it is embedded in.
     parent: Option<usize>,
-    /// The [`Walked::turn`] it was found in: the first of several with one URI is the one named.
-    turn: usize,
+    /// When it was found. Those of one walk are in the order they were found.
+    order: Rc<Order>,
     /// Its `$id` (draft-04 `id`), when it is a resource.
     id: Option<String>,
     /// The old place (relative to this resource) of every location recorded, and the new one.
@@ -199,6 +228,8 @@ struct Hidden {
     /// The JSON Pointer as written of the outermost resource root of the dropped value that holds
     /// it, or of the anchored subschema when there is none.
     lift: String,
+    /// When it was found.
+    order: Rc<Order>,
     /// The length of the location as written of the dropped keyword.
     keyword: usize,
 }
@@ -216,7 +247,7 @@ impl Unit {
             written,
             converted,
             parent,
-            turn: 0,
+            order: Rc::default(),
             id,
             moves: BTreeMap::new(),
             resources: BTreeMap::new(),
@@ -262,10 +293,10 @@ enum Region {
 #[derive(Default)]
 struct Walked {
     units: Vec<Unit>,
-    /// Which walk this is in the order of a conversion that knows every lift from the start: even
-    /// for the standalone and then for each round of what its refs enter, and one more for what is
-    /// lifted out of those, whenever that is found.
-    turn: usize,
+    /// The order of this walk.
+    order: Rc<Order>,
+    /// How many dropped keywords were found.
+    dropped: usize,
     lifts: VecDeque<Lift>,
     /// The value of each dropped keyword, by its location as written.
     drops: BTreeMap<String, DroppedKeyword>,
@@ -317,7 +348,9 @@ struct DroppedKeyword {
     unit: usize,
     /// The keyword's JSON Pointer before conversion, relative to its schema resource.
     old: String,
-    turn: usize,
+    /// When it was found, and how many dropped keywords were found before it.
+    order: Rc<Order>,
+    index: usize,
     value: Value,
 }
 
@@ -328,8 +361,7 @@ struct Lift {
     old: String,
     /// Its JSON Pointer in the standalone as written.
     written: String,
-    /// The [`Walked::turn`] its dropped keyword was found in.
-    turn: usize,
+    order: Rc<Order>,
     /// The subschema, as written.
     value: Value,
 }
@@ -738,7 +770,10 @@ fn follow_refs(
             continue;
         }
         turn += 2;
-        walked.turn = turn;
+        walked.order = Rc::new(Order {
+            turn,
+            ..Order::default()
+        });
         enter(root, reached, pass, lifted, walked);
     }
 }
@@ -928,12 +963,7 @@ fn queue_wanted(wanted: &BTreeSet<String>, lifted: &BTreeSet<String>, walked: &m
             && !is_lifted_above(lifted, location, keyword.len())
         {
             let tail: &str = &location[keyword.len()..];
-            walked.lifts.extend(lift(
-                &drop.value,
-                tail,
-                [&drop.old, location],
-                (drop.unit, drop.turn),
-            ));
+            walked.lifts.extend(lift(drop, tail, location));
         }
     }
 }
@@ -1190,7 +1220,7 @@ fn walk(
 /// from `known_refs` on.
 fn record_walk(start: String, known: usize, known_refs: usize, walked: &mut Walked) {
     for unit in &mut walked.units[known..] {
-        unit.turn = walked.turn;
+        unit.order = Rc::clone(&walked.order);
     }
     let found: Range<usize> = known_refs..walked.refs.len();
     walked.found.entry(start).or_default().push(found);
@@ -1218,18 +1248,23 @@ fn keep_dropped(
     walked: &mut Walked,
 ) {
     let [old, written] = paths;
-    let turn: usize = walked.turn;
-    queue_lifts(&dropped, paths, (unit, turn), lifted, &mut walked.lifts);
     scan_dropped(&dropped, written, unit, dialect, lifted, walked);
     for (key, value) in dropped {
         let token: String = escape_pointer_token(&key);
+        let location: String = format!("{written}/{token}");
         let keyword: DroppedKeyword = DroppedKeyword {
             unit,
             old: format!("{old}/{token}"),
-            turn,
+            order: Rc::clone(&walked.order),
+            index: walked.dropped,
             value,
         };
-        walked.drops.insert(format!("{written}/{token}"), keyword);
+        walked.dropped += 1;
+        for target in outermost_under(lifted, &location) {
+            let tail: &str = &target[location.len()..];
+            walked.lifts.extend(lift(&keyword, tail, target));
+        }
+        walked.drops.insert(location, keyword);
     }
 }
 
@@ -1340,7 +1375,7 @@ fn push_children<'a>(
 /// walks it there.
 fn place_lifts(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>, walked: &mut Walked) {
     while let Some(lift) = walked.lifts.pop_front() {
-        walked.turn = lift.turn | 1;
+        walked.order = lift.order;
         let resource: String = walked.units[lift.unit].converted.clone();
         let Some(new) = insert_definition(root, &resource, &lift.old, lift.value) else {
             continue;
@@ -1363,46 +1398,18 @@ fn place_lifts(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>, walked: 
     }
 }
 
-/// Queues each subschema of the `dropped` keywords of the schema object at `paths` (old, as
-/// written, as in [`Node`]) whose location as written is among the outermost of `lifted`. `place`
-/// is the object's unit and the [`Walked::turn`].
-fn queue_lifts(
-    dropped: &[(String, Value)],
-    paths: [&str; 2],
-    place: (usize, usize),
-    lifted: &BTreeSet<String>,
-    lifts: &mut VecDeque<Lift>,
-) {
-    let [old, written] = paths;
-    for (key, value) in dropped {
-        let token: String = escape_pointer_token(key);
-        let prefix: String = format!("{written}/{token}");
-        for target in outermost_under(lifted, &prefix) {
-            let tail: &str = &target[prefix.len()..];
-            lifts.extend(lift(
-                value,
-                tail,
-                [&format!("{old}/{token}"), target],
-                place,
-            ));
-        }
-    }
-}
-
-/// The lift of the subschema `tail` below the `value` of a dropped keyword: `paths` are the
-/// keyword's location (old, as in [`Node`]) and the subschema's own as written, and `place` the
-/// keyword's unit and [`Walked::turn`]. `None` when it is no schema.
-fn lift(value: &Value, tail: &str, paths: [&str; 2], place: (usize, usize)) -> Option<Lift> {
-    let [old, written] = paths;
-    let (unit, turn): (usize, usize) = place;
-    let value: &Value = value
+/// The lift of the subschema `tail` below the value of the dropped `keyword`, at `location` as
+/// written. `None` when it is no schema.
+fn lift(keyword: &DroppedKeyword, tail: &str, location: &str) -> Option<Lift> {
+    let value: &Value = keyword
+        .value
         .pointer(tail)
         .filter(|found: &&Value| found.is_object() || found.is_boolean())?;
     Some(Lift {
-        unit,
-        old: format!("{old}{tail}"),
-        written: written.to_string(),
-        turn,
+        unit: keyword.unit,
+        old: format!("{}{tail}", keyword.old),
+        written: location.to_string(),
+        order: keyword.order.lifted(keyword.index, location),
         value: value.clone(),
     })
 }
@@ -1441,6 +1448,7 @@ fn scan_dropped(
                 units.push(Unit {
                     dropped: Some(Hidden {
                         lift: outermost.clone(),
+                        order: Rc::clone(&walked.order),
                         keyword,
                     }),
                     ..Unit::new(at.clone(), String::new(), Some(here), Some(id))
@@ -1476,6 +1484,7 @@ fn scan_dropped(
                         at.clone(),
                         Hidden {
                             lift: lift.clone(),
+                            order: Rc::clone(&walked.order),
                             keyword,
                         },
                     ));
@@ -2003,7 +2012,8 @@ fn dropped_anchor(
         .anchors
         .get(name)?
         .iter()
-        .find(|(at, hidden): &&(String, Hidden)| !is_lifted(lifted, at, hidden.keyword))
+        .filter(|(at, hidden): &&(String, Hidden)| !is_lifted(lifted, at, hidden.keyword))
+        .min_by_key(|(_, hidden): &&(String, Hidden)| &hidden.order)
         .map(|(_, hidden): &(String, Hidden)| hidden.lift.clone())
 }
 
@@ -2128,7 +2138,7 @@ impl Resources {
             .iter()
             .copied()
             .filter(|&unit: &usize| self.is_current(unit, units, lifted))
-            .min_by_key(|&unit: &usize| units[unit].turn)
+            .min_by_key(|&unit: &usize| &units[unit].order)
     }
 
     /// The outermost root (as written) of a resource inside a dropped value that holds the JSON
@@ -6152,6 +6162,26 @@ mod tests {
                 {"items": {"$ref": "#/dependentSchemas/a/dependentSchemas/b/x/y"}}
             ]
         }));
+        assert_eq!(expected, actual);
+    }
+
+    /// Moving `contains` finds the second resource before `allOf` is moved, whose resource is the
+    /// first even so: the second stays hidden, and no two schemas share the `$id`.
+    #[test]
+    fn a_ref_to_an_id_two_hidden_schemas_share_moves_only_the_one_that_comes_first() {
+        let expected: Vec<&str> = vec!["not-allOf-0", "not-contains"];
+        let standalone: Value = json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "not": {
+                "$ref": "#/not/contains",
+                "allOf": [{"$id": "http://e.x/a#"}],
+                "contains": {
+                    "$ref": "http://e.x/a",
+                    "if": {"$id": "http://e.x/a#", "type": "array"}
+                }
+            }
+        });
+        let actual: Vec<String> = definition_names(&standalone);
         assert_eq!(expected, actual);
     }
 
