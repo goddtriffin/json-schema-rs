@@ -5700,7 +5700,11 @@ dialect and setting.
   with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
   `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
   reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
-  keep their written text: only `generic_name`, which cuts every path to its last segment, reads it.
+  are not lowered, since they may be types with no schema: one written as a path without arguments takes
+  the full path it names, so `Plain` and `self::Plain` are one type, and any other (`Vec<Plain>`, an
+  alias) keeps its written text without `r#`. `generic_name` cuts every path to its last segment, so the
+  text mostly gives the derive's name; it differs where only the text shows (an alias's own name, two
+  spellings of one `Vec<Plain>` as two definitions).
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,

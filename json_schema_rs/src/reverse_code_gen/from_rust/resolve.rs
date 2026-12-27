@@ -29,12 +29,13 @@ use json_schema_rs_reverse_core::reader::read_source_model;
 use json_schema_rs_reverse_core::source::{
     DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
 };
-use proc_macro2::{Delimiter, Span, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use serde_json::{Map, Number, Value};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Expr, GenericArgument, GenericParam, Lit, PathArguments, Type, TypePath};
 
@@ -1020,17 +1021,24 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     }
 
     /// The type name of an argument that needs no schema (a hasher, a marker): a bound
-    /// parameter's own name, else the argument as written. Its name must still be one the file
+    /// parameter's own name, else [`Self::unread_name`]. Its name must still be one the file
     /// declares or imports.
     fn arg_text(&mut self, arg: &GenericArgument, env: &Env) -> String {
-        if let GenericArgument::Type(Type::Path(path)) = arg
+        let GenericArgument::Type(ty) = arg else {
+            return unraw_text(arg);
+        };
+        if let Type::Path(path) = ty
             && let Some(ident) = path.path.get_ident()
         {
             let name: [String; 1] = [unraw(ident)];
             match env.param(&name[0]) {
                 Some(Arg::Type(node)) => return self.name_of(node).to_owned(),
                 Some(Arg::Const(_)) => {}
-                None if name[0] == "Self" => {}
+                None if name[0] == "Self" => {
+                    if let Some(node) = env.self_node {
+                        return self.name_of(node).to_owned();
+                    }
+                }
                 None => {
                     if self.names.resolve(&name, false, env.scope)
                         == Resolved::Missing(Missing::Unknown)
@@ -1040,7 +1048,38 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 }
             }
         }
-        token_text(arg)
+        self.unread_name(ty, env)
+    }
+
+    /// The type name of `ty`, which no schema is read from, so it is not lowered: the full path of
+    /// a type written without arguments, however its path is spelled, else the text without `r#`.
+    fn unread_name(&self, ty: &Type, env: &Env) -> String {
+        if let Type::Path(TypePath {
+            qself: None, path, ..
+        }) = ty
+            && path
+                .segments
+                .iter()
+                .all(|segment| segment.arguments.is_none())
+        {
+            let segments: Vec<String> = path_segments(path);
+            let leading_colon: bool = path.leading_colon.is_some();
+            if leading_colon || (segments[0] != "Self" && env.param(&segments[0]).is_none()) {
+                match self.names.resolve(&segments, leading_colon, env.scope) {
+                    Resolved::Item(item) => {
+                        let source = &self.file.items[item];
+                        return self.item_path(source.scope, &source.input.ident);
+                    }
+                    Resolved::Extern(path) => {
+                        if let Some(Entry::Type(name, _)) = extern_entry(&path) {
+                            return name.into_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        unraw_text(ty)
     }
 
     /// The node of a type argument.
@@ -1427,9 +1466,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             return node;
         }
         let kept: Vec<SourceDiagnostic> = each_once(self.diagnostics.split_off(mark));
+        let type_name: String = self.unread_name(ty, env);
         let id: NodeId = self.graph.nodes.len();
         self.graph.nodes.push(Node {
-            type_name: token_text(ty),
+            type_name,
             reads_absent: false,
             kind: Kind::Phantom,
         });
@@ -2251,6 +2291,24 @@ pub(super) fn token_text<T: ToTokens>(tokens: &T) -> String {
         out.push(c);
     }
     out
+}
+
+/// [`token_text`] with every identifier without `r#`, as `type_name` prints it.
+fn unraw_text<T: ToTokens>(tokens: &T) -> String {
+    /// The parser's nesting guard bounds the recursion.
+    fn unraw_all(tokens: TokenStream) -> TokenStream {
+        tokens
+            .into_iter()
+            .map(|token: TokenTree| match token {
+                TokenTree::Ident(ident) => TokenTree::Ident(ident.unraw()),
+                TokenTree::Group(group) => {
+                    TokenTree::Group(Group::new(group.delimiter(), unraw_all(group.stream())))
+                }
+                other => other,
+            })
+            .collect()
+    }
+    token_text(&unraw_all(tokens.to_token_stream()))
 }
 
 /// A literal's text as `concat!` writes it.

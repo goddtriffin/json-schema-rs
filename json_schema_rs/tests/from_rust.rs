@@ -509,6 +509,59 @@ mod compiled {
             assert_eq!(expected, actual);
         }
 
+        compiled_and_text! {
+            UNREAD;
+            pub struct r#in;
+            pub struct r#dyn;
+            pub mod r#ref {
+                pub struct r#dyn;
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Marked<M> { m: std::marker::PhantomData<M> }
+            #[derive(ToJsonSchema)]
+            pub struct Unread {
+                marker: Wrap<std::marker::PhantomData<r#in>>,
+                marker_by_path: Wrap<std::marker::PhantomData<self::r#in>>,
+                nested_marker: Wrap<std::marker::PhantomData<(u8, [r#in; 2])>>,
+                set: Wrap<std::collections::HashSet<u8, r#dyn>>,
+                set_by_path: Wrap<std::collections::HashSet<u8, self::r#dyn>>,
+                other_set: Wrap<std::collections::HashSet<u8, r#ref::r#dyn>>,
+                map: Wrap<std::collections::HashMap<String, u8, r#dyn>>,
+                marked: Marked<r#dyn>,
+            }
+        }
+
+        #[test]
+        fn raw_identifiers_in_arguments_without_a_schema_are_named_as_the_derive_names_them() {
+            assert_parity::<Unread>(UNREAD, module_path!(), Some("Unread"));
+        }
+
+        #[test]
+        fn arguments_without_a_schema_are_named_without_the_raw_prefix() {
+            let written: GeneratedSchema = SchemaGenerator::default()
+                .into_root_schema_for::<Unread>()
+                .expect("schema");
+            let document: Value = written.to_value();
+            let expected: Vec<&str> = vec![
+                "Marked_for_dyn",
+                "Wrap_for_HashMap_for_String_and_u8_and_dyn",
+                "Wrap_for_HashSet_for_u8_and_dyn0",
+                "Wrap_for_HashSet_for_u8_and_dyn1",
+                "Wrap_for_PhantomData_for_Tuple_of_u8_and_Array_of_in_and_2",
+                "Wrap_for_PhantomData_for_in",
+            ];
+            let mut actual: Vec<&str> = document["$defs"]
+                .as_object()
+                .expect("definitions")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(expected, actual);
+        }
+
         /// Names its definition `type` itself, as a raw identifier's is named.
         struct NamedType;
 
@@ -546,6 +599,35 @@ mod compiled {
             ]);
             let actual: Value = json!([document["properties"], document["$defs"]]);
             assert_eq!(expected, actual);
+        }
+    }
+
+    mod unread_arguments {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            pub struct Plain;
+            pub mod inner {
+                pub struct Plain;
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Holder {
+                name: Wrap<std::marker::PhantomData<Plain>>,
+                path: Wrap<std::marker::PhantomData<self::Plain>>,
+                other: Wrap<std::marker::PhantomData<inner::Plain>>,
+                itself: Wrap<std::marker::PhantomData<Holder>>,
+                itself_as_self: Wrap<std::marker::PhantomData<Self>>,
+                std_name: Wrap<std::marker::PhantomData<String>>,
+                std_path: Wrap<std::marker::PhantomData<std::string::String>>,
+            }
+        }
+
+        #[test]
+        fn a_marker_is_one_type_however_its_path_is_spelled() {
+            assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
         }
     }
 
