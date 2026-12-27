@@ -30,9 +30,10 @@ use super::dialect::{
 };
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, is_opaque, tokens_of, value_in};
+use super::unknown_keywords::{RefPointers, data_schema_depth, is_opaque, tokens_of, value_in};
 use super::upgrade::{inert_original, is_model_schema_content};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::registry::has_id_in_effect;
 use crate::json_schema::{Dialect, SubschemaPosition};
 use serde_json::{Map, Value};
 use std::cell::RefCell;
@@ -330,7 +331,14 @@ impl<'d> Document<'d> {
                     in_unknown: true,
                     schema: false,
                 }
-            } else if let Some((id, rest)) = walk.refs.next_data_target() {
+            } else if let Some((id, rest)) =
+                walk.refs.next_data_target(|id: usize, tokens: &[String]| {
+                    let keyword: &Deferred<'d> = &walk.data[id];
+                    data_schema_depth(keyword.keyword, keyword.value, tokens, |object| {
+                        has_id_in_effect(object, keyword.source.dialect)
+                    })
+                })
+            {
                 let keyword: &Deferred<'d> = &walk.data[id];
                 let Some(value) = value_in(keyword.value, &rest).filter(|value| value.is_object())
                 else {

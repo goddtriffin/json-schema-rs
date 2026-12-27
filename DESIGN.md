@@ -4547,13 +4547,18 @@ as a separate document.
   - Draft 4 ignores a `$id`, but the model and the document both hold it as the identifier, so the walks read
     the refs below it from there too (`upgrade::named_resource`). `ref_tails` also restores the inert keys in
     a ref it cannot resolve.
-  - A ref that names a value inside a data keyword (`#/default`, `#/enum/0`) makes that value a schema. Its
+  - A ref that names a value inside a data keyword (`#/default`, `#/enum/0`) makes that value a schema, or,
+    outside `enum`, `const`, `default` and `examples`, the outermost object with an id it passes through. Its
     refs are rewritten in the model and mapped back in the document. Its keywords stay as written, since the
     same value is still data, so what the target reads differently (`const` in draft 4, `dependentRequired` and
     `dependentSchemas` in drafts 4 to 7, an array `items` below 2020-12, a keyword beside a `$ref` in drafts 4
     to 7) reads as 2020-12 in `schema()`, while `to_value()` agrees with the standalone. An entry of an unknown
     keyword that is named like a data keyword (`#/foo/default`, `#/dependentSchemas/const` in drafts 4 to 7)
     counts as one. Data no ref names is untouched.
+  - In drafts 4 to 7 the identifiers of that schema, and those on the way to it, are spelled for the model
+    there: a `$id` the target ignores is dropped, and a draft 4 `id` gets an equal `$id` beside it
+    (`upgrade::spell_model_id`). A value of the wrong kind for its keyword (`{"allOf": {...}}`) is not walked,
+    so a `$id` a `$ref` hides there is still a base in `schema()`.
   - A standalone's own `$id` (draft 4 `id`) places it, so a ref may name it by that URI (`urn:s#/items/0`). A
     ref that names a resource only because of where the document was loaded from is left as written.
   - In a standalone that holds such a keyword, what a ref enters spells its identifiers as the model reads
@@ -4846,8 +4851,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 - **A value a ref names inside a data keyword is a schema** (`#/examples/0`, `#/$defs/H/enum/0`), since the
   registry reads a ref's target as a schema whatever holds it, so its refs are rewritten like any schema's: into
   the hoisted entries when inlined, through moved keywords (`$defs` to `definitions`) in the converted document.
-  Only the exact value a ref names is entered (`RefPointers::add_data_keyword`), never the whole keyword: the
-  rest of `examples`, `enum`, `const` or `default` stays data and is left as written. Inside the named value,
+  Only that value is entered (`RefPointers::add_data_keyword`), never the whole keyword: the rest of `examples`,
+  `enum`, `const` or `default` stays data and is left as written. In any other keyword, a ref through an object
+  with an id enters that object instead, whole, as the registry does (`data_schema_depth`). Inside the value,
   keywords are read as inside a schema of an entered unknown keyword. The walks register a data keyword only when
   its value is an object or a list holding one (or a list), so documents without such data pay nothing.
   A data keyword inside an entered unknown keyword or a named value is read once that value is entered, by

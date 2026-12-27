@@ -28793,6 +28793,70 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The verdicts on `{"p": 1}` and `{"p": "s"}` of a standalone whose only ref into a map entry
+    /// passes through it to its `items`, a `$ref` to `#/definitions/t`: an integer in the entry, a
+    /// string at the root. One row for each name of the entry (all name keywords that hold no
+    /// schema) and target, where `identifier` gives the keywords the entry has besides.
+    fn verdicts_through_entry_named_like_a_keyword(
+        identifier: fn(TargetDialect) -> serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
+        let targets: Vec<(TargetDialect, &str, bool)> = draft_04_to_07_verdict_targets();
+        let mut verdicts: Vec<Vec<Vec<bool>>> = Vec::new();
+        for name in ["type", "title", "format"] {
+            for (dialect, schema_uri, _) in &targets {
+                let mut entry: serde_json::Value = identifier(*dialect);
+                entry["definitions"] = serde_json::json!({"t": {"type": "integer"}});
+                entry["items"] = serde_json::json!({"$ref": "#/definitions/t"});
+                verdicts.push(standalone_model_and_document_verdicts(
+                    *dialect,
+                    schema_uri,
+                    &serde_json::json!({
+                        "definitions": {"t": {"type": "string"}},
+                        "foo": {name: entry},
+                        "properties": {"p": {"$ref": format!("#/foo/{name}/items")}}
+                    }),
+                    &[serde_json::json!({"p": 1}), serde_json::json!({"p": "s"})],
+                ));
+            }
+        }
+        verdicts
+    }
+
+    /// The identifier of an entry named like a keyword is the base of the refs in it, though a ref
+    /// only passes through the entry.
+    #[test]
+    fn a_ref_below_a_resource_named_like_a_keyword_keeps_its_verdicts_on_drafts_04_to_07() {
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 3]; 3 * draft_04_to_07_verdict_targets().len()];
+        let actual: Vec<Vec<Vec<bool>>> =
+            verdicts_through_entry_named_like_a_keyword(|dialect: TargetDialect| {
+                let keyword: &str = if dialect == TargetDialect::Draft04 {
+                    "id"
+                } else {
+                    "$id"
+                };
+                serde_json::json!({keyword: "https://e.com/sub/"})
+            });
+        assert_eq!(expected, actual);
+    }
+
+    /// An `$id` the draft ignores (any in draft 4, one beside a `$ref` in drafts 6 and 7) is no
+    /// base in any reading.
+    #[test]
+    fn an_ignored_id_of_an_entry_named_like_a_keyword_is_no_base_on_drafts_04_to_07() {
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![false, true]; 3]; 3 * draft_04_to_07_verdict_targets().len()];
+        let actual: Vec<Vec<Vec<bool>>> =
+            verdicts_through_entry_named_like_a_keyword(|dialect: TargetDialect| {
+                if dialect == TargetDialect::Draft04 {
+                    serde_json::json!({"$id": "https://e.com/sub/"})
+                } else {
+                    serde_json::json!({"$id": "https://e.com/sub/", "$ref": "#/definitions/t"})
+                }
+            });
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn a_false_schema_under_an_unknown_keyword_keeps_its_verdicts_on_every_target() {
         let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[false, true]);

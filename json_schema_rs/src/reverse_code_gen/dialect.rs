@@ -16,10 +16,11 @@ use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
 use super::ref_tails::is_kept;
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, is_opaque, tokens_of};
+use super::unknown_keywords::{RefPointers, data_schema_depth, is_opaque, tokens_of};
 use super::upgrade::{inert_original, is_inert_keyword, is_model_schema_content};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::draft3;
+use crate::json_schema::registry::has_id_in_effect;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
     SubschemaPosition, embedded_spec_version,
@@ -533,7 +534,21 @@ impl<'a> Converter<'a> {
             let (keyword, rest, schema): (&Deferred, String, bool) =
                 if let Some(id) = self.refs.next_entered() {
                     (&deferred[id], String::new(), false)
-                } else if let Some((id, rest)) = self.refs.next_data_target() {
+                } else if let Some((id, rest)) =
+                    self.refs.next_data_target(|id: usize, tokens: &[String]| {
+                        let keyword: &Deferred = &data[id];
+                        let value: Option<&Value> = match &keyword.piece {
+                            None => Some(&*body),
+                            Some(name) => definitions.get(name),
+                        }
+                        .and_then(|piece: &Value| piece.pointer(&keyword.inner));
+                        value.map_or(tokens.len(), |value: &Value| {
+                            data_schema_depth(&keyword.keyword, value, tokens, |object| {
+                                has_id_in_effect(object, keyword.source.dialect)
+                            })
+                        })
+                    })
+                {
                     let mut below: String = String::new();
                     for token in &rest {
                         below.push('/');

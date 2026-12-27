@@ -61,11 +61,11 @@ use super::error::ReverseCodeGenError;
 use super::ref_tails::is_kept;
 use super::resource_uri::{self, Placed, place, placeholder_bases, placeholder_depth};
 use super::settings::TargetDialect;
-use super::unknown_keywords::is_opaque;
+use super::unknown_keywords::{data_schema_depth, is_opaque, tokens_of};
 use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::draft3;
-use crate::json_schema::registry::{is_schema_content, names_schema_container};
+use crate::json_schema::registry::{has_id_in_effect, is_schema_content, names_schema_container};
 use crate::json_schema::{
     Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
 };
@@ -220,6 +220,8 @@ struct Unit {
     /// The plain-name anchors it declares inside dropped values, each with where it is declared
     /// and what a ref naming it lifts.
     anchors: BTreeMap<String, Vec<(String, Hidden)>>,
+    /// Whether an identifier it holds in data was spelled for the model ([`spell_model_id`]).
+    respelled: bool,
 }
 
 /// What a ref to something inside a dropped value lifts.
@@ -235,11 +237,14 @@ struct Hidden {
 }
 
 impl Unit {
-    /// Whether a location of this resource moved or was dropped.
-    fn moved(&self) -> bool {
-        self.moves
-            .iter()
-            .any(|(old, moved): (&String, &Moved)| *moved != Moved::To(old.clone()))
+    /// Whether the conversion changed this resource: a location moved or was dropped, or an
+    /// identifier was respelled.
+    fn changed(&self) -> bool {
+        self.respelled
+            || self
+                .moves
+                .iter()
+                .any(|(old, moved): (&String, &Moved)| *moved != Moved::To(old.clone()))
     }
 
     fn new(written: String, converted: String, parent: Option<usize>, id: Option<String>) -> Self {
@@ -253,6 +258,7 @@ impl Unit {
             resources: BTreeMap::new(),
             dropped: None,
             anchors: BTreeMap::new(),
+            respelled: false,
         }
     }
 }
@@ -271,8 +277,9 @@ struct Node<'a> {
     /// Index of its schema resource.
     unit: usize,
     region: Region,
-    /// Whether it lies in a value a ref names inside a data keyword. The converter leaves data as
-    /// written, so nothing is renamed there; only its refs are followed.
+    /// Whether it lies in a value a ref makes a schema inside a data keyword. The converter leaves
+    /// data as written, so no keyword is renamed there: only its refs are followed, and its
+    /// identifiers spelled for the model ([`spell_model_id`]).
     in_data: bool,
 }
 
@@ -281,7 +288,7 @@ struct Node<'a> {
 enum Region {
     /// Outside every unknown keyword.
     Document,
-    /// A schema inside an unknown keyword a ref enters, or in a value a ref names inside a data
+    /// A schema inside an unknown keyword a ref enters, or in a value a ref makes one inside a data
     /// keyword.
     Entered,
     /// A value inside an unknown keyword a ref enters: a schema when its content says so
@@ -320,9 +327,12 @@ struct Enterable {
     written: String,
     converted: String,
     unit: usize,
-    /// Whether it is a data keyword, of which a ref makes only the value it names a schema. A ref
-    /// into an unknown keyword enters its whole value.
+    /// Whether it is a data keyword, of which a ref makes only the value it leads to a schema
+    /// ([`data_schema_depth`]). A ref into an unknown keyword enters its whole value.
     data: bool,
+    /// The JSON Pointer below a data keyword's value of the value a ref names, empty before one
+    /// does.
+    named: String,
     /// Whether it is an opaque keyword ([`is_opaque`]), walked already: a ref into it enters every
     /// unknown keyword below it.
     opaque: bool,
@@ -330,16 +340,35 @@ struct Enterable {
 }
 
 impl Enterable {
-    /// The value a ref makes readable, `rest` (a JSON Pointer) below this keyword's own value.
+    /// This data keyword, entered by a ref that names the value `rest` (a JSON Pointer) below its
+    /// own.
     fn at(&self, rest: &str) -> Self {
-        let below = |location: &str| -> String { format!("{location}{rest}") };
         Enterable {
-            old: below(&self.old),
-            new: below(&self.new),
-            written: below(&self.written),
-            converted: below(&self.converted),
-            ..*self
+            named: rest.to_string(),
+            ..self.clone()
         }
+    }
+
+    /// The keyword.
+    fn name(&self) -> String {
+        tokens_of(&self.converted).pop().unwrap_or_default()
+    }
+
+    /// The JSON Pointer, below its value `value`, of what the ref that names [`Self::named`] makes
+    /// a schema in `pass`.
+    fn entered(&self, value: &Value, pass: Pass) -> &str {
+        let depth: usize = data_schema_depth(
+            &self.name(),
+            value,
+            &tokens_of(&self.named),
+            |object: &Map<String, Value>| has_id_in_effect(object, pass.dialect),
+        );
+        self.named
+            .match_indices('/')
+            .nth(depth)
+            .map_or(self.named.as_str(), |(end, _): (usize, &str)| {
+                &self.named[..end]
+            })
     }
 }
 
@@ -532,8 +561,9 @@ pub(super) fn hold_inert_keywords(
 }
 
 /// The first reserved key ([`inert_original`]) of any object in `value`, at any depth, and
-/// whether any holds a keyword inert for `target`, or one a `$ref` hides in its `dialect`: a cheap
-/// check that spares the walk of a schema with nothing to rewrite.
+/// whether any holds a keyword inert for `target`, one a `$ref` hides in its `dialect`, or an
+/// identifier the model reads otherwise: a cheap check that spares the walk of a schema with nothing
+/// to rewrite.
 fn scan_for_inert(
     value: &Value,
     target: TargetDialect,
@@ -546,6 +576,7 @@ fn scan_for_inert(
         match value {
             Value::Object(object) => {
                 let hides: bool = hides_ref_siblings(object, dialect);
+                inert |= misspells_model_id(object, dialect);
                 for (key, child) in object {
                     if inert_original(target, key).is_some() {
                         return (Some(key.clone()), inert);
@@ -585,7 +616,7 @@ fn rewrite(
         let known: usize = lifted.len();
         let (units, found): (Vec<Unit>, Vec<Found>) =
             convert(&mut value, original, pass, &mut lifted);
-        if rewrite != Rewrite::OwnDraft && !units.iter().any(Unit::moved) {
+        if rewrite != Rewrite::OwnDraft && !units.iter().any(Unit::changed) {
             return Vec::new();
         }
         if lifted.len() == known {
@@ -661,7 +692,8 @@ fn convert(
 ///
 /// Outside [`Rewrite::OwnDraft`] that is, as the registry reads it (see
 /// [`super::unknown_keywords`]), the value of each unknown keyword a ref resolves into, those held
-/// inert included, and each value a ref names inside a data keyword, where nothing is renamed.
+/// inert included, and each value a ref makes a schema inside a data keyword
+/// ([`data_schema_depth`]), where no keyword is renamed.
 /// Once no ref enters more, each dropped subschema a ref names is added to `lifted` and lifted.
 ///
 /// Each ref is resolved to the one location it names. The converter, which writes back what is
@@ -786,29 +818,30 @@ fn enter(
     lifted: &BTreeSet<String>,
     walked: &mut Walked,
 ) {
-    for Enterable {
-        old,
-        new,
-        written,
-        converted,
-        unit,
-        data,
-        in_data,
-        opaque: _,
-    } in reached
-    {
-        let Some(value) = root
-            .pointer_mut(&converted)
+    for keyword in reached {
+        let Some(value) = root.pointer_mut(&keyword.converted) else {
+            continue;
+        };
+        let (unit, data, in_data): (usize, bool, bool) =
+            (keyword.unit, keyword.data, keyword.in_data);
+        let below: &str = keyword.entered(value, pass);
+        if pass.rewrite == Rewrite::Inert && data {
+            // Ids the draft ignores on the way, which the model would read.
+            walked.units[unit].respelled |= drop_ignored_ids(value, &keyword, below);
+        }
+        let Some(value) = value
+            .pointer_mut(below)
             .filter(|value: &&mut Value| !data || value.is_object())
         else {
             continue;
         };
+        let at = |location: &str| -> String { format!("{location}{below}") };
         let node: Node<'_> = Node {
             value,
-            old,
-            new,
-            written,
-            converted,
+            old: at(&keyword.old),
+            new: at(&keyword.new),
+            written: at(&keyword.written),
+            converted: at(&keyword.converted),
             unit,
             region: if data {
                 Region::Entered
@@ -1163,6 +1196,9 @@ fn walk(
                 object.remove("$schema");
             }
         }
+        if rewrite == Rewrite::Inert && in_data {
+            walked.units[unit].respelled |= spell_model_id(object, dialect);
+        }
         let (unit, old, new): (usize, String, String) =
             match named_resource(object, pass).filter(|_| !root_node) {
                 Some(id) => {
@@ -1176,14 +1212,8 @@ fn walk(
         if rewrite != Rewrite::OwnDraft {
             walked.refs.extend(refs_of(object, &converted, unit));
         }
-        // `inline_subschema` reads identifiers outside entered values only: here, one beside a
-        // `$ref` that hides it is dropped, and a draft-4 `id` is spelled `$id`.
         if rewrite == Rewrite::Inert && region != Region::Document && !in_data {
-            if hides_ref_siblings(object, dialect) {
-                object.remove(dialect.id_keyword());
-            } else {
-                name_embedded_resource_by_model_id(object, dialect);
-            }
+            spell_entered_id(object, dialect);
         }
         let changes: Changes = if in_data {
             Changes::default()
@@ -1313,6 +1343,7 @@ fn push_children<'a>(
                     converted,
                     unit,
                     data,
+                    named: String::new(),
                     in_data,
                     opaque: false,
                 });
@@ -1336,6 +1367,7 @@ fn push_children<'a>(
                 converted: converted.clone(),
                 unit,
                 data: false,
+                named: String::new(),
                 in_data,
                 opaque: true,
             });
@@ -1681,6 +1713,80 @@ fn name_embedded_resource_by_model_id(object: &mut Map<String, Value>, dialect: 
     }
     if let Some(id) = object.remove(keyword) {
         object.insert("$id".to_string(), id);
+    }
+}
+
+/// Spells the identifier of `object`, a schema in an unknown keyword a ref enters, for the model:
+/// one beside a `$ref` that hides it is dropped, and a draft-4 `id` becomes `$id`.
+/// `inline_subschema` does so only outside entered values.
+fn spell_entered_id(object: &mut Map<String, Value>, dialect: Dialect) {
+    if hides_ref_siblings(object, dialect) {
+        object.remove(dialect.id_keyword());
+    } else {
+        name_embedded_resource_by_model_id(object, dialect);
+    }
+}
+
+/// The `$id` with which the model reads `object`, a schema in data, as `dialect` does: draft 4's
+/// `id`, and none beside a `$ref` that hides it.
+fn model_id(object: &Map<String, Value>, dialect: Dialect) -> Option<&str> {
+    if hides_ref_siblings(object, dialect) {
+        return None;
+    }
+    let keyword: &str = dialect.id_keyword();
+    object
+        .get(keyword)
+        .and_then(Value::as_str)
+        .filter(|id: &&str| keyword == "$id" || resource_uri::starts_resource(id))
+}
+
+/// Whether the model reads another identifier in `object` than `dialect` does.
+fn misspells_model_id(object: &Map<String, Value>, dialect: Dialect) -> bool {
+    object.get("$id").and_then(Value::as_str) != model_id(object, dialect)
+}
+
+/// Gives `object`, a schema in data, the `$id` the model needs ([`model_id`]), and returns whether
+/// that changed it. A draft-4 `id` stays beside it, since the converter leaves data as written.
+fn spell_model_id(object: &mut Map<String, Value>, dialect: Dialect) -> bool {
+    if !misspells_model_id(object, dialect) {
+        return false;
+    }
+    match model_id(object, dialect).map(str::to_string) {
+        Some(id) => {
+            object.insert("$id".to_string(), Value::String(id));
+        }
+        None => {
+            object.remove("$id");
+        }
+    }
+    true
+}
+
+/// Drops each `$id` the model would read on the way through `value`, the value of the data keyword
+/// `keyword`, to the schema `below` it ([`Enterable::entered`]: the draft ignores every one of
+/// them), and returns whether there was one.
+fn drop_ignored_ids(value: &mut Value, keyword: &Enterable, below: &str) -> bool {
+    let tokens: Vec<String> = tokens_of(below);
+    let name: String = keyword.name();
+    let mut dropped: bool = false;
+    loop {
+        let depth: usize = data_schema_depth(&name, value, &tokens, |object| {
+            object.get("$id").is_some_and(Value::is_string)
+        });
+        if depth == tokens.len() {
+            return dropped;
+        }
+        let holder: Option<&mut Map<String, Value>> = below
+            .match_indices('/')
+            .map(|(end, _): (usize, &str)| end)
+            .nth(depth)
+            .and_then(|end: usize| value.pointer_mut(&below[..end]))
+            .and_then(Value::as_object_mut);
+        let Some(holder) = holder else {
+            return dropped;
+        };
+        holder.remove("$id");
+        dropped = true;
     }
 }
 
