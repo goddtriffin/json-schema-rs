@@ -338,6 +338,81 @@ struct Walked {
     enterable: Vec<Enterable>,
     /// The location as written of each schema object walked in data, which several refs may reach.
     seen_in_data: HashSet<String>,
+    entered: Entered,
+}
+
+/// The keywords [`enter`] walked, by location in the converted standalone.
+#[derive(Default)]
+struct Entered {
+    /// The location of each keyword's value, with its location as written.
+    keywords: BTreeMap<String, String>,
+    /// The location of the value of each data keyword, and the JSON Pointer below it a ref names,
+    /// with the location of what that ref makes a schema.
+    data: BTreeMap<(String, String), String>,
+    /// The location of the value of each opaque keyword ([`is_opaque`]), entered or not.
+    opaque: BTreeSet<String>,
+}
+
+impl Entered {
+    /// The location of the innermost keyword value that holds `location`, if any.
+    fn holder(&self, location: &str) -> Option<&str> {
+        if self.keywords.is_empty() {
+            return None;
+        }
+        ancestors(location)
+            .chain([location])
+            .rev()
+            .find_map(|outer: &str| Some(self.keywords.get_key_value(outer)?.0.as_str()))
+    }
+
+    /// What a ref that names `location` reads, when its own tokens start past `start`, the length
+    /// of the location of the resource it names: the keyword that holds each value it makes
+    /// readable, with the location of that value. `opened` are the opaque keywords earlier refs
+    /// passed through, whose keywords are not listed again.
+    fn read_by(
+        &self,
+        location: &str,
+        start: usize,
+        opened: &mut HashSet<String>,
+    ) -> Vec<(String, String)> {
+        let mut read: Vec<(String, String)> = Vec::new();
+        if self.keywords.is_empty() {
+            return read;
+        }
+        for at in ancestors(location)
+            .chain([location])
+            .filter(|at: &&str| at.len() > start)
+        {
+            if self.opaque.contains(at) {
+                if !opened.insert(at.to_string()) {
+                    continue;
+                }
+                let below: String = format!("{at}/");
+                read.extend(
+                    starting_with(&self.keywords, &below)
+                        .into_iter()
+                        .filter(|keyword: &String| !self.is_data(keyword))
+                        .map(|keyword: String| (keyword.clone(), keyword)),
+                );
+            } else if self.is_data(at) {
+                let named: (String, String) = (at.to_string(), location[at.len()..].to_string());
+                if let Some(value) = self.data.get(&named) {
+                    read.push((named.0, value.clone()));
+                }
+            } else if self.keywords.contains_key(at) {
+                read.push((at.to_string(), at.to_string()));
+            }
+        }
+        read
+    }
+
+    /// Whether the value at `keyword` is a data keyword's.
+    fn is_data(&self, keyword: &str) -> bool {
+        self.data
+            .range((keyword.to_string(), String::new())..)
+            .next()
+            .is_some_and(|((data, _), _)| data == keyword)
+    }
 }
 
 /// A keyword outside every entered value whose value only a ref makes a schema, or a data keyword
@@ -633,20 +708,19 @@ fn rewrite(
     // where each belongs in `$defs` depends on all of them (one may hold another found before
     // it), so the one that writes the result starts with the whole set.
     let mut lifted: BTreeSet<String> = BTreeSet::new();
-    let (mut value, units, found): (Value, Vec<Unit>, Vec<Found>) = loop {
+    let (mut value, walked): (Value, Walked) = loop {
         let mut value: Value = original.clone();
         let known: usize = lifted.len();
-        let (units, found): (Vec<Unit>, Vec<Found>) =
-            convert(&mut value, original, pass, &mut lifted);
-        if rewrite != Rewrite::OwnDraft && !units.iter().any(Unit::changed) {
+        let walked: Walked = convert(&mut value, original, pass, &mut lifted);
+        if rewrite != Rewrite::OwnDraft && !walked.units.iter().any(Unit::changed) {
             return Vec::new();
         }
         if lifted.len() == known {
-            break (value, units, found);
+            break (value, walked);
         }
     };
     let mut errors: Vec<ReverseCodeGenError> =
-        rewrite_refs(&mut value, original, &units, &found, &lifted, pass);
+        rewrite_refs(&mut value, original, &walked, &lifted, pass);
     match serde_json::from_value::<JsonSchema>(value) {
         Ok(converted) => {
             *schema = JsonSchema {
@@ -674,14 +748,15 @@ pub(super) fn invalid_schema(
 
 /// Converts every schema object of `root` (`original` before conversion) as `pass` says, moving
 /// each dropped subschema at a `lifted` location (JSON Pointer as written) into the `$defs` of its
-/// schema resource, and returns each schema resource with where its locations went, and every ref.
+/// schema resource, and returns what it found: each schema resource with where its locations went,
+/// every ref, and what they enter.
 /// Adds to `lifted` each other dropped subschema a ref names.
 fn convert(
     root: &mut Value,
     original: &Value,
     pass: Pass,
     lifted: &mut BTreeSet<String>,
-) -> (Vec<Unit>, Vec<Found>) {
+) -> Walked {
     let id: Option<String> = root
         .as_object()
         .and_then(|object: &Map<String, Value>| named_resource(object, pass));
@@ -703,10 +778,9 @@ fn convert(
     place_lifts(root, pass, lifted, &mut walked);
     follow_refs(root, original, pass, lifted, &mut walked);
     if pass.rewrite == Rewrite::OwnDraft {
-        let refs: Vec<Found> = find_refs(root, &walked.units, pass);
-        return (walked.units, refs);
+        walked.refs = find_refs(root, &walked.units, pass);
     }
-    (walked.units, walked.refs)
+    walked
 }
 
 /// Walks what the refs of `root` (`original` before conversion) make schemas, and what those refs
@@ -719,10 +793,12 @@ fn convert(
 /// Once no ref enters more, each dropped subschema a ref names is added to `lifted` and lifted.
 ///
 /// Each ref is resolved to the one location it names. The converter, which writes back what is
-/// renamed here, matches the same refs by the tokens that end a location, whatever resource they
-/// resolve in: a resolved location always ends with its ref's tokens, so it enters every keyword
-/// entered here. Matching by tokens here too would enter other keywords than it does, since the
-/// standalone's refs gain tokens when it becomes a definition.
+/// renamed here, matches the refs of the result by the tokens that end a location, whatever
+/// resource they resolve in. A resolved location always ends with its ref's tokens, so the
+/// converter enters every keyword a ref of the result names. A ref that led here through a keyword
+/// may name a lifted schema in the result, or be dropped itself, so [`rewrite_refs`] puts back
+/// what no ref of the result enters. Matching by tokens here too would enter other keywords than
+/// the converter does, since the standalone's refs gain tokens when it becomes a definition.
 fn follow_refs(
     root: &mut Value,
     original: &Value,
@@ -866,6 +942,16 @@ fn enter(
             continue;
         };
         let at = |location: &str| -> String { format!("{location}{below}") };
+        if !keyword.opaque {
+            let entered: &mut Entered = &mut walked.entered;
+            entered
+                .keywords
+                .insert(keyword.converted.clone(), keyword.written.clone());
+            if data {
+                let named: (String, String) = (keyword.converted.clone(), keyword.named.clone());
+                entered.data.insert(named, at(&keyword.converted));
+            }
+        }
         let node: Node<'_> = Node {
             value,
             old: at(&keyword.old),
@@ -894,6 +980,9 @@ fn named_keywords(
 ) -> Vec<Enterable> {
     let mut reached: Vec<Enterable> = Vec::new();
     for keyword in std::mem::take(&mut walked.enterable) {
+        if keyword.opaque {
+            walked.entered.opaque.insert(keyword.converted.clone());
+        }
         let below: String = format!("{}/", keyword.written);
         let mut rests = named
             .range((keyword.written.clone(), 0)..=(keyword.written.clone(), usize::MAX))
@@ -2018,39 +2107,125 @@ fn array_items_to_prefix_items(object: &mut Map<String, Value>, changes: &mut Ch
     }
 }
 
-/// Rewrites every ref in `root` (`original` converted by [`convert`] into `units`) that names a
-/// moved location of the standalone, and returns an error for each that names a dropped location,
-/// which is one with no schema: `lifted` has the others. `found` are its refs.
+/// A ref by its number, with how it reads after the conversion when that differs.
+type Rewritten = (usize, Option<String>);
+
+/// Rewrites every ref in `root` (`original` converted by [`convert`], which found `walked`) that
+/// names a moved location of the standalone, and returns an error for each that names a dropped
+/// location, which is one with no schema: `lifted` has the others.
+///
+/// A ref inside a keyword [`enter`] walked is read only when a ref of the result still names that
+/// keyword, so each is rewritten once one does. A keyword none names is put back as written: the
+/// converter does not enter it either, so what was renamed there would stay in the document. Its
+/// refs still give errors, since the validator resolves them when it reads the standalone.
 fn rewrite_refs(
     root: &mut Value,
     original: &Value,
-    units: &[Unit],
-    found: &[Found],
+    walked: &Walked,
     lifted: &BTreeSet<String>,
     pass: Pass,
 ) -> Vec<ReverseCodeGenError> {
+    let Walked {
+        units,
+        refs,
+        entered,
+        ..
+    } = walked;
     let resources: Resources = Resources::of(
         units,
-        found.iter().map(|found: &Found| found.reference.as_str()),
+        refs.iter().map(|found: &Found| found.reference.as_str()),
     );
     let mut errors: Vec<ReverseCodeGenError> = Vec::new();
-    for found in found {
-        match destination(found, units, &resources, lifted) {
+    // Each ref that is read.
+    let mut queue: VecDeque<Rewritten> = VecDeque::new();
+    // Those inside each entered keyword, by its location and their own.
+    let mut unread: BTreeMap<(String, String), Vec<Rewritten>> = BTreeMap::new();
+    for (index, found) in refs.iter().enumerate() {
+        let moved: Option<String> = match destination(found, units, &resources, lifted) {
             Destination::Moved { written, .. }
                 if names_container_in_lift(original, lifted, &written, pass.dialect) =>
             {
                 errors.push(unrepresentable_ref(found, pass.target));
+                None
             }
-            Destination::Moved { reference, .. } => {
-                if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
-                    object.insert(found.keyword.to_string(), Value::String(reference));
-                }
+            Destination::Moved { reference, .. } => Some(reference),
+            Destination::Dropped(_) => {
+                errors.push(unrepresentable_ref(found, pass.target));
+                None
             }
-            Destination::Dropped(_) => errors.push(unrepresentable_ref(found, pass.target)),
-            Destination::Unmoved => {}
+            Destination::Unmoved => None,
+        };
+        match entered.holder(&found.at) {
+            Some(keyword) => unread
+                .entry((keyword.to_string(), found.at.clone()))
+                .or_default()
+                .push((index, moved)),
+            None => queue.push_back((index, moved)),
+        }
+    }
+    let mut read: HashSet<(String, String)> = HashSet::new();
+    let mut opened: HashSet<String> = HashSet::new();
+    while let Some((index, moved)) = queue.pop_front() {
+        let found: &Found = &refs[index];
+        // None for a ref that a `$ref` beside it hides, which was dropped.
+        let Some(reference) = root
+            .pointer_mut(&found.at)
+            .and_then(|object: &mut Value| object.get_mut(found.keyword))
+        else {
+            continue;
+        };
+        if let Some(moved) = moved {
+            *reference = Value::String(moved);
+        }
+        let Some((location, start)) = named_in_result(found, units, &resources, lifted) else {
+            continue;
+        };
+        for value in entered.read_by(&location, start, &mut opened) {
+            if read.contains(&value) {
+                continue;
+            }
+            let inside: Vec<(String, String)> = unread
+                .range(value.clone()..)
+                .map(|(key, _)| key)
+                .take_while(|(keyword, at)| *keyword == value.0 && at.starts_with(&value.1))
+                .filter(|(_, at)| holds(&value.1, at))
+                .cloned()
+                .collect();
+            for key in inside {
+                queue.extend(unread.remove(&key).unwrap_or_default());
+            }
+            read.insert(value);
+        }
+    }
+    for (keyword, written) in &entered.keywords {
+        if !entered.is_data(keyword)
+            && !read.contains(&(keyword.clone(), keyword.clone()))
+            && let Some(value) = root.pointer_mut(keyword)
+            && let Some(as_written) = original.pointer(written)
+        {
+            *value = as_written.clone();
         }
     }
     errors
+}
+
+/// The JSON Pointer in the converted standalone of what `found` names once rewritten, and the
+/// length of the part its own tokens start after: the location of the resource it names.
+fn named_in_result(
+    found: &Found,
+    units: &[Unit],
+    resources: &Resources,
+    lifted: &BTreeSet<String>,
+) -> Option<(String, usize)> {
+    let (unit, pointer, _) = resources.resolve(&found.reference, found.unit, units, lifted)?;
+    if units[unit].dropped.is_some() {
+        return None;
+    }
+    let (Moved::To(moved), _) = moved_to(units, unit, &pointer)? else {
+        return None;
+    };
+    let resource: &str = &units[unit].converted;
+    Some((format!("{resource}{moved}"), resource.len()))
 }
 
 /// Where what a ref names went.
@@ -2099,12 +2274,22 @@ fn destination(
     }
 }
 
-/// The error for a ref whose target `target` cannot hold.
+/// The error for a ref whose target `target` cannot hold. Its pointer names each keyword held inert
+/// as the document does.
 fn unrepresentable_ref(found: &Found, target: TargetDialect) -> ReverseCodeGenError {
     ReverseCodeGenError::UnrepresentableKeyword {
         dialect: target,
         keyword: found.keyword.to_string(),
-        pointer: found.at.clone(),
+        pointer: tokens_of(&found.at).iter().fold(
+            String::new(),
+            |mut pointer: String, token: &String| {
+                pointer.push('/');
+                pointer.push_str(&escape_pointer_token(
+                    inert_original(target, token).unwrap_or(token),
+                ));
+                pointer
+            },
+        ),
     }
 }
 
@@ -5156,6 +5341,169 @@ mod tests {
         let document: Value = document(TargetDialect::Draft04, &standalone).expect("a document");
         let expected: bool = false;
         let actual: bool = document.to_string().contains("json-schema-rs:inert:");
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref leads through `foo` to a keyword a `$ref` hides, which moves into the definitions and
+    /// the ref with it, so no ref of the result enters `foo`.
+    #[test]
+    fn a_keyword_only_a_ref_to_a_moved_schema_led_through_is_kept_as_written() {
+        let foo: Value = json!({
+            "dependentSchemas": {"a": {"$ref": "#/foo", "not": {"type": "string"}}},
+            "prefixItems": [{"const": 1}]
+        });
+        let standalone: Value = x_naming("#/foo/dependentSchemas/a/not", &json!({"foo": foo}));
+        let expected: Vec<Value> = vec![foo; 3];
+        let actual: Vec<Value> = inlined_on(&DRAFTS_04_TO_07, &standalone)
+            .into_iter()
+            .map(|inlined: Value| inlined["foo"].clone())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_moved_schema_reads_the_same_when_the_keyword_it_led_through_is_kept() {
+        let standalone: Value = x_naming(
+            "#/foo/dependentSchemas/a/not",
+            &json!({
+                "foo": {"dependentSchemas": {"a": {"$ref": "#/foo", "not": {"type": "string"}}}}
+            }),
+        );
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, false]); 3];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &DRAFTS_04_TO_07,
+            &standalone,
+            &[json!({"x": "a"}), json!({"x": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// `const` is unknown in draft 4, so its value has entries, whatever their names: `id` is one.
+    #[test]
+    fn an_entry_named_id_of_a_value_only_a_ref_makes_a_schema_is_kept_as_written_on_draft_04() {
+        let standalone: Value = x_naming("#/const", &json!({"const": {"id": {"prefixItems": []}}}));
+        let expected: Vec<Value> = vec![moved_into_inlined(&standalone)];
+        let actual: Vec<Value> = inlined_on(&[TargetDialect::Draft04], &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_error_for_a_ref_in_a_keyword_held_inert_names_the_keyword_as_written() {
+        let standalone: Value = json!({
+            "$ref": "#/prefixItems",
+            "additionalItems": {},
+            "prefixItems": [{"$ref": "#/additionalItems/definitions"}]
+        });
+        let expected: Vec<Vec<ReverseCodeGenError>> = DRAFTS_04_TO_07
+            .iter()
+            .map(|target: &TargetDialect| {
+                vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: *target,
+                    keyword: "$ref".to_string(),
+                    pointer: "/prefixItems/0".to_string(),
+                }]
+            })
+            .collect();
+        let actual: Vec<Vec<ReverseCodeGenError>> = DRAFTS_04_TO_07
+            .iter()
+            .map(|target: &TargetDialect| {
+                document(*target, &standalone)
+                    .expect_err("a ref to a hidden keyword's map is an error")
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Standalones that differ in the unknown keyword a ref leads through, the entry and the
+    /// keyword it names there, how far it goes, and what the `$ref` that hides that keyword names.
+    fn standalones_with_refs_through_unknown_keywords() -> Vec<Value> {
+        let mut standalones: Vec<Value> = Vec::new();
+        let innermost: Value = json!({
+            "const": {"prefixItems": []},
+            "dependentRequired": {"a": ["b"]},
+            "id": {"dependentSchemas": {}}
+        });
+        for outer in [
+            "foo",
+            "const",
+            "examples",
+            "prefixItems",
+            "dependentSchemas",
+        ] {
+            for entry in ["a", "id", "const", "0"] {
+                for inner in ["not", "const", "prefixItems", "dependentSchemas", "bar"] {
+                    let named: String = format!("#/{outer}/{entry}/{inner}");
+                    let references: [String; 5] = [
+                        named.clone(),
+                        format!("{named}/id"),
+                        format!("{named}/nowhere"),
+                        format!("#/{outer}/{entry}"),
+                        format!("#/{outer}"),
+                    ];
+                    for reference in &references {
+                        for hiding in [None, Some(format!("#/{outer}")), Some(format!("{named}/x"))]
+                        {
+                            let mut holder: Value = json!({inner: innermost});
+                            if let Some(hiding) = hiding {
+                                holder["$ref"] = json!(hiding);
+                            }
+                            let value: Value = if entry == "0" {
+                                json!([holder])
+                            } else {
+                                json!({entry: holder})
+                            };
+                            standalones.push(x_naming(reference, &json!({outer: value})));
+                        }
+                    }
+                }
+            }
+        }
+        // `examples` holds a list in the drafts that define it.
+        standalones
+            .retain(|standalone: &Value| Schema::try_from(standalone.to_string().as_str()).is_ok());
+        standalones
+    }
+
+    /// Each of [`standalones_with_refs_through_unknown_keywords`] whose document, or whose errors,
+    /// for `target` hold an inert key.
+    fn standalones_that_show_an_inert_key(target: TargetDialect) -> Vec<Value> {
+        standalones_with_refs_through_unknown_keywords()
+            .into_iter()
+            .filter(|standalone: &Value| {
+                let shown: String = match document(target, standalone) {
+                    Ok(document) => document.to_string(),
+                    Err(errors) => format!("{errors:?}"),
+                };
+                shown.contains(super::INERT_PREFIX)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_04() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft04);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_06() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft06);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_07() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_2019_09() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft201909);
         assert_eq!(expected, actual);
     }
 

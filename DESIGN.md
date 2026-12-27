@@ -4540,10 +4540,16 @@ as a separate document.
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword
   it lands in (`upgrade::follow_refs`). The hoister, `ref_tails` and the converter match a ref's
-  pointer against the end of a keyword's location (`RefPointers`), which covers every exact match, so whatever
-  the renaming walks enter, the converter enters as well. Rejected: matching by the end of the location in the
-  renaming walks too. They run before the schema moves under `$defs`, so the same ref matches other keywords
-  there than in the document.
+  pointer against the end of a keyword's location (`RefPointers`), which covers every exact match, so the
+  converter enters every keyword a ref of the result names. A ref can also lead the walks through a keyword and
+  then name a schema moved into the definitions, or be dropped beside another `$ref`. So when the refs are
+  rewritten (`upgrade::rewrite_refs`), an entered keyword that no ref of the result names is put back as
+  written, and its refs are not rewritten; one that names a dropped map of schemas is still an error. Rejected:
+  matching by the end of the location in the renaming walks too. They run before the schema moves under
+  `$defs`, so the same ref matches other keywords there than in the document. Also rejected: entering a keyword
+  in the converter because it holds an inert key. The hoister and `ref_tails` would have to do the same.
+  - A value that only a ref makes a schema, with no keyword of its draft, is a container to every walk: each of
+    its entries is read by its content, one named like a data keyword (draft 4 `id`) included.
   - Draft 4 ignores a `$id`, but the model and the document both hold it as the identifier, so the walks read
     the refs below it from there too (`upgrade::named_resource`). `ref_tails` also restores the inert keys in
     a ref it cannot resolve.
