@@ -103,6 +103,11 @@ const ASSERT_NOTHING: &[&str] = &[
     "writeOnly",
 ];
 
+/// Whether `keyword` asserts nothing in any draft ([`ASSERT_NOTHING`]).
+pub(super) fn asserts_nothing(keyword: &str) -> bool {
+    ASSERT_NOTHING.contains(&keyword)
+}
+
 /// Whether `keyword`, set by a field or variant beside a `$ref` to a resource used once, may be
 /// set on the resource written in place ([`super::written_in_place`]): it asserts nothing
 /// ([`ASSERT_NOTHING`]) and is no `$schema` (which would change the resource's dialect) or
