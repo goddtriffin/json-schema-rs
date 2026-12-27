@@ -2055,11 +2055,14 @@ impl SchemaGenerator {
     /// unknown keywords: the model holds each inert, under the key
     /// `json-schema-rs:inert:<keyword>` (see [`GeneratedSchema::schema`]), and the document
     /// writes it back as written. On such a target a standalone that holds such a key itself,
-    /// anywhere, is a [`ReverseCodeGenError::InvalidSchema`]. On a draft-04 target a schema
-    /// without `$schema` reads draft 4's `id` as its identifier, at any depth, naming its
-    /// resources and anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on draft 4, fragment
-    /// `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy is reported as
-    /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
+    /// anywhere, is a [`ReverseCodeGenError::InvalidSchema`]. There too, on a draft 4-7 target, the
+    /// asserting keywords beside a `$ref` are dropped (those drafts ignore them): a dropped
+    /// subschema that a ref names moves into the document's `definitions`, and a ref to a dropped
+    /// map or list of schemas is a [`ReverseCodeGenError::UnrepresentableKeyword`]. On a draft-04
+    /// target a schema without `$schema` reads draft 4's `id` as its identifier, at any depth,
+    /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on
+    /// draft 4, fragment `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy
+    /// is reported as [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
     /// [`drop_inert_anchors`]).
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         let read_in_target_draft: bool = schema
