@@ -783,6 +783,8 @@ mod compiled {
                     output_function: Wrap<std::marker::PhantomData<fn(&'static u8) -> fn(&u8)>>,
                     rust_abi: Wrap<std::marker::PhantomData<extern "Rust" fn()>>,
                     no_abi: Wrap<std::marker::PhantomData<fn()>>,
+                    never: Wrap<std::marker::PhantomData<fn(&u8) -> !>>,
+                    never_again: Wrap<std::marker::PhantomData<fn(&u8) -> !>>,
                 }
                 #[derive(ToJsonSchema)]
                 pub struct Owner<'a> {
@@ -951,20 +953,102 @@ mod compiled {
             assert_eq!(expected, actual);
         }
 
-        /// The derive gives `dyn_Tr_for_u80` and `dyn_Tr_for_u81`.
+        /// The derive gives `dyn_Tr_for_u80` and `…1`, and `dyn_Two_for_u8_and_u80` and `…1`.
         #[test]
         fn a_trait_object_in_an_alias_is_apart_for_each_kind_of_lifetime() {
             let actual: Vec<String> = definitions(
                 "trait Tr<T> {}
+                 trait Two<A, B> {}
                  type Alias<'b> = Box<dyn Tr<&'b u8>>;
+                 type Pair<'b, 'c> = Box<dyn Two<&'b u8, &'c u8>>;
                  #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
                  #[derive(ToJsonSchema)] struct Holder {
                      bound: Wrap<std::marker::PhantomData<for<'b> fn(Alias<'b>)>>,
                      again: Wrap<std::marker::PhantomData<fn(Alias)>>,
                      fixed: Wrap<std::marker::PhantomData<fn(Alias<'static>)>>,
+                     first: Wrap<std::marker::PhantomData<for<'a> fn(Pair<'a, 'static>)>>,
+                     second: Wrap<std::marker::PhantomData<for<'a> fn(Pair<'static, 'a>)>>,
                  }",
             );
-            assert_eq!(2, actual.len(), "{actual:?}");
+            assert_eq!(4, actual.len(), "{actual:?}");
+        }
+
+        /// The derive gives `Rf_for_dyn_Tr` and `Rf_for_Tuple_of_dyn_Tr` (`dyn Tr + '_`).
+        #[test]
+        fn a_trait_object_takes_the_lifetime_around_it_without_a_mention() {
+            let actual: Vec<String> = definitions(
+                "trait Tr {}
+                 struct Rf<'b, T: ?Sized + 'b>(&'b T);
+                 type Alias<'b> = Rf<'b, dyn Tr>;
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Holder {
+                     bound: Wrap<std::marker::PhantomData<for<'b> fn(Alias<'b>)>>,
+                     fixed: Wrap<std::marker::PhantomData<fn(Alias<'static>)>>,
+                 }",
+            );
+            let expected: Vec<String> = vec![
+                "Wrap_for_PhantomData_for_fnTuple_of_Rf_for_dyn_Tr0".to_owned(),
+                "Wrap_for_PhantomData_for_fnTuple_of_Rf_for_dyn_Tr1".to_owned(),
+            ];
+            assert_eq!(expected, actual);
+        }
+
+        /// The derive gives two: only a reference written as one lends its lifetime to `dyn Tr`.
+        #[test]
+        fn one_text_in_two_places_of_a_scope_is_two_types() {
+            let actual: Vec<String> = definitions(
+                "trait Tr {}
+                 type Alias<'b, T> = &'b T;
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Holder {
+                     alias: Wrap<std::marker::PhantomData<for<'b> fn(Alias<'b, dyn Tr>)>>,
+                     reference: Wrap<std::marker::PhantomData<for<'b> fn(&'b dyn Tr)>>,
+                 }",
+            );
+            let expected: Vec<String> = vec![
+                "Wrap_for_PhantomData_for_fnTuple_of_dyn_Tr0".to_owned(),
+                "Wrap_for_PhantomData_for_fnTuple_of_dyn_Tr1".to_owned(),
+            ];
+            assert_eq!(expected, actual);
+        }
+
+        /// The derive names what the macro gives: `Wrap_for_PhantomData_for_String` and `…_u8`.
+        #[test]
+        fn a_macro_may_name_a_parameter_it_does_not_mention() {
+            let actual: Vec<String> = definitions(
+                "macro_rules! parameter { () => { T } }
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Marked<T> {
+                     list: Wrap<std::marker::PhantomData<Vec<parameter!()>>>,
+                     owner: std::marker::PhantomData<T>,
+                 }
+                 #[derive(ToJsonSchema)] struct Holder { a: Marked<u8>, b: Marked<String> }",
+            );
+            let expected: Vec<String> = vec![
+                "Marked_for_String".to_owned(),
+                "Marked_for_u8".to_owned(),
+                "Wrap_for_PhantomData_for_Vec_for_parameter_unit0".to_owned(),
+                "Wrap_for_PhantomData_for_Vec_for_parameter_unit1".to_owned(),
+            ];
+            assert_eq!(expected, actual);
+        }
+
+        /// The derive gives the same two: `Page_for_u8` holds the other, which holds itself.
+        #[test]
+        fn a_type_that_holds_itself_with_an_unnamed_argument_ends() {
+            let actual: Vec<String> = definitions(
+                "trait Tr {}
+                 #[derive(ToJsonSchema)] struct Page<T> {
+                     marker: std::marker::PhantomData<T>,
+                     next: Option<Box<Page<std::marker::PhantomData<dyn Tr>>>>,
+                 }
+                 #[derive(ToJsonSchema)] struct Holder { page: Page<u8> }",
+            );
+            let expected: Vec<String> = vec![
+                "Page_for_PhantomData_for_dyn_Tr".to_owned(),
+                "Page_for_u8".to_owned(),
+            ];
+            assert_eq!(expected, actual);
         }
 
         #[test]

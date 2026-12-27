@@ -201,9 +201,9 @@ struct Known {
     aliases: HashMap<usize, NodeId>,
 }
 
-/// A type that cannot be named: where it is written, its text, and what the parameters it
-/// mentions are there.
-type Unnamed = (ScopeId, String, Vec<String>);
+/// A type that cannot be named: the place it is written (the address of its syntax, which
+/// outlives the [`Lowerer`]), and the names and arguments of the parameters it may depend on.
+type Unnamed = (*const Type, Vec<(String, String)>);
 
 /// Lowers the file's types into a [`Graph`].
 #[expect(clippy::struct_excessive_bools, reason = "each is a mode of its own")]
@@ -352,7 +352,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     }
 
     /// The root type given as an option, whose spans are not the file's.
-    pub(super) fn lower_option(&mut self, ty: &Type) -> NodeId {
+    pub(super) fn lower_option(&mut self, ty: &'f Type) -> NodeId {
         self.foreign = true;
         let node: NodeId = self.lower_root(ty);
         self.foreign = false;
@@ -481,27 +481,31 @@ impl<'f, 'm> Lowerer<'f, 'm> {
 
     /// A name for the type `ty`, which only compiled code can name: its text, after a number of
     /// its own, which `generic_name` leaves out as it does any path. The same text elsewhere, or
-    /// for other arguments, may be another type, and gets another number.
+    /// for other arguments, may be another type, and gets another number. A type or const it does
+    /// not mention is left out: a generic type that holds itself with this type as the argument
+    /// would otherwise give a new one each time, without end.
     fn written_name(&mut self, ty: &Type, env: &Env) -> String {
         let text: String = unraw_text(ty);
         if self.type_names {
             return text;
         }
-        let bound: Vec<String> = env
+        let tokens: TokenStream = ty.to_token_stream();
+        let any: bool = holds_macro(tokens.clone());
+        let bound: Vec<(String, String)> = env
             .params
             .iter()
             .map(|(name, arg)| (name.as_str(), *arg))
             .chain(env.self_node.map(|node: NodeId| ("Self", Arg::Type(node))))
             .filter(|(name, arg)| {
-                *arg == Arg::Lifetime { of_function: false }
-                    || mentions(ty.to_token_stream(), name.trim_start_matches('\''))
+                // A `dyn` type may take a lifetime from around it without a mention.
+                any || matches!(arg, Arg::Lifetime { .. }) || mentions(tokens.clone(), name)
             })
-            .map(|(_, arg)| self.arg_name(arg))
+            .map(|(name, arg)| (name.to_owned(), self.arg_name(arg)))
             .collect();
         let next: usize = self.unnamed.len();
         let number: usize = *self
             .unnamed
-            .entry((env.scope, text.clone(), bound))
+            .entry((std::ptr::from_ref(ty), bound))
             .or_insert(next);
         format!("{number}::{text}")
     }
@@ -633,6 +637,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             Type::FnPtr(function) if self.names_only && function.variadic.is_none() => {
                 self.name_function(function, env, depth)
             }
+            Type::Never(_) if self.names_only => self.node("!".to_owned(), Kind::Phantom),
             Type::FnPtr(_) => self.report(
                 DiagnosticKind::TraitDependent,
                 ty.span(),
@@ -2598,6 +2603,17 @@ fn mentions(tokens: TokenStream, name: &str) -> bool {
         TokenTree::Ident(ident) => unraw(&ident) == name,
         TokenTree::Group(group) => mentions(group.stream(), name),
         _ => false,
+    })
+}
+
+/// Whether `tokens` hold a macro call, which may expand to any name. The parser's nesting guard
+/// bounds the recursion.
+fn holds_macro(tokens: TokenStream) -> bool {
+    let mut after_bang: bool = false;
+    tokens.into_iter().any(|token: TokenTree| {
+        let called: bool = after_bang;
+        after_bang = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '!');
+        matches!(token, TokenTree::Group(group) if called || holds_macro(group.stream()))
     })
 }
 

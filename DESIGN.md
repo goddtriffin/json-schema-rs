@@ -5738,9 +5738,12 @@ dialect and setting.
   the compiler can name (`dyn` and `impl` types, associated types, macros, a type a glob of another file
   gives, and one with a const argument other than an unsigned integer literal or a constant defined as one, so
   `true`, `'a'`, `{-1}`, `{1 + 2}` and `{self::N}`) keeps its written text. A number that `generic_name`
-  leaves out tells apart the same text in another scope or for other arguments: two types are never one
-  definition, but one type written in two places may be two, and an associated type is named as written
-  (`Out`). So may a std or external type that is not in the table when it is imported by two paths.
+  leaves out tells apart the places it is written, and in one place the arguments of the parameters it may
+  depend on: every lifetime, the types and constants it mentions, and all of them when it holds a macro.
+  So two types are never one definition, but one type written in two places is two, and an associated type
+  is named as written (`Out`). A std or external type that is not in the table may also be two when it is
+  imported by two paths. Rejected: comparing scope and text, as the same text can be two types there (a
+  macro defined again, a `dyn` whose lifetime comes from the type around it).
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,
