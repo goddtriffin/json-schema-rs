@@ -1009,9 +1009,19 @@ pub(super) fn is_crate(name: &str) -> bool {
 pub(super) fn extern_entry(path: &[String]) -> Option<Entry> {
     let (krate, rest) = path.split_first()?;
     let (name, middle) = rest.split_last()?;
-    let middle: Vec<&str> = middle.iter().map(String::as_str).collect();
     match krate.as_str() {
         "std" | "core" | "alloc" => {
+            // std has other types of these names (`std::os::unix::net::SocketAddr`). A prelude
+            // name resolves to `std::String`.
+            let is_known: bool = if middle.is_empty() {
+                table::in_prelude(name)
+            } else {
+                table::glob_gives(&path[..path.len() - 1], name)
+            };
+            if !is_known {
+                return None;
+            }
+            let middle: Vec<&str> = middle.iter().map(String::as_str).collect();
             if middle == ["primitive"] {
                 return table::primitive(name);
             }

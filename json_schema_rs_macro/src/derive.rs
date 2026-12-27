@@ -13,6 +13,7 @@ use json_schema_rs_reverse_core::model::{
 use json_schema_rs_reverse_core::reader::read_model;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::visit::Visit;
 use syn::{DeriveInput, Generics, Ident, LitStr, Result as SynResult, Type, WherePredicate};
 
@@ -772,9 +773,9 @@ fn per_instantiation(generics: &Generics) -> bool {
 }
 
 /// The preferred `$defs` key of the type `name` with `generics`, as a `DefinitionName`
-/// expression: its name, or for each instantiation of a generic one its name with its arguments
-/// (`derive_support::generic_name`), so `Page<u8>` and `Page<String>` get keys of their own. The
-/// generic name is built only when a definition is first added.
+/// expression: its name without `r#`, or for each instantiation of a generic one its name with
+/// its arguments (`derive_support::generic_name`), so `Page<u8>` and `Page<String>` get keys of
+/// their own. The generic name is built only when a definition is first added.
 fn preferred_name(name: &Ident, generics: &Generics) -> TokenStream2 {
     if per_instantiation(generics) {
         let support: TokenStream2 = support();
@@ -782,7 +783,7 @@ fn preferred_name(name: &Ident, generics: &Generics) -> TokenStream2 {
             #support::LazyName(|| #support::generic_name(::core::any::type_name::<Self>()))
         }
     } else {
-        let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
+        let name_lit: LitStr = LitStr::new(&name.unraw().to_string(), name.span());
         quote! { #name_lit }
     }
 }

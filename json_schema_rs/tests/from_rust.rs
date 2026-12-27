@@ -215,6 +215,20 @@ fn unknown_type_is_at_its_path() {
 }
 
 #[test]
+fn a_std_type_with_the_name_of_a_mapped_one_is_unknown() {
+    let text: &str =
+        "#[derive(ToJsonSchema)]\nstruct A {\n    at: std::os::unix::net::SocketAddr,\n}\n";
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> = vec![(
+        DiagnosticKind::UnknownType,
+        "std::os::unix::net::SocketAddr".to_owned(),
+        3,
+        9,
+    )];
+    let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn type_from_another_file_says_so() {
     let text: &str = "mod money;\n#[derive(ToJsonSchema)]\nstruct A { price: money::Money }\n";
     let diagnostics: Vec<SourceDiagnostic> = diagnostics_of(text, None);
@@ -418,20 +432,288 @@ mod compiled {
     #[expect(non_camel_case_types, reason = "raw identifiers are keywords")]
     mod raw_names {
         use super::{ToJsonSchema, assert_parity};
+        use json_schema_rs::{GeneratedSchema, JsonSchema, ReverseCodeGenResult, SchemaGenerator};
+        use serde_json::{Value, json};
 
         compiled_and_text! {
             SOURCE;
-            #[derive(ToJsonSchema)]
+            #[derive(serde::Deserialize, ToJsonSchema)]
             pub struct r#type { a: u8 }
             #[derive(ToJsonSchema)]
             pub struct r#struct<T> { t: T }
             #[derive(ToJsonSchema)]
-            pub struct Holder { a: r#struct<r#type>, b: r#type }
+            pub enum r#enum { r#fn, r#loop { r#in: r#type }, r#match(r#mod::r#impl) }
+            #[derive(serde::Deserialize, ToJsonSchema)]
+            #[serde(from = "r#type")]
+            pub struct Forwarded { b: u8 }
+            impl From<r#type> for Forwarded {
+                fn from(value: r#type) -> Self { Forwarded { b: value.a } }
+            }
+            pub mod r#mod {
+                use super::ToJsonSchema;
+                #[derive(ToJsonSchema)]
+                pub struct r#impl { c: bool }
+                #[derive(ToJsonSchema)]
+                pub struct r#const { d: bool }
+            }
+            #[derive(ToJsonSchema)]
+            pub struct r#const { e: bool }
+            #[derive(ToJsonSchema)]
+            pub struct Holder {
+                a: r#struct<r#type>,
+                b: r#type,
+                c: r#enum,
+                d: Forwarded,
+                e: r#mod::r#const,
+                f: r#const,
+            }
         }
 
         #[test]
         fn raw_identifiers_are_named_as_the_derive_names_them() {
             assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
+        }
+
+        #[test]
+        fn definitions_and_values_are_named_without_the_raw_prefix() {
+            let object = |key: &str, value: Value| {
+                json!({
+                    "type": "object",
+                    "properties": { key: value },
+                    "required": [key],
+                })
+            };
+            let variant = |name: &str, value: Value| {
+                let mut schema: Value = object(name, value);
+                schema["additionalProperties"] = json!(false);
+                schema
+            };
+            let boolean: Value = json!({ "type": "boolean" });
+            let expected: Value = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "a": { "$ref": "#/$defs/struct_for_type" },
+                    "b": { "$ref": "#/$defs/type" },
+                    "c": { "$ref": "#/$defs/enum" },
+                    "d": { "$ref": "#/$defs/type" },
+                    "e": { "$ref": "#/$defs/const1" },
+                    "f": { "$ref": "#/$defs/const0" },
+                },
+                "required": ["a", "b", "c", "d", "e", "f"],
+                "$defs": {
+                    "const0": object("e", boolean.clone()),
+                    "const1": object("d", boolean.clone()),
+                    "enum": {
+                        "oneOf": [
+                            { "type": "string", "const": "fn" },
+                            variant("loop", object("in", json!({ "$ref": "#/$defs/type" }))),
+                            variant("match", json!({ "$ref": "#/$defs/impl" })),
+                        ],
+                    },
+                    "impl": object("c", boolean),
+                    "struct_for_type": object("t", json!({ "$ref": "#/$defs/type" })),
+                    "type": object("a", json!({ "type": "integer", "minimum": 0, "maximum": 255 })),
+                },
+            });
+            let written: GeneratedSchema = SchemaGenerator::default()
+                .into_root_schema_for::<Holder>()
+                .expect("schema");
+            let actual: Value = written.to_value();
+            assert_eq!(expected, actual);
+        }
+
+        compiled_and_text! {
+            UNREAD;
+            pub struct r#in;
+            pub struct r#dyn;
+            pub mod r#ref {
+                pub struct r#dyn;
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Marked<M> { m: std::marker::PhantomData<M> }
+            #[derive(ToJsonSchema)]
+            pub struct Unread {
+                marker: Wrap<std::marker::PhantomData<r#in>>,
+                marker_by_path: Wrap<std::marker::PhantomData<self::r#in>>,
+                nested_marker: Wrap<std::marker::PhantomData<(u8, [r#in; 2])>>,
+                set: Wrap<std::collections::HashSet<u8, r#dyn>>,
+                set_by_path: Wrap<std::collections::HashSet<u8, self::r#dyn>>,
+                other_set: Wrap<std::collections::HashSet<u8, r#ref::r#dyn>>,
+                map: Wrap<std::collections::HashMap<String, u8, r#dyn>>,
+                marked: Marked<r#dyn>,
+            }
+        }
+
+        #[test]
+        fn raw_identifiers_in_arguments_without_a_schema_are_named_as_the_derive_names_them() {
+            assert_parity::<Unread>(UNREAD, module_path!(), Some("Unread"));
+        }
+
+        #[test]
+        fn arguments_without_a_schema_are_named_without_the_raw_prefix() {
+            let written: GeneratedSchema = SchemaGenerator::default()
+                .into_root_schema_for::<Unread>()
+                .expect("schema");
+            let document: Value = written.to_value();
+            let expected: Vec<&str> = vec![
+                "Marked_for_dyn",
+                "Wrap_for_HashMap_for_String_and_u8_and_dyn",
+                "Wrap_for_HashSet_for_u8_and_dyn0",
+                "Wrap_for_HashSet_for_u8_and_dyn1",
+                "Wrap_for_PhantomData_for_Tuple_of_u8_and_Array_of_in_and_2",
+                "Wrap_for_PhantomData_for_in",
+            ];
+            let mut actual: Vec<&str> = document["$defs"]
+                .as_object()
+                .expect("definitions")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(expected, actual);
+        }
+
+        /// Names its definition `type` itself, as a raw identifier's is named.
+        struct NamedType;
+
+        impl json_schema_rs::ToJsonSchema for NamedType {
+            fn json_schema() -> ReverseCodeGenResult {
+                Ok(JsonSchema::default())
+            }
+
+            fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                generator.named_subschema("hand_written::type", "type", |_| JsonSchema::default())
+            }
+        }
+
+        #[test]
+        fn a_type_that_names_itself_as_a_raw_identifier_is_named_gets_its_own_definition() {
+            #[derive(ToJsonSchema)]
+            struct Both {
+                raw: r#type,
+                named: NamedType,
+            }
+            let written: GeneratedSchema = SchemaGenerator::default()
+                .into_root_schema_for::<Both>()
+                .expect("schema");
+            let document: Value = written.to_value();
+            let expected: Value = json!([
+                { "raw": { "$ref": "#/$defs/type0" }, "named": { "$ref": "#/$defs/type1" } },
+                {
+                    "type0": {
+                        "type": "object",
+                        "properties": { "a": { "type": "integer", "minimum": 0, "maximum": 255 } },
+                        "required": ["a"],
+                    },
+                    "type1": {},
+                },
+            ]);
+            let actual: Value = json!([document["properties"], document["$defs"]]);
+            assert_eq!(expected, actual);
+        }
+    }
+
+    mod unread_arguments {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            pub struct Plain;
+            pub mod inner {
+                pub struct Plain;
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Holder {
+                name: Wrap<std::marker::PhantomData<Plain>>,
+                path: Wrap<std::marker::PhantomData<self::Plain>>,
+                other: Wrap<std::marker::PhantomData<inner::Plain>>,
+                itself: Wrap<std::marker::PhantomData<Holder>>,
+                itself_as_self: Wrap<std::marker::PhantomData<Self>>,
+                std_name: Wrap<std::marker::PhantomData<String>>,
+                std_path: Wrap<std::marker::PhantomData<std::string::String>>,
+            }
+        }
+
+        #[test]
+        fn a_marker_is_one_type_however_its_path_is_spelled() {
+            assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
+        }
+    }
+
+    mod std_types_by_path {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            pub struct StdPaths {
+                text: Wrap<std::marker::PhantomData<String>>,
+                text_in_std: Wrap<std::marker::PhantomData<std::string::String>>,
+                text_in_prelude: Wrap<std::marker::PhantomData<std::prelude::v1::String>>,
+                byte: Wrap<std::marker::PhantomData<u8>>,
+                byte_in_core: Wrap<std::marker::PhantomData<core::primitive::u8>>,
+                address: Wrap<std::marker::PhantomData<std::net::SocketAddr>>,
+                address_in_core: Wrap<std::marker::PhantomData<core::net::SocketAddr>>,
+                c_text: Wrap<std::marker::PhantomData<std::ffi::CStr>>,
+                c_text_by_module: Wrap<std::marker::PhantomData<std::ffi::c_str::CStr>>,
+                os_text: Wrap<std::marker::PhantomData<std::ffi::OsStr>>,
+                os_text_by_module: Wrap<std::marker::PhantomData<std::ffi::os_str::OsStr>>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+        }
+
+        #[test]
+        fn a_std_type_is_one_type_by_each_path_std_exports_it_at() {
+            assert_parity::<StdPaths>(SOURCE, module_path!(), Some("StdPaths"));
+        }
+    }
+
+    #[cfg(unix)]
+    mod std_types_of_one_name {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Marked<M> { m: std::marker::PhantomData<M> }
+            #[derive(ToJsonSchema)]
+            pub struct Markers {
+                net: Wrap<std::marker::PhantomData<std::net::SocketAddr>>,
+                unix: Wrap<std::marker::PhantomData<std::os::unix::net::SocketAddr>>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Arguments {
+                net: Marked<std::net::SocketAddr>,
+                unix: Marked<std::os::unix::net::SocketAddr>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Hashers {
+                net: Wrap<std::collections::HashSet<u8, std::net::SocketAddr>>,
+                unix: Wrap<std::collections::HashSet<u8, std::os::unix::net::SocketAddr>>,
+            }
+        }
+
+        #[test]
+        fn markers_of_two_std_types_of_one_name_are_two_types() {
+            assert_parity::<Markers>(SOURCE, module_path!(), Some("Markers"));
+        }
+
+        #[test]
+        fn arguments_that_are_two_std_types_of_one_name_are_two_types() {
+            assert_parity::<Arguments>(SOURCE, module_path!(), Some("Arguments"));
+        }
+
+        #[test]
+        fn hashers_that_are_two_std_types_of_one_name_are_two_types() {
+            assert_parity::<Hashers>(SOURCE, module_path!(), Some("Hashers"));
         }
     }
 

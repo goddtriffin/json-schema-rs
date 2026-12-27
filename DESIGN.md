@@ -4253,6 +4253,9 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   still being built and the full set of identities is known only at the end. `named_subschema` returns a
   provisional `#/$defs/#<index>` (a second `#` is not a valid URI character, so no hand-written `$ref` can
   match it), and `into_root_schema` rewrites them all.
+- **A raw identifier is named without its `r#`**, which only Rust syntax needs: `struct r#type` is
+  `$defs/type`, as a field `r#type` is the property `type` and as `type_name` prints it in a generic's
+  arguments. The identity keeps the `r#` that `module_path!()` keeps; it only orders entries.
 - **Collision rule.** A name used once stays bare; when several entries share it, **every** one is suffixed
   (`Config0`, `Config1`) in identity order, skipping a suffixed name already taken. Nothing is first-wins and
   no schema is dropped.
@@ -5490,12 +5493,22 @@ Serde's representations, variants in declaration order.
   numbers by value, so a tag written `0.0` or `1e0` also matches index 0 or 1 there, looser than serde:
   serde_json buffers those as floats, which `deserialize_identifier` rejects. Drafts 4 and 5 (and OpenAPI 3.0)
   take `integer` as a number written without a fraction or exponent, so they reject them as serde does. Read
-  from the text the tag is a string, so elsewhere a tag stays the names, as serde reads it. A value merely
-  inside borrowed buffered data (a field of an untagged variant) keeps string tags, stricter than serde there,
-  since the generator does not tell borrowed copies from the text: of what a buffered copy reads differently,
-  only units, adjacent tags and these indexes are modeled (see *Buffered reads*). An enum read both ways is a
-  definition each way. Rejected: names only everywhere (the schema would reject data serde reads); the
+  from the text the tag is a string, so there a tag stays the names, as serde reads it. An enum read both ways
+  is a definition each way. Rejected: names only everywhere (the schema would reject data serde reads); the
   `{"Name": null}` forms read from the text (see below).
+- **Internal tag as a variant index in a borrowed copy.** serde reads the index from a borrowed copy too, but
+  there the schema accepts only the names, stricter than serde. This covers an internally tagged enum anywhere
+  inside a variant of an untagged enum or a `#[serde(untagged)]` variant, a flattened map's value, or an own
+  field of a flattened struct that itself flattens (except one flattened as an `Option`, whose part is left
+  out of the schema, so any value passes), however deep (newtype and tuple variants, `Option`, `Box`,
+  sequences, maps, tagged payloads, nested untagged enums), up to where an owned copy starts, inside which
+  the index is accepted. Only the index form is lost: every name-tagged value serde reads is accepted. That is
+  deliberate: serde never writes an index, and untagged enums are common. The indexes would turn the tag of
+  every internally tagged enum under one from `{"const": "text"}` into `{"enum": ["text", 0]}`, no longer a
+  string discriminator for OpenAPI and TypeScript clients, and codegen would give the tag's Rust enum a second
+  variant for the number. An enum also read from the text would gain a `<Type>Buffered` definition, as would
+  each ancestor on the path. Rejected: describing the index there; reading a borrowed copy as an owned one
+  (units would accept `{}`, which serde rejects there).
 - **Unit variant as `{"Name": null}`.** serde_json also reads an externally tagged unit variant `C` from
   `{"C": null}`, but the schema accepts only the string `"C"`, stricter than serde. That is deliberate: a
   two-branch `oneOf` would double every unit enum's schema, give OpenAPI and TypeScript clients an awkward
@@ -5517,7 +5530,7 @@ Serde's representations, variants in declaration order.
   variant also reads `{"Name": null}` or `{"Name": {}}`. It reads from an owned copy the fields of an
   internally tagged variant, the payloads of a flattened enum, the fields of a flattened struct that
   flattens nothing (`deserialize_struct`), and everything nested in them (fields, elements, `Option`,
-  `Box`, newtypes). It reads from a borrowed copy (`ContentRefDeserializer`, as strict as the text) the
+  `Box`, newtypes). It reads from a borrowed copy (`ContentRefDeserializer`, as strict as the text on units) the
   variants of an untagged enum or a `#[serde(untagged)]` variant, the values of a flattened map, and the own
   fields of a flattened struct that itself flattens (`deserialize_map`), so a struct that flattens reads its
   own fields leniently only when it is itself inside an owned copy. The generator tracks which reader a
@@ -5688,7 +5701,12 @@ dialect and setting.
   with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
   `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
   reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
-  keep their written text: only `generic_name`, which cuts every path to its last segment, reads it.
+  are not lowered, since they may be types with no schema: a plain path to a type of the file or
+  of the table takes that type's full path, so `Plain` and `self::Plain` are one type. Anything else keeps
+  its written text without `r#`: an argument that is more than a plain path (`Vec<Plain>`), a type alias,
+  a lifetime, a const parameter, and a std or external type not in the table. `generic_name` cuts every
+  path to its last segment, so the text mostly gives the derive's name; it differs where only the text
+  shows (an alias's own name, two spellings of one `Vec<Plain>` as two definitions).
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,
