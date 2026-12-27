@@ -264,6 +264,16 @@ impl Source {
             .map_or(self.dialect, Dialect::for_spec_version)
     }
 
+    /// The dialect that reads the identifiers of a value of this source, `in_data`
+    /// ([`Source::in_data`]) or not.
+    pub(super) fn identifiers(self, in_data: bool, target: TargetDialect) -> Dialect {
+        if in_data {
+            self.in_data(target)
+        } else {
+            self.dialect
+        }
+    }
+
     /// The source of `map`, a schema of `parent` below the document root, when its own
     /// `$schema` switches it, exactly where the parser and the registry do: the `$schema` names a
     /// draft and `map` opens an embedded resource ([`embedded_spec_version`]). Only a
@@ -1967,11 +1977,12 @@ impl<'v> Entered<'v> {
     }
 }
 
-/// Adds to `refs` the refs and the resources of the schemas in `value`, found as [`Converter::walk`] finds them
-/// there (for the target and its keyword table, `target`), and returns the data keywords there
-/// whose value may hold a schema a ref names. `at` is where `value` lies: a deferred keyword, the
-/// JSON Pointer below its value, and whether `value` is a schema a ref names inside a data keyword,
-/// where the conversion renames nothing, or to classify (the value of an entered unknown keyword).
+/// Adds to `refs` the refs and the resources of the schemas in `value`, found as
+/// [`Converter::walk`] finds them there (for the target and its keyword table, `target`), and
+/// returns the data keywords there whose value may hold a schema a ref names. `at` is where `value`
+/// lies: a deferred keyword, the JSON Pointer below its value, and whether `value` is a schema a
+/// ref names inside a data keyword, where the conversion renames nothing, or to classify (the value
+/// of an entered unknown keyword).
 /// A value to classify is read as a schema by its content alone: one that only a ref names is read
 /// as a container, which reaches every ref its reading as a schema would (its keywords are all
 /// unknown, or `$ref` would make it content), and the refs are known only once every one is read.
@@ -2006,7 +2017,8 @@ fn entered_refs(
             _ => continue,
         };
         let enclosing: Source = here.source;
-        let own: Option<Source> = Source::of(target, map, enclosing.dialect);
+        let parent: Dialect = enclosing.identifiers(in_data, target);
+        let own: Option<Source> = Source::of(target, map, parent);
         let source: Source = own.unwrap_or(enclosing);
         here.source = source;
         let sources: (Source, Option<Source>) = (source, own.map(|_| enclosing));

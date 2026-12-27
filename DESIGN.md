@@ -4568,8 +4568,9 @@ as a separate document.
     (`upgrade::spell_model_id`). Draft 4 reads no `$id`, so replacing another one beside the `id` changes no
     verdict; one that is no string stays, since a ref may enter it. The document keeps data as written, so the
     hoister, `ref_tails` and the converter read the identifiers in it in the target's draft
-    (`Reading::identifiers`, `Source::in_data`), where every other schema is still the model's. A value of the wrong kind for its keyword
-    (`{"allOf": {...}}`) is not walked, so a `$id` a `$ref` hides there is still a base in `schema()`.
+    (`Reading::identifiers`, `Source::in_data`), where every other schema is still the model's. A value of the
+    wrong kind for its keyword (`{"allOf": {...}}`) is not walked, so a `$id` a `$ref` hides there is still a
+    base in `schema()`.
   - At and below `enum`, `const`, `default` and `examples`, or an entry of an unknown keyword with such a name,
     identifiers stay as written whatever a ref names: they are part of the instance, and an instance must match
     `enum` and `const` with them. So a ref in or through such a value may read another base in `schema()` than
@@ -4653,11 +4654,12 @@ as a separate document.
   invalid. It names nothing, so it goes, as an ignored `$schema` or `$id` does (`upgrade::misplaces_id`); a ref
   into one that is a schema moves that schema into the definitions, as for any dropped keyword. A ref to the
   schema that holds the `id`, or to one that holds that one as a subschema, is an `UnrepresentableKeyword`: the
-  validator checks what a ref names and rejects every value, which a document without the `id` would not. That
-  holds for a ref nothing reads too. In an unknown keyword a ref enters, and in data, it stays as written. A
-  wrong value of a keyword 2020-12 also defines (`{"minimum": "x"}`) is not dropped: it is wrong in the model
-  too, and dropping it would hide the mistake. Rejected: an error for every such `id` (the document without it is
-  right).
+  validator checks what a ref names and rejects every value, which a document without the `id` would not. A ref
+  in `$defs` that no ref from outside reaches is never checked, so it raises no error. Outside `$defs` the
+  validator reads the `id` and rejects every value, so it stays there and the document rejects them too. In an
+  unknown keyword a ref enters, and in data, it stays as written. A wrong value of a keyword 2020-12 also
+  defines (`{"minimum": "x"}`) is not dropped: it is wrong in the model too, and dropping it would hide the
+  mistake. Rejected: an error for every such `id` (the document without it is right).
 
 ### Dynamic references
 

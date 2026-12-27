@@ -29,7 +29,7 @@ use super::dialect::{
     subschema_position, written_as,
 };
 use super::resource_uri::{
-    Placed, depth_within, place, placeholder_bases, placeholder_depth, starts_resource,
+    Placed, depth_of_chains, depth_within, place, placeholder_bases, starts_resource,
 };
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, data_schema_depth, is_opaque, tokens_of, value_in};
@@ -307,16 +307,12 @@ pub(super) fn resource_id(
     (source, enclosing): (Source, Option<Source>),
     in_data: bool,
 ) -> Option<&str> {
-    let dialect: Dialect = if in_data {
-        source.in_data(target)
-    } else {
-        source.dialect
-    };
+    let dialect: Dialect = source.identifiers(in_data, target);
     // An embedded resource is named by the enclosing draft's id keyword (2020-12 core
     // §9.3), and a draft-4 `$id` declares nothing; the model names a resource by `$id`,
     // which a draft-4 target reads as `id`.
     let keywords: &[&str] = match enclosing {
-        Some(enclosing) => &[enclosing.dialect.id_keyword()],
+        Some(enclosing) => &[enclosing.identifiers(in_data, target).id_keyword()],
         None if source.is_model() && !in_data && target == TargetDialect::Draft04 => &["$id", "id"],
         None if source.is_model() && !in_data => &["$id"],
         // Before 2019-09 a `$ref` beside the identifier hides it.
@@ -476,8 +472,9 @@ impl<'d> Document<'d> {
             let Value::Object(map) = value else {
                 continue;
             };
+            let parent: Dialect = source.identifiers(in_data, self.target);
             let (source, enclosing): (Source, Option<Source>) = match (at != 0 || !document_root)
-                .then(|| Source::of(self.target, map, source.dialect))
+                .then(|| Source::of(self.target, map, parent))
                 .flatten()
             {
                 Some(own) => (own, Some(source)),
@@ -648,20 +645,12 @@ impl<'d> Document<'d> {
         if walk.pending.is_empty() {
             return;
         }
-        let mut nesting: Vec<usize> = Vec::with_capacity(walk.resources.len());
-        for resource in &walk.resources {
-            nesting.push(
-                resource
-                    .parent
-                    .map_or(0, |parent: usize| nesting[parent] + 1),
-            );
-        }
-        let ids = walk
-            .resources
-            .iter()
-            .filter_map(|resource: &Resource<'d>| resource.id)
-            .chain(walk.pending.iter().map(|pending: &Pending<'d>| pending.uri));
-        let depth: usize = placeholder_depth(ids, nesting.iter().copied().max().unwrap_or(0) + 1);
+        let depth: usize = depth_of_chains(
+            walk.resources
+                .iter()
+                .map(|resource: &Resource<'d>| (resource.parent, resource.id)),
+            walk.pending.iter().map(|pending: &Pending<'d>| pending.uri),
+        );
         let bases: Placed = placeholder_bases(depth);
         // A resource comes after the one it is embedded in.
         let mut placed: Vec<Option<Placed>> = Vec::with_capacity(walk.resources.len());

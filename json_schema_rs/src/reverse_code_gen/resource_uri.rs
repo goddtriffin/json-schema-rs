@@ -11,7 +11,7 @@
 use super::REFERENCE_KEYWORDS;
 use crate::json_schema::JsonSchema;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_uri};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// A resource's URI under each placeholder document base (equal when it is absolute).
 pub(super) type Placed = [Uri; 2];
@@ -47,38 +47,69 @@ pub(super) fn parent_segments(text: &str) -> usize {
         .count()
 }
 
-/// The depth of placeholder bases (see [`placeholder_depth`]) for every resource and ref anywhere
-/// in `roots`, the pieces of one document: a resource is nested no deeper than the JSON that holds
-/// it, or than that and the document around it.
+/// Directory depth that keeps every `..` of `references` inside the placeholder bases, each read in
+/// any of `resources`: the parent of each, an earlier one, and its id. A URI climbs only through the
+/// ids around it, so the depth is that of the longest climb, not the sum of all.
+pub(super) fn depth_of_chains<'a>(
+    resources: impl IntoIterator<Item = (Option<usize>, Option<&'a str>)>,
+    references: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    let mut climbs: Vec<usize> = Vec::new();
+    for (parent, id) in resources {
+        let above: usize = parent.map_or(0, |parent: usize| climbs[parent]);
+        climbs.push(above + id.map_or(0, parent_segments));
+    }
+    1 + climbs.into_iter().max().unwrap_or(0)
+        + references
+            .into_iter()
+            .map(parent_segments)
+            .max()
+            .unwrap_or(0)
+}
+
+/// [`depth_of_chains`] for every resource and ref anywhere in `roots`, the pieces of one document:
+/// a resource lies in those of the objects that hold it, and in the document, which one of `roots`
+/// names.
 pub(super) fn depth_within<'a>(roots: impl IntoIterator<Item = &'a Value>) -> usize {
-    let mut uris: Vec<&'a str> = Vec::new();
-    let mut deepest: usize = 0;
     let mut stack: Vec<(&'a Value, usize)> =
-        roots.into_iter().map(|root: &Value| (root, 2)).collect();
-    while let Some((value, depth)) = stack.pop() {
-        deepest = deepest.max(depth);
+        roots.into_iter().map(|root: &Value| (root, 0)).collect();
+    let document: usize = stack
+        .iter()
+        .filter_map(|(root, _)| root.as_object())
+        .map(id_climb)
+        .max()
+        .unwrap_or(0);
+    let mut ids: usize = 0;
+    let mut references: usize = 0;
+    while let Some((value, above)) = stack.pop() {
         match value {
             Value::Object(object) => {
-                for (key, child) in object {
-                    match child {
-                        Value::String(uri)
-                            if matches!(key.as_str(), "$id" | "id")
-                                || REFERENCE_KEYWORDS.contains(&key.as_str()) =>
-                        {
-                            uris.push(uri);
-                        }
-                        Value::Object(_) | Value::Array(_) => stack.push((child, depth + 1)),
-                        _ => {}
-                    }
-                }
+                let climb: usize = above + id_climb(object);
+                ids = ids.max(climb);
+                references = REFERENCE_KEYWORDS
+                    .iter()
+                    .filter_map(|keyword: &&str| object.get(*keyword).and_then(Value::as_str))
+                    .map(parent_segments)
+                    .fold(references, usize::max);
+                stack.extend(object.values().map(|child: &Value| (child, climb)));
             }
             Value::Array(items) => {
-                stack.extend(items.iter().map(|item: &Value| (item, depth + 1)));
+                stack.extend(items.iter().map(|item: &Value| (item, above)));
             }
             _ => {}
         }
     }
-    placeholder_depth(uris.into_iter(), deepest)
+    1 + document + ids + references
+}
+
+/// How many `..` segments the identifier of `object`, in any draft, can climb at most.
+fn id_climb(object: &Map<String, Value>) -> usize {
+    ["$id", "id"]
+        .into_iter()
+        .filter_map(|keyword: &str| object.get(keyword).and_then(Value::as_str))
+        .map(parent_segments)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Whether a schema whose `$id` (draft-04 `id`) is `id` is the root of a schema resource of its
@@ -190,6 +221,7 @@ fn network_path_reference(to: &Uri) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn placed(id: &str) -> Placed {
         place(&placeholder_bases(3), id).expect("resolvable id")
@@ -319,6 +351,65 @@ mod tests {
     fn placeholder_depth_counts_percent_encoded_parent_segments() {
         let expected: usize = 5;
         let actual: usize = placeholder_depth(["%2e%2E/.%2e/a", "%2E./../b"].into_iter(), 1);
+        assert_eq!(expected, actual);
+    }
+
+    /// The whole depth is that of the deepest resource and the ref that climbs most.
+    #[test]
+    fn depth_of_chains_follows_each_resource_to_its_parents() {
+        let expected: usize = 1 + 3 + 2;
+        let actual: usize = depth_of_chains(
+            [
+                (None, Some("../a")),
+                (Some(0), Some("../../b")),
+                (Some(0), None),
+                (None, Some("%2E./c")),
+            ],
+            ["../x", "../%2e%2E/y", "z"],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn depth_within_does_not_grow_with_the_number_of_refs_and_resources() {
+        let expected: Vec<usize> = vec![1 + 2 + 1; 3];
+        let actual: Vec<usize> = [1, 10, 100]
+            .into_iter()
+            .map(|count: usize| {
+                let definitions: Map<String, Value> = (0..count)
+                    .map(|index: usize| {
+                        let schema: Value =
+                            json!({"$id": format!("../../r{index}.json"), "$ref": "../y.json"});
+                        (format!("S{index}"), schema)
+                    })
+                    .collect();
+                depth_within([&json!({"definitions": definitions})])
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn depth_within_adds_up_the_ids_around_a_ref() {
+        let expected: usize = 1 + 3 + 1;
+        let actual: usize = depth_within([&json!({
+            "properties": {"a": {
+                "$id": "../a.json",
+                "items": [{"id": "../../b.json", "not": {"$ref": "../c.json"}}]
+            }},
+            "not": {"$id": "../../d.json"}
+        })]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The other pieces lie in the document its body names.
+    #[test]
+    fn depth_within_adds_the_id_of_the_document_to_each_piece() {
+        let expected: usize = 1 + 1 + 2;
+        let actual: usize = depth_within([
+            &json!({"$id": "../doc.json"}),
+            &json!({"not": {"$id": "../../a.json"}}),
+        ]);
         assert_eq!(expected, actual);
     }
 }

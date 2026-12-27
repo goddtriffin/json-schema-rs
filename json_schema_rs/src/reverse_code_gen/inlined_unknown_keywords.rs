@@ -559,9 +559,12 @@ fn root_resources(
     let read = walk.references.iter().map(|&(reference, _)| reference);
     let values = walk.keywords.iter().chain(&walk.data).map(|k| &*k.value);
     // A root's resource lies in the document's, and nested resources are not read.
+    let resources = ids
+        .iter()
+        .enumerate()
+        .map(|(root, id)| ((root > 0).then_some(0), *id));
     let depth: usize =
-        resource_uri::placeholder_depth(ids.iter().copied().flatten().chain(read), 2)
-            + resource_uri::depth_within(values);
+        resource_uri::depth_of_chains(resources, read) + resource_uri::depth_within(values);
     let mut refs: RefPointers = RefPointers::new(depth, ids.first().copied().flatten());
     let resources: Vec<usize> = ids
         .iter()
