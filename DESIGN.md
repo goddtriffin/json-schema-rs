@@ -4543,15 +4543,15 @@ as a separate document.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword
-  it lands in (`upgrade::follow_refs`). The hoister, `ref_tails` and the converter match a ref's
-  pointer against the end of a keyword's location (`RefPointers`), which covers every exact match, so the
-  converter enters every keyword a ref of the result names. A ref can also lead the walks through a keyword and
+  it lands in (`upgrade::follow_refs`). The hoister, `ref_tails` and the converter do the same with the refs
+  of the result (`RefPointers`). A ref can also lead the walks through a keyword and
   then name a schema moved into the definitions, or be dropped beside another `$ref`. So when the refs are
   rewritten (`upgrade::rewrite_refs`), an entered keyword that no ref of the result names is put back as
   written, and its refs are not rewritten; one that names a dropped map of schemas is still an error. Rejected:
-  matching by the end of the location in the renaming walks too. They run before the schema moves under
-  `$defs`, so the same ref matches other keywords there than in the document. Also rejected: entering a keyword
-  in the converter because it holds an inert key. The hoister and `ref_tails` would have to do the same.
+  matching a ref's tokens against the end of a keyword's location without resolving it. A ref to another
+  resource, or to nothing, then enters a keyword that only ends alike, whose content is data: the converter
+  reported what the target lacks there, and refused a standalone the validator reads. Also rejected: entering a
+  keyword in the converter because it holds an inert key. The hoister and `ref_tails` would have to do the same.
   - A value that only a ref makes a schema, with no keyword of its draft, is a container to every walk: each of
     its entries is read by its content, one named like a data keyword (draft 4 `id`) included.
   - `ref_tails` restores the inert keys in a ref it cannot resolve.
@@ -4566,7 +4566,9 @@ as a separate document.
   - In drafts 4 to 7 the identifiers of that schema, and those on the way to it, are spelled for the model
     there: a `$id` the target ignores is dropped, and a draft 4 `id` gets an equal `$id` beside it
     (`upgrade::spell_model_id`). Draft 4 reads no `$id`, so replacing another one beside the `id` changes no
-    verdict; one that is no string stays, since a ref may enter it. A value of the wrong kind for its keyword
+    verdict; one that is no string stays, since a ref may enter it. The document keeps data as written, so the
+    hoister, `ref_tails` and the converter read the identifiers in it in the target's draft
+    (`Reading::identifiers`, `Source::in_data`), where every other schema is still the model's. A value of the wrong kind for its keyword
     (`{"allOf": {...}}`) is not walked, so a `$id` a `$ref` hides there is still a base in `schema()`.
   - At and below `enum`, `const`, `default` and `examples`, or an entry of an unknown keyword with such a name,
     identifiers stay as written whatever a ref names: they are part of the instance, and an instance must match
@@ -4641,6 +4643,21 @@ as a separate document.
   later) keeps; an inert anchor that shares a name with one of them is kept. Rejected: keeping a lone
   `$anchor` as a model anchor written in the target's naming form (the model and the document resolve a ref
   the standalone leaves dangling).
+  In an unknown keyword a ref enters nothing drops it, and there the model would read it: two of one name, which
+  the target ignores, made every value invalid. So `hold_inert_keywords` holds it inert there, like `prefixItems`,
+  and the document keeps it. A ref to its name is still `RefToInertAnchor`. Everywhere else it is not held, since
+  dropping it is enough.
+- **A draft 4 `id` that is no string is dropped from `$defs`.** Draft 4 does not know `$defs`, so the validator
+  reads `{"$defs": {"A": {"id": true}}}`, and so does the model, to which `id` is unknown. The document writes
+  `$defs` as `definitions`, where draft 4 requires a string, so keeping the `id` would make the whole document
+  invalid. It names nothing, so it goes, as an ignored `$schema` or `$id` does (`upgrade::misplaces_id`); a ref
+  into one that is a schema moves that schema into the definitions, as for any dropped keyword. A ref to the
+  schema that holds the `id`, or to one that holds that one as a subschema, is an `UnrepresentableKeyword`: the
+  validator checks what a ref names and rejects every value, which a document without the `id` would not. That
+  holds for a ref nothing reads too. In an unknown keyword a ref enters, and in data, it stays as written. A
+  wrong value of a keyword 2020-12 also defines (`{"minimum": "x"}`) is not dropped: it is wrong in the model
+  too, and dropping it would hide the mistake. Rejected: an error for every such `id` (the document without it is
+  right).
 
 ### Dynamic references
 
@@ -4850,8 +4867,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   keyword's value only when a `$ref` pointer passes through it (see [Schema registry](#schema-registry)), so
   the converter and the ref-tail walk enter an unknown keyword exactly when some followable ref's pointer
   names it, and read it as the registry does (an object with a keyword of its dialect, or a value a ref names,
-  is a schema). The rule matches tokens without resolving URIs, a superset of what the registry enters, which
-  is harmless: data no ref evaluates cannot change a verdict. Entering runs to a fixpoint (refs inside an
+  is a schema). Each ref is resolved to its resource, and its pointer is read from that resource's root; one that
+  names no resource of the document, or nothing in it, enters nothing. A looser match is no harmless superset:
+  converting data can fail on a keyword the target lacks. Entering runs to a fixpoint (refs inside an
   entered keyword can enter others), matched via rolling hashes so it stays linear. Rejected: converting
   every unknown keyword (OpenAPI `x-*` holds arbitrary data; rewriting it or failing OpenAPI 3.0 on an `$id`
   in it would change documents no validator reads as schemas). The decision is deferred to the end of the

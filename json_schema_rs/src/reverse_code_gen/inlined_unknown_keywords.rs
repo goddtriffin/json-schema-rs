@@ -65,6 +65,12 @@ impl Reading {
         }
     }
 
+    /// The dialect that reads the identifiers in an entered value, `in_data` when a ref names it
+    /// inside a data keyword: the document holds data as written, so the target reads those.
+    fn identifiers(self, in_data: bool) -> Dialect {
+        self.target_table.filter(|_| in_data).unwrap_or(self.model)
+    }
+
     /// What `key` holds.
     fn held(self, key: &str) -> Held {
         if let Some(position) = subschema_position(key, self.model, self.target_table) {
@@ -93,8 +99,8 @@ struct Walk<'a> {
     locations: Vec<(usize, Cow<'a, str>)>,
     /// The nodes still to read, each with the index of its location.
     stack: Vec<(Node<'a>, usize)>,
-    /// The refs read.
-    references: Vec<&'a str>,
+    /// The refs read, each with the root it sits in.
+    references: Vec<(&'a str, usize)>,
     /// The unknown keywords read.
     keywords: Vec<Keyword<'a>>,
     /// The opaque keywords read ([`is_opaque`]): the index of each one's schema's location, and
@@ -152,7 +158,9 @@ impl<'a> Walk<'a> {
         if at != ROOT && resource_uri::is_resource(schema) {
             return;
         }
-        self.references.extend(schema.ref_.as_deref());
+        let root: usize = self.root;
+        self.references
+            .extend(schema.ref_.as_deref().map(|reference| (reference, root)));
         let maps: [(&'a str, Option<&'a BTreeMap<String, Schema>>); 3] = [
             ("$defs", schema.defs.as_ref()),
             ("definitions", schema.definitions.as_ref()),
@@ -247,7 +255,9 @@ impl<'a> Walk<'a> {
     /// noted with its value.
     fn keyword(&mut self, key: &'a str, value: &'a Value, at: usize) {
         if REFERENCE_KEYWORDS.contains(&key) {
-            self.references.extend(value.as_str());
+            let root: usize = self.root;
+            self.references
+                .extend(value.as_str().map(|reference| (reference, root)));
             return;
         }
         let (position, list): (SubschemaPosition, bool) = match self.reading.held(key) {
@@ -440,7 +450,9 @@ fn enter<'a>(
         while let Some((node, at)) = walk.stack.pop() {
             match node {
                 Node::Typed(schema) => walk.typed(schema, at),
-                Node::Raw(Value::Object(object)) if !starts_resource(object) => {
+                Node::Raw(Value::Object(object))
+                    if !starts_resource(object, reading.identifiers(false)) =>
+                {
                     for (key, value) in object {
                         walk.keyword(key, value, at);
                     }
@@ -449,23 +461,12 @@ fn enter<'a>(
             }
         }
     }
-    let mut refs: RefPointers = RefPointers::new();
     let mut found: Vec<(Found, String)> = Vec::new();
     if walk.keywords.is_empty() && walk.data.is_empty() {
-        return (walk, refs, found);
+        return (walk, RefPointers::new(0, None), found);
     }
-    for reference in &walk.references {
-        refs.add(reference);
-    }
-    for &(at, name) in &walk.opaque {
-        refs.add_opaque(walk.tokens(at), name.to_string());
-    }
-    for keyword in &walk.keywords {
-        refs.add_keyword(walk.tokens(keyword.at), keyword.name.to_string());
-    }
-    for keyword in &walk.data {
-        refs.add_data_keyword(walk.tokens(keyword.at), keyword.name.to_string());
-    }
+    let (mut refs, resources): (RefPointers, Vec<usize>) = root_resources(roots, &walk);
+    add_walked(&walk, &resources, &mut refs);
     // Reading an entered keyword or a named value adds its refs, which may enter or name more.
     loop {
         let (mut value, schema, at, place, root): (Value, bool, Found, usize, usize) =
@@ -483,7 +484,7 @@ fn enter<'a>(
                 refs.next_data_target(|id: usize, tokens: &[String]| {
                     let keyword = &walk.data[id];
                     data_schema_depth(&keyword.name, &keyword.value, tokens, |object| {
-                        has_id_in_effect(object, reading.model)
+                        has_id_in_effect(object, reading.identifiers(true))
                     })
                 })
             {
@@ -514,13 +515,64 @@ fn enter<'a>(
         >| {
             for keyword in REFERENCE_KEYWORDS {
                 if let Some(Value::String(reference)) = schema.get(keyword) {
-                    refs.add(reference);
+                    refs.add(reference, resources[root]);
                     found.push((at, reference.clone()));
                 }
             }
         });
     }
     (walk, refs, found)
+}
+
+/// Adds to `refs` the refs `walk` read, each in the resource of its root (`resources`), and the
+/// keywords they may enter or name a value inside.
+fn add_walked(walk: &Walk<'_>, resources: &[usize], refs: &mut RefPointers) {
+    for &(reference, root) in &walk.references {
+        refs.add(reference, resources[root]);
+    }
+    for &(at, name) in &walk.opaque {
+        refs.add_opaque(walk.tokens(at), name.to_string());
+    }
+    for keyword in &walk.keywords {
+        refs.add_keyword(walk.tokens(keyword.at), keyword.name.to_string());
+    }
+    for keyword in &walk.data {
+        refs.add_data_keyword(walk.tokens(keyword.at), keyword.name.to_string());
+    }
+}
+
+/// The refs to match against the keywords of `walk`, none yet, and the resource each of `roots`
+/// is in: its own when it starts one, else the document's, which the first root names.
+fn root_resources(
+    roots: &[(&[String], &JsonSchema)],
+    walk: &Walk<'_>,
+) -> (RefPointers, Vec<usize>) {
+    let ids: Vec<Option<&str>> = roots
+        .iter()
+        .map(|(_, schema)| {
+            schema
+                .id
+                .as_deref()
+                .filter(|id: &&str| resource_uri::starts_resource(id))
+        })
+        .collect();
+    let read = walk.references.iter().map(|&(reference, _)| reference);
+    let values = walk.keywords.iter().chain(&walk.data).map(|k| &*k.value);
+    // A root's resource lies in the document's, and nested resources are not read.
+    let depth: usize =
+        resource_uri::placeholder_depth(ids.iter().copied().flatten().chain(read), 2)
+            + resource_uri::depth_within(values);
+    let mut refs: RefPointers = RefPointers::new(depth, ids.first().copied().flatten());
+    let resources: Vec<usize> = ids
+        .iter()
+        .zip(roots)
+        .enumerate()
+        .map(|(root, (id, (tokens, _)))| match id {
+            Some(id) if root > 0 => refs.add_resource(0, id, tokens.to_vec()),
+            _ => 0,
+        })
+        .collect();
+    (refs, resources)
 }
 
 /// The data keywords ([`Reading::held`]) of the schemas in `value`, read as
@@ -533,6 +585,7 @@ fn data_keywords_in(
     reading: Reading,
 ) -> Vec<(Vec<String>, String, Value)> {
     let dialect: Dialect = reading.model;
+    let identifiers: Dialect = reading.identifiers(schema);
     let mut found: Vec<(Vec<String>, String, Value)> = Vec::new();
     // Each value, its tokens, and whether it is a schema position (else to classify).
     let mut stack: Vec<(&Value, Vec<String>, bool)> = vec![(value, Vec::new(), schema)];
@@ -558,7 +611,7 @@ fn data_keywords_in(
             }
             _ => continue,
         };
-        if starts_resource(map) {
+        if starts_resource(map, identifiers) {
             continue;
         }
         for (key, item) in map {
@@ -613,12 +666,13 @@ fn may_hold_schema(value: &Value) -> bool {
     value.is_object() || value.is_array()
 }
 
-/// Whether the raw schema `object` starts a resource.
-fn starts_resource(object: &Map<String, Value>) -> bool {
-    object
-        .get("$id")
-        .and_then(Value::as_str)
-        .is_some_and(resource_uri::starts_resource)
+/// Whether the raw schema `object`, whose identifiers `dialect` reads, starts a resource.
+fn starts_resource(object: &Map<String, Value>, dialect: Dialect) -> bool {
+    has_id_in_effect(object, dialect)
+        && object
+            .get(dialect.id_keyword())
+            .and_then(Value::as_str)
+            .is_some_and(resource_uri::starts_resource)
 }
 
 /// Calls `visit` on each schema in `value`, outside nested resources, read as the conversion
@@ -634,6 +688,7 @@ pub(super) fn for_each_entered_schema(
     visit: &mut impl FnMut(&mut Map<String, Value>),
 ) {
     let dialect: Dialect = reading.model;
+    let identifiers: Dialect = reading.identifiers(schema);
     // Each value, and whether it is a schema position (else to classify).
     let mut stack: Vec<(&mut Value, bool)> = vec![(value, schema)];
     while let Some((value, schema)) = stack.pop() {
@@ -656,7 +711,7 @@ pub(super) fn for_each_entered_schema(
         let Value::Object(map) = value else {
             continue;
         };
-        if starts_resource(map) {
+        if starts_resource(map, identifiers) {
             continue;
         }
         visit(map);

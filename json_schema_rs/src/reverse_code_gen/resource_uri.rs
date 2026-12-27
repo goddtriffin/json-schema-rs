@@ -8,8 +8,10 @@
 //! does not depend on the real document base. The placeholder directories are deeper than all
 //! the `..` segments the ids can climb, so no resolution is clamped at the root.
 
+use super::REFERENCE_KEYWORDS;
 use crate::json_schema::JsonSchema;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_uri};
+use serde_json::Value;
 
 /// A resource's URI under each placeholder document base (equal when it is absolute).
 pub(super) type Placed = [Uri; 2];
@@ -45,6 +47,40 @@ pub(super) fn parent_segments(text: &str) -> usize {
         .count()
 }
 
+/// The depth of placeholder bases (see [`placeholder_depth`]) for every resource and ref anywhere
+/// in `roots`, the pieces of one document: a resource is nested no deeper than the JSON that holds
+/// it, or than that and the document around it.
+pub(super) fn depth_within<'a>(roots: impl IntoIterator<Item = &'a Value>) -> usize {
+    let mut uris: Vec<&'a str> = Vec::new();
+    let mut deepest: usize = 0;
+    let mut stack: Vec<(&'a Value, usize)> =
+        roots.into_iter().map(|root: &Value| (root, 2)).collect();
+    while let Some((value, depth)) = stack.pop() {
+        deepest = deepest.max(depth);
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    match child {
+                        Value::String(uri)
+                            if matches!(key.as_str(), "$id" | "id")
+                                || REFERENCE_KEYWORDS.contains(&key.as_str()) =>
+                        {
+                            uris.push(uri);
+                        }
+                        Value::Object(_) | Value::Array(_) => stack.push((child, depth + 1)),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Array(items) => {
+                stack.extend(items.iter().map(|item: &Value| (item, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    placeholder_depth(uris.into_iter(), deepest)
+}
+
 /// Whether a schema whose `$id` (draft-04 `id`) is `id` is the root of a schema resource of its
 /// own. It is unless the part of `id` before `#` is empty, as the registry decides it: a
 /// fragment-only `$id` (`#a`, `#`) does not change the base URI, so `$ref`s inside it resolve
@@ -71,6 +107,11 @@ pub(super) fn place(bases: &Placed, id: &str) -> Result<Placed, String> {
         Ok(resolved.strip_fragment().normalize())
     };
     Ok([resolve(&bases[0])?, resolve(&bases[1])?])
+}
+
+/// The text of `placed`.
+pub(super) fn uri_texts(placed: &Placed) -> [String; 2] {
+    placed.each_ref().map(|uri| uri.as_str().to_string())
 }
 
 /// The `$ref` that a schema at `from` writes to reach the resource at `to`, whose `$id` is
