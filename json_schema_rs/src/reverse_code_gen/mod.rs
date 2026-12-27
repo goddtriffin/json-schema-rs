@@ -2051,18 +2051,20 @@ impl SchemaGenerator {
     /// depth, nested resources included, outside one with its own `$schema`) becomes
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
     /// the model reads the tuple as the target does. A `prefixItems` there, a
-    /// `dependentRequired` or `dependentSchemas` before 2019-09 and a `const` in draft 4 are
-    /// unknown keywords: the model holds each inert, under the key
-    /// `json-schema-rs:inert:<keyword>` (see [`GeneratedSchema::schema`]), and the document
-    /// writes it back as written. On such a target a standalone that holds such a key itself,
-    /// anywhere, is a [`ReverseCodeGenError::InvalidSchema`]. There too, on a draft 4-7 target, the
-    /// asserting keywords beside a `$ref` are dropped (those drafts ignore them): a dropped
-    /// subschema that a ref names moves into the document's `definitions`, and a ref to a dropped
-    /// map or list of schemas is a [`ReverseCodeGenError::UnrepresentableKeyword`]. On a draft-04
+    /// `dependentRequired` or `dependentSchemas` before 2019-09 and a `const` or `$id` in draft 4
+    /// are unknown keywords: the model holds each inert, under `json-schema-rs:inert:<keyword>`
+    /// (see [`GeneratedSchema::schema`]), and the document writes it back as written. On such a
+    /// target a standalone that holds such a key itself, anywhere, is a
+    /// [`ReverseCodeGenError::InvalidSchema`]. There too, on a draft 4-7 target, the asserting
+    /// keywords beside a `$ref` are dropped (those drafts ignore them): a dropped subschema that a
+    /// ref names moves into the document's `definitions`, and a ref to a dropped map or list of
+    /// schemas is a [`ReverseCodeGenError::UnrepresentableKeyword`]. A nested `$schema` that opens
+    /// no resource (nothing names the subschema, or in draft 4 only a `$id`) is ignored on a draft
+    /// 4-7 target too, so one that names another draft this crate knows is dropped. On a draft-04
     /// target a schema without `$schema` reads draft 4's `id` as its identifier, at any depth,
-    /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on
-    /// draft 4, fragment `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy
-    /// is reported as [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
+    /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` names nothing there, and is
+    /// dropped; a `$ref` only it (or, on draft 4, a fragment `$id`) would satisfy is reported as
+    /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
     /// [`drop_inert_anchors`]).
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         let read_in_target_draft: bool = schema
@@ -5689,24 +5691,23 @@ fn read_ids_in_target_draft(
     errors
 }
 
-/// Drops each `$anchor` of `schema` (and, on draft 4, each fragment-only `$id`), a standalone
-/// without `$schema` read in a draft 4-7 target's draft. Only the target's own identifier
-/// keyword (`$id` on drafts 6 and 7, `id` on draft 4) names an anchor there, so these name
-/// nothing, as the target reads them, and the model must not declare them (it would write them
-/// in the target's naming form). A `$ref` that only a dropped one would satisfy in its resource
-/// (`#foo`, or the resource's own identifier with that fragment) names nothing in the target, so
-/// it is a [`ReverseCodeGenError::RefToInertAnchor`] instead of a silently dangling ref; beside
-/// an identifier of the target's that declares the name too, the ref names that schema, as the
-/// target reads it. The names in `model_anchors` are the model's own (kept from a schema read in
-/// its own draft, or draft 4's `id` read as `$id`), which this runs over again when the document
-/// is finished, and stay. An identifier beside a `$ref` is ignored there, so it declares
-/// nothing; a resource starts at a non-fragment identifier; an embedded schema with its own
-/// `$schema` is left as written. Raw (extension) subschemas are found as in
+/// Drops each `$anchor` of `schema` (and, on draft 4, each fragment-only `$id`; one the model
+/// holds inert stays, and counts as dropped), a standalone without `$schema` read in a draft 4-7
+/// target's draft. Only the target's own identifier keyword (`$id` on drafts 6 and 7, `id` on draft
+/// 4) names an anchor there, so these name nothing, as the target reads them, and the model must
+/// not declare them (it would write them in the target's naming form). A `$ref` that only a dropped
+/// one would satisfy in its resource (`#foo`, or the resource's own identifier with that fragment)
+/// names nothing in the target, so it is a [`ReverseCodeGenError::RefToInertAnchor`] instead of a
+/// silently dangling ref; beside an identifier of the target's that declares the name too, the ref
+/// names that schema, as the target reads it. The names in `model_anchors` are the model's own
+/// (kept from a schema read in its own draft, or draft 4's `id` read as `$id`), which this runs
+/// over again when the document is finished, and stay. An identifier beside a `$ref` is ignored
+/// there, so it declares nothing; a resource starts at a non-fragment identifier; an embedded
+/// schema with its own `$schema` is left as written. Raw (extension) subschemas are found as in
 /// [`drop_ids_beside_refs`]. An anchor inside a value no reading takes for a subschema (data, an
 /// unknown keyword's value) stays as written, yet a ref into the value makes it a schema in the
 /// model only, so a ref to its name is reported too ([`record_anchors_in_data`]). Runs before
-/// draft-04 `id` is read as the model's `$id`
-/// ([`read_draft_04_ids_as_model_ids`]).
+/// draft-04 `id` is read as the model's `$id` ([`read_draft_04_ids_as_model_ids`]).
 fn drop_inert_anchors(
     schema: &mut JsonSchema,
     dialect: TargetDialect,
@@ -5850,6 +5851,7 @@ fn walk_inert_anchors(
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
                     if reading.tables.position(keyword).is_none() {
+                        record_held_id(keyword, value, resource, model_anchors, &mut found);
                         record_anchors_in_data(value, resource, naming, model_anchors, &mut found);
                     }
                     push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
@@ -5889,6 +5891,7 @@ fn walk_inert_anchors(
                 }
                 for (keyword, value) in object.iter_mut() {
                     if reading.tables.position(keyword).is_none() {
+                        record_held_id(keyword, value, resource, model_anchors, &mut found);
                         record_anchors_in_data(value, resource, naming, model_anchors, &mut found);
                     }
                     push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
@@ -5897,6 +5900,27 @@ fn walk_inert_anchors(
         }
     }
     found
+}
+
+/// Records, in `found`, the anchor the `value` of `keyword` would declare as dropped in `resource`
+/// when it is a fragment-only draft-4 `$id` the model holds inert: it stays, and names nothing.
+fn record_held_id(
+    keyword: &str,
+    value: &serde_json::Value,
+    resource: usize,
+    model_anchors: &HashSet<String>,
+    found: &mut InertAnchors,
+) {
+    if upgrade::inert_original(TargetDialect::Draft04, keyword) == Some("$id")
+        && let Some(name) = fragment_name(value.as_str())
+        && !name.is_empty()
+        && !model_anchors.contains(name)
+    {
+        found
+            .dropped
+            .entry((resource, name.to_string()))
+            .or_insert("$id");
+    }
 }
 
 /// Records, in `found`, each anchor `value` (a value no reading of its schema takes for a
@@ -5914,6 +5938,7 @@ fn record_anchors_in_data(
     model_anchors: &HashSet<String>,
     found: &mut InertAnchors,
 ) {
+    let held_id: String = upgrade::inert_key("$id");
     let mut stack: Vec<&serde_json::Value> = vec![value];
     while let Some(value) = stack.pop() {
         match value {
@@ -5925,7 +5950,9 @@ fn record_anchors_in_data(
                     let anchor: Option<&str> =
                         object.get("$anchor").and_then(serde_json::Value::as_str);
                     let id: Option<&str> = if naming == "id" {
-                        fragment_name(object.get("$id").and_then(serde_json::Value::as_str))
+                        let id: Option<&serde_json::Value> =
+                            object.get(&held_id).or_else(|| object.get("$id"));
+                        fragment_name(id.and_then(serde_json::Value::as_str))
                     } else {
                         None
                     };
@@ -10193,11 +10220,14 @@ mod tests {
                 serde_json::json!({"$ref": format!("#/definitions/P{i}")}),
             );
         }
-        let standalone: JsonSchema = serde_json::from_value(serde_json::json!({
-            "$defs": defs,
-            "definitions": definitions,
-            "properties": inlined_properties
-        }))
+        let standalone: JsonSchema = serde_json::from_value(identified_for(
+            dialect,
+            &serde_json::json!({
+                "$defs": defs,
+                "definitions": definitions,
+                "properties": inlined_properties
+            }),
+        ))
         .expect("a schema");
         let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(dialect));
         let inlined: JsonSchema = generator.inline_subschema(standalone);
@@ -13181,9 +13211,9 @@ mod tests {
     }
 
     fn inlined_with_nested_resource(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
                 "properties": {
                     "x": {"$ref": "#/definitions/B"},
@@ -13194,14 +13224,14 @@ mod tests {
                     }
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     fn inlined_with_resource_entry(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {
                     "B": {"type": "string"},
                     "R": {
@@ -13212,8 +13242,8 @@ mod tests {
                 },
                 "properties": {"x": {"$ref": "#/definitions/B"}, "r": {"$ref": "#/definitions/R"}}
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     fn inlined_ref_into_a_definition(settings: ReverseCodeGenSettings) -> GeneratedSchema {
@@ -13870,9 +13900,9 @@ mod tests {
 
     /// A real resource entry `R` (its own `B` is an integer) beside a fragment-id entry `A`.
     fn inlined_resource_beside_fragment_id(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {
                     "B": {"type": "string"},
                     "A": {"$id": "#a", "properties": {"y": {"$ref": "#/definitions/B"}}},
@@ -13884,16 +13914,16 @@ mod tests {
                 },
                 "properties": {"a": {"$ref": "#/definitions/A"}, "r": {"$ref": "#/definitions/R"}}
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     /// A plain property `r` whose `$id` has an empty fragment (`https://example.com/r.json#`):
     /// still a resource, so its ref to its own integer `B` stays as written.
     fn inlined_empty_fragment_resource(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
                 "properties": {
                     "x": {"$ref": "#/definitions/B"},
@@ -13904,15 +13934,15 @@ mod tests {
                     }
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     /// A fragment-id subschema `f` inside a real resource `r`: its ref resolves against `r`.
     fn inlined_fragment_id_inside_resource(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
                 "properties": {
                     "x": {"$ref": "#/definitions/B"},
@@ -13925,8 +13955,8 @@ mod tests {
                     }
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     #[test]
@@ -16692,7 +16722,7 @@ mod tests {
                     &generated_result_with_inlined(
                         settings_for(DIALECT),
                         serde_json::json!({
-                            "definitions": {"A": {"$id": "#", "type": "string"}},
+                            "definitions": {"A": {$id_keyword: "#", "type": "string"}},
                             "properties": {"x": {"$ref": "#/definitions/A"}}
                         }),
                         serde_json::json!({}),
@@ -16866,7 +16896,7 @@ mod tests {
                 serde_json::json!({
                     "definitions": {
                         "Abs": {
-                            "$id": "https://example.com/abs.json",
+                            "id": "https://example.com/abs.json",
                             "definitions": {"N": {"id": "#n", "type": "integer"}},
                             "properties": {"n": {"$ref": "#n"}}
                         }
@@ -17036,13 +17066,21 @@ mod tests {
         }
 
         #[test]
-        fn a_draft_04_id_beside_an_id_is_unrepresentable() {
-            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
-                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                    dialect: DIALECT,
-                    keyword: "$id".to_string(),
-                    pointer: "/definitions/Inlined/properties/y/not".to_string(),
-                }]);
+        fn a_dollar_id_beside_a_draft_04_id_is_an_unknown_keyword() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> = Ok(
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-04/schema#",
+                    "type": "object",
+                    "definitions": {
+                        "Inlined": {
+                            "properties": {
+                                "y": {"not": {"id": "#a", "$id": "https://example.com/b.json", "type": "string"}}
+                            }
+                        }
+                    },
+                    "properties": {"s": {"$ref": "#/definitions/Inlined"}}
+                }),
+            );
             let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
                 draft_04_inlined(serde_json::json!({
                     "properties": {
@@ -18196,9 +18234,9 @@ mod tests {
                     "items",
                 )
             };
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "properties": {
                     "t": {"items": {"type": "string"}},
                     "r": {
@@ -18211,8 +18249,8 @@ mod tests {
                     "v": {"$ref": "#/properties/t/items"}
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     /// A hand-written root whose `container` holds `X`, with a nested `$defs` entry `Y` that its
@@ -19565,6 +19603,33 @@ mod tests {
                 "first": {"$ref": "#/items"}
             }
         })
+    }
+
+    /// `standalone`, whose schemas name themselves by `$id`, as `target` spells it: draft 4 reads
+    /// `id`, and `$id` as an unknown keyword. A resource with its own `$schema` is named by the
+    /// draft around it, and its content by its own.
+    fn identified_for(target: TargetDialect, standalone: &serde_json::Value) -> serde_json::Value {
+        fn spell_ids(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if let Some(id) = object.remove("$id") {
+                        object.insert("id".to_string(), id);
+                    }
+                    let own: Option<&str> =
+                        object.get("$schema").and_then(serde_json::Value::as_str);
+                    if own.is_none_or(|uri: &str| uri == DRAFT_04_URI) {
+                        object.values_mut().for_each(spell_ids);
+                    }
+                }
+                serde_json::Value::Array(values) => values.iter_mut().for_each(spell_ids),
+                _ => {}
+            }
+        }
+        let mut standalone: serde_json::Value = standalone.clone();
+        if target == TargetDialect::Draft04 {
+            spell_ids(&mut standalone);
+        }
+        standalone
     }
 
     /// `standalone` inlined as root property `s` beside a root property `a` of another type (the
@@ -23260,8 +23325,11 @@ mod tests {
                     inline_subschemas,
                     ..settings_for(target)
                 };
-                let generated: GeneratedSchema =
-                    generated_with_inlined(settings, standalone.clone(), serde_json::json!({}));
+                let generated: GeneratedSchema = generated_with_inlined(
+                    settings,
+                    identified_for(target, standalone),
+                    serde_json::json!({}),
+                );
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
                 dangling.extend(dangling_refs(&model));
@@ -24463,8 +24531,7 @@ mod tests {
                 "p1": {"$ref": "#/definitions/Inlined"}
             }
         });
-        let standalone: serde_json::Value =
-            serde_json::json!({"$id": "x.json#a", "type": "string"});
+        let standalone: serde_json::Value = serde_json::json!({"id": "x.json#a", "type": "string"});
         let actual: serde_json::Value = generated_with_each_inlined(
             settings_for(TargetDialect::Draft04),
             &[standalone.clone(), standalone],
@@ -24556,9 +24623,10 @@ mod tests {
         standalone: &serde_json::Value,
         field_keys: &serde_json::Value,
     ) -> GeneratedSchemaResult {
+        let standalone: serde_json::Value = identified_for(settings.target(), standalone);
         let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
-        let inlined: JsonSchema = generator
-            .inline_subschema(serde_json::from_value(standalone.clone()).expect("a schema"));
+        let inlined: JsonSchema =
+            generator.inline_subschema(serde_json::from_value(standalone).expect("a schema"));
         let mut site: serde_json::Value = serde_json::to_value(&inlined).expect("json");
         if let (Some(site), Some(keys)) = (site.as_object_mut(), field_keys.as_object()) {
             site.extend(keys.clone());
@@ -27460,12 +27528,7 @@ mod tests {
         standalone["properties"]["a"] = serde_json::json!({"$ref": "#/x-defs/R"});
         let targets: Vec<(TargetDialect, &str)> =
             std::iter::once((TargetDialect::Draft201909, SCHEMA_2019_09))
-                .chain(TARGETS_OFF_2019_09.into_iter().map(
-                    |(dialect, schema_uri): (TargetDialect, &str)| match dialect {
-                        TargetDialect::Draft04 => (dialect, SCHEMA_2020_12),
-                        _ => (dialect, schema_uri),
-                    },
-                ))
+                .chain(TARGETS_OFF_2019_09)
                 .collect();
         let mut expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 3]];
         expected.extend(vec![vec![vec![true, false, true]; 3]; targets.len() - 1]);
@@ -27475,7 +27538,7 @@ mod tests {
                 standalone_model_and_document_verdicts(
                     *dialect,
                     schema_uri,
-                    &standalone,
+                    &identified_for(*dialect, &standalone),
                     &embedded_resource_instances(),
                 )
             })
@@ -27515,7 +27578,7 @@ mod tests {
             .iter()
             .map(|dialect: &TargetDialect| {
                 let generated: GeneratedSchema =
-                    inlined_beside_root_property(*dialect, standalone.clone());
+                    inlined_beside_root_property(*dialect, identified_for(*dialect, standalone));
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
                 (
@@ -27568,10 +27631,12 @@ mod tests {
     fn a_draft_04_document_names_a_resource_under_an_unknown_keyword_by_id() {
         let expected: serde_json::Value =
             serde_json::json!({"R": {"id": "https://example.com/r", "type": "string"}});
-        let actual: serde_json::Value =
-            inlined_beside_root_property(TargetDialect::Draft04, resource_under_unknown_keyword())
-                .to_value()["definitions"]["Inlined"]["x-defs"]
-                .clone();
+        let actual: serde_json::Value = inlined_beside_root_property(
+            TargetDialect::Draft04,
+            identified_for(TargetDialect::Draft04, &resource_under_unknown_keyword()),
+        )
+        .to_value()["definitions"]["Inlined"]["x-defs"]
+            .clone();
         assert_eq!(expected, actual);
     }
 
@@ -34054,7 +34119,7 @@ mod tests {
             .map(|target: &TargetDialect| {
                 generated_result_with_inlined(
                     settings_for(*target),
-                    standalone.clone(),
+                    identified_for(*target, standalone),
                     serde_json::json!({}),
                 )
                 .map(|generated: GeneratedSchema| {
@@ -34082,9 +34147,19 @@ mod tests {
             .collect()
     }
 
+    /// The error for the ref `#a` on `dialect`, a draft that ignores the `$anchor` `a` it names.
+    fn ref_to_inert_anchor(dialect: TargetDialect) -> Vec<ReverseCodeGenError> {
+        vec![ReverseCodeGenError::RefToInertAnchor {
+            dialect,
+            keyword: "$anchor".to_string(),
+            anchor: "a".to_string(),
+            reference: "#a".to_string(),
+        }]
+    }
+
     /// An `$anchor` under a `$schema`-only draft-07 subschema is the model's anchor, so draft 7
-    /// writes it as a fragment `$id`, and every target that can write the `$schema` keeps the ref
-    /// to it resolving.
+    /// writes it as a fragment `$id`, and 2019-09 and later keep the ref to it resolving. Drafts 4
+    /// and 6 ignore the `$schema` and the `$anchor`, so there the ref names nothing.
     #[test]
     fn a_schema_only_draft_07_anchor_keeps_its_verdicts_on_every_target() {
         let standalone: serde_json::Value = serde_json::json!({"properties": {
@@ -34095,19 +34170,10 @@ mod tests {
             serde_json::json!({"s": {"p": 1}}),
             serde_json::json!({"s": {"p": "s"}}),
         ];
-        let pointer: &str = "/definitions/Inlined/properties/x";
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema"],
-                pointer,
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema"],
-                pointer,
-            )),
+            Err(ref_to_inert_anchor(TargetDialect::Draft04)),
+            Err(ref_to_inert_anchor(TargetDialect::Draft06)),
             Ok(agree.clone()),
             Ok(agree.clone()),
             Ok(agree.clone()),
@@ -34142,7 +34208,8 @@ mod tests {
     /// A fragment-only `$id` (`#b`) opens no resource, as the registry reads it, so the
     /// draft-07 `$schema` beside it names nothing: `x` is read as the model's 2020-12, where
     /// `#b` is the anchor `b` beside the `$anchor` `a`. No target writes two anchors in one
-    /// schema, so each reports it rather than write a document whose ref dangles.
+    /// schema, so each reports it rather than write a document whose ref dangles; drafts 4 and 6
+    /// ignore the `$anchor`, so they report the ref to it.
     #[test]
     fn a_fragment_id_beside_an_anchor_under_a_draft_07_schema_is_unrepresentable_on_every_target() {
         let standalone: serde_json::Value = anchor_beside_a_fragment_id(Some("#b"), true);
@@ -34154,16 +34221,8 @@ mod tests {
         let defs: &str = "/$defs/Inlined/properties/x";
         let components: &str = "/components/schemas/Inlined/properties/x";
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema", "$anchor"],
-                pointer,
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema", "$anchor"],
-                pointer,
-            )),
+            Err(ref_to_inert_anchor(TargetDialect::Draft04)),
+            Err(ref_to_inert_anchor(TargetDialect::Draft06)),
             Err(unrepresentable(
                 TargetDialect::Draft07,
                 &["$anchor"],
@@ -34188,8 +34247,9 @@ mod tests {
     }
 
     /// An empty `$id` (`""`) and a fragment `$id` that is itself the anchor (`#a`) open no
-    /// resource either, so `x` is read as the model: every target that can write the
-    /// `$schema` keeps the ref to `a` resolving, with the model's verdicts.
+    /// resource either, so `x` is read as the model: every target but
+    /// `OpenAPI` 3.0 keeps the ref to `a` resolving, with the model's verdicts, save that drafts 4
+    /// and 6 ignore an `$anchor`.
     #[test]
     fn an_empty_or_anchor_fragment_id_under_a_draft_07_schema_keeps_its_verdicts_on_every_target() {
         /// Each target's verdicts, or the keywords it cannot express.
@@ -34198,7 +34258,6 @@ mod tests {
             serde_json::json!({"s": {"p": 1}}),
             serde_json::json!({"s": {"p": "s"}}),
         ];
-        let pointer: &str = "/definitions/Inlined/properties/x";
         let components: &str = "/components/schemas/Inlined/properties/x";
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected = |anchor: bool| -> Outcomes {
@@ -34207,17 +34266,16 @@ mod tests {
             } else {
                 &["$schema", "$id"]
             };
+            let below_07 = |dialect: TargetDialect| {
+                if anchor {
+                    Err(ref_to_inert_anchor(dialect))
+                } else {
+                    Ok(agree.clone())
+                }
+            };
             vec![
-                Err(unrepresentable(
-                    TargetDialect::Draft04,
-                    &["$schema"],
-                    pointer,
-                )),
-                Err(unrepresentable(
-                    TargetDialect::Draft06,
-                    &["$schema"],
-                    pointer,
-                )),
+                below_07(TargetDialect::Draft04),
+                below_07(TargetDialect::Draft06),
                 Ok(agree.clone()),
                 Ok(agree.clone()),
                 Ok(agree.clone()),
@@ -34305,7 +34363,7 @@ mod tests {
     }
 
     /// A `$recursiveAnchor` under a `$schema`-only 2019-09 `not` is read in the dialect around it,
-    /// so 2020-12 and `OpenAPI` 3.1 write it in place (an unknown keyword there) and 2019-09 hoists
+    /// so 2020-12, `OpenAPI` 3.1 and drafts 4 to 7 write it in place (an unknown keyword there) and 2019-09 hoists
     /// it as the anchor it declares.
     #[test]
     fn a_schema_only_2019_09_recursive_anchor_keeps_its_verdicts_on_every_target() {
@@ -34318,21 +34376,9 @@ mod tests {
             [serde_json::json!({"s": 1}), serde_json::json!({"s": "x"})];
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema"],
-                "/properties/s/not",
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema"],
-                "/properties/s/not",
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft07,
-                &["$schema"],
-                "/properties/s/not",
-            )),
+            Ok(agree.clone()),
+            Ok(agree.clone()),
+            Ok(agree.clone()),
             Ok(agree.clone()),
             Ok(agree.clone()),
             Err(unrepresentable(
@@ -34363,12 +34409,12 @@ mod tests {
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Err(unrepresentable(
                 TargetDialect::Draft04,
-                &["$schema", "$dynamicAnchor"],
+                &["$dynamicAnchor"],
                 pointer,
             )),
             Err(unrepresentable(
                 TargetDialect::Draft06,
-                &["$schema", "$dynamicAnchor"],
+                &["$dynamicAnchor"],
                 pointer,
             )),
             Err(unrepresentable(
@@ -34698,11 +34744,13 @@ mod tests {
                 let p0: JsonSchema = JsonSchema {
                     title: Some("Field.".to_string()),
                     ..generator.inline_subschema(
-                        serde_json::from_value(resource.clone()).expect("a schema"),
+                        serde_json::from_value(identified_for(target, &resource))
+                            .expect("a schema"),
                     )
                 };
                 let p1: JsonSchema = generator.inline_subschema(
-                    serde_json::from_value(resource_holding(&resource)).expect("a schema"),
+                    serde_json::from_value(identified_for(target, &resource_holding(&resource)))
+                        .expect("a schema"),
                 );
                 let body: JsonSchema = JsonSchema {
                     properties: BTreeMap::from([
@@ -35823,10 +35871,10 @@ mod tests {
     }
 
     /// The standalone, the model and the document agree on every target. On draft 4 `id`
-    /// names the resource, so `u` is a string. On 2019-09, 2020-12 and `OpenAPI` 3.1 the
+    /// names the resource, so `u` is a string. On drafts 6 to 2020-12 and `OpenAPI` 3.1 the
     /// subschema with only `id` is no resource there, so its `$schema` reads nothing and the
-    /// ref dangles: all three reject every instance. Drafts 6-7 and `OpenAPI` 3.0 cannot hold
-    /// a `$schema` below the root.
+    /// ref dangles: all three reject every instance. `OpenAPI` 3.0 cannot hold a `$schema`
+    /// below the root.
     #[test]
     fn a_nested_draft_04_resource_with_its_own_schema_keeps_the_standalones_verdicts() {
         let unrepresentable =
@@ -35837,8 +35885,8 @@ mod tests {
             };
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Ok(vec![vec![true, false, false]; 3]),
-            Err(vec![unrepresentable(TargetDialect::Draft06, "$schema")]),
-            Err(vec![unrepresentable(TargetDialect::Draft07, "$schema")]),
+            Ok(vec![vec![false, false, false]; 3]),
+            Ok(vec![vec![false, false, false]; 3]),
             Ok(vec![vec![false, false, false]; 3]),
             Ok(vec![vec![false, false, false]; 3]),
             Err(vec![
@@ -35941,6 +35989,11 @@ mod tests {
     /// `standalone`, parsed as a document (so an embedded draft-04 resource is read in draft 4),
     /// inlined as the property `s` of the root, generated for `target`.
     fn inlined_parsed(target: TargetDialect, standalone: &serde_json::Value) -> GeneratedSchema {
+        let mut standalone: serde_json::Value = identified_for(target, standalone);
+        if target == TargetDialect::Draft04 {
+            // Without it the parser reads the ids of resources by the 2020-12 `$id`.
+            standalone["$schema"] = serde_json::json!(DRAFT_04_URI);
+        }
         let parsed: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
         let Some(parsed) = parsed.as_object() else {
             unreachable!("an object schema");
@@ -36589,7 +36642,10 @@ mod tests {
             .flat_map(|(dialect, schema_uri): &(TargetDialect, &str)| {
                 standalones.iter().map(|standalone: &serde_json::Value| {
                     standalone_model_and_document_verdicts(
-                        *dialect, schema_uri, standalone, instances,
+                        *dialect,
+                        schema_uri,
+                        &identified_for(*dialect, standalone),
+                        instances,
                     )
                 })
             })
@@ -36761,8 +36817,10 @@ mod tests {
         ARRAY_ITEMS_TARGETS
             .iter()
             .map(|(dialect, _): &(TargetDialect, &str)| {
-                let generated: GeneratedSchema =
-                    inlined_beside_root_property(*dialect, array_items_standalones()[0].clone());
+                let generated: GeneratedSchema = inlined_beside_root_property(
+                    *dialect,
+                    identified_for(*dialect, &array_items_standalones()[0]),
+                );
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
                 let document: serde_json::Value = generated.to_value();

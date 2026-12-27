@@ -675,9 +675,7 @@ impl<'d> Document<'d> {
     }
 
     /// `tokens` with every inert key as the keyword it stands for. The model alone holds inert
-    /// keys, so the document gets none, not even in a ref that names nothing the conversion finds
-    /// (in draft 4 a `$id` is an unknown keyword the refs below it ignore, and the model reads it
-    /// as the start of a resource).
+    /// keys, so the document gets none, not even in a ref that names nothing the conversion finds.
     fn without_inert_keys(&self, tokens: Vec<String>) -> Vec<String> {
         tokens
             .into_iter()

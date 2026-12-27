@@ -130,11 +130,66 @@ struct BoundedTwice {
     b: Code,
 }
 
+/// [`Code`] in a schema that names 2020-12, where `$id` is an identifier on every target.
+#[derive(Deserialize)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct DeclaredCode(String);
+
+impl ToJsonSchema for DeclaredCode {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(serde_json::from_value::<JsonSchema>(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/code.json",
+            "type": "string",
+            "minLength": 5
+        }))
+        .expect("valid schema"))
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct DeclaredBoundedOnce {
+    #[json_schema(min_length = 2)]
+    a: DeclaredCode,
+}
+
 #[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
 struct CodeDocumentedOnce {
     /// The field.
     a: Code,
+}
+
+/// A derived type with a URI `$id`; its root schema also names 2020-12 in `$schema`.
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/named.json")]
+#[expect(dead_code)]
+struct Named {
+    name: String,
+}
+
+/// A hand-written list that embeds the root schema of [`Named`].
+#[derive(Deserialize)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct NamedList(Vec<Named>);
+
+impl ToJsonSchema for NamedList {
+    fn json_schema() -> ReverseCodeGenResult {
+        let named: Value = serde_json::to_value(Named::json_schema()?).expect("json");
+        Ok(
+            serde_json::from_value::<JsonSchema>(json!({"type": "array", "items": named}))
+                .expect("valid schema"),
+        )
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsNamedList {
+    list: NamedList,
 }
 
 /// The document `T` generates for `target`, with `inline_subschemas` off and on.
@@ -287,7 +342,20 @@ fn a_resource_at_an_aliased_field_agrees_with_serde() {
     assert_eq!(expected, actual);
 }
 
-/// The keys a field sets beside a resource used once are written on the resource in place.
+#[test]
+fn a_derived_root_schema_embedded_by_hand_agrees_with_serde() {
+    let instances: [Value; 3] = [
+        json!({"list": [{"name": "s"}]}),
+        json!({"list": [{"name": 1}]}),
+        json!({"list": [{}]}),
+    ];
+    let expected = serde_verdicts::<HoldsNamedList>(&EVERY_TARGET, &instances);
+    let actual = schema_verdicts::<HoldsNamedList>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+}
+
+/// The keys a field sets beside a resource used once are written on the resource in place. The
+/// type names no `$schema`, so draft 4 reads its `$id` as an unknown keyword, kept as written.
 #[test]
 fn a_documented_resource_used_once_is_written_in_place_with_its_field_keys() {
     let expected: [Value; 2] = [
@@ -308,7 +376,7 @@ fn a_documented_resource_used_once_is_written_in_place_with_its_field_keys() {
             "$schema": "http://json-schema.org/draft-04/schema#",
             "type": "object",
             "properties": {"a": {
-                "id": "https://example.com/r.json",
+                "$id": "https://example.com/r.json",
                 "description": "The resource.",
                 "deprecated": true,
                 "type": "object",
@@ -349,23 +417,44 @@ fn a_documented_resource_at_two_fields_keeps_each_fields_keys() {
 }
 
 /// A field's `minLength: 2` and the resource's own `minLength: 5` both apply, whether the
-/// resource is used once or twice: `"abc"` is rejected either way.
+/// resource is used once or twice: `"abc"` is rejected either way. Draft 4 is apart: [`Code`]
+/// is no resource there.
 #[test]
 fn a_field_assertion_beside_a_resource_keeps_its_own_used_once_or_twice() {
+    let targets: &[TargetDialect] = &EVERY_TARGET[1..];
     let expected: Vec<[Result<Vec<bool>, String>; 2]> =
-        vec![[Ok(vec![false, true]), Ok(vec![false, true])]; 4 * EVERY_TARGET.len()];
-    let once: Vec<[Result<Vec<bool>, String>; 2]> = schema_verdicts::<BoundedOnce>(
-        &EVERY_TARGET,
-        &[json!({"a": "abc"}), json!({"a": "abcdef"})],
-    );
+        vec![[Ok(vec![false, true]), Ok(vec![false, true])]; 4 * targets.len()];
+    let once: Vec<[Result<Vec<bool>, String>; 2]> =
+        schema_verdicts::<BoundedOnce>(targets, &[json!({"a": "abc"}), json!({"a": "abcdef"})]);
     let twice: Vec<[Result<Vec<bool>, String>; 2]> = schema_verdicts::<BoundedTwice>(
-        &EVERY_TARGET,
+        targets,
         &[
             json!({"a": "abc", "b": "abcdef"}),
             json!({"a": "abcdef", "b": "abcdef"}),
         ],
     );
     let actual: Vec<[Result<Vec<bool>, String>; 2]> = once.into_iter().chain(twice).collect();
+    assert_eq!(expected, actual);
+}
+
+/// Draft 4 has no `$id`, so a type that names no `$schema` is no resource there, and the field's
+/// `minLength` replaces the type's, as for any other type. One that names 2020-12 is a resource,
+/// and both apply.
+#[test]
+fn a_field_assertion_beside_a_dollar_id_needs_a_schema_keyword_to_keep_the_types_own_on_draft_04() {
+    let instances: [Value; 2] = [json!({"a": "abc"}), json!({"a": "abcdef"})];
+    let expected: Vec<[Result<Vec<bool>, String>; 2]> = [[true, true], [false, true]]
+        .into_iter()
+        .flat_map(|read: [bool; 2]| vec![[Ok(read.to_vec()), Ok(read.to_vec())]; 2])
+        .collect();
+    let actual: Vec<[Result<Vec<bool>, String>; 2]> =
+        schema_verdicts::<BoundedOnce>(&[TargetDialect::Draft04], &instances)
+            .into_iter()
+            .chain(schema_verdicts::<DeclaredBoundedOnce>(
+                &[TargetDialect::Draft04],
+                &instances,
+            ))
+            .collect();
     assert_eq!(expected, actual);
 }
 

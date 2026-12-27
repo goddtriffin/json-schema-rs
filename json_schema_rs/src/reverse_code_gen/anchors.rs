@@ -1189,9 +1189,14 @@ impl Context<'_> {
                     if !split_raw_id(map, version, model) {
                         self.unrepresentable(&walk, at);
                     }
+                    // The enclosing schema's keyword names an embedded resource. Where the document
+                    // around it is draft 4, a `$id` is an unknown keyword.
                     let id: Option<&str> = map
                         .get(id_keyword(version))
-                        .or_else(|| map.get("$id"))
+                        .or_else(|| {
+                            let named: bool = model || id_keyword(parent.version) == "$id";
+                            map.get("$id").filter(|_| named)
+                        })
                         .and_then(Value::as_str);
                     let resource: usize =
                         self.resource(id, document_root && at == 0, parent.resource);

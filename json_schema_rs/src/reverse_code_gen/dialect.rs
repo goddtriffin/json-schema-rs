@@ -630,15 +630,15 @@ impl<'a> Converter<'a> {
                 region,
             } = work;
             let in_unknown: bool = region != Region::Document;
+            // Whether only a ref makes `node` a schema: none of its keywords is one of the source's,
+            // so each value is read by content, as `super::upgrade` reads it.
+            let mut only_named: bool = false;
             if region == Region::Unclassified {
-                let schema: bool = match &*node {
-                    Value::Object(map) => {
-                        is_model_schema_content(self.target, map, source.dialect) || self.named(at)
-                    }
-                    Value::Bool(_) => self.named(at),
-                    _ => false,
-                };
-                if !schema {
+                let by_content: bool = matches!(&*node, Value::Object(map)
+                    if is_model_schema_content(self.target, map, source.dialect));
+                only_named =
+                    !by_content && (node.is_object() || node.is_boolean()) && self.named(at);
+                if !by_content && !only_named {
                     self.push_classified(node, at, source, &mut stack);
                     continue;
                 }
@@ -704,6 +704,7 @@ impl<'a> Converter<'a> {
                     target_table: self.target_table,
                     source,
                     in_unknown,
+                    only_named,
                 };
                 let mut left: Vec<(usize, bool)> = Vec::new();
                 // The array `items` beside an `additionalItems` comes from the model's `prefixItems`,
@@ -816,9 +817,10 @@ impl<'a> Converter<'a> {
         pointer
     }
 
-    /// Writes back each keyword `map` (a schema of the model) holds inert under its inert key, as
-    /// the unknown keyword it was. Beside a keyword of that name the model asserts (which the
-    /// target lacks, so it is reported), the inert key stays, and the keyword is reported.
+    /// Writes back each keyword `map` (a schema of the model, or the root of a resource in one)
+    /// holds inert under its inert key, as the unknown keyword it was. Beside a keyword of that
+    /// name the model asserts (which the target lacks, so it is reported), the inert key stays,
+    /// and the keyword is reported.
     fn restore_inert_keywords(
         &mut self,
         map: &mut Map<String, Value>,
@@ -950,6 +952,9 @@ impl<'a> Converter<'a> {
         let as_written: bool = source.as_written(target);
         let dialect: Dialect = source.dialect;
         let defines = |keyword: &str| -> bool { dialect.keyword(keyword).is_some() };
+        // Whether `map` may hold inert keywords: a schema of the model, or the root of a resource
+        // in one, whose identifier the model reads (a draft-4 `$id` beside it is held).
+        let in_model: bool = enclosing.unwrap_or(source).model;
 
         // `$schema` below the root names the dialect of an embedded resource. 2019-09 reads
         // it, and any target reads its own draft; a resource converted from another draft
@@ -1061,6 +1066,9 @@ impl<'a> Converter<'a> {
                 convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
             }
             self.rename_ids(map, &ids, spelled, at, &mut reported);
+            if in_model {
+                self.restore_inert_keywords(map, at, &mut reported);
+            }
             return false;
         }
 
@@ -1186,7 +1194,7 @@ impl<'a> Converter<'a> {
         // A keyword the target's draft does not define, of a standalone read in that draft, is
         // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
         // written back as written, once no conversion above can take it for the model's.
-        if source.model {
+        if in_model {
             self.restore_inert_keywords(map, at, &mut reported);
         }
 
@@ -1660,6 +1668,8 @@ impl Converter<'_> {
 fn is_unread(target: TargetDialect, map: &Map<String, Value>) -> bool {
     map.keys().any(|key: &String| {
         is_inert_keyword(target, key)
+            // An entered draft-4 `id` is the model's `$id`.
+            && key != "$id"
             // An entered array `items` is a `prefixItems` too, its `additionalItems` renamed.
             && (key != "prefixItems" || map.contains_key("additionalItems"))
     })
@@ -1686,6 +1696,8 @@ struct Parent {
     source: Source,
     /// Whether the schema lies inside an entered unknown keyword ([`Region::Entered`]).
     in_unknown: bool,
+    /// Whether it is a schema there only because a ref names it: its keywords are all unknown.
+    only_named: bool,
 }
 
 /// Pushes the schemas `map`'s keywords hold, per the source's keyword table, then the target's
@@ -1709,6 +1721,7 @@ fn push_subschemas<'a>(
         target_table,
         source,
         in_unknown,
+        only_named,
     } = parent;
     let table: Dialect = source.dialect;
     let mut child = |parent: usize, token: &str| -> usize {
@@ -1719,12 +1732,12 @@ fn push_subschemas<'a>(
         // What is left of a model keyword a target that holds inert keywords lacks is the
         // unknown keyword written back from its inert key (`super::upgrade`): the model's own
         // was converted (`prefixItems` became `items`), or reported.
-        let inert: bool = source.model && is_inert_keyword(target, key);
-        let Some(position) = (!inert)
+        let unknown: bool = only_named || (source.model && is_inert_keyword(target, key));
+        let Some(position) = (!unknown)
             .then(|| subschema_position(key, table, target_table))
             .flatten()
         else {
-            let defined: bool = !inert
+            let defined: bool = !unknown
                 && if in_unknown {
                     entered_data(target, source, key)
                 } else {

@@ -41,8 +41,8 @@
 //! form (and its `additionalItems`) into `prefixItems` / `items`, by the same walk, and its refs
 //! follow. The converter writes them back as array `items` / `additionalItems`. A keyword
 //! 2020-12 defines and the target's draft does not ([`INERT_KEYWORDS`]: `prefixItems` below
-//! 2020-12, `dependentRequired` and `dependentSchemas` below 2019-09, `const` in draft 4) is
-//! unknown there, so before anything else reads the standalone, [`hold_inert_keywords`] renames
+//! 2020-12, `dependentRequired` and `dependentSchemas` below 2019-09, `const` and `$id` in draft 4)
+//! is unknown there, so before anything else reads the standalone, [`hold_inert_keywords`] renames
 //! it, by the same walk, to a key under [`INERT_PREFIX`] that no draft defines: the model ignores
 //! it, as the standalone does, and the converter writes it back as the keyword it was. The same
 //! walk drops what a `$ref` hides in drafts 4, 6 and 7, as for a standalone that names its draft,
@@ -89,9 +89,11 @@ pub(super) const INERT_PREFIX: &str = "json-schema-rs:inert:";
 
 /// The keywords [`hold_inert_keywords`] renames on a target whose draft does not define them
 /// ([`is_inert_keyword`]): those of 2020-12 the converter would otherwise write in the target's
-/// own form (array `items`, `dependencies`, a one-value `enum`), which asserts. It reports every
-/// other keyword that asserts and the target lacks.
-const INERT_KEYWORDS: [&str; 4] = [
+/// own form (array `items`, `dependencies`, a one-value `enum`), which asserts, and `$id`, which it
+/// would write as draft 4's `id`, an identifier. It reports every other keyword that asserts and
+/// the target lacks.
+const INERT_KEYWORDS: [&str; 5] = [
+    "$id",
     "const",
     "dependentRequired",
     "dependentSchemas",
@@ -159,7 +161,8 @@ enum Rewrite {
     ArrayItems,
     /// Only what the target's draft ignores and the model would read: each of
     /// [`INERT_KEYWORDS`] the draft does not define becomes its [`inert_key`], and what a `$ref`
-    /// hides is dropped ([`is_dropped_beside_ref`]). Subschemas are found as for
+    /// hides ([`is_dropped_beside_ref`]) or a `$schema` that switches nothing
+    /// ([`names_another_draft`]) is dropped. Subschemas are found as for
     /// [`Rewrite::ArrayItems`].
     Inert,
 }
@@ -222,7 +225,8 @@ struct Unit {
     /// The plain-name anchors it declares inside dropped values, each with where it is declared
     /// and what a ref naming it lifts.
     anchors: BTreeMap<String, Vec<(String, Hidden)>>,
-    /// Whether an identifier it holds in data was spelled for the model ([`spell_model_id`]).
+    /// Whether an identifier it holds was spelled for the model ([`spell_model_id`],
+    /// [`spell_entered_id`]), or a `$schema` its draft ignores was dropped.
     respelled: bool,
 }
 
@@ -240,7 +244,7 @@ struct Hidden {
 
 impl Unit {
     /// Whether the conversion changed this resource: a location moved or was dropped, or an
-    /// identifier was respelled.
+    /// identifier was respelled or a `$schema` dropped ([`Self::respelled`]).
     fn changed(&self) -> bool {
         self.respelled
             || self
@@ -338,6 +342,81 @@ struct Walked {
     enterable: Vec<Enterable>,
     /// The location as written of each schema object walked in data, which several refs may reach.
     seen_in_data: HashSet<String>,
+    entered: Entered,
+}
+
+/// The keywords [`enter`] walked, by location in the converted standalone.
+#[derive(Default)]
+struct Entered {
+    /// The location of each keyword's value, with its location as written.
+    keywords: BTreeMap<String, String>,
+    /// The location of the value of each data keyword, and the JSON Pointer below it a ref names,
+    /// with the location of what that ref makes a schema.
+    data: BTreeMap<(String, String), String>,
+    /// The location of the value of each opaque keyword ([`is_opaque`]), entered or not.
+    opaque: BTreeSet<String>,
+}
+
+impl Entered {
+    /// The location of the innermost keyword value that holds `location`, if any.
+    fn holder(&self, location: &str) -> Option<&str> {
+        if self.keywords.is_empty() {
+            return None;
+        }
+        ancestors(location)
+            .chain([location])
+            .rev()
+            .find_map(|outer: &str| Some(self.keywords.get_key_value(outer)?.0.as_str()))
+    }
+
+    /// What a ref that names `location` reads, when its own tokens start past `start`, the length
+    /// of the location of the resource it names: the keyword that holds each value it makes
+    /// readable, with the location of that value. `opened` are the opaque keywords earlier refs
+    /// passed through, whose keywords are not listed again.
+    fn read_by(
+        &self,
+        location: &str,
+        start: usize,
+        opened: &mut HashSet<String>,
+    ) -> Vec<(String, String)> {
+        let mut read: Vec<(String, String)> = Vec::new();
+        if self.keywords.is_empty() {
+            return read;
+        }
+        for at in ancestors(location)
+            .chain([location])
+            .filter(|at: &&str| at.len() > start)
+        {
+            if self.opaque.contains(at) {
+                if !opened.insert(at.to_string()) {
+                    continue;
+                }
+                let below: String = format!("{at}/");
+                read.extend(
+                    starting_with(&self.keywords, &below)
+                        .into_iter()
+                        .filter(|keyword: &String| !self.is_data(keyword))
+                        .map(|keyword: String| (keyword.clone(), keyword)),
+                );
+            } else if self.is_data(at) {
+                let named: (String, String) = (at.to_string(), location[at.len()..].to_string());
+                if let Some(value) = self.data.get(&named) {
+                    read.push((named.0, value.clone()));
+                }
+            } else if self.keywords.contains_key(at) {
+                read.push((at.to_string(), at.to_string()));
+            }
+        }
+        read
+    }
+
+    /// Whether the value at `keyword` is a data keyword's.
+    fn is_data(&self, keyword: &str) -> bool {
+        self.data
+            .range((keyword.to_string(), String::new())..)
+            .next()
+            .is_some_and(|((data, _), _)| data == keyword)
+    }
 }
 
 /// A keyword outside every entered value whose value only a ref makes a schema, or a data keyword
@@ -583,9 +662,10 @@ pub(super) fn hold_inert_keywords(
 }
 
 /// The first reserved key ([`inert_original`]) of any object in `value`, at any depth, and
-/// whether any holds a keyword inert for `target`, one a `$ref` hides in its `dialect`, or an
-/// identifier the model reads otherwise: a cheap check that spares the walk of a schema with nothing
-/// to rewrite.
+/// whether any holds a keyword inert for `target`, one a `$ref` hides in its `dialect`, an
+/// identifier the model reads otherwise, or a `$schema` the walk may drop
+/// ([`names_another_draft`]): a cheap check that spares the walk of a schema with nothing to
+/// rewrite.
 fn scan_for_inert(
     value: &Value,
     target: TargetDialect,
@@ -598,7 +678,7 @@ fn scan_for_inert(
         match value {
             Value::Object(object) => {
                 let hides: bool = hides_ref_siblings(object, dialect);
-                inert |= misspells_model_id(object, dialect);
+                inert |= misspells_model_id(object, dialect) || names_another_draft(object, target);
                 for (key, child) in object {
                     if inert_original(target, key).is_some() {
                         return (Some(key.clone()), inert);
@@ -633,20 +713,19 @@ fn rewrite(
     // where each belongs in `$defs` depends on all of them (one may hold another found before
     // it), so the one that writes the result starts with the whole set.
     let mut lifted: BTreeSet<String> = BTreeSet::new();
-    let (mut value, units, found): (Value, Vec<Unit>, Vec<Found>) = loop {
+    let (mut value, walked): (Value, Walked) = loop {
         let mut value: Value = original.clone();
         let known: usize = lifted.len();
-        let (units, found): (Vec<Unit>, Vec<Found>) =
-            convert(&mut value, original, pass, &mut lifted);
-        if rewrite != Rewrite::OwnDraft && !units.iter().any(Unit::changed) {
+        let walked: Walked = convert(&mut value, original, pass, &mut lifted);
+        if rewrite != Rewrite::OwnDraft && !walked.units.iter().any(Unit::changed) {
             return Vec::new();
         }
         if lifted.len() == known {
-            break (value, units, found);
+            break (value, walked);
         }
     };
     let mut errors: Vec<ReverseCodeGenError> =
-        rewrite_refs(&mut value, original, &units, &found, &lifted, pass);
+        rewrite_refs(&mut value, original, &walked, &lifted, pass);
     match serde_json::from_value::<JsonSchema>(value) {
         Ok(converted) => {
             *schema = JsonSchema {
@@ -674,14 +753,15 @@ pub(super) fn invalid_schema(
 
 /// Converts every schema object of `root` (`original` before conversion) as `pass` says, moving
 /// each dropped subschema at a `lifted` location (JSON Pointer as written) into the `$defs` of its
-/// schema resource, and returns each schema resource with where its locations went, and every ref.
+/// schema resource, and returns what it found: each schema resource with where its locations went,
+/// every ref, and what they enter.
 /// Adds to `lifted` each other dropped subschema a ref names.
 fn convert(
     root: &mut Value,
     original: &Value,
     pass: Pass,
     lifted: &mut BTreeSet<String>,
-) -> (Vec<Unit>, Vec<Found>) {
+) -> Walked {
     let id: Option<String> = root
         .as_object()
         .and_then(|object: &Map<String, Value>| named_resource(object, pass));
@@ -703,10 +783,9 @@ fn convert(
     place_lifts(root, pass, lifted, &mut walked);
     follow_refs(root, original, pass, lifted, &mut walked);
     if pass.rewrite == Rewrite::OwnDraft {
-        let refs: Vec<Found> = find_refs(root, &walked.units, pass);
-        return (walked.units, refs);
+        walked.refs = find_refs(root, &walked.units, pass);
     }
-    (walked.units, walked.refs)
+    walked
 }
 
 /// Walks what the refs of `root` (`original` before conversion) make schemas, and what those refs
@@ -719,10 +798,12 @@ fn convert(
 /// Once no ref enters more, each dropped subschema a ref names is added to `lifted` and lifted.
 ///
 /// Each ref is resolved to the one location it names. The converter, which writes back what is
-/// renamed here, matches the same refs by the tokens that end a location, whatever resource they
-/// resolve in: a resolved location always ends with its ref's tokens, so it enters every keyword
-/// entered here. Matching by tokens here too would enter other keywords than it does, since the
-/// standalone's refs gain tokens when it becomes a definition.
+/// renamed here, matches the refs of the result by the tokens that end a location, whatever
+/// resource they resolve in. A resolved location always ends with its ref's tokens, so the
+/// converter enters every keyword a ref of the result names. A ref that led here through a keyword
+/// may name a lifted schema in the result, or be dropped itself, so [`rewrite_refs`] puts back
+/// what no ref of the result enters. Matching by tokens here too would enter other keywords than
+/// the converter does, since the standalone's refs gain tokens when it becomes a definition.
 fn follow_refs(
     root: &mut Value,
     original: &Value,
@@ -866,6 +947,16 @@ fn enter(
             continue;
         };
         let at = |location: &str| -> String { format!("{location}{below}") };
+        if !keyword.opaque {
+            let entered: &mut Entered = &mut walked.entered;
+            entered
+                .keywords
+                .insert(keyword.converted.clone(), keyword.written.clone());
+            if data {
+                let named: (String, String) = (keyword.converted.clone(), keyword.named.clone());
+                entered.data.insert(named, at(&keyword.converted));
+            }
+        }
         let node: Node<'_> = Node {
             value,
             old: at(&keyword.old),
@@ -894,6 +985,9 @@ fn named_keywords(
 ) -> Vec<Enterable> {
     let mut reached: Vec<Enterable> = Vec::new();
     for keyword in std::mem::take(&mut walked.enterable) {
+        if keyword.opaque {
+            walked.entered.opaque.insert(keyword.converted.clone());
+        }
         let below: String = format!("{}/", keyword.written);
         let mut rests = named
             .range((keyword.written.clone(), 0)..=(keyword.written.clone(), usize::MAX))
@@ -1212,19 +1306,19 @@ fn walk(
         // A subschema whose own `$schema` switches its dialect (an embedded resource) is read by
         // the rules of embedded resources, not converted here. One whose `$schema` switches
         // nothing (no `id` in draft 4, where a `$id` opens no resource) is read in this draft,
-        // which ignores that `$schema`, so it is dropped and the subschema converted.
+        // which ignores that `$schema`, so it is dropped and the subschema converted. In the
+        // target's draft only one the converter would report goes.
         if !root_node && object.contains_key("$schema") {
             if embedded_spec_version(object, dialect).is_some() {
-                // `inline_subschema` spells it later, outside this pass.
-                if rewrite != Rewrite::Inert && !(within.data && within.instance) {
-                    name_embedded_resource_by_model_id(object, dialect);
+                let changes: Changes = rewrite_embedded_id(object, pass, within);
+                if rewrite == Rewrite::Inert && region != Region::Document && !within.data {
+                    walked.units[unit].respelled |=
+                        name_embedded_resource_by_model_id(object, dialect);
                 }
-                walked.units[unit].moves.insert(old, Moved::To(new));
+                record_moves(&mut walked.units[unit].moves, &changes, &old, &new);
                 continue;
             }
-            if rewrite == Rewrite::OwnDraft {
-                object.remove("$schema");
-            }
+            walked.units[unit].respelled |= drop_idle_schema_keyword(object, pass, within);
         }
         if rewrite == Rewrite::Inert && within.data && !within.instance {
             walked.units[unit].respelled |= spell_model_id(object, dialect);
@@ -1242,14 +1336,15 @@ fn walk(
         if rewrite != Rewrite::OwnDraft {
             walked.refs.extend(refs_of(object, &converted, unit));
         }
-        if rewrite == Rewrite::Inert && region != Region::Document && !within.data {
-            spell_entered_id(object, dialect);
-        }
         let changes: Changes = if within.data {
             Changes::default()
         } else {
             rewrite_object(object, pass, model)
         };
+        // Once a draft-4 `$id` is held, so that it is not taken for this one.
+        if rewrite == Rewrite::Inert && region != Region::Document && !within.data {
+            walked.units[unit].respelled |= spell_entered_id(object, dialect);
+        }
         if rewrite == Rewrite::OwnDraft {
             walked.refs.extend(refs_of(object, &converted, unit));
         }
@@ -1702,19 +1797,14 @@ fn is_lifted(lifted: &BTreeSet<String>, location: &str, from: usize) -> bool {
     lifted.contains(location) || is_lifted_above(lifted, location, from)
 }
 
-/// The identifier with which `object` starts a schema resource of its own in `pass`: as
-/// [`resource_id`], but [`Rewrite::Inert`] reads a draft-4 `$id` too, before any `id`. Draft 4
-/// ignores it, but the model and the document both hold it as the identifier, so they read the
-/// refs below it from there. An identifier beside a `$ref` that hides its siblings (draft 7 and
-/// below) names nothing in any pass.
+/// The identifier with which `object` starts a schema resource of its own in `pass`
+/// ([`resource_id`]). One beside a `$ref` that hides its siblings (draft 7 and below) names
+/// nothing.
 fn named_resource(object: &Map<String, Value>, pass: Pass) -> Option<String> {
     if hides_ref_siblings(object, pass.dialect) {
         return None;
     }
-    let model_id: Option<String> = (pass.rewrite == Rewrite::Inert)
-        .then(|| resource_id(object, Dialect::for_spec_version(SpecVersion::Draft202012)))
-        .flatten();
-    model_id.or_else(|| resource_id(object, pass.dialect))
+    resource_id(object, pass.dialect)
 }
 
 /// The `$id` (in draft 4, the `id`) with which `object`, read as `dialect`, starts a schema
@@ -1727,11 +1817,44 @@ fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> 
         .map(str::to_string)
 }
 
+/// Drops the `$schema` of `object`, a subschema whose `$schema` switches nothing, as `pass` says:
+/// [`Rewrite::Inert`] only one the converter would report ([`names_another_draft`]), and never in
+/// data. Returns whether that alone makes the walk's result one to keep.
+fn drop_idle_schema_keyword(object: &mut Map<String, Value>, pass: Pass, within: Within) -> bool {
+    match pass.rewrite {
+        Rewrite::OwnDraft => {
+            object.remove("$schema");
+            false
+        }
+        Rewrite::Inert if !within.data && names_another_draft(object, pass.target) => {
+            object.remove("$schema");
+            true
+        }
+        Rewrite::Inert | Rewrite::ArrayItems => false,
+    }
+}
+
+/// Rewrites the identifiers of `object`, the root of an embedded resource with a `$schema` of its
+/// own, for the model. [`Rewrite::Inert`] only holds a `$id` beside the draft-4 `id` that names
+/// the resource: `inline_subschema` spells that `id` later, outside this pass, and [`walk`] itself
+/// does in an unknown keyword a ref enters, which `inline_subschema` leaves alone.
+fn rewrite_embedded_id(object: &mut Map<String, Value>, pass: Pass, within: Within) -> Changes {
+    if pass.rewrite == Rewrite::Inert {
+        if !within.data {
+            return hold_keywords(object, &["$id"], pass.target);
+        }
+    } else if !(within.data && within.instance) {
+        name_embedded_resource_by_model_id(object, pass.dialect);
+    }
+    Changes::default()
+}
+
 /// Spells the identifier of `object`, a subschema left as written (one with a `$schema` of its
-/// own, or in a value a ref enters) inside a schema read as `dialect`, with the model's `$id` when `dialect`'s id keyword (draft
-/// 4's `id`) names it a resource: the enclosing draft's keyword names an embedded resource
-/// (2020-12 core §9.3), so a `$id` beside a draft-4 `id` named nothing, and is dropped.
-fn name_embedded_resource_by_model_id(object: &mut Map<String, Value>, dialect: Dialect) {
+/// own, or in a value a ref enters) inside a schema read as `dialect`, with the model's `$id` when
+/// `dialect`'s id keyword (draft 4's `id`) names it a resource, and returns whether it did: the
+/// enclosing draft's keyword names an embedded resource (2020-12 core §9.3). A `$id` beside a
+/// draft-4 `id` names nothing: [`Rewrite::Inert`] has held it, and any other pass drops it.
+fn name_embedded_resource_by_model_id(object: &mut Map<String, Value>, dialect: Dialect) -> bool {
     let keyword: &str = dialect.id_keyword();
     if keyword == "$id"
         || !object
@@ -1739,22 +1862,24 @@ fn name_embedded_resource_by_model_id(object: &mut Map<String, Value>, dialect: 
             .and_then(Value::as_str)
             .is_some_and(resource_uri::starts_resource)
     {
-        return;
+        return false;
     }
     if let Some(id) = object.remove(keyword) {
         object.insert("$id".to_string(), id);
     }
+    true
 }
 
 /// Spells the identifier of `object`, a schema in an unknown keyword a ref enters, for the model:
 /// one beside a `$ref` that hides it is dropped, and a draft-4 `id` becomes `$id`.
-/// `inline_subschema` does so only outside entered values.
-fn spell_entered_id(object: &mut Map<String, Value>, dialect: Dialect) {
+/// `inline_subschema` does so only outside entered values. Returns whether it spelled an `$id`,
+/// which alone makes the walk's result one to keep.
+fn spell_entered_id(object: &mut Map<String, Value>, dialect: Dialect) -> bool {
     if hides_ref_siblings(object, dialect) {
         object.remove(dialect.id_keyword());
-    } else {
-        name_embedded_resource_by_model_id(object, dialect);
+        return false;
     }
+    name_embedded_resource_by_model_id(object, dialect)
 }
 
 /// The `$id` with which the model reads `object`, a schema in data, as `dialect` does: draft 4's
@@ -1816,6 +1941,17 @@ fn drop_ignored_ids<'t>(mut value: &mut Value, mut keyword: &'t str, tokens: &'t
         keyword = token;
     }
     dropped
+}
+
+/// Whether the `$schema` of `object` names a draft this crate knows, but not that of a draft 4-7
+/// `target`: the converter reports one that opens no resource there. 2019-09 allows it anywhere.
+fn names_another_draft(object: &Map<String, Value>, target: TargetDialect) -> bool {
+    target != TargetDialect::Draft201909
+        && object
+            .get("$schema")
+            .and_then(Value::as_str)
+            .and_then(SpecVersion::from_schema_uri)
+            .is_some_and(|named: SpecVersion| Some(named) != target.spec_version())
 }
 
 /// Whether `object`, read as `dialect`, holds a `$ref` that hides what stands beside it (draft 7
@@ -1955,15 +2091,7 @@ fn rewrite_object(object: &mut Map<String, Value>, pass: Pass, model: Dialect) -
         Rewrite::OwnDraft => return convert_object(object, pass.dialect, model),
         Rewrite::ArrayItems => array_items_to_prefix_items(object, &mut changes),
         Rewrite::Inert => {
-            for keyword in INERT_KEYWORDS {
-                if is_inert_keyword(pass.target, keyword)
-                    && let Some(value) = object.remove(keyword)
-                {
-                    let key: String = inert_key(keyword);
-                    object.insert(key.clone(), value);
-                    changes.renamed.insert(keyword.to_string(), Some(key));
-                }
-            }
+            changes = hold_keywords(object, &INERT_KEYWORDS, pass.target);
             if hides_ref_siblings(object, pass.dialect) {
                 let hidden: Vec<String> = object
                     .keys()
@@ -1977,6 +2105,25 @@ fn rewrite_object(object: &mut Map<String, Value>, pass: Pass, model: Dialect) -
                     }
                 }
             }
+        }
+    }
+    changes
+}
+
+/// Renames each of `keywords` the model holds inert for `target` in `object` to its inert key.
+fn hold_keywords(
+    object: &mut Map<String, Value>,
+    keywords: &[&str],
+    target: TargetDialect,
+) -> Changes {
+    let mut changes: Changes = Changes::default();
+    for keyword in keywords {
+        if is_inert_keyword(target, keyword)
+            && let Some(value) = object.remove(*keyword)
+        {
+            let key: String = inert_key(keyword);
+            object.insert(key.clone(), value);
+            changes.renamed.insert((*keyword).to_string(), Some(key));
         }
     }
     changes
@@ -2018,39 +2165,125 @@ fn array_items_to_prefix_items(object: &mut Map<String, Value>, changes: &mut Ch
     }
 }
 
-/// Rewrites every ref in `root` (`original` converted by [`convert`] into `units`) that names a
-/// moved location of the standalone, and returns an error for each that names a dropped location,
-/// which is one with no schema: `lifted` has the others. `found` are its refs.
+/// A ref by its number, with how it reads after the conversion when that differs.
+type Rewritten = (usize, Option<String>);
+
+/// Rewrites every ref in `root` (`original` converted by [`convert`], which found `walked`) that
+/// names a moved location of the standalone, and returns an error for each that names a dropped
+/// location, which is one with no schema: `lifted` has the others.
+///
+/// A ref inside a keyword [`enter`] walked is read only when a ref of the result still names that
+/// keyword, so each is rewritten once one does. A keyword none names is put back as written: the
+/// converter does not enter it either, so what was renamed there would stay in the document. Its
+/// refs still give errors, since the validator resolves them when it reads the standalone.
 fn rewrite_refs(
     root: &mut Value,
     original: &Value,
-    units: &[Unit],
-    found: &[Found],
+    walked: &Walked,
     lifted: &BTreeSet<String>,
     pass: Pass,
 ) -> Vec<ReverseCodeGenError> {
+    let Walked {
+        units,
+        refs,
+        entered,
+        ..
+    } = walked;
     let resources: Resources = Resources::of(
         units,
-        found.iter().map(|found: &Found| found.reference.as_str()),
+        refs.iter().map(|found: &Found| found.reference.as_str()),
     );
     let mut errors: Vec<ReverseCodeGenError> = Vec::new();
-    for found in found {
-        match destination(found, units, &resources, lifted) {
+    // Each ref that is read.
+    let mut queue: VecDeque<Rewritten> = VecDeque::new();
+    // Those inside each entered keyword, by its location and their own.
+    let mut unread: BTreeMap<(String, String), Vec<Rewritten>> = BTreeMap::new();
+    for (index, found) in refs.iter().enumerate() {
+        let moved: Option<String> = match destination(found, units, &resources, lifted) {
             Destination::Moved { written, .. }
                 if names_container_in_lift(original, lifted, &written, pass.dialect) =>
             {
                 errors.push(unrepresentable_ref(found, pass.target));
+                None
             }
-            Destination::Moved { reference, .. } => {
-                if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
-                    object.insert(found.keyword.to_string(), Value::String(reference));
-                }
+            Destination::Moved { reference, .. } => Some(reference),
+            Destination::Dropped(_) => {
+                errors.push(unrepresentable_ref(found, pass.target));
+                None
             }
-            Destination::Dropped(_) => errors.push(unrepresentable_ref(found, pass.target)),
-            Destination::Unmoved => {}
+            Destination::Unmoved => None,
+        };
+        match entered.holder(&found.at) {
+            Some(keyword) => unread
+                .entry((keyword.to_string(), found.at.clone()))
+                .or_default()
+                .push((index, moved)),
+            None => queue.push_back((index, moved)),
+        }
+    }
+    let mut read: HashSet<(String, String)> = HashSet::new();
+    let mut opened: HashSet<String> = HashSet::new();
+    while let Some((index, moved)) = queue.pop_front() {
+        let found: &Found = &refs[index];
+        // None for a ref that a `$ref` beside it hides, which was dropped.
+        let Some(reference) = root
+            .pointer_mut(&found.at)
+            .and_then(|object: &mut Value| object.get_mut(found.keyword))
+        else {
+            continue;
+        };
+        if let Some(moved) = moved {
+            *reference = Value::String(moved);
+        }
+        let Some((location, start)) = named_in_result(found, units, &resources, lifted) else {
+            continue;
+        };
+        for value in entered.read_by(&location, start, &mut opened) {
+            if read.contains(&value) {
+                continue;
+            }
+            let inside: Vec<(String, String)> = unread
+                .range(value.clone()..)
+                .map(|(key, _)| key)
+                .take_while(|(keyword, at)| *keyword == value.0 && at.starts_with(&value.1))
+                .filter(|(_, at)| holds(&value.1, at))
+                .cloned()
+                .collect();
+            for key in inside {
+                queue.extend(unread.remove(&key).unwrap_or_default());
+            }
+            read.insert(value);
+        }
+    }
+    for (keyword, written) in &entered.keywords {
+        if !entered.is_data(keyword)
+            && !read.contains(&(keyword.clone(), keyword.clone()))
+            && let Some(value) = root.pointer_mut(keyword)
+            && let Some(as_written) = original.pointer(written)
+        {
+            *value = as_written.clone();
         }
     }
     errors
+}
+
+/// The JSON Pointer in the converted standalone of what `found` names once rewritten, and the
+/// length of the part its own tokens start after: the location of the resource it names.
+fn named_in_result(
+    found: &Found,
+    units: &[Unit],
+    resources: &Resources,
+    lifted: &BTreeSet<String>,
+) -> Option<(String, usize)> {
+    let (unit, pointer, _) = resources.resolve(&found.reference, found.unit, units, lifted)?;
+    if units[unit].dropped.is_some() {
+        return None;
+    }
+    let (Moved::To(moved), _) = moved_to(units, unit, &pointer)? else {
+        return None;
+    };
+    let resource: &str = &units[unit].converted;
+    Some((format!("{resource}{moved}"), resource.len()))
 }
 
 /// Where what a ref names went.
@@ -2099,12 +2332,22 @@ fn destination(
     }
 }
 
-/// The error for a ref whose target `target` cannot hold.
+/// The error for a ref whose target `target` cannot hold. Its pointer names each keyword held inert
+/// as the document does.
 fn unrepresentable_ref(found: &Found, target: TargetDialect) -> ReverseCodeGenError {
     ReverseCodeGenError::UnrepresentableKeyword {
         dialect: target,
         keyword: found.keyword.to_string(),
-        pointer: found.at.clone(),
+        pointer: tokens_of(&found.at).iter().fold(
+            String::new(),
+            |mut pointer: String, token: &String| {
+                pointer.push('/');
+                pointer.push_str(&escape_pointer_token(
+                    inert_original(target, token).unwrap_or(token),
+                ));
+                pointer
+            },
+        ),
     }
 }
 
@@ -2460,21 +2703,19 @@ mod tests {
         TargetDialect::Draft202012,
     ];
 
-    /// `standalone` (parsed as a document) inlined as the root property `s` of an object
+    /// `standalone` inlined as the root property `s` of an object
     /// schema written for `target`.
     fn generated(
         target: TargetDialect,
         standalone: &Value,
     ) -> Result<GeneratedSchema, Vec<ReverseCodeGenError>> {
-        let parsed: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
-        let Some(parsed) = parsed.as_object() else {
-            unreachable!("an object schema");
-        };
+        // By serde, which reads no draft: `Schema` would check the keywords as 2020-12.
+        let parsed: JsonSchema = serde_json::from_value(standalone.clone()).expect("a schema");
         let mut generator: SchemaGenerator = SchemaGenerator::new(ReverseCodeGenSettings {
             dialect: Some(target),
             ..ReverseCodeGenSettings::default()
         });
-        let inlined: JsonSchema = generator.inline_subschema(parsed.clone());
+        let inlined: JsonSchema = generator.inline_subschema(parsed);
         let root: JsonSchema = JsonSchema {
             type_: Some(JsonType::Object.into()),
             properties: [("s".to_string(), inlined.into())].into_iter().collect(),
@@ -3219,6 +3460,175 @@ mod tests {
         let actual: Value = model(
             TargetDialect::Draft202012,
             &json!({"$schema": DRAFT_2019_09, "properties": {"n": nested}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The `$schema` of each draft this crate knows from draft 4 on, except draft 5.
+    const KNOWN_SCHEMAS: [&str; 5] = [
+        DRAFT_04,
+        "http://json-schema.org/draft-06/schema#",
+        DRAFT_07,
+        DRAFT_2019_09,
+        DRAFT_2020_12,
+    ];
+
+    #[test]
+    fn a_nested_schema_keyword_beside_a_dollar_id_is_ignored_on_draft_04() {
+        let instances: [Value; 2] = [json!(["x"]), json!([1])];
+        let read: Vec<bool> = vec![true, false];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> = vec![vec![[read.clone(), read.clone(), read]]; 10];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> = KNOWN_SCHEMAS
+            .iter()
+            .flat_map(|schema: &&str| {
+                let nested: Value =
+                    json!({"$schema": schema, "$id": "https://example.com/n", "type": "string"});
+                [
+                    json!({"items": nested}),
+                    json!({"items": {"$ref": "#/definitions/N"}, "definitions": {"N": nested}}),
+                ]
+            })
+            .map(|standalone: Value| {
+                verdicts_beside_target_reading_on(
+                    &[TargetDialect::Draft04],
+                    &standalone,
+                    &instances,
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 4 reads the subschema in draft 4, against the base around it: a ref below its `$id`
+    /// names the root's definition, and its `prefixItems` is unknown.
+    #[test]
+    fn a_nested_schema_keyword_beside_a_dollar_id_switches_neither_draft_nor_base_on_draft_04() {
+        let read: Vec<bool> = vec![true, false];
+        let expected: Vec<[Vec<bool>; 3]> = vec![[read.clone(), read.clone(), read]];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft04],
+            &json!({
+                "properties": {"p": {
+                    "$schema": DRAFT_2020_12,
+                    "$id": "https://example.com/n",
+                    "prefixItems": [{"type": "boolean"}],
+                    "items": {"$ref": "#/definitions/A"},
+                    "definitions": {"A": {"type": "integer"}}
+                }},
+                "definitions": {"A": {"type": "string"}}
+            }),
+            &[json!({"p": ["x"]}), json!({"p": [1]})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The converter reports a `$schema` that opens no resource unless it names the target's own
+    /// draft, so one that names another known draft is dropped and that one is kept.
+    #[test]
+    fn a_nested_schema_keyword_that_opens_no_resource_is_dropped_unless_it_names_the_target() {
+        let expected: Vec<Value> = [
+            DRAFT_04,
+            "http://json-schema.org/draft-06/schema#",
+            DRAFT_07,
+        ]
+        .into_iter()
+        .flat_map(|own: &str| {
+            KNOWN_SCHEMAS.map(|schema: &str| {
+                if schema == own {
+                    json!({"items": {"$schema": schema, "type": "string"}})
+                } else {
+                    json!({"items": {"type": "string"}})
+                }
+            })
+        })
+        .collect();
+        let actual: Vec<Value> = [
+            TargetDialect::Draft04,
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+        ]
+        .into_iter()
+        .flat_map(|target: TargetDialect| {
+            KNOWN_SCHEMAS.map(|schema: &str| {
+                let written: Value = document(
+                    target,
+                    &json!({"items": {"$schema": schema, "type": "string"}}),
+                )
+                .expect("a document");
+                written["properties"]["s"].clone()
+            })
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_schema_keyword_beside_a_dollar_id_leaves_no_inert_key_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_04,
+            "type": "object",
+            "properties": {"s": {"items": {
+                "$id": "https://example.com/n",
+                "prefixItems": [{"type": "string"}]
+            }}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft04,
+            &json!({"items": {
+                "$schema": DRAFT_2020_12,
+                "$id": "https://example.com/n",
+                "prefixItems": [{"type": "string"}]
+            }}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The draft-4 `id` opens a draft 7 resource, in an unknown keyword a ref enters.
+    #[test]
+    fn an_embedded_resource_a_ref_leads_to_is_named_by_its_id_beside_a_dollar_id_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_04,
+            "type": "object",
+            "properties": {"s": {"$ref": "#/definitions/Inlined"}},
+            "definitions": {"Inlined": {
+                "prefixItems": [{"definitions": {"A": {
+                    "$id": "https://example.com/n",
+                    "id": "b",
+                    "enum": ["c"]
+                }}}],
+                "items": {"$ref": "#/definitions/Inlined/prefixItems/0"}
+            }}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft04,
+            &json!({
+                "prefixItems": [{"definitions": {"A": {
+                    "$schema": DRAFT_07,
+                    "$id": "https://example.com/n",
+                    "id": "b",
+                    "const": "c"
+                }}}],
+                "items": {"$ref": "#/prefixItems/0"}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unknown_nested_schema_keyword_is_reported_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft04,
+                keyword: "$schema".to_string(),
+                pointer: "/properties/s/items".to_string(),
+            }]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft04,
+            &json!({"items": {
+                "$schema": "https://example.com/meta",
+                "$id": "https://example.com/n",
+                "type": "string"
+            }}),
         );
         assert_eq!(expected, actual);
     }
@@ -5156,6 +5566,420 @@ mod tests {
         let document: Value = document(TargetDialect::Draft04, &standalone).expect("a document");
         let expected: bool = false;
         let actual: bool = document.to_string().contains("json-schema-rs:inert:");
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref leads through `foo` to a keyword a `$ref` hides, which moves into the definitions and
+    /// the ref with it, so no ref of the result enters `foo`.
+    #[test]
+    fn a_keyword_only_a_ref_to_a_moved_schema_led_through_is_kept_as_written() {
+        let foo: Value = json!({
+            "dependentSchemas": {"a": {"$ref": "#/foo", "not": {"type": "string"}}},
+            "prefixItems": [{"const": 1}]
+        });
+        let standalone: Value = x_naming("#/foo/dependentSchemas/a/not", &json!({"foo": foo}));
+        let expected: Vec<Value> = vec![foo; 3];
+        let actual: Vec<Value> = inlined_on(&DRAFTS_04_TO_07, &standalone)
+            .into_iter()
+            .map(|inlined: Value| inlined["foo"].clone())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_moved_schema_reads_the_same_when_the_keyword_it_led_through_is_kept() {
+        let standalone: Value = x_naming(
+            "#/foo/dependentSchemas/a/not",
+            &json!({
+                "foo": {"dependentSchemas": {"a": {"$ref": "#/foo", "not": {"type": "string"}}}}
+            }),
+        );
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, false]); 3];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &DRAFTS_04_TO_07,
+            &standalone,
+            &[json!({"x": "a"}), json!({"x": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// `const` is unknown in draft 4, so its value has entries, whatever their names: `id` is one.
+    #[test]
+    fn an_entry_named_id_of_a_value_only_a_ref_makes_a_schema_is_kept_as_written_on_draft_04() {
+        let standalone: Value = x_naming("#/const", &json!({"const": {"id": {"prefixItems": []}}}));
+        let expected: Vec<Value> = vec![moved_into_inlined(&standalone)];
+        let actual: Vec<Value> = inlined_on(&[TargetDialect::Draft04], &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_error_for_a_ref_in_a_keyword_held_inert_names_the_keyword_as_written() {
+        let standalone: Value = json!({
+            "$ref": "#/prefixItems",
+            "additionalItems": {},
+            "prefixItems": [{"$ref": "#/additionalItems/definitions"}]
+        });
+        let expected: Vec<Vec<ReverseCodeGenError>> = DRAFTS_04_TO_07
+            .iter()
+            .map(|target: &TargetDialect| {
+                vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: *target,
+                    keyword: "$ref".to_string(),
+                    pointer: "/prefixItems/0".to_string(),
+                }]
+            })
+            .collect();
+        let actual: Vec<Vec<ReverseCodeGenError>> = DRAFTS_04_TO_07
+            .iter()
+            .map(|target: &TargetDialect| {
+                document(*target, &standalone)
+                    .expect_err("a ref to a hidden keyword's map is an error")
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Standalones that differ in the unknown keyword a ref leads through, the entry and the
+    /// keyword it names there, how far it goes, and what the `$ref` that hides that keyword names.
+    fn standalones_with_refs_through_unknown_keywords() -> Vec<Value> {
+        let mut standalones: Vec<Value> = Vec::new();
+        let innermost: Value = json!({
+            "const": {"prefixItems": []},
+            "dependentRequired": {"a": ["b"]},
+            "id": {"dependentSchemas": {}}
+        });
+        for outer in [
+            "foo",
+            "const",
+            "examples",
+            "prefixItems",
+            "dependentSchemas",
+        ] {
+            for entry in ["a", "id", "const", "0"] {
+                for inner in ["not", "const", "prefixItems", "dependentSchemas", "bar"] {
+                    let named: String = format!("#/{outer}/{entry}/{inner}");
+                    let references: [String; 5] = [
+                        named.clone(),
+                        format!("{named}/id"),
+                        format!("{named}/nowhere"),
+                        format!("#/{outer}/{entry}"),
+                        format!("#/{outer}"),
+                    ];
+                    for reference in &references {
+                        for hiding in [None, Some(format!("#/{outer}")), Some(format!("{named}/x"))]
+                        {
+                            let mut holder: Value = json!({inner: innermost});
+                            if let Some(hiding) = hiding {
+                                holder["$ref"] = json!(hiding);
+                            }
+                            let value: Value = if entry == "0" {
+                                json!([holder])
+                            } else {
+                                json!({entry: holder})
+                            };
+                            standalones.push(x_naming(reference, &json!({outer: value})));
+                        }
+                    }
+                }
+            }
+        }
+        // `examples` holds a list in the drafts that define it.
+        standalones
+            .retain(|standalone: &Value| Schema::try_from(standalone.to_string().as_str()).is_ok());
+        standalones
+    }
+
+    /// Standalones that differ in where a keyword some draft lacks stands, and in the identifiers
+    /// and the `$schema` beside it.
+    fn standalones_with_identifiers_beside_unknown_keywords() -> Vec<Value> {
+        let mut standalones: Vec<Value> = Vec::new();
+        let schemas: [Option<&str>; 6] = [
+            None,
+            Some("http://json-schema.org/draft-04/schema#"),
+            Some("http://json-schema.org/draft-06/schema#"),
+            Some("http://json-schema.org/draft-07/schema#"),
+            Some("https://json-schema.org/draft/2019-09/schema"),
+            Some("https://json-schema.org/draft/2020-12/schema"),
+        ];
+        let identifiers: [Value; 8] = [
+            json!({}),
+            json!({"$id": "urn:b"}),
+            json!({"id": "urn:b"}),
+            json!({"$id": "urn:b", "id": "urn:c"}),
+            json!({"$id": "#b"}),
+            json!({"$id": "#b", "id": "urn:c"}),
+            json!({"$id": 1, "id": "urn:c"}),
+            json!({"$id": "urn:b", "id": {"const": 1}}),
+        ];
+        for schema in schemas {
+            for identifier in &identifiers {
+                for unknown in [
+                    json!({"const": 1}),
+                    json!({"dependentRequired": {"a": ["b"]}}),
+                    json!({"dependentSchemas": {"a": {"$id": "urn:d", "const": 1}}}),
+                    json!({"prefixItems": [{"id": "urn:d", "const": 1}]}),
+                    json!({"properties": {"p": {"$ref": "#/definitions/A"}, "q": {"const": 1}}}),
+                ] {
+                    let mut inner: Value = identifier.clone();
+                    if let (Value::Object(inner), Value::Object(unknown)) = (&mut inner, unknown) {
+                        inner.extend(unknown);
+                        if let Some(schema) = schema {
+                            inner.insert("$schema".to_string(), json!(schema));
+                        }
+                    }
+                    standalones.extend([
+                        json!({"items": inner}),
+                        json!({"definitions": {"A": inner}, "items": {"$ref": "#/definitions/A"}}),
+                        json!({"foo": {"A": inner}, "items": {"$ref": "#/foo/A"}}),
+                        json!({"$id": "urn:a", "definitions": {"A": {}}, "not": {"items": inner}}),
+                        json!({"$ref": "#/definitions/A", "definitions": {"A": {"not": inner}}}),
+                        json!({"foo": {"A": {"allOf": [inner]}}, "not": {"$ref": "#/foo/A"}}),
+                    ]);
+                }
+            }
+        }
+        standalones
+    }
+
+    /// Each of [`standalones_with_refs_through_unknown_keywords`] and
+    /// [`standalones_with_identifiers_beside_unknown_keywords`] whose document, or whose errors,
+    /// for `target` hold an inert key.
+    fn standalones_that_show_an_inert_key(target: TargetDialect) -> Vec<Value> {
+        standalones_with_refs_through_unknown_keywords()
+            .into_iter()
+            .chain(standalones_with_identifiers_beside_unknown_keywords())
+            .filter(|standalone: &Value| {
+                let shown: String = match document(target, standalone) {
+                    Ok(document) => document.to_string(),
+                    Err(errors) => format!("{errors:?}"),
+                };
+                shown.contains(super::INERT_PREFIX)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_04() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft04);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_06() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft06);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_07() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_document_or_error_holds_an_inert_key_on_draft_2019_09() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = standalones_that_show_an_inert_key(TargetDialect::Draft201909);
+        assert_eq!(expected, actual);
+    }
+
+    /// Standalones with an identifier `keyword` no resource starts at, in every position, each of
+    /// which accepts `{"x": {"p": "a"}}` and rejects `{"x": {"p": 1}}` through a `$ref` below it.
+    /// `naming` is the identifier keyword of the draft.
+    fn standalones_with_an_ignored_identifier(keyword: &str, naming: &str) -> Vec<Value> {
+        let string: Value = json!({"type": "string"});
+        let holder: Value = json!({"properties": {"p": {"$ref": "#/definitions/A"}}});
+        let with = |mut schema: Value, entries: &[(&str, Value)]| -> Value {
+            for (key, value) in entries {
+                schema[*key] = value.clone();
+            }
+            schema
+        };
+        let ignored: Value = with(holder.clone(), &[(keyword, json!("urn:b"))]);
+        vec![
+            // In a subschema, the root, a definition, and a subschema of a definition.
+            json!({"definitions": {"A": string}, "properties": {"x": ignored}}),
+            json!({keyword: "urn:b", "definitions": {"A": string}, "properties": {"x": holder}}),
+            json!({
+                "definitions": {"A": string, "B": ignored},
+                "properties": {"x": {"$ref": "#/definitions/B"}}
+            }),
+            json!({
+                "definitions": {"A": string, "B": {"allOf": [ignored]}},
+                "properties": {"x": {"$ref": "#/definitions/B"}}
+            }),
+            // In a value of an unknown keyword a ref enters.
+            json!({
+                "definitions": {"A": string},
+                "foo": {"B": ignored},
+                "properties": {"x": {"$ref": "#/foo/B"}}
+            }),
+            // Below an identifier the draft reads, and beside one.
+            json!({naming: "urn:a", "definitions": {"A": string}, "properties": {"x": ignored}}),
+            json!({"properties": {"x": with(
+                ignored.clone(),
+                &[(naming, json!("urn:c")), ("definitions", json!({"A": string}))],
+            )}}),
+            // The ref names the resource the draft reads, not the one it ignores.
+            json!({
+                "definitions": {
+                    "A": {naming: "urn:c", "type": "string"},
+                    "B": {keyword: "urn:c", "type": "integer"}
+                },
+                "properties": {"x": {"properties": {"p": {"$ref": "urn:c"}}}}
+            }),
+            // Twice, as a fragment, and as no string.
+            json!({
+                "definitions": {"A": with(string.clone(), &[(keyword, json!("urn:b"))])},
+                "properties": {"x": ignored}
+            }),
+            json!({"definitions": {"A": string}, "properties": {
+                "x": with(holder.clone(), &[(keyword, json!("#b"))])
+            }}),
+            json!({"definitions": {"A": string}, "properties": {
+                "x": with(holder.clone(), &[(keyword, json!({"type": "integer"}))])
+            }}),
+        ]
+    }
+
+    /// For each of [`standalones_with_an_ignored_identifier`] for `target`, the verdicts of its
+    /// three readings: expected, then actual.
+    fn ignored_identifiers_expected_and_actual(
+        target: TargetDialect,
+        keyword: &str,
+        naming: &str,
+    ) -> [Vec<[Vec<bool>; 3]>; 2] {
+        let standalones: Vec<Value> = standalones_with_an_ignored_identifier(keyword, naming);
+        let instances: [Value; 2] = [json!({"x": {"p": "a"}}), json!({"x": {"p": 1}})];
+        let actual: Vec<[Vec<bool>; 3]> = standalones
+            .iter()
+            .flat_map(|standalone: &Value| {
+                verdicts_beside_target_reading_on(&[target], standalone, &instances)
+            })
+            .collect();
+        [
+            vec![[(); 3].map(|()| vec![true, false]); standalones.len()],
+            actual,
+        ]
+    }
+
+    #[test]
+    fn a_dollar_id_opens_no_resource_on_draft_04() {
+        let [expected, actual]: [Vec<[Vec<bool>; 3]>; 2] =
+            ignored_identifiers_expected_and_actual(TargetDialect::Draft04, "$id", "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_opens_no_resource_on_draft_06() {
+        let [expected, actual]: [Vec<[Vec<bool>; 3]>; 2] =
+            ignored_identifiers_expected_and_actual(TargetDialect::Draft06, "id", "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_opens_no_resource_on_draft_07() {
+        let [expected, actual]: [Vec<[Vec<bool>; 3]>; 2] =
+            ignored_identifiers_expected_and_actual(TargetDialect::Draft07, "id", "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_opens_no_resource_on_draft_2019_09() {
+        let [expected, actual]: [Vec<[Vec<bool>; 3]>; 2] =
+            ignored_identifiers_expected_and_actual(TargetDialect::Draft201909, "id", "$id");
+        assert_eq!(expected, actual);
+    }
+
+    /// Only the identifier `id` of draft 4 names a resource, so a `$id` stays the unknown keyword
+    /// it is, with the unknown keywords beside it.
+    #[test]
+    fn a_dollar_id_beside_a_schema_keyword_is_kept_as_written_on_draft_04() {
+        let standalone: Value = json!({"items": {
+            "$id": "urn:b",
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "const": 1
+        }});
+        let expected: Vec<Reading> =
+            kept_as_written(&[TargetDialect::Draft04], &standalone, &[true, true]);
+        let actual: Vec<Reading> = verdicts_and_text(
+            &[TargetDialect::Draft04],
+            &standalone,
+            &[json!([1]), json!([2])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dollar_id_beside_an_id_is_kept_as_written_on_draft_04() {
+        let standalone: Value = json!({"items": {
+            "$id": "urn:b",
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "const": 1,
+            "id": "urn:c",
+            "type": "integer"
+        }});
+        let expected: Vec<Reading> =
+            kept_as_written(&[TargetDialect::Draft04], &standalone, &[true, false]);
+        let actual: Vec<Reading> = verdicts_and_text(
+            &[TargetDialect::Draft04],
+            &standalone,
+            &[json!([2]), json!(["a"])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_ignored_identifier_in_instance_data_is_kept_as_written_on_drafts_04_to_07() {
+        let data: Value = json!({"$id": "urn:b", "id": "urn:c"});
+        let standalone: Value = json!({"default": data, "items": {"enum": [data]}});
+        let expected: Vec<Reading> = kept_as_written(&DRAFTS_04_TO_07, &standalone, &[true, false]);
+        let actual: Vec<Reading> =
+            verdicts_and_text(&DRAFTS_04_TO_07, &standalone, &[json!([data]), json!([1])]);
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-4 `id` in an unknown keyword a ref enters names its resource in the model too.
+    #[test]
+    fn an_id_in_an_unknown_keyword_a_ref_enters_names_its_resource_on_draft_04() {
+        let standalone: Value = json!({
+            "foo": {"A": {
+                "id": "urn:b",
+                "definitions": {"A": {"type": "string"}},
+                "items": {"$ref": "#/definitions/A"}
+            }},
+            "$ref": "#/foo/A"
+        });
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, false])];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft04],
+            &standalone,
+            &[json!(["a"]), json!([1])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The enclosing 2019-09 schema's `$id` names an embedded draft-4 resource, so the anchor in
+    /// it is not one of the document's.
+    #[test]
+    fn an_embedded_draft_04_resource_keeps_its_anchors_on_draft_2019_09() {
+        let standalone: Value = json!({
+            "definitions": {"B": {
+                "$id": "urn:c",
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "dependencies": {"p": {"id": "#a"}}
+            }},
+            "properties": {"q": {"additionalProperties": {"$anchor": "a", "type": "string"}}}
+        });
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, false])];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft201909],
+            &standalone,
+            &[json!({"q": {"x": "a"}}), json!({"q": {"x": 1}})],
+        );
         assert_eq!(expected, actual);
     }
 
