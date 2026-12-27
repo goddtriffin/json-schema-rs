@@ -1501,7 +1501,12 @@ impl SchemaGenerator {
         let model_anchors: &HashSet<String> = &self.model_anchors;
         let mut errors: Vec<ReverseCodeGenError> = Vec::new();
         let mut read = |schema: &mut JsonSchema| {
-            errors.extend(read_ids_in_target_draft(schema, dialect, model_anchors));
+            errors.extend(read_ids_in_target_draft(
+                schema,
+                dialect,
+                model_anchors,
+                false,
+            ));
         };
         read(body);
         let built = self
@@ -2080,8 +2085,12 @@ impl SchemaGenerator {
         let errors: Vec<ReverseCodeGenError> =
             upgrade::hold_inert_keywords(&mut schema, self.settings.target(), read_in_target_draft);
         self.report_new_errors(errors);
-        let errors: Vec<ReverseCodeGenError> =
-            read_ids_in_target_draft(&mut schema, self.settings.target(), &self.model_anchors);
+        let errors: Vec<ReverseCodeGenError> = read_ids_in_target_draft(
+            &mut schema,
+            self.settings.target(),
+            &self.model_anchors,
+            true,
+        );
         self.report_new_errors(errors);
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version(), None);
         let written_in_2019_09: bool = schema
@@ -5350,7 +5359,8 @@ impl<'a> OwnSchema<'a> {
 /// What [`settle_id`] drops from a schema, with the identifier `id` (none when the schema has no
 /// string one), read inside `parent` against `base`, and the base of what the schema holds. The
 /// identifier is dropped when it sits beside a `$ref` (`has_ref`) in a dialect that ignores the
-/// siblings of `$ref`; in a `hand_written` schema only when it also names another resource than
+/// siblings of `$ref`; one that is no string stays there, since the target rejects the schema for it
+/// wherever it stands; in a `hand_written` schema only when it also names another resource than
 /// `base` ([`HandWrittenRefs::changes_base`]). A hand-written schema naming its own `$schema`
 /// (`own_schema`) is read as an embedded resource: the converter wraps its `$ref`, so the ref
 /// resolves against the identifier alike in the model and the document. It keeps its identifier
@@ -5373,7 +5383,7 @@ fn settle_id(
     if kept_top {
         return (Dropped::Nothing, at);
     }
-    let beside_ignored_ref: bool = has_ref && parent.dropped_id_keyword().is_some();
+    let beside_ignored_ref: bool = id.is_some() && has_ref && parent.dropped_id_keyword().is_some();
     let Some(refs) = hand_written else {
         return (as_dropped(beside_ignored_ref), at);
     };
@@ -5399,7 +5409,7 @@ fn settle_id(
             (Dropped::IdAndSchema(keyword), refs.drop_id(at, id))
         }
         (Some(id), _) => (Dropped::Nothing, refs.push_kept(at, id)),
-        (None, _) => (as_dropped(beside_ignored_ref), at),
+        (None, _) => (Dropped::Nothing, at),
     }
 }
 
@@ -5607,11 +5617,19 @@ fn drop_ids_beside_refs(
 /// standalone is read
 /// in the target's draft, where `id` names a resource or an anchor and `$id` names nothing. So
 /// every walk that reads the model's `$id` (resources the inlining embeds whole, anchors, refs)
-/// reads that `id`. A schema with a `$id` beside its `id` is left as written, and so is
-/// everything inside an embedded resource whose own `$schema` names its draft (or one this
-/// crate does not know), which keeps its own identifier keyword. Raw (extension) subschemas
-/// are found as in [`drop_ids_beside_refs`].
-fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVersion>) {
+/// reads that `id`. One that is no string is spelled `$id` too, so the model is no schema where the
+/// document is none. In a `standalone` an `id` beside a `$ref`, which draft 4 hides, stays: as a `$id`
+/// it would open a resource, with the draft its `$schema` names, for the walk below it.
+/// [`drop_ids_beside_refs`] drops it next (in a hand-written schema [`settle_id`] decides).
+/// A schema with a `$id` beside its `id` is left as written, and so is everything inside an
+/// embedded resource whose own `$schema` names its draft (or one this crate does not know), which
+/// keeps its own identifier keyword. Raw (extension) subschemas are found as in
+/// [`drop_ids_beside_refs`].
+fn read_draft_04_ids_as_model_ids(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    standalone: bool,
+) {
     if target != Some(SpecVersion::Draft04) || schema.schema.is_some() {
         return;
     }
@@ -5632,14 +5650,17 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
         match node {
             RefNode::Typed(current) => {
                 if renames(parent)
+                    && !(standalone && current.ref_.is_some())
                     && current.id.is_none()
-                    && current
-                        .extensions
-                        .get("id")
-                        .is_some_and(serde_json::Value::is_string)
-                    && let Some(serde_json::Value::String(id)) = current.extensions.remove("id")
+                    && !current.extensions.contains_key("$id")
                 {
-                    current.id = Some(id);
+                    match current.extensions.remove("id") {
+                        Some(serde_json::Value::String(id)) => current.id = Some(id),
+                        Some(id) => {
+                            current.extensions.insert("$id".to_string(), id);
+                        }
+                        None => {}
+                    }
                 }
                 let reading: Reading = if std::mem::take(&mut is_root) {
                     parent
@@ -5661,8 +5682,8 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
                     continue;
                 };
                 if renames(parent)
+                    && !(standalone && object.contains_key("$ref"))
                     && !object.contains_key("$id")
-                    && object.get("id").is_some_and(serde_json::Value::is_string)
                     && let Some(id) = object.remove("id")
                 {
                     object.insert("$id".to_string(), id);
@@ -5679,15 +5700,16 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
 /// Reads the identifiers of `schema`, a standalone without `$schema` (or a hand-written schema
 /// the document holds), in a draft 4-7 `dialect`'s draft: drops the anchors that name nothing
 /// there ([`drop_inert_anchors`]), then spells draft 4's `id` as the model's `$id`
-/// ([`read_draft_04_ids_as_model_ids`]). Returns a
+/// ([`read_draft_04_ids_as_model_ids`], which `standalone` is for). Returns a
 /// [`ReverseCodeGenError::RefToInertAnchor`] per `$ref` only a dropped anchor would satisfy.
 fn read_ids_in_target_draft(
     schema: &mut JsonSchema,
     dialect: TargetDialect,
     model_anchors: &HashSet<String>,
+    standalone: bool,
 ) -> Vec<ReverseCodeGenError> {
     let errors: Vec<ReverseCodeGenError> = drop_inert_anchors(schema, dialect, model_anchors);
-    read_draft_04_ids_as_model_ids(schema, dialect.spec_version());
+    read_draft_04_ids_as_model_ids(schema, dialect.spec_version(), standalone);
     errors
 }
 

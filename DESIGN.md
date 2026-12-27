@@ -4552,6 +4552,10 @@ as a separate document.
   resource, or to nothing, then enters a keyword that only ends alike, whose content is data: the converter
   reported what the target lacks there, and refused a standalone the validator reads. Also rejected: entering a
   keyword in the converter because it holds an inert key. The hoister and `ref_tails` would have to do the same.
+  - Every walk must see the same resources, or a ref resolves in one and not in the next. An identifier hidden
+    beside a `$ref` opens none in drafts 4 to 7, so draft 4's is never spelled `$id`, not even until it is
+    dropped: beside a `$schema` it would switch the draft of everything below it, whose `id`s would then stay
+    unread (`read_draft_04_ids_as_model_ids`).
   - A value that only a ref makes a schema, with no keyword of its draft, is a container to every walk: each of
     its entries is read by its content, one named like a data keyword (draft 4 `id`) included.
   - `ref_tails` restores the inert keys in a ref it cannot resolve.
@@ -4648,22 +4652,34 @@ as a separate document.
   the target ignores, made every value invalid. So `hold_inert_keywords` holds it inert there, like `prefixItems`,
   and the document keeps it. A ref to its name is still `RefToInertAnchor`. Everywhere else it is not held, since
   dropping it is enough.
-- **A draft 4 `id` that is no string is dropped from `$defs`.** Draft 4 does not know `$defs`, so the validator
-  reads `{"$defs": {"A": {"id": true}}}`, and so does the model, to which `id` is unknown. The document writes
-  `$defs` as `definitions`, where draft 4 requires a string, so keeping the `id` would make the whole document
-  invalid. It names nothing, so it goes, as an ignored `$schema` or `$id` does (`upgrade::misplaces_id`); a ref
-  into one that is a schema moves that schema into the definitions, as for any dropped keyword. A ref to the
-  schema that holds the `id`, or to one that holds that one as a subschema, is an `UnrepresentableKeyword`: the
-  validator checks what a ref names and rejects every value, which a document without the `id` would not. A ref
-  in `$defs` that no ref from outside reaches is never checked, so it raises no error. The exception: when any
-  checked ref names no location found here (such as one to another document), `checked_refs` treats every ref
-  as checked, so such a ref can still be reported. Outside `$defs` the validator reads the `id` and rejects
-  every value, so it stays there and the document rejects them too. The exception: beside a `$ref`, which
-  hides its siblings in draft 4, the `id` is dropped with them, so the document accepts where the standalone
-  is invalid (`{"definitions":{"a":{"$ref":"#","id":5}}}`; tracked in issue 874). In an unknown keyword a ref
-  enters, and in data, it stays as written. A wrong value of a keyword 2020-12 also defines
-  (`{"minimum": "x"}`) is not dropped: it is wrong in the model too, and dropping it would hide the mistake.
-  Rejected: an error for every such `id` (the document without it is right).
+- **An identifier that is no string is dropped from `$defs`, and kept elsewhere.** Drafts 4 to 7 do not know
+  `$defs`, so the validator reads `{"$defs": {"A": {"$id": 5}}}` (`id` on draft 4). The document writes `$defs`
+  as `definitions`, and the model knows `$defs`; both require a string, so keeping the identifier would make the
+  whole document invalid. It names nothing, so it goes, as an ignored `$schema` or `$id` does
+  (`upgrade::misplaces_id`); a ref into one that is a schema moves that schema into the definitions, as for any
+  dropped keyword. A ref to the schema that holds the identifier, or to one that holds that one as a subschema,
+  is an `UnrepresentableKeyword`: the validator checks what a ref names and rejects every value, which a
+  document without the identifier would not. The same holds in a schema moved into the definitions out of a
+  keyword its own draft does not know. A ref in `$defs` that no ref from outside reaches is never checked,
+  so it raises no error. The exception: when any checked ref names no location found here (such as one to
+  another document), `checked_refs` treats every ref as checked, so such a ref can still be reported. Outside
+  `$defs` the validator rejects the schema for such an identifier, beside a `$ref` too, so it stays there, spelled
+  `$id` in the model, and neither the model nor the document is a schema. The validator checks a keyword that is
+  dropped (one a `$ref` hides, or an `additionalItems` without an `items` array) in the same way, so an
+  identifier inside one moves to the schema that held the keyword. A keyword the schema's draft does not define
+  does not count: the validator checks nothing in it, so an identifier in one beside a `$ref`
+  (`{"unevaluatedProperties": {"$ref": "#", "$id": 5}}`) goes, as in `$defs`. In a nested resource of another
+  draft it stays in `$defs` too, and the document is then no schema. In an unknown keyword a ref enters, and in
+  data, it stays as written. A wrong value of any other keyword (`{"minimum": "x"}`) is not dropped from
+  `$defs`: dropping it would hide the mistake.
+  Rejected: an error for every such identifier (the document without it is right).
+- **Known limit: what drafts 4 to 7 ignore in `$defs`, the document's `definitions` checks.** A ref in `$defs`
+  that names nothing, and that nothing reaches, is never read in the standalone; the document rejects every
+  value for it (`{"$defs": {"A": {"$ref": "other.json"}}}`). A ref to `#/definitions/A` names nothing beside
+  `{"$defs": {"A": {}}}`; in the document it names `A`. Both need a schema that is broken as written. Rejected:
+  writing such a `$defs` back as written, like the other unknown keywords: every standalone with a `$defs` would
+  then have refs into a keyword its draft does not know, which few readers follow. Also rejected: an error for a
+  ref that names nothing here: it may name a document the reader has.
 
 ### Dynamic references
 
