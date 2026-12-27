@@ -2112,7 +2112,10 @@ fn rewrite_object(
             );
             // Nothing below a draft-4 `$defs`, an unknown keyword, is checked; what the document
             // holds of it, under `definitions`, is. Anywhere else the `id` stays: the validator
-            // rejects the standalone for it, and the document too.
+            // rejects the standalone for it, and the document too. The exception: beside a `$ref`,
+            // which hides its siblings in draft 4, the `id` is dropped with them, so the
+            // document accepts where the standalone is invalid
+            // (`{"definitions":{"a":{"$ref":"#","id":5}}}`; tracked in issue 874).
             if unchecked
                 && !entered
                 && misplaces_id(object, pass.dialect)

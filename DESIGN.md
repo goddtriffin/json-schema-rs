@@ -4655,11 +4655,15 @@ as a separate document.
   into one that is a schema moves that schema into the definitions, as for any dropped keyword. A ref to the
   schema that holds the `id`, or to one that holds that one as a subschema, is an `UnrepresentableKeyword`: the
   validator checks what a ref names and rejects every value, which a document without the `id` would not. A ref
-  in `$defs` that no ref from outside reaches is never checked, so it raises no error. Outside `$defs` the
-  validator reads the `id` and rejects every value, so it stays there and the document rejects them too. In an
-  unknown keyword a ref enters, and in data, it stays as written. A wrong value of a keyword 2020-12 also
-  defines (`{"minimum": "x"}`) is not dropped: it is wrong in the model too, and dropping it would hide the
-  mistake. Rejected: an error for every such `id` (the document without it is right).
+  in `$defs` that no ref from outside reaches is never checked, so it raises no error. The exception: when any
+  checked ref names no location found here (such as one to another document), `checked_refs` treats every ref
+  as checked, so such a ref can still be reported. Outside `$defs` the validator reads the `id` and rejects
+  every value, so it stays there and the document rejects them too. The exception: beside a `$ref`, which
+  hides its siblings in draft 4, the `id` is dropped with them, so the document accepts where the standalone
+  is invalid (`{"definitions":{"a":{"$ref":"#","id":5}}}`; tracked in issue 874). In an unknown keyword a ref
+  enters, and in data, it stays as written. A wrong value of a keyword 2020-12 also defines
+  (`{"minimum": "x"}`) is not dropped: it is wrong in the model too, and dropping it would hide the mistake.
+  Rejected: an error for every such `id` (the document without it is right).
 
 ### Dynamic references
 
