@@ -65,7 +65,7 @@ use super::unknown_keywords::is_opaque;
 use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::draft3;
-use crate::json_schema::registry::is_schema_content;
+use crate::json_schema::registry::{is_schema_content, names_schema_container};
 use crate::json_schema::{
     Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
 };
@@ -524,7 +524,7 @@ fn rewrite(
             return Vec::new();
         }
         let (errors, wanted): (Vec<ReverseCodeGenError>, BTreeSet<String>) =
-            rewrite_refs(&mut value, &units, &found, &lifted, target);
+            rewrite_refs(&mut value, original, &units, &found, &lifted, pass);
         if wanted.is_empty() {
             break (value, errors);
         }
@@ -1550,16 +1550,17 @@ fn array_items_to_prefix_items(object: &mut Map<String, Value>, changes: &mut Ch
     }
 }
 
-/// Rewrites every ref in `root` (converted by [`convert`] into `units`) that names a moved
-/// location of the standalone. Returns an error for each that names a dropped location already
-/// `lifted` (it holds no schema to lift), and the JSON Pointer as written of each dropped
-/// location it found named that is not lifted yet. `found` are its refs.
+/// Rewrites every ref in `root` (`original` converted by [`convert`] into `units`) that names a
+/// moved location of the standalone. Returns an error for each that names a dropped location with
+/// no schema to lift (a container of schemas, or one already `lifted`), and the JSON Pointer as
+/// written of each other dropped location it found named. `found` are its refs.
 fn rewrite_refs(
     root: &mut Value,
+    original: &Value,
     units: &[Unit],
     found: &[Found],
     lifted: &BTreeSet<String>,
-    target: TargetDialect,
+    pass: Pass,
 ) -> (Vec<ReverseCodeGenError>, BTreeSet<String>) {
     let resources: Resources = Resources::of(
         units,
@@ -1573,8 +1574,10 @@ fn rewrite_refs(
             // A resource inside a dropped value: its outermost dropped resource root.
             Some((unit, _, _)) if let Some(root) = &units[unit].dropped => root.clone(),
             Some((unit, pointer, uri)) => match moved_to(units, unit, &pointer) {
-                Some((Moved::To(moved), _)) if moved != pointer => {
-                    if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
+                Some((Moved::To(moved), written)) if moved != pointer => {
+                    if names_container_in_lift(original, lifted, &written, pass.dialect) {
+                        errors.push(unrepresentable_ref(found, pass.target));
+                    } else if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
                         object.insert(
                             found.keyword.to_string(),
                             Value::String(format!("{uri}#{}", pointer_to_fragment(&moved))),
@@ -1592,17 +1595,39 @@ fn rewrite_refs(
                 None => continue,
             },
         };
-        if lifted.contains(&location) {
-            errors.push(ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: target,
-                keyword: found.keyword.to_string(),
-                pointer: found.at.clone(),
-            });
+        if lifted.contains(&location) || names_schema_container(original, &location, pass.dialect) {
+            errors.push(unrepresentable_ref(found, pass.target));
         } else {
             wanted.insert(location);
         }
     }
     (errors, wanted)
+}
+
+/// The error for a ref whose target `target` cannot hold.
+fn unrepresentable_ref(found: &Found, target: TargetDialect) -> ReverseCodeGenError {
+    ReverseCodeGenError::UnrepresentableKeyword {
+        dialect: target,
+        keyword: found.keyword.to_string(),
+        pointer: found.at.clone(),
+    }
+}
+
+/// Whether `written` names a container of schemas in a value of `original` that one of `lifted`
+/// moves into `$defs`: data as written, where a ref makes the container a schema, but a schema
+/// once moved, where it is none.
+fn names_container_in_lift(
+    original: &Value,
+    lifted: &BTreeSet<String>,
+    written: &str,
+    dialect: Dialect,
+) -> bool {
+    written
+        .match_indices('/')
+        .map(|(end, _): (usize, &str)| written.split_at(end))
+        .filter(|(outer, _): &(&str, &str)| lifted.contains(*outer))
+        .filter_map(|(outer, rest): (&str, &str)| Some((original.pointer(outer)?, rest)))
+        .any(|(value, rest): (&Value, &str)| names_schema_container(value, rest, dialect))
 }
 
 /// The outermost root (as written) of a resource inside a dropped value that holds the JSON
@@ -5083,6 +5108,20 @@ mod tests {
             .collect()
     }
 
+    /// Each keyword that cannot be written for `target` in `standalone`, with its place.
+    fn unrepresentable(target: TargetDialect, standalone: &Value) -> Vec<String> {
+        document(target, standalone)
+            .expect_err("an error")
+            .iter()
+            .map(|error: &ReverseCodeGenError| match error {
+                ReverseCodeGenError::UnrepresentableKeyword {
+                    keyword, pointer, ..
+                } => format!("{keyword} at {pointer}"),
+                other => other.to_string(),
+            })
+            .collect()
+    }
+
     /// What [`verdicts_on_drafts_04_to_07`] gives when every reading of `count` standalones
     /// agrees on `verdicts`.
     fn agreeing(count: usize, verdicts: &[bool]) -> Vec<Vec<[Vec<bool>; 3]>> {
@@ -5223,6 +5262,90 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The validator rejects a ref to the value of `properties`, which is no schema.
+    #[test]
+    fn a_ref_to_a_keyword_map_beside_a_ref_is_an_error_on_drafts_04_to_07() {
+        let expected: Vec<Vec<String>> =
+            vec![vec!["$ref at /properties/y".to_string()]; DRAFTS_04_TO_07.len() * 2];
+        let actual: Vec<Vec<String>> = [
+            (
+                "#/properties/x/properties",
+                json!({"properties": {"p": {}}}),
+            ),
+            (
+                "#/properties/x/allOf/0/properties",
+                json!({"allOf": [{"properties": {"p": {}}}]}),
+            ),
+        ]
+        .iter()
+        .flat_map(|(reference, siblings): &(&str, Value)| {
+            let standalone: Value =
+                x_beside(siblings, &json!({"properties": {"y": {"$ref": reference}}}));
+            DRAFTS_04_TO_07.map(|target: TargetDialect| unrepresentable(target, &standalone))
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// In data a ref makes any object a schema, whatever its key.
+    #[test]
+    fn a_ref_to_a_value_in_an_enum_beside_a_ref_keeps_its_schema_on_drafts_04_to_07() {
+        let standalones: [Value; 1] = [x_beside(
+            &json!({"enum": [{"properties": {"type": "string"}}]}),
+            &json!({"properties": {"y": {"$ref": "#/properties/x/enum/0/properties"}}}),
+        )];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> = agreeing(1, &[false, true]);
+        let actual: Vec<Vec<[Vec<bool>; 3]>> =
+            verdicts_on_drafts_04_to_07(&standalones, &[json!({"y": 1}), json!({"y": "a"})]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The `enum` value moves into `definitions` as a schema, where the value of `dependencies` is none.
+    #[test]
+    fn a_ref_to_a_keyword_map_in_an_enum_another_ref_names_is_an_error_on_drafts_04_to_07() {
+        let standalone: Value = json!({"properties": {
+            "x": {"$ref": "#/properties/x/enum/0", "enum": [{"dependencies": {"a": ["b"]}}]},
+            "y": {"$ref": "#/properties/x/enum/0/dependencies"},
+        }});
+        let expected: Vec<Vec<String>> =
+            vec![vec!["$ref at /properties/y".to_string()]; DRAFTS_04_TO_07.len()];
+        let actual: Vec<Vec<String>> = DRAFTS_04_TO_07
+            .iter()
+            .map(|target: &TargetDialect| unrepresentable(*target, &standalone))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `y` names an entry called like a keyword, which is a schema.
+    #[test]
+    fn a_ref_to_an_entry_named_like_a_keyword_beside_a_ref_keeps_its_schema() {
+        let standalones: [Value; 1] = [x_beside(
+            &json!({"properties": {"properties": {"type": "string"}}}),
+            &json!({"properties": {"y": {"$ref": "#/properties/x/properties/properties"}}}),
+        )];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> = agreeing(1, &[false, true]);
+        let actual: Vec<Vec<[Vec<bool>; 3]>> =
+            verdicts_on_drafts_04_to_07(&standalones, &[json!({"y": 1}), json!({"y": "a"})]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The validator still resolves a hidden ref, and rejects everything when it has no target. The
+    /// document drops it.
+    #[test]
+    fn a_dangling_ref_beside_a_ref_is_dropped_on_drafts_04_to_07() {
+        let standalones: [Value; 1] = [x_beside(
+            &json!({"allOf": [{"$ref": "#/nope"}]}),
+            &json!({}),
+        )];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> = vec![vec![
+            [vec![false], vec![true], vec![true]];
+            DRAFTS_04_TO_07.len()
+        ]];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> =
+            verdicts_on_drafts_04_to_07(&standalones, &[json!({})]);
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn a_keyword_beside_a_ref_without_schema_asserts_on_2019_09() {
         let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![false, true])];
@@ -5351,18 +5474,7 @@ mod tests {
             vec![vec!["$defs at /definitions/Inlined/prefixItems/0".to_string()]; 3];
         let actual: Vec<Vec<String>> = DRAFTS_04_TO_07
             .iter()
-            .map(|target: &TargetDialect| {
-                document(*target, &standalone)
-                    .expect_err("an error")
-                    .iter()
-                    .map(|error: &ReverseCodeGenError| match error {
-                        ReverseCodeGenError::UnrepresentableKeyword {
-                            keyword, pointer, ..
-                        } => format!("{keyword} at {pointer}"),
-                        other => other.to_string(),
-                    })
-                    .collect()
-            })
+            .map(|target: &TargetDialect| unrepresentable(*target, &standalone))
             .collect();
         assert_eq!(expected, actual);
     }

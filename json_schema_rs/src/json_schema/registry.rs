@@ -3446,6 +3446,28 @@ fn raw_keyword_step<'r>(value: &'r Value, keyword: &str, dialect: Dialect) -> St
     }
 }
 
+/// Whether `pointer` (a JSON Pointer) names, in the raw schema `root` of `dialect`, a container of
+/// schemas (the value of `properties`), which is no schema. Nothing in data is one: a `$ref` makes
+/// any object there a schema.
+pub(crate) fn names_schema_container(root: &Value, pointer: &str, dialect: Dialect) -> bool {
+    let mut step: Step<'_> = Step::RawSchema(root);
+    for segment in pointer.split('/').skip(1) {
+        if let Step::RawUnknown(value @ Value::Object(o)) = step
+            && is_schema_content(o, dialect)
+        {
+            step = Step::RawSchema(value);
+        }
+        let next: Option<(Step<'_>, usize)> = decode_token(segment)
+            .ok()
+            .and_then(|segment: String| next_step(step, &segment, None, dialect));
+        let Some((next, _)) = next else {
+            return false;
+        };
+        step = next;
+    }
+    matches!(step, Step::RawContainer(_))
+}
+
 /// Whether `value` is of the kind that holds subschemas at `position`: an array where one schema
 /// goes, or one schema where a list goes, holds none.
 fn holds_subschemas(position: SubschemaPosition, value: &Value) -> bool {

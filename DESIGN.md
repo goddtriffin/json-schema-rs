@@ -4506,7 +4506,11 @@ as a separate document.
   its draft. A ref into a dropped keyword, by pointer, anchor or URI, moves the schema it names into the
   definitions. What cannot change a verdict stays as written: annotations (`title`, `default`), `definitions`
   and `$defs`, identifiers and unknown keywords. A hidden keyword the target cannot express (`if`,
-  `unevaluatedProperties`) is no error, since it is not written. Rejected: holding it under an inert key. The
+  `unevaluatedProperties`) is no error, since it is not written. A ref to a dropped keyword's map of schemas
+  (`#/properties/x/properties`) is an `UnrepresentableKeyword`: no draft calls the map a schema, and moved
+  into the definitions it would become one. So is a ref to such a map inside a data value that another ref moves
+  there. Limit: the validator resolves a hidden ref too, and rejects every value when it has no target, while
+  the document has dropped that ref. Rejected: holding a hidden keyword under an inert key. The
   reserved keys would grow to every keyword, and the converter would have to tell a hidden sibling from one
   the model means when it wraps the `$ref` in an `allOf`.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
