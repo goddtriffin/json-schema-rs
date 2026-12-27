@@ -4489,16 +4489,16 @@ as a separate document.
   or `json-schema-rs:inert:const` on draft 7) is a plain unknown keyword, kept as written. Keywords the
   converter reports instead of converting (`contains`, `if`, `unevaluated*`) are not held inert: they fail
   loudly. A numeric `exclusiveMinimum` or `exclusiveMaximum` in draft 4 is not one either: the validator reads
-  it as the bound it states, as the model does. The boolean form is not converted either: parsing rejects it
-  in a standalone without `$schema`, so only a `JsonSchema` value read by serde holds it, and then
-  `to_value()` asserts it and `schema()` keeps a boolean 2020-12 does not define. A hand-built Rust
-  `JsonSchema` value holding the key is model vocabulary and is written back by design. Strict ingestion (`disallow_unknown_fields`) still rejects a
-  `prefixItems` in a draft 4-7 or 2019-09 document as an unknown field: this happens at parse time, before any
-  of this. A standalone that means a 2020-12 tuple says so with `$schema`. Rejected: dropping it (the document
-  would lose what was written), holding it as written (the model and document asserted what the standalone
-  ignores), the whole `read_in_own_draft` conversion (it drops keywords the target's model may hold, as for
-  identifiers above), and a NUL-prefixed key for `prefixItems` alone (unprintable, and one constant per
-  keyword).
+  it as the bound it states, as the model does. The boolean form is not converted either: parsing rejects it in
+  a standalone without `$schema`, so only a `JsonSchema` value read by serde holds it, and then `to_value()`
+  asserts it and `schema()` keeps a boolean 2020-12 does not define. A hand-built Rust `JsonSchema` value
+  holding the key is model vocabulary and is written back by design. Strict ingestion
+  (`disallow_unknown_fields`) still rejects a `prefixItems` in a draft 4-7 or 2019-09 document as an unknown
+  field: this happens at parse time, before any of this. A standalone that means a 2020-12 tuple says so with
+  `$schema`. Rejected: dropping it (the document would lose what was written), holding it as written (the model
+  and document asserted what the standalone ignores), the whole `read_in_own_draft` conversion (it drops
+  keywords the target's model may hold, as for identifiers above), and a NUL-prefixed key for `prefixItems`
+  alone (unprintable, and one constant per keyword).
 - **A keyword a `$ref` hides is dropped.** Drafts 4, 6 and 7 ignore what stands beside a `$ref`; the 2020-12
   model reads it, and the converter would write it where the target reads it too (`allOf: [{$ref}]` beside
   it). So on those targets `upgrade::hold_inert_keywords` also drops, in the same walk, each keyword beside a
@@ -4507,12 +4507,13 @@ as a separate document.
   definitions. What cannot change a verdict stays as written: annotations (`title`, `default`), `definitions`
   and `$defs`, identifiers and unknown keywords. A hidden keyword the target cannot express (`if`,
   `unevaluatedProperties`) is no error, since it is not written. A ref to a dropped keyword's map of schemas
-  (`#/properties/x/properties`) is an `UnrepresentableKeyword`: no draft calls the map a schema, and moved
-  into the definitions it would become one. So is a ref to such a map inside a data value that another ref moves
-  there. Limit: the validator resolves a hidden ref too, and rejects every value when it has no target, while
-  the document has dropped that ref. Rejected: holding a hidden keyword under an inert key. The
-  reserved keys would grow to every keyword, and the converter would have to tell a hidden sibling from one
-  the model means when it wraps the `$ref` in an `allOf`.
+  (`#/properties/x/properties`) is an `UnrepresentableKeyword`: no draft calls the map a schema, and moved into
+  the definitions it would become one. So is a ref to such a map inside a data value that another ref moves
+  there. An empty hidden `properties`, which the model omits, is no error: the ref dangles, and the document
+  rejects every value it applies to. Limit: the validator resolves a hidden ref too, and rejects every value
+  when it has no target, while the document has dropped that ref. Rejected: holding a hidden keyword under an
+  inert key. The reserved keys would grow to every keyword, and the converter would have to tell a hidden
+  sibling from one the model means when it wraps the `$ref` in an `allOf`.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword

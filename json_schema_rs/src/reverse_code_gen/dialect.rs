@@ -113,7 +113,7 @@ pub(super) fn asserts_nothing(keyword: &str) -> bool {
 /// ([`ASSERT_NOTHING`]) and is no `$schema` (which would change the resource's dialect) or
 /// definitions container (whose refs would resolve against the resource).
 pub(super) fn annotates_resource(keyword: &str) -> bool {
-    ASSERT_NOTHING.contains(&keyword) && !matches!(keyword, "$schema" | "$defs" | "definitions")
+    asserts_nothing(keyword) && !matches!(keyword, "$schema" | "$defs" | "definitions")
 }
 
 /// Whether `target` defines `keyword`: it is in the target draft's keyword table, or in the
@@ -1030,9 +1030,7 @@ impl<'a> Converter<'a> {
             && map.contains_key("$ref")
         {
             if map.keys().all(|key: &String| {
-                key == "$ref"
-                    || ASSERT_NOTHING.contains(&key.as_str())
-                    || ids.contains(&key.as_str())
+                key == "$ref" || asserts_nothing(key) || ids.contains(&key.as_str())
             }) {
                 self.wrap_ref(map, at, &mut reported);
             } else {
