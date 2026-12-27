@@ -418,20 +418,134 @@ mod compiled {
     #[expect(non_camel_case_types, reason = "raw identifiers are keywords")]
     mod raw_names {
         use super::{ToJsonSchema, assert_parity};
+        use json_schema_rs::{GeneratedSchema, JsonSchema, ReverseCodeGenResult, SchemaGenerator};
+        use serde_json::{Value, json};
 
         compiled_and_text! {
             SOURCE;
-            #[derive(ToJsonSchema)]
+            #[derive(serde::Deserialize, ToJsonSchema)]
             pub struct r#type { a: u8 }
             #[derive(ToJsonSchema)]
             pub struct r#struct<T> { t: T }
             #[derive(ToJsonSchema)]
-            pub struct Holder { a: r#struct<r#type>, b: r#type }
+            pub enum r#enum { r#fn, r#loop { r#in: r#type }, r#match(r#mod::r#impl) }
+            #[derive(serde::Deserialize, ToJsonSchema)]
+            #[serde(from = "r#type")]
+            pub struct Forwarded { b: u8 }
+            impl From<r#type> for Forwarded {
+                fn from(value: r#type) -> Self { Forwarded { b: value.a } }
+            }
+            pub mod r#mod {
+                use super::ToJsonSchema;
+                #[derive(ToJsonSchema)]
+                pub struct r#impl { c: bool }
+                #[derive(ToJsonSchema)]
+                pub struct r#const { d: bool }
+            }
+            #[derive(ToJsonSchema)]
+            pub struct r#const { e: bool }
+            #[derive(ToJsonSchema)]
+            pub struct Holder {
+                a: r#struct<r#type>,
+                b: r#type,
+                c: r#enum,
+                d: Forwarded,
+                e: r#mod::r#const,
+                f: r#const,
+            }
         }
 
         #[test]
         fn raw_identifiers_are_named_as_the_derive_names_them() {
             assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
+        }
+
+        #[test]
+        fn definitions_and_values_are_named_without_the_raw_prefix() {
+            let object = |key: &str, value: Value| {
+                json!({
+                    "type": "object",
+                    "properties": { key: value },
+                    "required": [key],
+                })
+            };
+            let variant = |name: &str, value: Value| {
+                let mut schema: Value = object(name, value);
+                schema["additionalProperties"] = json!(false);
+                schema
+            };
+            let boolean: Value = json!({ "type": "boolean" });
+            let expected: Value = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "a": { "$ref": "#/$defs/struct_for_type" },
+                    "b": { "$ref": "#/$defs/type" },
+                    "c": { "$ref": "#/$defs/enum" },
+                    "d": { "$ref": "#/$defs/type" },
+                    "e": { "$ref": "#/$defs/const1" },
+                    "f": { "$ref": "#/$defs/const0" },
+                },
+                "required": ["a", "b", "c", "d", "e", "f"],
+                "$defs": {
+                    "const0": object("e", boolean.clone()),
+                    "const1": object("d", boolean.clone()),
+                    "enum": {
+                        "oneOf": [
+                            { "type": "string", "const": "fn" },
+                            variant("loop", object("in", json!({ "$ref": "#/$defs/type" }))),
+                            variant("match", json!({ "$ref": "#/$defs/impl" })),
+                        ],
+                    },
+                    "impl": object("c", boolean),
+                    "struct_for_type": object("t", json!({ "$ref": "#/$defs/type" })),
+                    "type": object("a", json!({ "type": "integer", "minimum": 0, "maximum": 255 })),
+                },
+            });
+            let written: GeneratedSchema = SchemaGenerator::default()
+                .into_root_schema_for::<Holder>()
+                .expect("schema");
+            let actual: Value = written.to_value();
+            assert_eq!(expected, actual);
+        }
+
+        /// Names its definition `type` itself, as a raw identifier's is named.
+        struct NamedType;
+
+        impl json_schema_rs::ToJsonSchema for NamedType {
+            fn json_schema() -> ReverseCodeGenResult {
+                Ok(JsonSchema::default())
+            }
+
+            fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                generator.named_subschema("hand_written::type", "type", |_| JsonSchema::default())
+            }
+        }
+
+        #[test]
+        fn a_type_that_names_itself_as_a_raw_identifier_is_named_gets_its_own_definition() {
+            #[derive(ToJsonSchema)]
+            struct Both {
+                raw: r#type,
+                named: NamedType,
+            }
+            let written: GeneratedSchema = SchemaGenerator::default()
+                .into_root_schema_for::<Both>()
+                .expect("schema");
+            let document: Value = written.to_value();
+            let expected: Value = json!([
+                { "raw": { "$ref": "#/$defs/type0" }, "named": { "$ref": "#/$defs/type1" } },
+                {
+                    "type0": {
+                        "type": "object",
+                        "properties": { "a": { "type": "integer", "minimum": 0, "maximum": 255 } },
+                        "required": ["a"],
+                    },
+                    "type1": {},
+                },
+            ]);
+            let actual: Value = json!([document["properties"], document["$defs"]]);
+            assert_eq!(expected, actual);
         }
     }
 

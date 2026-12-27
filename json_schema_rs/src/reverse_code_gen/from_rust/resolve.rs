@@ -1511,7 +1511,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             name: if per_instantiation {
                 derive_support::generic_name(&type_name)
             } else {
-                ident.to_string()
+                unraw(ident)
             },
             resource_id: None,
             body: DefBody::Pending,

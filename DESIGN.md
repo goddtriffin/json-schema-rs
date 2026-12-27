@@ -4253,6 +4253,9 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   still being built and the full set of identities is known only at the end. `named_subschema` returns a
   provisional `#/$defs/#<index>` (a second `#` is not a valid URI character, so no hand-written `$ref` can
   match it), and `into_root_schema` rewrites them all.
+- **A raw identifier is named without its `r#`**, which only Rust syntax needs: `struct r#type` is
+  `$defs/type`, as a field `r#type` is the property `type` and as `type_name` prints it in a generic's
+  arguments. The identity keeps the `r#` that `module_path!()` keeps; it only orders entries.
 - **Collision rule.** A name used once stays bare; when several entries share it, **every** one is suffixed
   (`Config0`, `Config1`) in identity order, skipping a suffixed name already taken. Nothing is first-wins and
   no schema is dropped.
