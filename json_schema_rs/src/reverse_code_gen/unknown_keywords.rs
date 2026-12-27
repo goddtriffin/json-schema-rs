@@ -398,6 +398,15 @@ fn value_at<'v>(value: &'v Value, token: &str) -> Option<&'v Value> {
     }
 }
 
+/// [`value_at`], to change it.
+pub(super) fn value_at_mut<'v>(value: &'v mut Value, token: &str) -> Option<&'v mut Value> {
+    match value {
+        Value::Object(map) => map.get_mut(token),
+        Value::Array(items) => items.get_mut(token.parse::<usize>().ok()?),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RefPointers, data_schema_depth};

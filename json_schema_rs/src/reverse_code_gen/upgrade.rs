@@ -61,11 +61,13 @@ use super::error::ReverseCodeGenError;
 use super::ref_tails::is_kept;
 use super::resource_uri::{self, Placed, place, placeholder_bases, placeholder_depth};
 use super::settings::TargetDialect;
-use super::unknown_keywords::{data_schema_depth, is_opaque, tokens_of};
+use super::unknown_keywords::{data_schema_depth, is_opaque, tokens_of, value_at_mut};
 use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::draft3;
-use crate::json_schema::registry::{has_id_in_effect, is_schema_content, names_schema_container};
+use crate::json_schema::registry::{
+    INSTANCE_KEYWORDS, has_id_in_effect, is_schema_content, names_schema_container,
+};
 use crate::json_schema::{
     Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
 };
@@ -277,10 +279,30 @@ struct Node<'a> {
     /// Index of its schema resource.
     unit: usize,
     region: Region,
-    /// Whether it lies in a value a ref makes a schema inside a data keyword. The converter leaves
-    /// data as written, so no keyword is renamed there: only its refs are followed, and its
-    /// identifiers spelled for the model ([`spell_model_id`]).
-    in_data: bool,
+    within: Within,
+}
+
+/// What a [`Node`] or an [`Enterable`] lies in, beside its [`Region`].
+#[derive(Clone, Copy, Default)]
+struct Within {
+    /// In a value a ref makes a schema inside a data keyword. The converter leaves data as written,
+    /// so no keyword is renamed there: only its refs are followed.
+    data: bool,
+    /// At or below a keyword that holds instances ([`INSTANCE_KEYWORDS`]), or an entry with such a
+    /// name of an unknown keyword or of data. An identifier in data there is part of the instance,
+    /// so it stays as written; in other data it is spelled for the model ([`spell_model_id`]).
+    instance: bool,
+}
+
+impl Within {
+    /// What the value of `key`, a keyword of no schema or an entry of its value, lies in.
+    fn at(self, key: &str) -> Self {
+        Within {
+            instance: self.instance
+                || INSTANCE_KEYWORDS.contains(&key.strip_prefix(INERT_PREFIX).unwrap_or(key)),
+            ..self
+        }
+    }
 }
 
 /// Where a [`Node`] lies. [`Rewrite::OwnDraft`] enters no unknown keyword.
@@ -336,7 +358,7 @@ struct Enterable {
     /// Whether it is an opaque keyword ([`is_opaque`]), walked already: a ref into it enters every
     /// unknown keyword below it.
     opaque: bool,
-    in_data: bool,
+    within: Within,
 }
 
 impl Enterable {
@@ -675,7 +697,7 @@ fn convert(
         converted: String::new(),
         unit: 0,
         region: Region::Document,
-        in_data: false,
+        within: Within::default(),
     };
     walk(top, true, pass, lifted, &mut walked);
     place_lifts(root, pass, lifted, &mut walked);
@@ -822,13 +844,21 @@ fn enter(
         let Some(value) = root.pointer_mut(&keyword.converted) else {
             continue;
         };
-        let (unit, data, in_data): (usize, bool, bool) =
-            (keyword.unit, keyword.data, keyword.in_data);
+        let (unit, data): (usize, bool) = (keyword.unit, keyword.data);
         let below: &str = keyword.entered(value, pass);
-        if pass.rewrite == Rewrite::Inert && data {
+        let name: String = keyword.name();
+        let tokens: Vec<String> = tokens_of(below);
+        if pass.rewrite == Rewrite::Inert && data && !keyword.within.instance {
             // Ids the draft ignores on the way, which the model would read.
-            walked.units[unit].respelled |= drop_ignored_ids(value, &keyword, below);
+            walked.units[unit].respelled |= drop_ignored_ids(value, &name, &tokens);
         }
+        let within: Within = std::iter::once(&name).chain(&tokens).fold(
+            Within {
+                data: data || keyword.within.data,
+                ..keyword.within
+            },
+            |within: Within, key: &String| within.at(key),
+        );
         let Some(value) = value
             .pointer_mut(below)
             .filter(|value: &&mut Value| !data || value.is_object())
@@ -848,7 +878,7 @@ fn enter(
             } else {
                 Region::Unclassified
             },
-            in_data: in_data || data,
+            within,
         };
         walk(node, false, pass, lifted, walked);
     }
@@ -1157,7 +1187,7 @@ fn walk(
         converted,
         unit,
         region,
-        in_data,
+        within,
     }) = stack.pop()
     {
         let root_node: bool = std::mem::take(&mut is_root);
@@ -1169,14 +1199,14 @@ fn walk(
             });
         if !schema {
             let paths: [&str; 4] = [&old, &new, &written, &converted];
-            push_container(value, paths, (unit, in_data), &mut stack);
+            push_container(value, paths, (unit, within), &mut stack);
             continue;
         }
         let Value::Object(object) = value else {
             walked.units[unit].moves.insert(old, Moved::To(new));
             continue;
         };
-        if in_data && !walked.seen_in_data.insert(written.clone()) {
+        if within.data && !walked.seen_in_data.insert(written.clone()) {
             continue;
         }
         // A subschema whose own `$schema` switches its dialect (an embedded resource) is read by
@@ -1186,7 +1216,7 @@ fn walk(
         if !root_node && object.contains_key("$schema") {
             if embedded_spec_version(object, dialect).is_some() {
                 // `inline_subschema` spells it later, outside this pass.
-                if rewrite != Rewrite::Inert {
+                if rewrite != Rewrite::Inert && !(within.data && within.instance) {
                     name_embedded_resource_by_model_id(object, dialect);
                 }
                 walked.units[unit].moves.insert(old, Moved::To(new));
@@ -1196,7 +1226,7 @@ fn walk(
                 object.remove("$schema");
             }
         }
-        if rewrite == Rewrite::Inert && in_data {
+        if rewrite == Rewrite::Inert && within.data && !within.instance {
             walked.units[unit].respelled |= spell_model_id(object, dialect);
         }
         let (unit, old, new): (usize, String, String) =
@@ -1212,10 +1242,10 @@ fn walk(
         if rewrite != Rewrite::OwnDraft {
             walked.refs.extend(refs_of(object, &converted, unit));
         }
-        if rewrite == Rewrite::Inert && region != Region::Document && !in_data {
+        if rewrite == Rewrite::Inert && region != Region::Document && !within.data {
             spell_entered_id(object, dialect);
         }
-        let changes: Changes = if in_data {
+        let changes: Changes = if within.data {
             Changes::default()
         } else {
             rewrite_object(object, pass, model)
@@ -1238,7 +1268,7 @@ fn walk(
             &changes.renamed,
             pass,
             paths,
-            (unit, region, in_data),
+            (unit, region, within),
             &mut stack,
             &mut walked.enterable,
         );
@@ -1307,11 +1337,11 @@ fn push_children<'a>(
     renamed: &BTreeMap<String, Option<String>>,
     pass: Pass,
     paths: [&str; 4],
-    place: (usize, Region, bool),
+    place: (usize, Region, Within),
     stack: &mut Vec<Node<'a>>,
     enterable: &mut Vec<Enterable>,
 ) {
-    let (unit, region, in_data): (usize, Region, bool) = place;
+    let (unit, region, within): (usize, Region, Within) = place;
     let [old, new, written, converted] = paths;
     let original: BTreeMap<&str, &str> = renamed
         .iter()
@@ -1344,11 +1374,11 @@ fn push_children<'a>(
                     unit,
                     data,
                     named: String::new(),
-                    in_data,
+                    within,
                     opaque: false,
                 });
             } else {
-                let place: (usize, Region, bool) = (unit, Region::Unclassified, in_data);
+                let place: (usize, Region, Within) = (unit, Region::Unclassified, within.at(key));
                 stack.push(child_node(child, paths, "", place));
             }
             continue;
@@ -1356,7 +1386,7 @@ fn push_children<'a>(
         // Beside an array `items`, it becomes the model's `items`.
         if pass.rewrite != Rewrite::OwnDraft
             && region == Region::Document
-            && !in_data
+            && !within.data
             && !array_items
             && is_opaque(key, Source::model().dialect)
         {
@@ -1368,7 +1398,7 @@ fn push_children<'a>(
                 unit,
                 data: false,
                 named: String::new(),
-                in_data,
+                within,
                 opaque: true,
             });
         }
@@ -1378,7 +1408,7 @@ fn push_children<'a>(
         } else {
             Region::Entered
         };
-        let place: (usize, Region, bool) = (unit, region, in_data);
+        let place: (usize, Region, Within) = (unit, region, within);
         match (position, child) {
             (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
                 for (index, item) in items.iter_mut().enumerate() {
@@ -1424,7 +1454,7 @@ fn place_lifts(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>, walked: 
             converted,
             unit: lift.unit,
             region: Region::Document,
-            in_data: false,
+            within: Within::default(),
         };
         walk(node, false, pass, lifted, walked);
     }
@@ -1575,9 +1605,9 @@ fn child_node<'a>(
     value: &'a mut Value,
     paths: [&str; 4],
     suffix: &str,
-    place: (usize, Region, bool),
+    place: (usize, Region, Within),
 ) -> Node<'a> {
-    let (unit, region, in_data): (usize, Region, bool) = place;
+    let (unit, region, within): (usize, Region, Within) = place;
     let [old, new, written, converted] = paths;
     Node {
         value,
@@ -1587,7 +1617,7 @@ fn child_node<'a>(
         converted: format!("{converted}{suffix}"),
         unit,
         region,
-        in_data,
+        within,
     }
 }
 
@@ -1596,11 +1626,11 @@ fn child_node<'a>(
 fn push_container<'a>(
     value: &'a mut Value,
     paths: [&str; 4],
-    place: (usize, bool),
+    place: (usize, Within),
     stack: &mut Vec<Node<'a>>,
 ) {
-    let (unit, in_data): (usize, bool) = place;
-    let place: (usize, Region, bool) = (unit, Region::Unclassified, in_data);
+    let (unit, within): (usize, Within) = place;
+    let place: (usize, Region, Within) = (unit, Region::Unclassified, within);
     match value {
         Value::Object(entries) => stack.extend(entries.iter_mut().map(|(name, entry)| {
             let suffix: String = format!("/{}", escape_pointer_token(name));
@@ -1740,9 +1770,11 @@ fn model_id(object: &Map<String, Value>, dialect: Dialect) -> Option<&str> {
         .filter(|id: &&str| keyword == "$id" || resource_uri::starts_resource(id))
 }
 
-/// Whether the model reads another identifier in `object` than `dialect` does.
+/// Whether the model reads another identifier in `object` than `dialect` does. A `$id` that is no
+/// string is an unknown keyword of draft 4 that a ref may enter, so it stays.
 fn misspells_model_id(object: &Map<String, Value>, dialect: Dialect) -> bool {
-    object.get("$id").and_then(Value::as_str) != model_id(object, dialect)
+    let id: Option<&Value> = object.get("$id");
+    id.is_none_or(Value::is_string) && id.and_then(Value::as_str) != model_id(object, dialect)
 }
 
 /// Gives `object`, a schema in data, the `$id` the model needs ([`model_id`]), and returns whether
@@ -1763,31 +1795,27 @@ fn spell_model_id(object: &mut Map<String, Value>, dialect: Dialect) -> bool {
 }
 
 /// Drops each `$id` the model would read on the way through `value`, the value of the data keyword
-/// `keyword`, to the schema `below` it ([`Enterable::entered`]: the draft ignores every one of
-/// them), and returns whether there was one.
-fn drop_ignored_ids(value: &mut Value, keyword: &Enterable, below: &str) -> bool {
-    let tokens: Vec<String> = tokens_of(below);
-    let name: String = keyword.name();
+/// `keyword`, to the schema at `tokens` in it ([`Enterable::entered`]: the draft ignores every one
+/// of them), and returns whether there was one. Those in an instance stay ([`Within::instance`]).
+fn drop_ignored_ids<'t>(mut value: &mut Value, mut keyword: &'t str, tokens: &'t [String]) -> bool {
     let mut dropped: bool = false;
-    loop {
-        let depth: usize = data_schema_depth(&name, value, &tokens, |object| {
-            object.get("$id").is_some_and(Value::is_string)
-        });
-        if depth == tokens.len() {
-            return dropped;
+    for token in tokens {
+        if INSTANCE_KEYWORDS.contains(&keyword) {
+            break;
         }
-        let holder: Option<&mut Map<String, Value>> = below
-            .match_indices('/')
-            .map(|(end, _): (usize, &str)| end)
-            .nth(depth)
-            .and_then(|end: usize| value.pointer_mut(&below[..end]))
-            .and_then(Value::as_object_mut);
-        let Some(holder) = holder else {
-            return dropped;
+        if let Value::Object(object) = &mut *value
+            && object.get("$id").is_some_and(Value::is_string)
+        {
+            object.remove("$id");
+            dropped = true;
+        }
+        value = match value_at_mut(value, token) {
+            Some(value) => value,
+            None => break,
         };
-        holder.remove("$id");
-        dropped = true;
+        keyword = token;
     }
+    dropped
 }
 
 /// Whether `object`, read as `dialect`, holds a `$ref` that hides what stands beside it (draft 7

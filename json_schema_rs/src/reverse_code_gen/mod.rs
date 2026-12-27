@@ -8255,6 +8255,7 @@ mod tests {
         derive_support, escape_pointer_token, fragment_to_pointer, holds_schemas, is_draft_4_to_7,
         pointer_to_fragment, root_schema_for,
     };
+    use crate::json_schema::registry::INSTANCE_KEYWORDS;
     use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, TypeSet};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -28854,6 +28855,141 @@ mod tests {
                     serde_json::json!({"$id": "https://e.com/sub/", "$ref": "#/definitions/t"})
                 }
             });
+        assert_eq!(expected, actual);
+    }
+
+    /// `value` in each place that holds instances, on each target of drafts 4 to 7 with such a
+    /// keyword: at the root, under an unknown keyword and in an entry of one named like another
+    /// data keyword. Each standalone has a ref to what `below` (a JSON Pointer) names in the value,
+    /// whose own JSON Pointer comes with it.
+    fn standalones_with_a_named_instance(
+        value: &serde_json::Value,
+        below: &str,
+    ) -> Vec<(TargetDialect, &'static str, String, serde_json::Value)> {
+        let mut standalones: Vec<(TargetDialect, &'static str, String, serde_json::Value)> =
+            Vec::new();
+        for (dialect, schema_uri, _) in draft_04_to_07_verdict_targets() {
+            for keyword in INSTANCE_KEYWORDS {
+                if dialect == TargetDialect::Draft04 && ["const", "examples"].contains(&keyword) {
+                    continue;
+                }
+                let (held, pointer): (serde_json::Value, String) = match keyword {
+                    "enum" | "examples" => (serde_json::json!([value]), format!("/{keyword}/0")),
+                    _ => (value.clone(), format!("/{keyword}")),
+                };
+                let holder: serde_json::Value = serde_json::json!({keyword: held});
+                for (mut standalone, pointer) in [
+                    (holder.clone(), pointer.clone()),
+                    (serde_json::json!({"foo": holder}), format!("/foo{pointer}")),
+                    (
+                        serde_json::json!({"foo": {"title": holder}}),
+                        format!("/foo/title{pointer}"),
+                    ),
+                ] {
+                    standalone["properties"] =
+                        serde_json::json!({"p": {"$ref": format!("#{pointer}{below}")}});
+                    standalones.push((dialect, schema_uri, pointer, standalone));
+                }
+            }
+        }
+        standalones
+    }
+
+    /// An identifier in an instance is part of the instance, whatever the draft makes of it as a
+    /// schema: the model and the document hold what the standalone holds.
+    #[test]
+    fn an_instance_a_ref_names_or_enters_keeps_its_ids_on_drafts_04_to_07() {
+        let mut expected: Vec<serde_json::Value> = Vec::new();
+        let mut actual: Vec<serde_json::Value> = Vec::new();
+        let nested: serde_json::Value = serde_json::json!({
+            "id": "https://e.com/d/",
+            "$id": "https://e.com/x/",
+            "items": {"id": "e/", "properties": {"q": {"$id": "f/", "$ref": "https://e.com/other"}}}
+        });
+        for (value, below) in [
+            (
+                serde_json::json!({"id": "https://e.com/d/", "type": "integer"}),
+                "",
+            ),
+            (
+                serde_json::json!({"$id": "https://e.com/d/", "type": "integer"}),
+                "",
+            ),
+            (
+                serde_json::json!({"$id": "https://e.com/d/", "$ref": "https://e.com/other"}),
+                "",
+            ),
+            (nested.clone(), ""),
+            (nested, "/items/properties/q"),
+        ] {
+            for (dialect, _, pointer, standalone) in
+                standalones_with_a_named_instance(&value, below)
+            {
+                expected.extend([value.clone(), value.clone()]);
+                let generated: GeneratedSchema = inlined_beside_root_property(dialect, standalone);
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                for (schema, definitions) in
+                    [(model, "$defs"), (generated.to_value(), "definitions")]
+                {
+                    let held: Option<&serde_json::Value> =
+                        schema.pointer(&format!("/{definitions}/Inlined{pointer}"));
+                    actual.push(held.cloned().unwrap_or_default());
+                }
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
+    /// The standalone, the model and the document agree on a value a ref names in `enum` and
+    /// `const`, and on what the ref applies: the value is valid, with another identifier it is not.
+    #[test]
+    fn an_instance_a_ref_names_keeps_its_verdicts_on_drafts_04_to_07() {
+        let value: serde_json::Value =
+            serde_json::json!({"id": "https://e.com/d/", "type": "integer"});
+        let instances: [serde_json::Value; 4] = [
+            value.clone(),
+            serde_json::json!({
+                "id": "https://e.com/d/", "$id": "https://e.com/d/", "type": "integer"
+            }),
+            serde_json::json!({"p": 1}),
+            serde_json::json!({"p": "s"}),
+        ];
+        let mut expected: Vec<Vec<Vec<bool>>> = Vec::new();
+        let mut actual: Vec<Vec<Vec<bool>>> = Vec::new();
+        for (dialect, schema_uri, pointer, standalone) in
+            standalones_with_a_named_instance(&value, "")
+        {
+            let own: Vec<bool> = if ["/enum/0", "/const"].contains(&pointer.as_str()) {
+                vec![true, false, false, false]
+            } else {
+                vec![true, true, true, false]
+            };
+            expected.push(vec![own; 3]);
+            actual.push(standalone_model_and_document_verdicts(
+                dialect,
+                schema_uri,
+                &standalone,
+                &instances,
+            ));
+        }
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$id` that is no string is an unknown keyword of draft 4 as well: a ref through it, past
+    /// the `id` beside it, still resolves.
+    #[test]
+    fn a_ref_into_an_object_named_dollar_id_beside_an_id_in_data_keeps_its_verdicts_on_draft_04() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 3];
+        let actual: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+            TargetDialect::Draft04,
+            "http://json-schema.org/draft-04/schema#",
+            &serde_json::json!({
+                "foo": {"title": {"id": "https://e.com/d/", "$id": {"type": "integer"}}},
+                "properties": {"p": {"$ref": "#/foo/title/$id"}}
+            }),
+            &[serde_json::json!({"p": 1}), serde_json::json!({"p": "s"})],
+        );
         assert_eq!(expected, actual);
     }
 

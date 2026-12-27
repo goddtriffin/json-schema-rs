@@ -4557,8 +4557,15 @@ as a separate document.
     counts as one. Data no ref names is untouched.
   - In drafts 4 to 7 the identifiers of that schema, and those on the way to it, are spelled for the model
     there: a `$id` the target ignores is dropped, and a draft 4 `id` gets an equal `$id` beside it
-    (`upgrade::spell_model_id`). A value of the wrong kind for its keyword (`{"allOf": {...}}`) is not walked,
-    so a `$id` a `$ref` hides there is still a base in `schema()`.
+    (`upgrade::spell_model_id`). Draft 4 reads no `$id`, so replacing another one beside the `id` changes no
+    verdict; one that is no string stays, since a ref may enter it. A value of the wrong kind for its keyword
+    (`{"allOf": {...}}`) is not walked, so a `$id` a `$ref` hides there is still a base in `schema()`.
+  - At and below `enum`, `const`, `default` and `examples`, or an entry of an unknown keyword with such a name,
+    identifiers stay as written whatever a ref names: they are part of the instance, and an instance must match
+    `enum` and `const` with them. So a ref in or through such a value may read another base in `schema()` than
+    in the standalone: the model ignores a draft 4 `id` there and counts a `$id` the target ignores.
+    `to_value()` agrees with the standalone. In draft 4, `const` and `examples` are unknown keywords, so only
+    data inside them follows this rule; their schemas are spelled like those in any unknown keyword.
   - A standalone's own `$id` (draft 4 `id`) places it, so a ref may name it by that URI (`urn:s#/items/0`). A
     ref that names a resource only because of where the document was loaded from is left as written.
   - In a standalone that holds such a keyword, what a ref enters spells its identifiers as the model reads
