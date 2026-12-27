@@ -61,7 +61,7 @@ peak_alloc = "0.3.0"
 prettyplease = "0.3.0"
 quote = "1.0.47"
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.154"
 syn = "3.0.10"
 
