@@ -63,6 +63,9 @@ const VALUE_LIMIT: usize = 64;
 /// The longest tuple with a `ToJsonSchema` impl.
 const TUPLE_LIMIT: usize = 16;
 
+/// The name in [`Env::params`] of a lifetime left out, or written `'_`.
+const LEFT_OUT: &str = "'_";
+
 /// The help of an unknown type.
 const UNKNOWN_HELP: &str = "define it in this file with `#[derive(ToJsonSchema)]`, or use a type \
      json-schema-rs maps (std, chrono, uuid, url, serde_json, jiff, semver, indexmap, ...)";
@@ -76,6 +79,8 @@ enum Arg {
     Type(NodeId),
     /// A const generic.
     Const(u128),
+    /// A lifetime (`'a`, or `'_` for one left out), and whether a function pointer declares it.
+    Lifetime { of_function: bool },
 }
 
 /// Where names are looked up: a scope, the type `Self` names and the generic parameters.
@@ -103,6 +108,44 @@ impl Env {
             .rev()
             .find(|(param, _)| param == name)
             .map(|(_, arg)| *arg)
+    }
+
+    /// Whether `lifetime` (`None` for one left out) is one a function pointer around here
+    /// declares, by itself or through the arguments of an alias.
+    fn is_function_lifetime(&self, lifetime: Option<&syn::Lifetime>) -> bool {
+        let name: String = lifetime.map_or_else(|| LEFT_OUT.to_owned(), lifetime_name);
+        matches!(self.param(&name), Some(Arg::Lifetime { of_function: true }))
+    }
+
+    /// Whether `ty` is written with a lifetime no function pointer declares. As in Rust's rule
+    /// for a lifetime left out of an output, those inside another function pointer do not count.
+    /// The parser's nesting guard bounds the recursion.
+    fn writes_other_lifetime(&self, ty: &Type) -> bool {
+        let other = |lifetime: &syn::Lifetime| !self.is_function_lifetime(Some(lifetime));
+        match ty {
+            Type::Paren(inner) => self.writes_other_lifetime(&inner.elem),
+            Type::Group(inner) => self.writes_other_lifetime(&inner.elem),
+            Type::Slice(slice) => self.writes_other_lifetime(&slice.elem),
+            Type::Array(array) => self.writes_other_lifetime(&array.elem),
+            Type::Ptr(pointer) => self.writes_other_lifetime(&pointer.elem),
+            Type::Reference(reference) => {
+                reference.lifetime.as_ref().is_some_and(other)
+                    || self.writes_other_lifetime(&reference.elem)
+            }
+            Type::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .any(|elem: &Type| self.writes_other_lifetime(elem)),
+            Type::Path(path) => path.path.segments.iter().any(|segment| {
+                matches!(&segment.arguments, PathArguments::AngleBracketed(arguments)
+                if arguments.args.iter().any(|arg: &GenericArgument| match arg {
+                    GenericArgument::Lifetime(lifetime) => other(lifetime),
+                    GenericArgument::Type(ty) => self.writes_other_lifetime(ty),
+                    _ => false,
+                }))
+            }),
+            _ => false,
+        }
     }
 }
 
@@ -182,8 +225,6 @@ pub(super) struct Lowerer<'f, 'm> {
     /// [`Self::known`] of the types that give only a name while a type that gives a schema is
     /// lowered, and the other way around: a node of the first has no schema.
     known_apart: Known,
-    /// The lifetimes the function pointers around the type being named declare (`for<'a>`).
-    function_lifetimes: Vec<syn::Ident>,
     /// The types only compiled code can name, numbered as they were met.
     unnamed: HashMap<Unnamed, usize>,
     /// The aliases of the chains [`Self::expand_chain`] is expanding: a cycle of them then
@@ -242,7 +283,6 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             known: Known::default(),
             names_only: false,
             known_apart: Known::default(),
-            function_lifetimes: Vec::new(),
             unnamed: HashMap::new(),
             chaining: HashSet::new(),
             failed: None,
@@ -452,7 +492,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             .iter()
             .map(|(name, arg)| (name.as_str(), *arg))
             .chain(env.self_node.map(|node: NodeId| ("Self", Arg::Type(node))))
-            .filter(|(name, _)| mentions(ty.to_token_stream(), name))
+            .filter(|(name, arg)| {
+                *arg == Arg::Lifetime { of_function: false }
+                    || mentions(ty.to_token_stream(), name.trim_start_matches('\''))
+            })
             .map(|(_, arg)| self.arg_name(arg))
             .collect();
         let next: usize = self.unnamed.len();
@@ -468,6 +511,8 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         match arg {
             Arg::Type(node) => self.name_of(node).to_owned(),
             Arg::Const(value) => value.to_string(),
+            Arg::Lifetime { of_function: true } => LEFT_OUT.to_owned(),
+            Arg::Lifetime { of_function: false } => String::new(),
         }
     }
 
@@ -512,7 +557,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             Type::Reference(reference) => {
                 let inner: NodeId = self.lower_type(&reference.elem, env, depth + 1);
                 // Only a function pointer's own lifetimes are printed.
-                let lifetime: &str = if self.names_only && self.is_function_lifetime(reference) {
+                let lifetime: &str = if self.names_only
+                    && self.is_function_lifetime(reference.lifetime.as_ref(), env)
+                {
                     "'_ "
                 } else {
                     ""
@@ -620,32 +667,32 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         self.node(name, Kind::Tuple(items))
     }
 
-    /// Whether the lifetime of `reference` is one a function pointer around it declares. One
-    /// left out is: Rust allows that nowhere else in a marker.
-    fn is_function_lifetime(&self, reference: &syn::TypeReference) -> bool {
-        reference.lifetime.as_ref().is_none_or(|lifetime| {
-            lifetime.ident == "_" || self.function_lifetimes.contains(&lifetime.ident)
-        })
+    /// [`Env::is_function_lifetime`], where `type_name` prints a lifetime only when it is one.
+    fn is_function_lifetime(&self, lifetime: Option<&syn::Lifetime>, env: &Env) -> bool {
+        (lifetime.is_some() || !self.type_names) && env.is_function_lifetime(lifetime)
     }
 
     /// The node of a function pointer that gives only its name.
     fn name_function(&mut self, function: &syn::TypeFnPtr, env: &Env, depth: usize) -> NodeId {
-        let around: usize = self.function_lifetimes.len();
-        self.function_lifetimes.extend(
-            function
-                .lifetimes
-                .iter()
-                .flat_map(|bound| &bound.lifetimes)
-                .filter_map(|param| match param {
-                    syn::GenericParam::Lifetime(param) => Some(param.lifetime.ident.clone()),
-                    _ => None,
-                }),
+        let mut env: Env = env.clone();
+        let declared = function
+            .lifetimes
+            .iter()
+            .flat_map(|bound| &bound.lifetimes)
+            .filter_map(|param| match param {
+                GenericParam::Lifetime(param) => Some(lifetime_name(&param.lifetime)),
+                _ => None,
+            });
+        env.params.extend(
+            declared
+                .chain([LEFT_OUT.to_owned()])
+                .map(|name: String| (name, Arg::Lifetime { of_function: true })),
         );
         let inputs: Vec<String> = function
             .inputs
             .iter()
             .map(|input| {
-                let input: NodeId = self.lower_type(&input.ty, env, depth + 1);
+                let input: NodeId = self.lower_type(&input.ty, &env, depth + 1);
                 self.name_of(input).to_owned()
             })
             .collect();
@@ -654,23 +701,32 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         } else {
             ""
         };
-        let abi: String = function.abi.as_ref().map_or_else(String::new, |abi| {
-            let abi: String = abi
-                .name
+        let abi: Option<String> = function.abi.as_ref().map(|abi| {
+            abi.name
                 .as_ref()
-                .map_or_else(|| "C".to_owned(), syn::LitStr::value);
-            format!("extern \"{abi}\" ")
+                .map_or_else(|| "C".to_owned(), syn::LitStr::value)
         });
+        let abi: String = abi
+            .filter(|abi: &String| abi != "Rust")
+            .map_or_else(String::new, |abi: String| format!("extern \"{abi}\" "));
         let mut name: String = format!("{unsafety}{abi}fn({})", inputs.join(", "));
         if let syn::ReturnType::Type(_, output) = &function.output {
-            let output: NodeId = self.lower_type(output, env, depth + 1);
+            // One left out of the output is the one the inputs have.
+            if function
+                .inputs
+                .iter()
+                .any(|input| env.writes_other_lifetime(&input.ty))
+            {
+                env.params
+                    .push((LEFT_OUT.to_owned(), Arg::Lifetime { of_function: false }));
+            }
+            let output: NodeId = self.lower_type(output, &env, depth + 1);
             let output: &str = self.name_of(output);
             if output != "()" {
                 name.push_str(" -> ");
                 name.push_str(output);
             }
         }
-        self.function_lifetimes.truncate(around);
         self.node(name, Kind::Phantom)
     }
 
@@ -1336,7 +1392,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if let Some(arg) = env.param(name) {
             return match arg {
                 Arg::Const(value) => Some(value),
-                Arg::Type(_) => {
+                Arg::Type(_) | Arg::Lifetime { .. } => {
                     self.report(
                         DiagnosticKind::ConstExpr,
                         span,
@@ -1495,6 +1551,26 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
     }
 
+    /// The lifetime parameters of `generics` whose argument (written in `env`) is a lifetime a
+    /// function pointer declares: it stays one under the parameter's name.
+    fn function_lifetimes(
+        &self,
+        generics: &syn::Generics,
+        arguments: &PathArguments,
+        env: &Env,
+    ) -> Vec<(String, Arg)> {
+        let given: Vec<&syn::Lifetime> = lifetime_arguments(arguments);
+        generics
+            .lifetimes()
+            .enumerate()
+            .filter(|(index, _)| self.is_function_lifetime(given.get(*index).copied(), env))
+            .map(|(_, param)| {
+                let name: String = lifetime_name(&param.lifetime);
+                (name, Arg::Lifetime { of_function: true })
+            })
+            .collect()
+    }
+
     /// Binds `generics` to `arguments` (written in `env`), defaults filled in from `scope`;
     /// also gives the rendered arguments as `type_name` prints them (`None` for no
     /// parameter).
@@ -1517,6 +1593,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             .iter()
             .filter(|param| !matches!(param, GenericParam::Lifetime(_)))
             .collect();
+        let of_function: Vec<(String, Arg)> = self.function_lifetimes(generics, arguments, env);
         let lifetimes: usize = generics.params.len() - params.len();
         if given.len() > params.len() {
             self.report(
@@ -1533,11 +1610,13 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             return None;
         }
         // The parameters bound so far, which a default may name.
+        let first: usize = of_function.len();
         let mut bound: Env = Env {
             scope,
             self_node: None,
-            params: Vec::with_capacity(params.len()),
+            params: of_function,
         };
+        bound.params.reserve(params.len());
         // Whether each argument is the parameter's default (`type_name` leaves trailing ones
         // out).
         let mut defaulted: Vec<bool> = Vec::with_capacity(params.len());
@@ -1557,7 +1636,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                             return None;
                         }
                     };
-                    (unraw(&param.ident), Arg::Type(arg), default == Some(arg))
+                    // By name: a type without a schema gets a node each time it is lowered.
+                    let is_default: bool = default
+                        .is_some_and(|default: NodeId| self.name_of(default) == self.name_of(arg));
+                    (unraw(&param.ident), Arg::Type(arg), is_default)
                 }
                 GenericParam::Const(param) => {
                     let default: Option<u128> = match &param.default {
@@ -1592,7 +1674,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             .map_or(0, |last| last + 1);
         let mut parts: Vec<String> = vec!["'_".to_owned(); lifetimes];
         parts.extend(
-            bound.params[..shown]
+            bound.params[first..first + shown]
                 .iter()
                 .map(|(_, arg)| self.arg_name(*arg)),
         );
@@ -2444,6 +2526,26 @@ fn type_arguments(arguments: &PathArguments) -> Vec<&GenericArgument> {
             .collect(),
         PathArguments::None | PathArguments::Parenthesized(_) => Vec::new(),
     }
+}
+
+/// The lifetime arguments of a path segment.
+fn lifetime_arguments(arguments: &PathArguments) -> Vec<&syn::Lifetime> {
+    match arguments {
+        PathArguments::AngleBracketed(arguments) => arguments
+            .args
+            .iter()
+            .filter_map(|arg: &GenericArgument| match arg {
+                GenericArgument::Lifetime(lifetime) => Some(lifetime),
+                _ => None,
+            })
+            .collect(),
+        PathArguments::None | PathArguments::Parenthesized(_) => Vec::new(),
+    }
+}
+
+/// The name of `lifetime` in [`Env::params`].
+fn lifetime_name(lifetime: &syn::Lifetime) -> String {
+    format!("'{}", unraw(&lifetime.ident))
 }
 
 /// A path as written, without spaces (`a::b`).

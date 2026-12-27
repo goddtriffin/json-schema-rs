@@ -5730,16 +5730,17 @@ dialect and setting.
   file being read is not built with this crate's features.
 - **Identity as the compiler would print it.** A type's `schema_id` is the derive's: `module_path::Name`,
   with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
-  `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
-  reference's lifetime dropped). Arguments that never reach a schema (a hasher,
-  a `PhantomData` marker, a time zone) may be types with no schema, so the ordinary resolver lowers them for
-  their name only: through aliases, imports and generic arguments, but not into a type's body, and with no
-  need of a derive. A type that only the compiler can name (`dyn` and `impl` types, associated types,
-  a `bool` or `char` const argument, macros, a type a glob of another file gives) keeps its written text. A
-  number that `generic_name` leaves out tells apart the same text in another scope or for other arguments:
-  two types are never one definition, but one type written in two places may be two, and an associated type
-  is named as written (`Out`). So may a std or external type that is not in the table when it is
-  imported by two paths.
+  `type_name` the instantiation would have (trailing arguments equal to their defaults left out, lifetimes
+  `'_`, a reference's lifetime dropped unless a function pointer declares it, by itself or through the
+  arguments of an alias). Arguments that never reach a schema (a hasher, a `PhantomData` marker, a time zone)
+  may be types with no schema, so the ordinary resolver lowers them for their name only: through aliases,
+  imports and generic arguments, but not into a type's body, and with no need of a derive. A type that only
+  the compiler can name (`dyn` and `impl` types, associated types, macros, a type a glob of another file
+  gives, and one with a const argument other than an unsigned integer literal or a constant defined as one, so
+  `true`, `'a'`, `{-1}`, `{1 + 2}` and `{self::N}`) keeps its written text. A number that `generic_name`
+  leaves out tells apart the same text in another scope or for other arguments: two types are never one
+  definition, but one type written in two places may be two, and an associated type is named as written
+  (`Out`). So may a std or external type that is not in the table when it is imported by two paths.
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,

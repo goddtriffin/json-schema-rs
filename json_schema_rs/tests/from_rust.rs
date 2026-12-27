@@ -724,6 +724,86 @@ mod compiled {
             }
         }
 
+        #[expect(
+            clippy::type_complexity,
+            reason = "the types under test are written out, as an alias may be named differently"
+        )]
+        mod lifetimes {
+            use super::{ToJsonSchema, assert_parity};
+
+            compiled_and_text! {
+                SOURCE;
+                pub struct Borrowed<'a>(&'a u8);
+                pub struct Defaulted<'a, T = &'a u8>(&'a u8, T);
+                pub type X<'b> = &'b u8;
+                pub type Chain<'c> = X<'c>;
+                pub type Fixes<'b> = (X<'static>, &'b u8);
+                pub type Swapped<'a, 'b> = (&'b u8, &'a u8);
+                pub type Callback<'b> = fn(X<'b>, X, &u8) -> X<'b>;
+                pub type Pair<'b, T> = (&'b u8, T);
+                pub type DefaultedAlias<'b, T = X<'b>> = (&'b u8, T);
+                #[derive(ToJsonSchema)]
+                pub struct Wrap<T> { t: T }
+                #[derive(ToJsonSchema)]
+                pub struct Lifetimes {
+                    bound: Wrap<std::marker::PhantomData<for<'a> fn(X<'a>)>>,
+                    fixed: Wrap<std::marker::PhantomData<fn(X<'static>)>>,
+                    left_out: Wrap<std::marker::PhantomData<fn(X)>>,
+                    anonymous: Wrap<std::marker::PhantomData<fn(X<'_>)>>,
+                    not_an_alias: Wrap<std::marker::PhantomData<fn(&u8)>>,
+                    outside: Wrap<std::marker::PhantomData<X<'static>>>,
+                    same_name_bound: Wrap<std::marker::PhantomData<for<'b> fn(X<'b>, &'b u8)>>,
+                    same_name_fixed: Wrap<std::marker::PhantomData<for<'b> fn(X<'static>, &'b u8)>>,
+                    chain_bound: Wrap<std::marker::PhantomData<for<'a> fn(Chain<'a>)>>,
+                    chain_fixed: Wrap<std::marker::PhantomData<for<'b> fn(Chain<'static>, &'b u8)>>,
+                    fixed_by_alias: Wrap<std::marker::PhantomData<for<'b> fn(Fixes<'b>)>>,
+                    swapped: Wrap<std::marker::PhantomData<for<'a> fn(Swapped<'a, 'static>)>>,
+                    not_swapped: Wrap<std::marker::PhantomData<for<'a> fn(Swapped<'static, 'a>)>>,
+                    in_function: Wrap<std::marker::PhantomData<for<'a> fn(Callback<'a>)>>,
+                    in_function_fixed: Wrap<std::marker::PhantomData<fn(Callback<'static>)>>,
+                    callback: Wrap<std::marker::PhantomData<Callback<'static>>>,
+                    nested: Wrap<std::marker::PhantomData<for<'a> fn(fn(X<'a>), for<'b> fn(X<'b>, X<'a>))>>,
+                    nested_fixed: Wrap<std::marker::PhantomData<for<'a> fn(fn(X<'static>), for<'b> fn(X<'b>, X<'a>))>>,
+                    nested_left_out: Wrap<std::marker::PhantomData<fn(fn(X), &'static u8)>>,
+                    generic: Wrap<std::marker::PhantomData<for<'a> fn(Pair<'a, X<'static>>)>>,
+                    generic_fixed: Wrap<std::marker::PhantomData<for<'a> fn(Pair<'static, X<'a>>)>>,
+                    default_bound: Wrap<std::marker::PhantomData<for<'a> fn(Defaulted<'a>)>>,
+                    default_written: Wrap<std::marker::PhantomData<for<'a> fn(Defaulted<'a, &'a u8>)>>,
+                    default_other: Wrap<std::marker::PhantomData<for<'a> fn(Defaulted<'a, &'static u8>)>>,
+                    alias_default: Wrap<std::marker::PhantomData<for<'a> fn(DefaultedAlias<'a>)>>,
+                    alias_default_fixed: Wrap<std::marker::PhantomData<fn(DefaultedAlias<'static>)>>,
+                    output: Wrap<std::marker::PhantomData<fn(&u8) -> &u8>>,
+                    output_fixed: Wrap<std::marker::PhantomData<fn(&'static u8) -> &u8>>,
+                    output_of_fixed_argument: Wrap<std::marker::PhantomData<fn(Borrowed<'static>) -> &u8>>,
+                    output_of_argument: Wrap<std::marker::PhantomData<fn(Borrowed<'_>) -> &u8>>,
+                    output_of_alias: Wrap<std::marker::PhantomData<fn(X<'static>) -> X>>,
+                    output_of_bound_alias: Wrap<std::marker::PhantomData<fn(X) -> X>>,
+                    output_past_function: Wrap<std::marker::PhantomData<fn(fn(&'static u8), &u8) -> &u8>>,
+                    output_past_function_fixed: Wrap<std::marker::PhantomData<fn(fn(&'static u8), &u8) -> &'static u8>>,
+                    output_function: Wrap<std::marker::PhantomData<fn(&'static u8) -> fn(&u8)>>,
+                    rust_abi: Wrap<std::marker::PhantomData<extern "Rust" fn()>>,
+                    no_abi: Wrap<std::marker::PhantomData<fn()>>,
+                }
+                #[derive(ToJsonSchema)]
+                pub struct Owner<'a> {
+                    own: Wrap<std::marker::PhantomData<for<'b> fn(X<'a>, X<'b>)>>,
+                    fixed: Wrap<std::marker::PhantomData<for<'b> fn(X<'static>, X<'b>)>>,
+                    bound: Wrap<std::marker::PhantomData<for<'b> fn(X<'b>, X<'b>)>>,
+                    output: Wrap<std::marker::PhantomData<fn(&'a u8) -> &u8>>,
+                }
+            }
+
+            #[test]
+            fn a_lifetime_in_a_marker_is_printed_only_when_a_function_pointer_declares_it() {
+                assert_parity::<Lifetimes>(SOURCE, module_path!(), Some("Lifetimes"));
+            }
+
+            #[test]
+            fn a_lifetime_of_the_type_is_none_a_function_pointer_declares() {
+                assert_parity::<Owner<'static>>(SOURCE, module_path!(), Some("Owner"));
+            }
+        }
+
         mod hashers {
             use super::{ToJsonSchema, assert_parity};
 
@@ -740,6 +820,20 @@ mod compiled {
                     alias: Wrap<std::collections::HashSet<u8, Alias>>,
                     map: Wrap<std::collections::HashMap<String, u8, Renamed>>,
                 }
+                pub struct NoSchema;
+                #[derive(ToJsonSchema)]
+                pub struct Hashed<T, S = std::hash::RandomState> {
+                    t: T,
+                    s: std::marker::PhantomData<S>,
+                }
+                #[derive(ToJsonSchema)]
+                pub struct Hashers {
+                    left_out: Hashed<u8>,
+                    written: Hashed<u8, std::hash::RandomState>,
+                    renamed: Hashed<u8, Renamed>,
+                    alias: Hashed<u8, Alias>,
+                    other: Hashed<u8, NoSchema>,
+                }
                 pub mod own {
                     use super::ToJsonSchema;
                     pub struct RandomState;
@@ -754,6 +848,11 @@ mod compiled {
             #[test]
             fn the_default_hasher_under_another_name_is_left_out() {
                 assert_parity::<Defaults>(SOURCE, module_path!(), Some("Defaults"));
+            }
+
+            #[test]
+            fn a_default_without_a_schema_is_left_out_when_written_too() {
+                assert_parity::<Hashers>(SOURCE, module_path!(), Some("Hashers"));
             }
 
             #[test]
@@ -813,6 +912,59 @@ mod compiled {
                 "Wrap_for_PhantomData_for_Out1".to_owned(),
             ];
             assert_eq!(expected, actual);
+        }
+
+        /// The derive gives one definition for each value: -1, 3, 1 and `true`.
+        #[test]
+        fn a_const_argument_that_is_no_unsigned_literal_is_named_as_written() {
+            let actual: Vec<String> = definitions(
+                "struct I<const N: i32>;
+                 struct B<const N: bool>;
+                 const MINUS: i32 = -1;
+                 const SUM: i32 = 1 + 2;
+                 const THREE: i32 = 3;
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Holder {
+                     a: Wrap<std::marker::PhantomData<I<{ -1 }>>>,
+                     b: Wrap<std::marker::PhantomData<I<MINUS>>>,
+                     c: Wrap<std::marker::PhantomData<I<{ 1 + 2 }>>>,
+                     d: Wrap<std::marker::PhantomData<I<SUM>>>,
+                     e: Wrap<std::marker::PhantomData<I<{ self::THREE }>>>,
+                     f: Wrap<std::marker::PhantomData<I<THREE>>>,
+                     g: Wrap<std::marker::PhantomData<I<3>>>,
+                     h: Wrap<std::marker::PhantomData<I<1>>>,
+                     i: Wrap<std::marker::PhantomData<B<true>>>,
+                 }",
+            );
+            let expected: Vec<String> = [
+                "B_for_true",
+                "I_for_10",
+                "I_for_11",
+                "I_for_1_2",
+                "I_for_3",
+                "I_for_MINUS",
+                "I_for_SUM",
+                "I_for_THREE",
+            ]
+            .map(|name: &str| format!("Wrap_for_PhantomData_for_{name}"))
+            .to_vec();
+            assert_eq!(expected, actual);
+        }
+
+        /// The derive gives `dyn_Tr_for_u80` and `dyn_Tr_for_u81`.
+        #[test]
+        fn a_trait_object_in_an_alias_is_apart_for_each_kind_of_lifetime() {
+            let actual: Vec<String> = definitions(
+                "trait Tr<T> {}
+                 type Alias<'b> = Box<dyn Tr<&'b u8>>;
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Holder {
+                     bound: Wrap<std::marker::PhantomData<for<'b> fn(Alias<'b>)>>,
+                     again: Wrap<std::marker::PhantomData<fn(Alias)>>,
+                     fixed: Wrap<std::marker::PhantomData<fn(Alias<'static>)>>,
+                 }",
+            );
+            assert_eq!(2, actual.len(), "{actual:?}");
         }
 
         #[test]
