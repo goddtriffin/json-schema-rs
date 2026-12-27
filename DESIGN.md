@@ -996,12 +996,17 @@ there and reach them by `$ref`.
 - a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but the entries a
   `$ref` leads into. The first `$ref` that names one or passes through it discovers it, so its `$id` is the
   base of the `$ref`s below it whichever `$ref` comes first;
-- in data (the value of `title`, `const`, `examples`, or a map entry with such a name) an object with an id is a
-  schema once a `$ref` names it or passes through it, for the same reason: otherwise a `$ref` to it and one
-  below it (`#/x/type` and `#/x/type/allOf/0`) read the same inner `$ref` against two bases, which one bundle
-  cannot hold. This holds outside unknown keywords too. Data without an id stays data on the way to a target.
+- in data (the value of `title` or `type`, or a map entry with such a name) an object with an id is a schema
+  once a `$ref` names it or passes through it, for the same reason: otherwise a `$ref` to it and one below it
+  (`#/x/type` and `#/x/type/allOf/0`) read the same inner `$ref` against two bases, which one bundle cannot
+  hold. This holds outside unknown keywords too. Data without an id stays data on the way to a target.
   Rejected: reading data by content like an unknown keyword, which makes `default/properties` a map of schemas
-  and breaks a `$ref` that names it.
+  and breaks a `$ref` that names it;
+- below `enum`, `const`, `default` and `examples` an id counts only in the object a `$ref` names itself. Their
+  content is instances, where an `$id` is an ordinary property: two examples may share one, or repeat the
+  root's. The limit goes by name, so it also covers a map entry with one of these names, at any depth in data:
+  a `$ref` to `#/x/default` reads the entry against its own id, and one to `#/x/default/allOf/0` against the
+  base around it.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).
@@ -1198,12 +1203,14 @@ documents the validator uses.
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
-  it), of each value a `$ref` names in a data keyword, and of each entry one leads into in a value of the wrong
-  kind for its keyword (`{"allOf": {...}}`), and only there are references rewritten. The walk follows those
-  pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples`
-  values are kept even where a `$ref` names one: they are instances, and rewriting one would change what it
-  accepts or documents. The cost is that such a `$ref` may not resolve in the bundle. Rejected: keeping the
-  pointer of every reference found, which grows with each schema in a large `components/schemas`.
+  it), of each schema a `$ref` leads to in a data keyword (the value it names, and an object with an id it
+  passes through), and of each entry one leads into in a value of the wrong kind for its keyword (`{"allOf": {...}}`),
+  and only there are references rewritten. The walk follows those pointers as a tree, so it stays linear, and
+  skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples` values are kept even
+  where a `$ref` names one: they are instances, and rewriting one would change what it accepts or documents.
+  So no object a `$ref` only passes through there is a schema: the bundle could not carry its base. The cost
+  is that a `$ref` into one may not resolve in the bundle. Rejected: keeping the pointer of every reference
+  found, which grows with each schema in a large `components/schemas`.
 - **A map whose entries have keyword names holds no instances.** Under an unknown keyword the content rule reads
   `{"default": {"$ref": ...}, "enum": {"$ref": ...}}` as a schema, but it is as likely a map of schemas (an
   OpenAPI `responses` has a `default` entry). It is taken for a map when no `$ref` names the object itself and

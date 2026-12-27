@@ -905,8 +905,9 @@ enum Entered {
     Unknown(Vec<String>),
     /// A value read as a schema only because of a `$ref`: in the value of a keyword that holds no
     /// schema (an entry named `type` in a map under an unknown keyword), one it names, or passes
-    /// through when it has an id; or one it names or passes through right under a value of the
-    /// wrong kind for its keyword (an entry of an object where a list goes, `{"allOf": {..}}`).
+    /// through when it has an id and the keyword holds no instances ([`INSTANCE_KEYWORDS`]); or
+    /// one it names or passes through right under a value of the wrong kind for its keyword (an
+    /// entry of an object where a list goes, `{"allOf": {..}}`).
     Data(Vec<String>),
 }
 
@@ -1145,6 +1146,9 @@ fn references(node: Node<'_>, dialect: Dialect) -> impl Iterator<Item = &str> {
     .flatten()
 }
 
+/// The keywords whose values are instances, or hold them.
+pub(crate) const INSTANCE_KEYWORDS: [&str; 4] = ["enum", "const", "default", "examples"];
+
 /// What a walk along a JSON Pointer is looking at.
 #[derive(Debug, Clone, Copy)]
 enum Step<'r> {
@@ -1155,9 +1159,11 @@ enum Step<'r> {
     /// A raw keyword value (an array or a map) whose entries are schema positions: one more
     /// segment selects one.
     RawContainer(&'r Value),
-    /// A raw value of a keyword the dialect defines with no subschemas (`enum`, `const`,
-    /// `examples`, `default`, ...), or inside one: data, never a schema position.
+    /// A raw value of a keyword the dialect defines with no subschemas (`title`, `required`, ...),
+    /// or inside one: data, never a schema position.
     RawData(&'r Value),
+    /// The same for a keyword that holds instances ([`INSTANCE_KEYWORDS`]).
+    RawInstance(&'r Value),
     /// A raw value of a keyword the dialect does not define, or inside one, that its content
     /// does not show to be a schema (see [`is_schema_content`]): a container of other values.
     RawUnknown(&'r Value),
@@ -2506,7 +2512,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         let schema: bool = match self.classify(step, scope) {
             Step::Typed(_) => true,
-            Step::RawSchema(value) | Step::RawData(value) | Step::RawUnknown(value) => {
+            Step::RawSchema(value)
+            | Step::RawData(value)
+            | Step::RawInstance(value)
+            | Step::RawUnknown(value) => {
                 matches!(value, Value::Object(_) | Value::Bool(_))
             }
             Step::RawContainer(_) | Step::NotSchema | Step::Missing => false,
@@ -2756,7 +2765,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 pointer,
                 scope: scope_before,
             }),
-            Step::RawSchema(value) | Step::RawData(value)
+            Step::RawSchema(value) | Step::RawData(value) | Step::RawInstance(value)
                 if matches!(value, Value::Object(_) | Value::Bool(_)) =>
             {
                 let known: usize = self.registry.detached.len();
@@ -2768,7 +2777,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     target_uri,
                     !discovered,
                 )?;
-                if index == known && matches!(step, Step::RawData(_)) {
+                if index == known && matches!(step, Step::RawData(_) | Step::RawInstance(_)) {
                     self.registry.documents[document]
                         .entered
                         .push(Entered::Data(pointer.clone()));
@@ -2782,6 +2791,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             Step::Missing => Err(not_found("no such location")),
             Step::RawSchema(_)
             | Step::RawData(_)
+            | Step::RawInstance(_)
             | Step::RawUnknown(_)
             | Step::RawContainer(_)
             | Step::NotSchema => Err(not_schema()),
@@ -3385,7 +3395,7 @@ fn typed_step<'r>(
     // (draft 4) has them as unknown keywords.
     let value_step = |value: &'r Value| {
         if dialect.keyword(seg).is_some() {
-            Step::RawData(value)
+            Step::RawInstance(value)
         } else {
             Step::RawUnknown(value)
         }
@@ -3449,7 +3459,16 @@ fn next_step<'r>(
             return None;
         }
         Step::RawContainer(value) => (Step::RawSchema(raw_get(value, seg)?), 1),
-        Step::RawData(value) => (Step::RawData(raw_get(value, seg)?), 1),
+        Step::RawData(value) => {
+            let inner: &Value = raw_get(value, seg)?;
+            let step: Step<'_> = if INSTANCE_KEYWORDS.contains(&seg) {
+                Step::RawInstance(inner)
+            } else {
+                Step::RawData(inner)
+            };
+            (step, 1)
+        }
+        Step::RawInstance(value) => (Step::RawInstance(raw_get(value, seg)?), 1),
         Step::RawUnknown(value) => (Step::RawUnknown(raw_get(value, seg)?), 1),
     })
 }
@@ -3462,6 +3481,7 @@ fn raw_keyword_step<'r>(value: &'r Value, keyword: &str, dialect: Dialect) -> St
         Some(Some(SubschemaPosition::Single)) => Step::RawSchema(value),
         Some(Some(SubschemaPosition::SingleOrArray)) if !value.is_array() => Step::RawSchema(value),
         Some(Some(_)) => Step::RawContainer(value),
+        Some(None) if INSTANCE_KEYWORDS.contains(&keyword) => Step::RawInstance(value),
         Some(None) => Step::RawData(value),
         None => Step::RawUnknown(value),
     }
@@ -3471,13 +3491,20 @@ fn raw_keyword_step<'r>(value: &'r Value, keyword: &str, dialect: Dialect) -> St
 /// positions, reads it as a schema of `dialect` by its content: inside an unknown keyword an object
 /// with a keyword ([`is_schema_content`]), in data one whose id opens a resource or declares an
 /// anchor. Without this, a `$ref` below the id would have another base than one that names the
-/// object.
+/// object. An id in an instance ([`INSTANCE_KEYWORDS`]) is only a value: there a `$ref` makes a
+/// schema of what it names alone.
 fn shows_schema(step: Step<'_>, dialect: Dialect) -> bool {
     match step {
         Step::RawUnknown(Value::Object(o)) => is_schema_content(o, dialect),
-        Step::RawData(Value::Object(o)) => Node::Raw(o).effective_id(dialect).is_some(),
+        Step::RawData(Value::Object(o)) => has_id_in_effect(o, dialect),
         _ => false,
     }
+}
+
+/// Whether `object`, read as a schema of `dialect`, has an id that takes effect: none when a
+/// draft-4–7 `$ref` sibling makes it ignored.
+pub(crate) fn has_id_in_effect(object: &Map<String, Value>, dialect: Dialect) -> bool {
+    Node::Raw(object).effective_id(dialect).is_some()
 }
 
 /// Whether `pointer` (a JSON Pointer) names, in the raw schema `root` of `dialect`, a container of
@@ -5745,7 +5772,7 @@ mod tests {
     }
 
     #[test]
-    fn id_in_a_data_keyword_along_a_pointer_scopes_the_refs_under_it() {
+    fn id_in_a_data_keyword_along_a_pointer_does_not_scope_the_refs_under_it() {
         let schema: Value = json!({
             "examples": [{"R": {
                 "$id": "https://example.com/r",
@@ -5757,7 +5784,7 @@ mod tests {
         });
         let actual: Result<Vec<bool>, Vec<RegistryError>> =
             unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
-        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![false, true]);
         assert_eq!(expected, actual);
     }
 
@@ -5791,19 +5818,16 @@ mod tests {
     fn refs_to_and_below_a_resource_named_like_a_keyword_in_a_map_share_its_id() {
         type Verdicts = (String, Result<Vec<bool>, Vec<RegistryError>>);
 
-        // Not the keywords that hold a list or a map of schemas: `x/properties` is no schema.
-        let names: [&str; 21] = [
+        // Not the keywords that hold a list or a map of schemas (`x/properties` is no schema), nor
+        // those that hold instances.
+        let names: [&str; 17] = [
             "$comment",
             "$id",
             "$ref",
             "$schema",
             "additionalProperties",
-            "const",
             "contentMediaType",
-            "default",
             "description",
-            "enum",
-            "examples",
             "format",
             "if",
             "items",
@@ -5830,6 +5854,90 @@ mod tests {
                 [(); 2].map(|()| (name.to_string(), Ok(vec![true, false, true, false])))
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The content of a keyword that holds instances names no resource, and so does an entry with
+    /// the name of one in a map: a `$ref` below its id reads the base around it, one to the entry
+    /// its id.
+    #[test]
+    fn ref_below_a_resource_named_like_an_instance_keyword_in_a_map_ignores_its_id() {
+        type Verdicts = (String, Result<Vec<bool>, Vec<RegistryError>>);
+
+        let actual: Vec<Verdicts> = super::INSTANCE_KEYWORDS
+            .into_iter()
+            .flat_map(|name: &str| {
+                let outer: String = format!("#/x/{name}");
+                let inner: String = format!("#/x/{name}/allOf/0");
+                [[outer.clone(), inner.clone()], [inner, outer]]
+                    .map(|refs| (name.to_string(), named_resource_verdicts(name, &refs)))
+            })
+            .collect();
+        let expected: Vec<Verdicts> = super::INSTANCE_KEYWORDS
+            .into_iter()
+            .flat_map(|name: &str| {
+                [
+                    (name.to_string(), Ok(vec![true, false, false, true])),
+                    (name.to_string(), Ok(vec![false, true, true, false])),
+                ]
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn refs_below_instances_with_the_same_id_each_read_their_own_target() {
+        let schemas: [Value; 2] = [
+            json!({
+                "examples": [
+                    {"$id": "abc", "v": {"type": "string"}},
+                    {"$id": "abc", "v": {"type": "integer"}}
+                ],
+                "properties": {
+                    "a": {"$ref": "#/examples/0/v"},
+                    "b": {"$ref": "#/examples/1/v"}
+                }
+            }),
+            json!({
+                "$id": "https://example.com/root",
+                "examples": [
+                    {"$id": "https://example.com/root", "v": {"type": "string"}},
+                    {"v": {"type": "integer"}}
+                ],
+                "properties": {
+                    "a": {"$ref": "#/examples/0/v"},
+                    "b": {"$ref": "#/examples/1/v"}
+                }
+            }),
+        ];
+        let instances: [Value; 4] = [
+            json!({"a": "s"}),
+            json!({"a": 1}),
+            json!({"b": "s"}),
+            json!({"b": 1}),
+        ];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = schemas
+            .iter()
+            .map(|schema: &Value| unknown_keyword_verdicts(schema, &instances))
+            .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            vec![Ok(vec![true, false, false, true]); 2];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dangling_ref_in_an_instance_a_ref_passes_through_is_data() {
+        let schema: Value = json!({
+            "default": {
+                "$id": "abc",
+                "v": {"type": "string"},
+                "items": {"$ref": "#/nope"}
+            },
+            "properties": {"a": {"$ref": "#/default/v"}}
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!({"a": "s"}), json!({"a": 1})]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
         assert_eq!(expected, actual);
     }
 

@@ -2,9 +2,9 @@
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
 use super::{
-    Document, Entered, Node, ReferenceTargets, Registry, Resource, Scope, Segment, Target, Uri,
-    encoded_spelling, holds_subschemas, is_schema_content, raw_entries_mut, raw_get, resolve_ref,
-    resolve_uri, without_fragment,
+    Document, Entered, INSTANCE_KEYWORDS, Node, ReferenceTargets, Registry, Resource, Scope,
+    Segment, Target, Uri, encoded_spelling, holds_subschemas, is_schema_content, raw_entries_mut,
+    raw_get, resolve_ref, resolve_uri, without_fragment,
 };
 use crate::json_pointer::{fragment_to_pointer, push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
@@ -809,9 +809,6 @@ impl<'v> Visit<'v> {
         }
     }
 }
-
-/// The keywords whose values are instances, or hold them.
-const INSTANCE_KEYWORDS: [&str; 4] = ["enum", "const", "default", "examples"];
 
 /// Whether `object`, a schema by its content alone ([`is_schema_content`]) that no `$ref` names,
 /// is rather a map whose entries have the names of keywords (`{"default": {"$ref": ...}}`): each
@@ -4286,10 +4283,12 @@ mod tests {
 
     #[test]
     fn schema_a_reference_names_in_a_schema_the_registry_did_not_read_is_rewritten() {
+        // The `$id` beside `items` opened no resource, so the base stays the root's.
         let root = |reference: &str| {
             json!({
                 "properties": {"a": {"$ref": "#/x-defs/default/items"}},
                 "x-defs": {"default": {
+                    "$id": "https://example.com/unread/schema",
                     "items": {"$ref": reference},
                     "not": {"$ref": "other.json"}
                 }}
@@ -4298,6 +4297,34 @@ mod tests {
         let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false]);
         let actual: Rewritten =
             rewritten(&root("other.json"), &[json!({"a": "s"}), json!({"a": 1})]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_default_a_reference_passes_through_is_kept() {
+        let root = |reference: &str| {
+            json!({
+                "default": {
+                    "$id": "c.json",
+                    "not": {"$ref": "other.json"},
+                    "default": {"type": "string"}
+                },
+                "properties": {
+                    "a": {"$ref": "#/default/default"},
+                    "b": {"$ref": reference}
+                }
+            })
+        };
+        let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false, true, false]);
+        let actual: Rewritten = rewritten(
+            &root("other.json"),
+            &[
+                json!({"a": "s"}),
+                json!({"a": 1}),
+                json!({"b": "s"}),
+                json!({"b": 1}),
+            ],
+        );
         assert_eq!(expected, actual);
     }
 
