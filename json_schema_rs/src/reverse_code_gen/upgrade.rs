@@ -1393,7 +1393,8 @@ fn embed(child: Unit, parent: usize, paths: [String; 2], units: &mut Vec<Unit>) 
 ///
 /// Returns an identifier in them for which the validator rejects the schema ([`scan_dropped`]), if
 /// any, with its keyword in the converted schema: the schema must hold it in their place, so that
-/// neither the model nor the document is one.
+/// neither the model nor the document is one. It can replace the holder's own string `$id`, which is
+/// fine as the document is meant to be no schema then.
 fn keep_dropped(
     dropped: Vec<(String, Value)>,
     paths: [&str; 2],
@@ -7941,6 +7942,58 @@ mod tests {
             )
         })
         .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_identifier_that_is_no_string_in_data_beside_a_ref_keeps_the_verdicts() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, true])];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft07],
+            &json!({
+                "definitions": {"X": {}},
+                "properties": {"p": {"$ref": "#/definitions/X", "const": {"$id": 5}}}
+            }),
+            &[json!({"p": 1}), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 7 does not know `$defs`, so the validator checks nothing in it.
+    #[test]
+    fn an_identifier_that_is_no_string_beside_a_ref_in_unknown_defs_keeps_the_verdicts() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, true])];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft07],
+            &json!({
+                "definitions": {"X": {}},
+                "$defs": {"A": {"$ref": "#/definitions/X", "items": {"$id": 5}}}
+            }),
+            &[json!({"p": "a"}), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The `items` a `$ref` hides lies in a keyword draft 7 does not know.
+    #[test]
+    fn an_identifier_that_is_no_string_in_a_dropped_keyword_of_an_unknown_one_keeps_the_verdicts() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, true])];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft07],
+            &json!({"unevaluatedProperties": {"$ref": "#", "items": {"$id": 5}}}),
+            &[json!({"p": "a"}), json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The converter writes `unevaluatedProperties` in draft 7's form, so it needs a schema there.
+    #[test]
+    fn an_identifier_that_is_no_string_in_an_unknown_keyword_without_a_ref_is_an_error() {
+        let expected: Vec<String> = vec!["unevaluatedProperties at /properties/s".to_string()];
+        let actual: Vec<String> = unrepresentable(
+            TargetDialect::Draft07,
+            &json!({"unevaluatedProperties": {"$id": 5}}),
+        );
         assert_eq!(expected, actual);
     }
 
