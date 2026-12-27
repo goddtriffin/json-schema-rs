@@ -595,6 +595,17 @@ impl Dialect {
         }
     }
 
+    /// The keyword whose array of subschemas are alternatives: `type` in strict draft 3 (§5.1),
+    /// `anyOf` elsewhere.
+    #[must_use]
+    pub(crate) fn any_of_keyword(self) -> &'static str {
+        if self.strict_draft3() {
+            "type"
+        } else {
+            "anyOf"
+        }
+    }
+
     /// Whether this dialect's specification defines the format `name`. A format a draft does
     /// not define is an unknown format there (drafts 4 to 7: ignored), even when a later draft
     /// defines it.

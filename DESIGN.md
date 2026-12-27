@@ -605,10 +605,11 @@ validation and codegen then see only JSON Schema.
   one) and nothing that applies in place (its `enum`, `allOf`, `anyOf`, `oneOf` and `not`, followed through
   refs) rejects null. Where that is not sure (a ref out of `components/schemas`, a circle of refs) the ref is
   wrapped: a spare null branch changes nothing, since codegen gives one `Option` either way (`flatten_options`
-  in [Passes](#passes)), while a missing one rejects null. Known limit: a forced draft 3 has no `anyOf` and
-  ignores the wrapper, so a wrapped ref accepts any value there (unless `lenient_draft3_keywords`). 3.1+ has no
-  `nullable`, so the setting there is `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
-  `OpenApiError::NullableRefWithoutOpenApi`.
+  in [Passes](#passes)), while a missing one rejects null. A forced draft 3 has no `anyOf`, so there the wrapper
+  is its union, `{"type": [<schema>, {"type": "null"}]}` (unless `lenient_draft3_keywords`), and every such ref
+  is wrapped: `extends` and `disallow` can reject null too, and judging them would only save a spare branch.
+  3.1+ has no `nullable`, so the setting there is `OpenApiError::NullableRefOutsideOpenApi30`; under JSON
+  Schema input it is `OpenApiError::NullableRefWithoutOpenApi`.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
   registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error
   (exit 2) rather than a confusing parse error.

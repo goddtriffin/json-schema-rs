@@ -58,8 +58,9 @@ pub enum NullableRef {
     #[default]
     Ignored,
     /// `nullable: true` beside a `$ref`, or beside an `allOf` that holds only one `$ref`, also
-    /// allows `null`: the schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`. A common
-    /// pattern in `OpenAPI` 3.0 documents, outside the specification.
+    /// allows `null`: the schema becomes `{"anyOf": [<schema>, {"type": "null"}]}` (a union
+    /// in `type` when draft 3 is forced). A common pattern in `OpenAPI` 3.0 documents, outside the
+    /// specification.
     AllowsNull,
 }
 
