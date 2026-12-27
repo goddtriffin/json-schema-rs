@@ -306,6 +306,10 @@ struct Within {
     /// and that the target does not know, or that a schema of an unknown keyword was moved into, if
     /// any: the validator checks nothing there but what a ref names.
     unchecked: Option<usize>,
+    /// Below a keyword other than `$defs` that the model defines and the target does not
+    /// (`unevaluatedProperties` before 2019-09), which [`Rewrite::Inert`] walks: the validator
+    /// checks nothing there either.
+    ignored: bool,
 }
 
 impl Within {
@@ -802,7 +806,12 @@ fn convert(
     place_lifts(root, pass, lifted, &mut walked);
     follow_refs(root, original, pass, lifted, &mut walked);
     if pass.rewrite == Rewrite::OwnDraft {
-        walked.refs = find_refs(root, &walked.units, pass);
+        // Only the walk knows which `$defs` it moved an unchecked schema into.
+        let unchecked: HashMap<String, usize> = std::mem::take(&mut walked.refs)
+            .into_iter()
+            .filter_map(|found: Found| Some((found.at, found.unchecked?)))
+            .collect();
+        walked.refs = find_refs(root, &walked.units, pass, &unchecked);
     }
     walked
 }
@@ -1325,7 +1334,7 @@ fn walk(
         let changes: Changes = if within.data {
             Changes::default()
         } else {
-            rewrite_object(object, pass, model, (entered, within.unchecked.is_some()))
+            rewrite_object(object, pass, model, (entered, within))
         };
         // Once a draft-4 `$id` is held, so that it is not taken for this one.
         if rewrite == Rewrite::Inert && entered {
@@ -1335,14 +1344,14 @@ fn walk(
             walked.refs.extend(refs_of(object, &converted, place));
         }
         record_moves(&mut walked.units[unit].moves, &changes, &old, &new);
-        keep_dropped(
+        object.extend(keep_dropped(
             changes.dropped,
             [&old, &written],
-            (unit, within.unchecked.is_some()),
-            dialect,
+            (unit, within),
+            pass,
             lifted,
             walked,
-        );
+        ));
         let paths: [&str; 4] = [&old, &new, &written, &converted];
         push_children(
             object,
@@ -1379,20 +1388,34 @@ fn embed(child: Unit, parent: usize, paths: [String; 2], units: &mut Vec<Unit>) 
 }
 
 /// Records in `walked` the `dropped` keywords of the schema object at `paths` (old, as written, as
-/// in [`Node`]) in the unit of `place`, which also says whether that schema is unchecked
-/// ([`Within::unchecked`]): what a ref to a location inside one needs, and what to lift out
-/// of them.
+/// in [`Node`]) in the unit of `place`, which also says what that schema lies in: what a ref to a
+/// location inside one needs, and what to lift out of them.
+///
+/// Returns an identifier in them for which the validator rejects the schema ([`scan_dropped`]), if
+/// any, with its keyword in the converted schema: the schema must hold it in their place, so that
+/// neither the model nor the document is one.
 fn keep_dropped(
     dropped: Vec<(String, Value)>,
     paths: [&str; 2],
-    place: (usize, bool),
-    dialect: Dialect,
+    place: (usize, Within),
+    pass: Pass,
     lifted: &BTreeSet<String>,
     walked: &mut Walked,
-) {
+) -> Option<(String, Value)> {
+    let dialect: Dialect = pass.dialect;
     let [old, written] = paths;
-    let (unit, unchecked): (usize, bool) = place;
-    scan_dropped(&dropped, written, unit, dialect, lifted, walked);
+    let (unit, within): (usize, Within) = place;
+    let unchecked: bool = within.unchecked.is_some();
+    // The standalone's own draft is wholly converted for the model, the target's stays as written.
+    let id_keyword: &str = if pass.rewrite == Rewrite::OwnDraft {
+        "$id"
+    } else {
+        dialect.id_keyword()
+    };
+    let misplaced: Option<(String, Value)> =
+        scan_dropped(&dropped, written, unit, dialect, lifted, walked)
+            .filter(|_| !unchecked && !within.ignored)
+            .map(|id: Value| (id_keyword.to_string(), id));
     for (key, value) in dropped {
         let token: String = escape_pointer_token(&key);
         let location: String = format!("{written}/{token}");
@@ -1411,6 +1434,7 @@ fn keep_dropped(
         }
         walked.drops.insert(location, keyword);
     }
+    misplaced
 }
 
 /// Queues on `stack` the values of the converted schema object `object` at `paths` (as in
@@ -1452,6 +1476,11 @@ fn push_children<'a>(
             } else {
                 within.unchecked
             },
+            ignored: within.ignored
+                || pass.rewrite == Rewrite::Inert
+                    && position.is_some()
+                    && key != "$defs"
+                    && pass.dialect.keyword(key).is_none(),
             ..within
         };
         let paths: [&str; 4] = [&old, &new, &written, &converted];
@@ -1578,6 +1607,9 @@ fn lift(keyword: &DroppedKeyword, tail: &str, location: &str) -> Option<Lift> {
 /// `dropped` keywords of the schema object at `written` (as written) in `unit`, and the
 /// plain-name anchors there, read as `dialect`, so a ref that names one can lift it (see
 /// [`rewrite_refs`]). What lies at or below a `lifted` location is skipped: its lift walks it.
+///
+/// Returns the first identifier found that is no string ([`misplaces_id`]) in a keyword `dialect`
+/// defines, hidden or not: the validator checks what such a keyword holds, and nothing in others.
 fn scan_dropped(
     dropped: &[(String, Value)],
     written: &str,
@@ -1585,13 +1617,15 @@ fn scan_dropped(
     dialect: Dialect,
     lifted: &BTreeSet<String>,
     walked: &mut Walked,
-) {
+) -> Option<Value> {
+    let mut misplaced: Option<Value> = None;
     let units: &mut Vec<Unit> = &mut walked.units;
     for (key, value) in dropped {
         let prefix: String = format!("{written}/{}", escape_pointer_token(key));
         let keyword: usize = prefix.len();
         let mut stack: Vec<Dropped<'_>> = Vec::new();
-        match dialect.keyword(key).and_then(|k| k.subschemas) {
+        let position: Option<SubschemaPosition> = dialect.keyword(key).and_then(|k| k.subschemas);
+        match position {
             Some(position) => push_dropped(position, (value, prefix, unit, None), &mut stack),
             None => stack.push((value, prefix, unit, None)),
         }
@@ -1653,6 +1687,9 @@ fn scan_dropped(
             if embedded_spec_version(object, dialect).is_some() {
                 continue;
             }
+            if position.is_some() && misplaced.is_none() && misplaces_id(object, dialect) {
+                misplaced = object.get(dialect.id_keyword()).cloned();
+            }
             for (key, child) in object {
                 let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
                     continue;
@@ -1662,6 +1699,7 @@ fn scan_dropped(
             }
         }
     }
+    misplaced
 }
 
 /// A value inside a dropped keyword: the value, its JSON Pointer as written, its unit, and the
@@ -1982,7 +2020,7 @@ fn is_dropped_beside_ref(key: &str, dialect: Dialect, model: Dialect) -> bool {
 }
 
 /// Rewrites the keywords of the schema object `object`, read as `dialect`, into the 2020-12
-/// (`model`) keywords that read the same. `unchecked` as in [`rewrite_object`].
+/// (`model`) keywords that read the same. `unchecked` when it lies in a [`Within::unchecked`].
 fn convert_object(
     object: &mut Map<String, Value>,
     dialect: Dialect,
@@ -2099,14 +2137,15 @@ fn draft3_forms_to_draft4(object: &mut Map<String, Value>, changes: &mut Changes
 /// Rewrites the schema object `object` as `pass` says: wholly into
 /// `model` (see [`convert_object`]), only its array `items`, or only the keywords the target's
 /// draft ignores (see [`Rewrite::Inert`]). `place` says whether it is entered, where an anchor is
-/// one of them, and whether it is unchecked ([`Within::unchecked`]).
+/// one of them, and what it lies in.
 fn rewrite_object(
     object: &mut Map<String, Value>,
     pass: Pass,
     model: Dialect,
-    place: (bool, bool),
+    place: (bool, Within),
 ) -> Changes {
-    let (entered, unchecked): (bool, bool) = place;
+    let (entered, within): (bool, Within) = place;
+    let unchecked: bool = within.unchecked.is_some();
     let mut changes: Changes = Changes::default();
     match pass.rewrite {
         Rewrite::OwnDraft => return convert_object(object, pass.dialect, model, unchecked),
@@ -2119,7 +2158,10 @@ fn rewrite_object(
                     .filter(|keyword: &&str| entered || *keyword != "$anchor"),
                 pass.target,
             );
-            if unchecked && !entered {
+            // In an ignored keyword only one a `$ref` hides: the converter writes some of those
+            // keywords in the target's form, and reports the ones that hold no schema.
+            let hidden: bool = within.ignored && hides_ref_siblings(object, pass.dialect);
+            if (unchecked || hidden) && !entered {
                 drop_misplaced_id(object, pass.dialect, &mut changes);
             }
             if hides_ref_siblings(object, pass.dialect) {
@@ -2574,8 +2616,14 @@ fn dropped_anchor(
 }
 
 /// Every ref in the converted standalone `root`, with the schema resource it is read in; its
-/// subschemas are found as the walk of `pass` finds them.
-fn find_refs(root: &Value, units: &[Unit], pass: Pass) -> Vec<Found> {
+/// subschemas are found as the walk of `pass` finds them. `unchecked` has the [`Within::unchecked`]
+/// of each object with a ref that has one, by its location there.
+fn find_refs(
+    root: &Value,
+    units: &[Unit],
+    pass: Pass,
+    unchecked: &HashMap<String, usize>,
+) -> Vec<Found> {
     let by_converted: HashMap<&str, usize> = units
         .iter()
         .enumerate()
@@ -2597,7 +2645,7 @@ fn find_refs(root: &Value, units: &[Unit], pass: Pass) -> Vec<Found> {
             Some(&own) if !root_node => own,
             _ => unit,
         };
-        found.extend(refs_of(object, &at, (unit, None)));
+        found.extend(refs_of(object, &at, (unit, unchecked.get(&at).copied())));
         for (key, child) in object {
             let Some(position) = child_position(key, pass.dialect, pass.rewrite) else {
                 continue;
@@ -7767,6 +7815,132 @@ mod tests {
                 )
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `A` names itself beside its own identifier.
+    #[test]
+    fn an_unreached_ref_beside_an_identifier_that_is_no_string_keeps_the_verdicts_under_a_schema_keyword()
+     {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[(); 3].map(|()| vec![true, false]); 3 * TARGETS.len()];
+        let actual: Vec<[Vec<bool>; 3]> = [(DRAFT_04, "id"), (DRAFT_06, "$id"), (DRAFT_07, "$id")]
+            .into_iter()
+            .flat_map(|(draft, naming): (&str, &str)| {
+                verdicts_beside_original(
+                    &json!({
+                        "$schema": draft,
+                        "$defs": {"A": {"$ref": "#/$defs/A", naming: 5}},
+                        "properties": {"p": {"type": "string"}}
+                    }),
+                    &[json!({"p": "a"}), json!({"p": 1})],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unreached_ref_to_an_identifier_that_is_no_string_keeps_the_verdicts_under_a_schema_keyword()
+     {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[(); 3].map(|()| vec![true, false]); 3 * TARGETS.len()];
+        let actual: Vec<[Vec<bool>; 3]> = [(DRAFT_04, "id"), (DRAFT_06, "$id"), (DRAFT_07, "$id")]
+            .into_iter()
+            .flat_map(|(draft, naming): (&str, &str)| {
+                verdicts_beside_original(
+                    &json!({
+                        "$schema": draft,
+                        "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {naming: 5}},
+                        "properties": {"p": {"type": "string"}}
+                    }),
+                    &[json!({"p": "a"}), json!({"p": 1})],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The validator rejects every instance of such a standalone.
+    #[test]
+    fn a_reached_ref_to_an_identifier_that_is_no_string_is_an_error_under_a_schema_keyword() {
+        let expected: Vec<Vec<String>> = vec![vec!["$ref at /$defs/A".to_string()]; 3];
+        let actual: Vec<Vec<String>> = [(DRAFT_04, "id"), (DRAFT_06, "$id"), (DRAFT_07, "$id")]
+            .into_iter()
+            .map(|(draft, naming): (&str, &str)| {
+                unrepresentable(
+                    TargetDialect::Draft07,
+                    &json!({
+                        "$schema": draft,
+                        "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {naming: 5}},
+                        "properties": {"p": {"$ref": "#/$defs/A"}}
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The validator checks the `items` a `$ref` hides, unlike the `$defs`.
+    #[test]
+    fn an_identifier_that_is_no_string_in_a_keyword_beside_a_ref_makes_no_schema() {
+        let expected: Vec<[bool; 3]> = vec![[false; 3]; 3];
+        let actual: Vec<[bool; 3]> = are_schemas_on_drafts_04_to_07(|naming: &str| {
+            json!({
+                "$defs": {"A": {naming: 5}},
+                "definitions": {"X": {}},
+                "properties": {"p": {"$ref": "#/definitions/X", "items": {naming: 5}}}
+            })
+        });
+        assert_eq!(expected, actual);
+    }
+
+    /// Beside a `$ref`, then in an `additionalItems` that no `items` array gives a meaning.
+    #[test]
+    fn an_identifier_that_is_no_string_in_a_dropped_keyword_makes_no_schema_under_a_schema_keyword()
+    {
+        let expected: Vec<[bool; 3]> = vec![[false; 3]; 6];
+        let actual: Vec<[bool; 3]> = [
+            |naming: &str| {
+                json!({
+                    "$schema": if naming == "id" { DRAFT_04 } else { DRAFT_07 },
+                    "$defs": {"A": {naming: 5}},
+                    "definitions": {"X": {}},
+                    "properties": {"p": {"$ref": "#/definitions/X", "items": {naming: 5}}}
+                })
+            },
+            |naming: &str| {
+                json!({
+                    "$schema": if naming == "id" { DRAFT_04 } else { DRAFT_07 },
+                    "$defs": {"A": {naming: 5}},
+                    "additionalItems": {naming: 5}
+                })
+            },
+        ]
+        .into_iter()
+        .flat_map(|standalone: fn(&str) -> Value| are_schemas_on_drafts_04_to_07(standalone))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Drafts 4 to 7 do not know `unevaluatedProperties`, so the validator checks nothing in it.
+    #[test]
+    fn an_identifier_that_is_no_string_beside_a_ref_in_an_unknown_keyword_keeps_the_verdicts() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![[(); 3].map(|()| vec![true, true]); 3];
+        let actual: Vec<[Vec<bool>; 3]> = [
+            (TargetDialect::Draft04, "id"),
+            (TargetDialect::Draft06, "$id"),
+            (TargetDialect::Draft07, "$id"),
+        ]
+        .into_iter()
+        .flat_map(|(target, naming): (TargetDialect, &str)| {
+            verdicts_beside_target_reading_on(
+                &[target],
+                &json!({"unevaluatedProperties": {"$ref": "#", naming: 5}}),
+                &[json!({"p": "a"}), json!(1)],
+            )
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 

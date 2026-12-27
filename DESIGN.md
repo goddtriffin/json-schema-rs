@@ -4664,10 +4664,14 @@ as a separate document.
   so it raises no error. The exception: when any checked ref names no location found here (such as one to
   another document), `checked_refs` treats every ref as checked, so such a ref can still be reported. Outside
   `$defs` the validator rejects the schema for such an identifier, beside a `$ref` too, so it stays there, spelled
-  `$id` in the model, and neither the model nor the document is a schema. One inside a keyword a `$ref` hides
-  goes with that keyword. In a nested resource of another draft it stays in `$defs` too, and the document is
-  then no schema. In an unknown keyword a ref enters, and in data, it stays as written. A wrong value of
-  any other keyword (`{"minimum": "x"}`) is not dropped from `$defs`: dropping it would hide the mistake.
+  `$id` in the model, and neither the model nor the document is a schema. The validator checks a keyword that is
+  dropped (one a `$ref` hides, or an `additionalItems` without an `items` array) in the same way, so an
+  identifier inside one moves to the schema that held the keyword. A keyword the schema's draft does not define
+  does not count: the validator checks nothing in it, so an identifier in one beside a `$ref`
+  (`{"unevaluatedProperties": {"$ref": "#", "$id": 5}}`) goes, as in `$defs`. In a nested resource of another
+  draft it stays in `$defs` too, and the document is then no schema. In an unknown keyword a ref enters, and in
+  data, it stays as written. A wrong value of any other keyword (`{"minimum": "x"}`) is not dropped from
+  `$defs`: dropping it would hide the mistake.
   Rejected: an error for every such identifier (the document without it is right).
 - **Known limit: what drafts 4 to 7 ignore in `$defs`, the document's `definitions` checks.** A ref in `$defs`
   that names nothing, and that nothing reaches, is never read in the standalone; the document rejects every
