@@ -630,15 +630,15 @@ impl<'a> Converter<'a> {
                 region,
             } = work;
             let in_unknown: bool = region != Region::Document;
+            // Whether only a ref makes `node` a schema: none of its keywords is one of the source's,
+            // so each value is read by content, as `super::upgrade` reads it.
+            let mut only_named: bool = false;
             if region == Region::Unclassified {
-                let schema: bool = match &*node {
-                    Value::Object(map) => {
-                        is_model_schema_content(self.target, map, source.dialect) || self.named(at)
-                    }
-                    Value::Bool(_) => self.named(at),
-                    _ => false,
-                };
-                if !schema {
+                let by_content: bool = matches!(&*node, Value::Object(map)
+                    if is_model_schema_content(self.target, map, source.dialect));
+                only_named =
+                    !by_content && (node.is_object() || node.is_boolean()) && self.named(at);
+                if !by_content && !only_named {
                     self.push_classified(node, at, source, &mut stack);
                     continue;
                 }
@@ -704,6 +704,7 @@ impl<'a> Converter<'a> {
                     target_table: self.target_table,
                     source,
                     in_unknown,
+                    only_named,
                 };
                 let mut left: Vec<(usize, bool)> = Vec::new();
                 // The array `items` beside an `additionalItems` comes from the model's `prefixItems`,
@@ -1686,6 +1687,8 @@ struct Parent {
     source: Source,
     /// Whether the schema lies inside an entered unknown keyword ([`Region::Entered`]).
     in_unknown: bool,
+    /// Whether it is a schema there only because a ref names it: its keywords are all unknown.
+    only_named: bool,
 }
 
 /// Pushes the schemas `map`'s keywords hold, per the source's keyword table, then the target's
@@ -1709,6 +1712,7 @@ fn push_subschemas<'a>(
         target_table,
         source,
         in_unknown,
+        only_named,
     } = parent;
     let table: Dialect = source.dialect;
     let mut child = |parent: usize, token: &str| -> usize {
@@ -1719,12 +1723,12 @@ fn push_subschemas<'a>(
         // What is left of a model keyword a target that holds inert keywords lacks is the
         // unknown keyword written back from its inert key (`super::upgrade`): the model's own
         // was converted (`prefixItems` became `items`), or reported.
-        let inert: bool = source.model && is_inert_keyword(target, key);
-        let Some(position) = (!inert)
+        let unknown: bool = only_named || (source.model && is_inert_keyword(target, key));
+        let Some(position) = (!unknown)
             .then(|| subschema_position(key, table, target_table))
             .flatten()
         else {
-            let defined: bool = !inert
+            let defined: bool = !unknown
                 && if in_unknown {
                     entered_data(target, source, key)
                 } else {
