@@ -2383,7 +2383,7 @@ enum Shape {
         fix: "Correct the reference's URI, or create the document it names.";
     UNSUPPORTED_URI_SCHEME: "JSRS06003", "unsupported-uri-scheme", Error, Active,
         "A referenced document's URI scheme is not one the retriever loads.",
-        fix: "Refer to the document with a `file:`, `http:` or `https:` URI, or load it yourself and give it to the registry under its URI. In the CLI, set the document's `$id` to that URI and pass it with `--resource` (to `generate rust`, as another input file).";
+        fix: "Refer to the document with a `file:`, `http:` or `https:` URI, or load it yourself and give it to the registry under its URI. In the CLI, set the document's `$id` (`id` in draft 4) to that URI and pass it with `--resource` (to `generate rust`, as another input file).";
     OUTSIDE_FILE_ROOT: "JSRS06004", "outside-file-root", Error, Active,
         "A referenced file is outside the directory the retriever may read.",
         fix: "Move the referenced file under the directory the retriever may read, or widen that directory.";
@@ -2395,13 +2395,13 @@ enum Shape {
         fix: "Check that the file exists, that it is a file and not a directory, and that you may read it.";
     HTTP_RETRIEVAL_FAILED: "JSRS06007", "http-retrieval-failed", Error, Active,
         "A referenced document could not be fetched over HTTP.",
-        fix: "Open the URL yourself to check it and your connection; in the CLI, `--timeout` waits longer and `--cacert` trusts your own certificate authority. Or download the document, set its `$id` to the URL, and pass it with `--resource` (to `generate rust`, as another input file).";
+        fix: "Open the URL yourself to check it and your connection; in the CLI, `--timeout` waits longer and `--cacert` trusts your own certificate authority. Or download the document, set its `$id` (`id` in draft 4) to the URL, and pass it with `--resource` (to `generate rust`, as another input file).";
     RETRIEVED_NOT_JSON: "JSRS06008", "retrieved-not-json", Error, Active,
         "A retrieved document is not JSON, or gives a key twice in one object.",
         fix: "Check that the URI leads to the JSON document itself and not to an HTML page, and correct the JSON: a trailing comma, a comment, or a key given twice.";
     RETRIEVAL_FAILED: "JSRS06009", "retrieval-failed", Error, Active,
         "The retriever could not load a referenced document, for the reason the message gives.",
-        fix: "Follow the reason in the message. If remote references are off, download the document, set its `$id` to the URL, and pass it with `--resource` (to `generate rust`, as another input file); or pass `--allow-remote-refs`, which needs a build with the `http` feature.";
+        fix: "Follow the reason in the message. If remote references are off, download the document, set its `$id` (`id` in draft 4) to the URL, and pass it with `--resource` (to `generate rust`, as another input file); or pass `--allow-remote-refs`, which needs a build with the `http` feature.";
     INVALID_URI: "JSRS06010", "invalid-uri", Error, Active,
         "A `$ref`, `$id` or base URI is not a valid URI reference.",
         fix: "Write the reference as a valid URI reference: percent-encode spaces and other characters URIs do not allow.",
@@ -2425,7 +2425,7 @@ enum Shape {
         };
     UNRESOLVABLE_REF: "JSRS06013", "unresolvable-ref", Error, Active,
         "A reference resolves to no schema.",
-        fix: "Point the reference at a schema that exists, or define it. If the message says that a document could not be retrieved, pass it to the CLI with `--resource` (to `generate rust`, as another input file), with the URI in the message as its `$id` unless that is a `file:` one; or allow `--file-root` or, in a build with the `http` feature, `--allow-remote-refs`.",
+        fix: "Point the reference at a schema that exists, or define it. If the message says that a document could not be retrieved, pass the document to the CLI with `--resource` (to `generate rust`, as another input file). Unless the URI in the message is a `file:` one, set the document's `$id` (`id` in draft 4) to it. Or widen `--file-root`, or pass `--allow-remote-refs` (needs a build with the `http` feature).",
         example: Example::Schema {
             failing: r##"{"$ref": "#/$defs/missing"}"##,
             fixed: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}}}"##,

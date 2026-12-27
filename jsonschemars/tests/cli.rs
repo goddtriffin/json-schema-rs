@@ -97,6 +97,7 @@ fn example_outcome(command: &str, files: &[(&str, &str)]) -> Outcome {
 fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
     let mut expected: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
     let mut actual: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
+    let mut rust_examples: usize = 0;
     for diagnostic in json_schema_rs::diagnostics::ALL {
         let (failing, fixed): (Outcome, Outcome) = match diagnostic.example() {
             Some(Example::Command {
@@ -135,6 +136,7 @@ fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
             Some(Example::Rust { failing, fixed, .. })
                 if diagnostic.area == Area::ReverseCodegen =>
             {
+                rust_examples += 1;
                 let command: &str = "jsonschemars generate json-schema types.rs";
                 (
                     example_outcome(command, &[("types.rs", failing)]),
@@ -154,6 +156,7 @@ fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
         !expected.is_empty(),
         "the registry has examples the CLI runs"
     );
+    assert_ne!(rust_examples, 0, "no Rust example ran");
     assert_eq!(expected, actual);
 }
 
