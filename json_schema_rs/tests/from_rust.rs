@@ -215,6 +215,20 @@ fn unknown_type_is_at_its_path() {
 }
 
 #[test]
+fn a_std_type_with_the_name_of_a_mapped_one_is_unknown() {
+    let text: &str =
+        "#[derive(ToJsonSchema)]\nstruct A {\n    at: std::os::unix::net::SocketAddr,\n}\n";
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> = vec![(
+        DiagnosticKind::UnknownType,
+        "std::os::unix::net::SocketAddr".to_owned(),
+        3,
+        9,
+    )];
+    let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn type_from_another_file_says_so() {
     let text: &str = "mod money;\n#[derive(ToJsonSchema)]\nstruct A { price: money::Money }\n";
     let diagnostics: Vec<SourceDiagnostic> = diagnostics_of(text, None);
@@ -628,6 +642,78 @@ mod compiled {
         #[test]
         fn a_marker_is_one_type_however_its_path_is_spelled() {
             assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
+        }
+    }
+
+    mod std_types_by_path {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            pub struct StdPaths {
+                text: Wrap<std::marker::PhantomData<String>>,
+                text_in_std: Wrap<std::marker::PhantomData<std::string::String>>,
+                text_in_prelude: Wrap<std::marker::PhantomData<std::prelude::v1::String>>,
+                byte: Wrap<std::marker::PhantomData<u8>>,
+                byte_in_core: Wrap<std::marker::PhantomData<core::primitive::u8>>,
+                address: Wrap<std::marker::PhantomData<std::net::SocketAddr>>,
+                address_in_core: Wrap<std::marker::PhantomData<core::net::SocketAddr>>,
+                c_text: Wrap<std::marker::PhantomData<std::ffi::CStr>>,
+                c_text_by_module: Wrap<std::marker::PhantomData<std::ffi::c_str::CStr>>,
+                os_text: Wrap<std::marker::PhantomData<std::ffi::OsStr>>,
+                os_text_by_module: Wrap<std::marker::PhantomData<std::ffi::os_str::OsStr>>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+        }
+
+        #[test]
+        fn a_std_type_is_one_type_by_each_path_std_exports_it_at() {
+            assert_parity::<StdPaths>(SOURCE, module_path!(), Some("StdPaths"));
+        }
+    }
+
+    #[cfg(unix)]
+    mod std_types_of_one_name {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            pub struct Wrap<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Marked<M> { m: std::marker::PhantomData<M> }
+            #[derive(ToJsonSchema)]
+            pub struct Markers {
+                net: Wrap<std::marker::PhantomData<std::net::SocketAddr>>,
+                unix: Wrap<std::marker::PhantomData<std::os::unix::net::SocketAddr>>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Arguments {
+                net: Marked<std::net::SocketAddr>,
+                unix: Marked<std::os::unix::net::SocketAddr>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Hashers {
+                net: Wrap<std::collections::HashSet<u8, std::net::SocketAddr>>,
+                unix: Wrap<std::collections::HashSet<u8, std::os::unix::net::SocketAddr>>,
+            }
+        }
+
+        #[test]
+        fn markers_of_two_std_types_of_one_name_are_two_types() {
+            assert_parity::<Markers>(SOURCE, module_path!(), Some("Markers"));
+        }
+
+        #[test]
+        fn arguments_that_are_two_std_types_of_one_name_are_two_types() {
+            assert_parity::<Arguments>(SOURCE, module_path!(), Some("Arguments"));
+        }
+
+        #[test]
+        fn hashers_that_are_two_std_types_of_one_name_are_two_types() {
+            assert_parity::<Hashers>(SOURCE, module_path!(), Some("Hashers"));
         }
     }
 

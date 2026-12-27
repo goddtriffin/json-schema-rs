@@ -230,9 +230,11 @@ pub(super) fn in_prelude(name: &str) -> bool {
 }
 
 /// The modules that export the type `name` of the table, as full paths, the one to import it by
-/// first. Empty for a name the table does not know. A path import (`use chrono::offset::Utc;`)
-/// is trusted as written, the file compiles; a glob (`use chrono::prelude::*;`) gives `name` only
-/// when it is one of these modules ([`glob_gives`]), and a missing name's help names the first.
+/// first. Empty for a name the table does not know. A third-party path import
+/// (`use chrono::offset::Utc;`) is trusted as written, the file compiles, while a std path must be
+/// one of these, since std has other types of the same names; a glob (`use chrono::prelude::*;`)
+/// gives `name` only when it is one of these modules ([`glob_gives`]), and a missing name's help
+/// names the first.
 pub(super) fn homes(name: &str) -> &'static [&'static str] {
     match name {
         "Box" => &["std::boxed"],
@@ -261,7 +263,8 @@ pub(super) fn homes(name: &str) -> &'static [&'static str] {
         "Duration" => &["std::time", "chrono"],
         "SystemTime" => &["std::time"],
         "Path" | "PathBuf" => &["std::path"],
-        "CString" | "CStr" | "OsString" | "OsStr" => &["std::ffi"],
+        "CString" | "CStr" => &["std::ffi", "std::ffi::c_str"],
+        "OsString" | "OsStr" => &["std::ffi", "std::ffi::os_str"],
         "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4" | "SocketAddrV6" => {
             &["std::net"]
         }
