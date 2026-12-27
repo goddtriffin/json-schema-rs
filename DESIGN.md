@@ -783,7 +783,8 @@ though the model keeps it in its field.
   registry opens it. Codegen's `id` annotation on a resource root is the identifier the registry opened it
   with, so a draft-4 resource inside a 2020-12 document is named by its `$id`.
 - Schema generation's model is 2020-12: a draft-4 resource it keeps as written has its `id` moved into the
-  `$id` field, and the converter writes it back as `id` for a draft-4 target.
+  `$id` field, and the converter writes it back as `id` for a draft-4 target. A `$id` that draft 4 ignores is
+  held inert there (see Schema generation), so the two stay apart.
 
 ### $anchor and $dynamicAnchor
 
@@ -4379,7 +4380,9 @@ as a separate document.
   place, instead of copying its keys. Rejected: a `$ref` by URI from the second use (it dangles when the
   first use is dropped or sits in another resource) and always a definition (it changes the document of
   every single use). A fragment-only `$id` starts no resource and is hoisted like a schema without one;
-  `https://x/y#` (empty fragment) starts one.
+  `https://x/y#` (empty fragment) starts one. On a draft 4 target, an `$id` in a schema without `$schema`
+  starts none (an unknown keyword there, held inert), so a field's `minLength` replaces the type's, as for any
+  other type; a type that means a resource on every target names its `$schema`.
 - **Hand-written resources across scopes.** One resource can also reach the document through several
   standalones or scopes: on its own and nested in another standalone, nested in two standalones, or inlined
   in the document and in a derived resource. Once the document is laid out, one walk of it (body, then each
@@ -4464,13 +4467,13 @@ as a separate document.
   outside an embedded resource with its own `$schema`, so the walks that read the model's `$id` (embedding a
   resource whole, anchors, refs) see the resources and anchors draft 4 reads. It is the identifier part of
   `read_in_own_draft` alone: the rest of that conversion drops keywords draft 4 lacks, while the model of a
-  draft-04 target may hold them (`$id` too). A schema with both `$id` and `id` is left as written. Hand-written
-  schemas the document holds read their `id` the same way: `into_root_schema` spells the draft-04 `id` of the
-  root body, each resource body and every definition (where `schema_with` and hand-written `json_schema_with`
-  results land) as `$id` first, since the converter writes the model's `$id` as `id` and the draft-04 document
-  reads any `id` as the identifier; left an extension, `schema()` would ignore what `to_value()` reads. Rejected:
-  teaching each walk to read `id` (every walk would need it, and `schema()` would keep an `id` 2020-12
-  ignores).
+  draft-04 target may hold them. A `$id` in it is no identifier of draft 4 and is held inert first (next
+  bullets), so it never meets the `id`. Hand-written schemas the document holds read their `id` the same way:
+  `into_root_schema` spells the draft-04 `id` of the root body, each resource body and every definition (where
+  `schema_with` and hand-written `json_schema_with` results land) as `$id` first, since the converter writes
+  the model's `$id` as `id` and the draft-04 document reads any `id` as the identifier; left an extension,
+  `schema()` would ignore what `to_value()` reads. Rejected: teaching each walk to read `id` (every walk would
+  need it, and `schema()` would keep an `id` 2020-12 ignores).
 - **A standalone without `$schema` reads array `items` in the target's draft.** So does one under a `$schema`
   this crate does not know. On a draft 4-7 or 2019-09 target, the model holds such a standalone as written,
   and the converter writes it back in the target's draft, except array `items`: 2020-12 gives `items` one
@@ -4481,38 +4484,39 @@ as a separate document.
   (`#/items/0` becomes `#/prefixItems/0`). It runs the walk of `read_in_own_draft`, but renames only, so a
   standalone without an array `items` is untouched (a cheap scan skips the walk then).
 - **A keyword the target's draft does not define is held inert.** The standalone validator ignores
-  `prefixItems` below 2020-12, `dependentRequired` and `dependentSchemas` below 2019-09, and `const` in draft
-  4, as unknown keywords. The model is 2020-12 and would assert them, and the converter would write them in
-  the target's own form (array `items`, `dependencies`, `enum`), so `upgrade::hold_inert_keywords` runs first
-  in `inline_subschema`, before any walk that reads subschemas by the model's table (identifier reading, the
-  `$id`-beside-`$ref` drop, array `items`), and renames each such keyword (`upgrade::INERT_KEYWORDS`, where
-  the target's table lacks it) to its inert key: the printable, namespaced prefix `json-schema-rs:inert:`
-  before the keyword (`upgrade::inert_key`, read back by `upgrade::inert_original`). 2020-12 leaves that key
-  unknown, so no later walk enters it and what it holds stays word for word (a draft 4 `id`, an `$anchor`, an
-  `$id` beside a `$ref`). It reads identifiers in the target's own draft, so it names resources as the
-  standalone does (but for a draft 4 `$id`, see below). Refs into it follow it, so a `$ref` to
-  `#/prefixItems/0` still enters it as unknown-keyword content, as the target's draft does; a keyword nested
-  in one a ref enters is held inert too. The converter writes each inert key back under its keyword,
-  unconverted (a ref into it is the only way in, as for any unknown keyword), and `ref_tails` maps its pointer
-  token back. Both do so only on draft 4-7 and 2019-09 targets; on 2020-12 and OpenAPI 3.0 nothing is held
-  inert and a key with the prefix is an ordinary unknown keyword. The standalone, `schema()` and `to_value()`
-  thus agree, beside an array `items` or alone, and the document keeps what was written.
-  `GeneratedSchema::schema` documents the key. A standalone that already holds an inert key of its target,
-  anywhere (values included), is an `InvalidSchema` (`JSRS05004`) on those targets, with or without `$schema`:
-  the converter would write it back as a keyword. Any other key with the prefix (`json-schema-rs:inert:type`,
-  or `json-schema-rs:inert:const` on draft 7) is a plain unknown keyword, kept as written. Keywords the
-  converter reports instead of converting (`contains`, `if`, `unevaluated*`) are not held inert: they fail
-  loudly. A numeric `exclusiveMinimum` or `exclusiveMaximum` in draft 4 is not one either: the validator reads
-  it as the bound it states, as the model does. The boolean form is not converted either: parsing rejects it in
-  a standalone without `$schema`, so only a `JsonSchema` value read by serde holds it, and then `to_value()`
-  asserts it and `schema()` keeps a boolean 2020-12 does not define. A hand-built Rust `JsonSchema` value
-  holding the key is model vocabulary and is written back by design. Strict ingestion
-  (`disallow_unknown_fields`) still rejects a `prefixItems` in a draft 4-7 or 2019-09 document as an unknown
-  field: this happens at parse time, before any of this. A standalone that means a 2020-12 tuple says so with
-  `$schema`. Rejected: dropping it (the document would lose what was written), holding it as written (the model
-  and document asserted what the standalone ignores), the whole `read_in_own_draft` conversion (it drops
-  keywords the target's model may hold, as for identifiers above), and a NUL-prefixed key for `prefixItems`
-  alone (unprintable, and one constant per keyword).
+  `prefixItems` below 2020-12, `dependentRequired` and `dependentSchemas` below 2019-09, and `const` and `$id`
+  in draft 4, as unknown keywords. The model is 2020-12 and would read them, and the converter would write
+  them in the target's own form (array `items`, `dependencies`, `enum`, an `id` that moves the base of the
+  refs below it), so `upgrade::hold_inert_keywords` runs first in `inline_subschema`, before any walk that
+  reads subschemas by the model's table (identifier reading, the `$id`-beside-`$ref` drop, array `items`), and
+  renames each such keyword (`upgrade::INERT_KEYWORDS`, where the target's table lacks it) to its inert key:
+  the printable, namespaced prefix `json-schema-rs:inert:` before the keyword (`upgrade::inert_key`, read back
+  by `upgrade::inert_original`). 2020-12 leaves that key unknown, so no later walk enters it and what it holds
+  stays word for word (a draft 4 `id`, an `$anchor`, an `$id` beside a `$ref`). It reads identifiers in the
+  target's own draft, so it names resources as the standalone does. Of a resource with a `$schema` of its own,
+  whose content stays as written, it holds only a `$id` beside the draft 4 `id` that names it. Refs into it
+  follow it, so a `$ref` to `#/prefixItems/0` still enters it as unknown-keyword content, as the target's
+  draft does; a keyword nested in one a ref enters is held inert too. The converter writes each inert key back
+  under its keyword, unconverted (a ref into it is the only way in, as for any unknown keyword), and
+  `ref_tails` maps its pointer token back. Both do so only on draft 4-7 and 2019-09 targets; on 2020-12 and
+  OpenAPI 3.0 nothing is held inert and a key with the prefix is an ordinary unknown keyword. The standalone,
+  `schema()` and `to_value()` thus agree, beside an array `items` or alone, and the document keeps what was
+  written. `GeneratedSchema::schema` documents the key. A standalone that already holds an inert key of its
+  target, anywhere (values included), is an `InvalidSchema` (`JSRS05004`) on those targets, with or without
+  `$schema`: the converter would write it back as a keyword. Any other key with the prefix
+  (`json-schema-rs:inert:type`, or `json-schema-rs:inert:const` on draft 7) is a plain unknown keyword, kept
+  as written. Keywords the converter reports instead of converting (`contains`, `if`, `unevaluated*`) are not
+  held inert: they fail loudly. A numeric `exclusiveMinimum` or `exclusiveMaximum` in draft 4 is not one
+  either: the validator reads it as the bound it states, as the model does. The boolean form is not converted
+  either: parsing rejects it in a standalone without `$schema`, so only a `JsonSchema` value read by serde
+  holds it, and then `to_value()` asserts it and `schema()` keeps a boolean 2020-12 does not define. A
+  hand-built Rust `JsonSchema` value holding the key is model vocabulary and is written back by design. Strict
+  ingestion (`disallow_unknown_fields`) still rejects a `prefixItems` in a draft 4-7 or 2019-09 document as an
+  unknown field: this happens at parse time, before any of this. A standalone that means a 2020-12 tuple says
+  so with `$schema`. Rejected: dropping it (the document would lose what was written), holding it as written
+  (the model and document asserted what the standalone ignores), the whole `read_in_own_draft` conversion (it
+  drops keywords the target's model may hold, as for identifiers above), and a NUL-prefixed key for
+  `prefixItems` alone (unprintable, and one constant per keyword).
 - **A keyword a `$ref` hides is dropped.** Drafts 4, 6 and 7 ignore what stands beside a `$ref`; the 2020-12
   model reads it, and the converter would write it where the target reads it too (`allOf: [{$ref}]` beside
   it). So on those targets `upgrade::hold_inert_keywords` also drops, in the same walk, each keyword beside a
@@ -4550,9 +4554,7 @@ as a separate document.
   in the converter because it holds an inert key. The hoister and `ref_tails` would have to do the same.
   - A value that only a ref makes a schema, with no keyword of its draft, is a container to every walk: each of
     its entries is read by its content, one named like a data keyword (draft 4 `id`) included.
-  - Draft 4 ignores a `$id`, but the model and the document both hold it as the identifier, so the walks read
-    the refs below it from there too (`upgrade::named_resource`). `ref_tails` also restores the inert keys in
-    a ref it cannot resolve.
+  - `ref_tails` restores the inert keys in a ref it cannot resolve.
   - A ref that names a value inside a data keyword (`#/default`, `#/enum/0`) makes that value a schema, or,
     outside `enum`, `const`, `default` and `examples`, the outermost object with an id it passes through. Its
     refs are rewritten in the model and mapped back in the document. Its keywords stay as written, since the
@@ -4621,18 +4623,19 @@ as a separate document.
 - **A hand-written `$anchor` is inert below 2019-09.** A hand-written schema without `$schema` (a root body,
   a `schema_with` result, an inlined standalone) is read in a draft 4-7 target's draft, where `$anchor` names
   nothing and only the target's naming keyword does (`$id` on drafts 6 and 7, `id` on draft 4, where a fragment
-  `$id` names nothing either). So every such `$anchor` (and on draft 4 every fragment `$id`) is dropped before
-  the model reads it (`drop_inert_anchors`), and a `$ref` that only a dropped one would satisfy (`#foo`, or the
-  resource's identifier with that fragment) is `RefToInertAnchor`: an error, never a ref that resolves in the
-  model and dangles in the standalone. Beside an identifier of the target's that declares the same name in the
-  same resource, `#foo` names that schema, as the target reads it, and no error or `DuplicateAnchor` is raised.
-  An identifier beside `$ref` is ignored there, so it declares nothing. An anchor inside data or an unknown
+  `$id` names nothing either). So every such `$anchor` (and on draft 4 every fragment `$id` of a hand-written
+  body; an inlined standalone's is held inert, above) is dropped before the model reads it
+  (`drop_inert_anchors`), and a `$ref` that only such an anchor would satisfy (`#foo`, or the resource's
+  identifier with that fragment) is `RefToInertAnchor`: an error, never a ref that resolves in the model and
+  dangles in the standalone. Beside an identifier of the target's that declares the same name in the same
+  resource, `#foo` names that schema, as the target reads it, and no error or `DuplicateAnchor` is raised. An
+  identifier beside `$ref` is ignored there, so it declares nothing. An anchor inside data or an unknown
   keyword's value is left as written, but a ref into the value makes it a schema in the model only, so a ref
   to its name is `RefToInertAnchor` too. The model's own anchors stay (`model_anchors`): a type's fragment
-  `$id`, draft 4's `id` read as `$id`, and the `$anchor`s a standalone read in its own draft (2019-09 or later) keeps;
-  an inert anchor that shares a name with one of them is kept. Rejected: keeping a lone `$anchor` as a model
-  anchor written in the target's naming form (the model and the document resolve a ref the standalone
-  leaves dangling).
+  `$id`, draft 4's `id` read as `$id`, and the `$anchor`s a standalone read in its own draft (2019-09 or
+  later) keeps; an inert anchor that shares a name with one of them is kept. Rejected: keeping a lone
+  `$anchor` as a model anchor written in the target's naming form (the model and the document resolve a ref
+  the standalone leaves dangling).
 
 ### Dynamic references
 
@@ -4785,7 +4788,7 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 | `$defs` | drafts 4-7 | `definitions` (merged with one beside it; a name collision is an error) | the root's go to the definitions path (`components/schemas` for OpenAPI) |
 | `$ref` with siblings | before 2019-09, OpenAPI 3.0 | `allOf: [..., {"$ref"}]` | siblings of `$ref` are ignored there; a root `$ref` is wrapped too when `$schema` or definitions sit beside it, or their meaning would be lost |
 | `$anchor` | drafts 4-7 | fragment of `$id` / `id` | an `$anchor` beside a fragment id of another name is an error |
-| `$id` | draft 4 | `id` | |
+| `$id` | draft 4 | `id` | the model's identifier; one a draft-4 standalone wrote is an unknown keyword, held inert and written back as `$id` |
 | `prefixItems` / `items` | 2019-09, drafts 4-7 | array `items` / `additionalItems` | `prefixItems` beside an `additionalItems` (no 2020-12 keyword) is an error, since the rename would take its place; OpenAPI 3.0 has no array `items` |
 | empty `enum` | drafts 4-7, OpenAPI 3.0 | `"not": {}`, or `{"not": {}}` last in `allOf` beside a `not` (a malformed `allOf`: error) | their metaschemas require an `enum` member; both match nothing. Runs before `const`, which then has no `enum` beside it |
 | `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with a non-empty `enum` present, `{"enum": [value]}` last in `allOf`, ahead of a wrapped `$ref` (a malformed `allOf`: error) | the `enum` keeps its members, so a ref into it names the same value; draft 4's metaschema requires a non-empty `enum` |

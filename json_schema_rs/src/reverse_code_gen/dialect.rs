@@ -817,9 +817,10 @@ impl<'a> Converter<'a> {
         pointer
     }
 
-    /// Writes back each keyword `map` (a schema of the model) holds inert under its inert key, as
-    /// the unknown keyword it was. Beside a keyword of that name the model asserts (which the
-    /// target lacks, so it is reported), the inert key stays, and the keyword is reported.
+    /// Writes back each keyword `map` (a schema of the model, or the root of a resource in one)
+    /// holds inert under its inert key, as the unknown keyword it was. Beside a keyword of that
+    /// name the model asserts (which the target lacks, so it is reported), the inert key stays,
+    /// and the keyword is reported.
     fn restore_inert_keywords(
         &mut self,
         map: &mut Map<String, Value>,
@@ -951,6 +952,9 @@ impl<'a> Converter<'a> {
         let as_written: bool = source.as_written(target);
         let dialect: Dialect = source.dialect;
         let defines = |keyword: &str| -> bool { dialect.keyword(keyword).is_some() };
+        // Whether `map` may hold inert keywords: a schema of the model, or the root of a resource
+        // in one, whose identifier the model reads (a draft-4 `$id` beside it is held).
+        let in_model: bool = enclosing.unwrap_or(source).model;
 
         // `$schema` below the root names the dialect of an embedded resource. 2019-09 reads
         // it, and any target reads its own draft; a resource converted from another draft
@@ -1062,6 +1066,9 @@ impl<'a> Converter<'a> {
                 convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
             }
             self.rename_ids(map, &ids, spelled, at, &mut reported);
+            if in_model {
+                self.restore_inert_keywords(map, at, &mut reported);
+            }
             return false;
         }
 
@@ -1187,7 +1194,7 @@ impl<'a> Converter<'a> {
         // A keyword the target's draft does not define, of a standalone read in that draft, is
         // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
         // written back as written, once no conversion above can take it for the model's.
-        if source.model {
+        if in_model {
             self.restore_inert_keywords(map, at, &mut reported);
         }
 
@@ -1661,6 +1668,8 @@ impl Converter<'_> {
 fn is_unread(target: TargetDialect, map: &Map<String, Value>) -> bool {
     map.keys().any(|key: &String| {
         is_inert_keyword(target, key)
+            // An entered draft-4 `id` is the model's `$id`.
+            && key != "$id"
             // An entered array `items` is a `prefixItems` too, its `additionalItems` renamed.
             && (key != "prefixItems" || map.contains_key("additionalItems"))
     })

@@ -192,7 +192,7 @@ pub enum ReverseCodeGenError {
     /// A hand-written schema read in a draft 4 to 7 target's draft (no `$schema` of its own)
     /// declares a plain-name anchor with a keyword that draft does not read as one: `$anchor`,
     /// which only 2019-09 on defines, or, on draft 4, a fragment-only `$id`, where `id` names
-    /// anchors. The generator drops it, and a `$ref` that only it would satisfy names nothing
+    /// anchors. The model does not declare it, and a `$ref` that only it would satisfy names nothing
     /// there, so the target cannot resolve it.
     RefToInertAnchor {
         /// The dialect being written.

@@ -795,6 +795,7 @@ json_schema_rs_macro/tests/derive_shared_resource.rs	DocumentedTwice	3061	e4e046
 json_schema_rs_macro/tests/derive_shared_resource.rs	Aliased	2589	1372576c0e0d8bd0
 json_schema_rs_macro/tests/derive_shared_resource.rs	BoundedOnce	2594	d7e2dbcf3ae2e93e
 json_schema_rs_macro/tests/derive_shared_resource.rs	BoundedTwice	3007	c96432111f04cd0a
+json_schema_rs_macro/tests/derive_shared_resource.rs	DeclaredBoundedOnce	2666	b7a51277bbaaa3f0
 json_schema_rs_macro/tests/derive_shared_resource.rs	CodeDocumentedOnce	2645	2f5ae305e2b65b05
 json_schema_rs_macro/tests/derive_std_types.rs	StdFields	6801	56c49d8d4f4b753c
 json_schema_rs_macro/tests/derive_std_types.rs	Tagged	5061	54f082ef9cfe53d2
