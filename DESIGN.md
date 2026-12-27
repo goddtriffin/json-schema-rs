@@ -994,7 +994,13 @@ there and reach them by `$ref`.
 - the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target;
 - a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but the entries a
   `$ref` leads into. The first `$ref` that names one or passes through it discovers it, so its `$id` is the
-  base of the `$ref`s below it whichever `$ref` comes first.
+  base of the `$ref`s below it whichever `$ref` comes first;
+- in data (the value of `title`, `const`, `examples`, or a map entry with such a name) an object with an id is a
+  schema once a `$ref` names it or passes through it, for the same reason: otherwise a `$ref` to it and one
+  below it (`#/x/type` and `#/x/type/allOf/0`) read the same inner `$ref` against two bases, which one bundle
+  cannot hold. This holds outside unknown keywords too. Data without an id stays data on the way to a target.
+  Rejected: reading data by content like an unknown keyword, which makes `default/properties` a map of schemas
+  and breaks a `$ref` that names it.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).

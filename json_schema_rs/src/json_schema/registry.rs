@@ -903,10 +903,10 @@ enum Entered {
     /// The value of an unknown keyword, whose schemas were all discovered by their content (see
     /// [`Builder::discover_unknown`]). One inside another is not listed.
     Unknown(Vec<String>),
-    /// A value read as a schema only because of a `$ref`: one it names in the value of a keyword
-    /// that holds no schema (an entry named `type` in a map under an unknown keyword), or one it
-    /// names or passes through right under a value of the wrong kind for its keyword (an entry of
-    /// an object where a list goes, `{"allOf": {..}}`).
+    /// A value read as a schema only because of a `$ref`: in the value of a keyword that holds no
+    /// schema (an entry named `type` in a map under an unknown keyword), one it names, or passes
+    /// through when it has an id; or one it names or passes through right under a value of the
+    /// wrong kind for its keyword (an entry of an object where a list goes, `{"allOf": {..}}`).
     Data(Vec<String>),
 }
 
@@ -1432,8 +1432,9 @@ struct Builder<'a, 'b> {
     fetched: HashMap<Uri, Arc<Schema>>,
     /// Detached schemas by `(document, pointer)`.
     detached_at: HashMap<(usize, Vec<String>), usize>,
-    /// Values of unknown keywords whose subtrees were classified and their schemas discovered,
-    /// by `(document, pointer)`. See [`Builder::discover_unknown`].
+    /// Values of unknown keywords whose subtrees were classified and their schemas discovered, and
+    /// values discovered because a `$ref` led into them, by `(document, pointer)`. See
+    /// [`Builder::discover_unknown`] and [`Builder::enter_data`].
     discovered_unknown: HashSet<(usize, Vec<String>)>,
     /// [`is_schema_content`] verdicts for raw objects walked by [`Builder::locate`], by the
     /// object's address and the dialect. See [`Builder::classify`].
@@ -2694,14 +2695,23 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut scope_before: Scope = self.registry.documents[document].scope;
         let mut step: Step<'_> = Step::Typed(root.schema_ref());
         // Whether the schemas around `step` are discovered: it lies inside an unknown keyword, or
-        // inside an entry of a value of the wrong kind for its keyword.
+        // inside a value only a `$ref` makes a schema.
         let mut discovered: bool = false;
         // Whether `step` is at a value of the wrong kind for its keyword, whose entries are schemas
         // only when a `$ref` leads into them.
         let mut wrong_kind: bool = false;
+        // Whether `step` is such an entry, or in data: if it is a schema, only by a `$ref`.
+        let mut by_ref: bool = false;
         let mut i: usize = 0;
-        while i < pointer.len() {
+        loop {
             step = self.classify(step, scope_before);
+            if by_ref && let Step::RawSchema(Value::Object(entry)) = step {
+                self.enter_data(document, &pointer[..i], entry, scope_before);
+                discovered = true;
+            }
+            if i == pointer.len() {
+                break;
+            }
             // Enter the resource of the schema we are at before stepping into it.
             let scope: Scope = self.registry.enter_step(scope_before, step);
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
@@ -2725,18 +2735,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 }
                 discovered = true;
             }
-            // Discovered before the walk goes below it, so the ids it declares are the same
-            // whichever `$ref` came first.
-            if wrong_kind && let Step::RawSchema(Value::Object(entry)) = next {
-                let at: Vec<String> = pointer[..i + consumed].to_vec();
-                if self.discovered_unknown.insert((document, at.clone())) {
-                    self.discover(Node::Raw(entry), document, &at, scope, None, false);
-                    self.registry.documents[document]
-                        .entered
-                        .push(Entered::Data(at));
-                }
-                discovered = true;
-            }
+            by_ref = wrong_kind || matches!(next, Step::RawData(_));
             wrong_kind = matches!(next, Step::RawContainer(value)
                 if dialect
                     .keyword(&pointer[i])
@@ -2746,7 +2745,6 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             step = next;
             i += consumed;
         }
-        step = self.classify(step, scope_before);
         // Anything else the `$ref` makes a schema is discovered by `detach`.
         let discovered: bool = discovered && matches!(step, Step::RawSchema(_));
         if let Step::RawUnknown(value @ (Value::Object(_) | Value::Bool(_))) = step {
@@ -2790,26 +2788,49 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
     }
 
-    /// `step` read as a schema when it is a raw object inside an unknown keyword whose content
-    /// shows it is one, in the dialect of `scope`.
+    /// Discovers, once, `entry` at `pointer`, a schema (in a resource `scope`) only because a
+    /// `$ref` names it or leads through it. That is before the `$ref` goes below it, so the ids it
+    /// declares are the same whichever `$ref` came first.
+    fn enter_data(
+        &mut self,
+        document: usize,
+        pointer: &[String],
+        entry: &Map<String, Value>,
+        scope: Scope,
+    ) {
+        let at: Vec<String> = pointer.to_vec();
+        if self.discovered_unknown.insert((document, at.clone())) {
+            self.discover(Node::Raw(entry), document, &at, scope, None, false);
+            self.registry.documents[document]
+                .entered
+                .push(Entered::Data(at));
+        }
+    }
+
+    /// `step` read as a schema when its content shows it is one in the dialect of `scope`
+    /// ([`shows_schema`]).
     ///
-    /// Each verdict is kept by the object's address and the dialect, so `$ref`s walking through
-    /// the same large container do not rescan its keys each time. The documents are never moved
-    /// or dropped while the registry is built, so an address names one object.
+    /// Each verdict inside an unknown keyword is kept by the object's address and the dialect, so
+    /// `$ref`s walking through the same large container do not rescan its keys each time. The
+    /// documents are never moved or dropped while the registry is built, so an address names one
+    /// object.
     fn classify<'r>(&mut self, step: Step<'r>, scope: Scope) -> Step<'r> {
-        let Step::RawUnknown(value @ Value::Object(o)) = step else {
-            return step;
-        };
         let dialect: Dialect = self.registry.resources[scope.0].dialect;
-        let schema: bool = *self
-            .schema_content
-            .entry((std::ptr::from_ref(o).addr(), dialect))
-            .or_insert_with(|| {
-                #[cfg(test)]
-                CLASSIFIED_KEYS.with(|keys| keys.set(keys.get() + o.len()));
-                is_schema_content(o, dialect)
-            });
-        if schema { Step::RawSchema(value) } else { step }
+        let schema: bool = match step {
+            Step::RawUnknown(Value::Object(o)) => *self
+                .schema_content
+                .entry((std::ptr::from_ref(o).addr(), dialect))
+                .or_insert_with(|| {
+                    #[cfg(test)]
+                    CLASSIFIED_KEYS.with(|keys| keys.set(keys.get() + o.len()));
+                    shows_schema(step, dialect)
+                }),
+            _ => shows_schema(step, dialect),
+        };
+        match step {
+            Step::RawUnknown(value) | Step::RawData(value) if schema => Step::RawSchema(value),
+            _ => step,
+        }
     }
 
     /// Classifies, once, the subtree of the unknown keyword value `value` at `pointer` (of a
@@ -3446,14 +3467,27 @@ fn raw_keyword_step<'r>(value: &'r Value, keyword: &str, dialect: Dialect) -> St
     }
 }
 
+/// Whether a `$ref` that names or leads through the raw object at `step`, outside the schema
+/// positions, reads it as a schema of `dialect` by its content: inside an unknown keyword an object
+/// with a keyword ([`is_schema_content`]), in data one whose id opens a resource or declares an
+/// anchor. Without this, a `$ref` below the id would have another base than one that names the
+/// object.
+fn shows_schema(step: Step<'_>, dialect: Dialect) -> bool {
+    match step {
+        Step::RawUnknown(Value::Object(o)) => is_schema_content(o, dialect),
+        Step::RawData(Value::Object(o)) => Node::Raw(o).effective_id(dialect).is_some(),
+        _ => false,
+    }
+}
+
 /// Whether `pointer` (a JSON Pointer) names, in the raw schema `root` of `dialect`, a container of
-/// schemas (the value of `properties`), which is no schema. Nothing in data is one: a `$ref` makes
-/// any object there a schema.
+/// schemas (the value of `properties`), which is no schema. In data only a schema with an id
+/// ([`shows_schema`]) has one: a `$ref` makes any other object there a schema.
 pub(crate) fn names_schema_container(root: &Value, pointer: &str, dialect: Dialect) -> bool {
     let mut step: Step<'_> = Step::RawSchema(root);
     for segment in pointer.split('/').skip(1) {
-        if let Step::RawUnknown(value @ Value::Object(o)) = step
-            && is_schema_content(o, dialect)
+        if let Step::RawUnknown(value) | Step::RawData(value) = step
+            && shows_schema(step, dialect)
         {
             step = Step::RawSchema(value);
         }
@@ -5711,7 +5745,7 @@ mod tests {
     }
 
     #[test]
-    fn id_in_a_data_keyword_along_a_pointer_does_not_scope_the_refs_under_it() {
+    fn id_in_a_data_keyword_along_a_pointer_scopes_the_refs_under_it() {
         let schema: Value = json!({
             "examples": [{"R": {
                 "$id": "https://example.com/r",
@@ -5723,7 +5757,79 @@ mod tests {
         });
         let actual: Result<Vec<bool>, Vec<RegistryError>> =
             unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
-        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![false, true]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The verdicts on `{"k0": "s"}`, `{"k0": 1}`, `{"k1": "s"}` and `{"k1": 1}` of a draft-7
+    /// schema whose `k0` and `k1` are `$ref`s to `refs`. `x/<name>` opens a resource with its own
+    /// `definitions/s`, a string where the root's is an integer, and uses it in `allOf/0`.
+    fn named_resource_verdicts(
+        name: &str,
+        refs: &[String; 2],
+    ) -> Result<Vec<bool>, Vec<RegistryError>> {
+        let schema: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {"s": {"type": "integer"}},
+            "x": {name: {
+                "$id": "https://example.com/n.json",
+                "definitions": {"s": {"type": "string"}},
+                "allOf": [{"$ref": "#/definitions/s"}]
+            }},
+            "properties": {"k0": {"$ref": refs[0]}, "k1": {"$ref": refs[1]}}
+        });
+        let instances: [Value; 4] = [
+            json!({"k0": "s"}),
+            json!({"k0": 1}),
+            json!({"k1": "s"}),
+            json!({"k1": 1}),
+        ];
+        unknown_keyword_verdicts(&schema, &instances)
+    }
+
+    #[test]
+    fn refs_to_and_below_a_resource_named_like_a_keyword_in_a_map_share_its_id() {
+        type Verdicts = (String, Result<Vec<bool>, Vec<RegistryError>>);
+
+        // Not the keywords that hold a list or a map of schemas: `x/properties` is no schema.
+        let names: [&str; 21] = [
+            "$comment",
+            "$id",
+            "$ref",
+            "$schema",
+            "additionalProperties",
+            "const",
+            "contentMediaType",
+            "default",
+            "description",
+            "enum",
+            "examples",
+            "format",
+            "if",
+            "items",
+            "maximum",
+            "not",
+            "pattern",
+            "required",
+            "title",
+            "type",
+            "uniqueItems",
+        ];
+        let actual: Vec<Verdicts> = names
+            .into_iter()
+            .flat_map(|name: &str| {
+                let outer: String = format!("#/x/{name}");
+                let inner: String = format!("#/x/{name}/allOf/0");
+                [[outer.clone(), inner.clone()], [inner, outer]]
+                    .map(|refs| (name.to_string(), named_resource_verdicts(name, &refs)))
+            })
+            .collect();
+        let expected: Vec<Verdicts> = names
+            .into_iter()
+            .flat_map(|name: &str| {
+                [(); 2].map(|()| (name.to_string(), Ok(vec![true, false, true, false])))
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

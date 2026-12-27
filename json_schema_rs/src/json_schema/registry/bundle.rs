@@ -4286,12 +4286,10 @@ mod tests {
 
     #[test]
     fn schema_a_reference_names_in_a_schema_the_registry_did_not_read_is_rewritten() {
-        // The `$id` beside `items` opened no resource, so the base stays the root's.
         let root = |reference: &str| {
             json!({
                 "properties": {"a": {"$ref": "#/x-defs/default/items"}},
                 "x-defs": {"default": {
-                    "$id": "https://example.com/unread/schema",
                     "items": {"$ref": reference},
                     "not": {"$ref": "other.json"}
                 }}
@@ -4300,6 +4298,42 @@ mod tests {
         let expected: Rewritten = same_verdicts(root("ids/other"), &[true, false]);
         let actual: Rewritten =
             rewritten(&root("other.json"), &[json!({"a": "s"}), json!({"a": 1})]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_to_and_below_a_schema_with_an_id_named_like_data_keep_one_base() {
+        // `../other.json` is `other.json` only from the entry's `$id`.
+        let root = |name: &str, reference: &str| {
+            json!({
+                "properties": {
+                    "a": {"$ref": format!("#/x-defs/{name}")},
+                    "b": {"$ref": format!("#/x-defs/{name}/items")}
+                },
+                "x-defs": {name: {"$id": "sub/", "items": {"$ref": reference}}}
+            })
+        };
+        let names: [&str; 5] = ["type", "title", "format", "$ref", "required"];
+        let expected: Vec<Rewritten> = names
+            .iter()
+            .map(|name: &&str| {
+                same_verdicts(root(name, "../ids/other"), &[true, false, true, false])
+            })
+            .collect();
+        let actual: Vec<Rewritten> = names
+            .iter()
+            .map(|name: &&str| {
+                rewritten(
+                    &root(name, "../other.json"),
+                    &[
+                        json!({"a": ["s"]}),
+                        json!({"a": [1]}),
+                        json!({"b": "s"}),
+                        json!({"b": 1}),
+                    ],
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
