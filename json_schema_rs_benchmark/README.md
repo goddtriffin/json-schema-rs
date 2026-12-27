@@ -17,7 +17,9 @@ make benchmark_full     # full: every tool, refreshes results.{json,md} (~60 min
 
 Where [admit](https://crates.io/crates/admit) is installed, the two timed modes run under it
 with the Makefile's `BENCHMARK_ADMIT_FLAGS` (a long timeout and a memory reservation), so a full
-run finishes and a run never starts short of memory.
+run finishes and a run never starts short of memory. They never use the
+[mbx](https://github.com/jdx/mr-boxington) build cache, which the Makefile uses for other targets where it is
+installed (`MBX_SHIM=` turns it off).
 
 ### Smoke mode (`make benchmark_smoke`)
 
