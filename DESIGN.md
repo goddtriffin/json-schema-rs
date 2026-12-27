@@ -4514,10 +4514,15 @@ as a separate document.
   when it has no target, while the document has dropped that ref. Rejected: holding a hidden keyword under an
   inert key. The reserved keys would grow to every keyword, and the converter would have to tell a hidden
   sibling from one the model means when it wraps the `$ref` in an `allOf`.
+- **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
+  so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
+  value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
+  conversion, which knows them all from the start, writes the result, since the definitions' names depend on
+  the order they are moved in. Rejected: one conversion for each link of the chain, which is quadratic.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword
-  it lands in (`upgrade::enter_named_values`). The hoister, `ref_tails` and the converter match a ref's
+  it lands in (`upgrade::follow_refs`). The hoister, `ref_tails` and the converter match a ref's
   pointer against the end of a keyword's location (`RefPointers`), which covers every exact match, so whatever
   the renaming walks enter, the converter enters as well. Rejected: matching by the end of the location in the
   renaming walks too. They run before the schema moves under `$defs`, so the same ref matches other keywords
