@@ -354,8 +354,12 @@ fn message(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{json_schema_to_rust_impl, manifest_relative, retrieved_path};
+    use super::{code, json_schema_to_rust_impl, manifest_relative, retrieved_path};
+    use crate::deserialize::expand_deserialize;
+    use json_schema_rs::diagnostics;
+    use json_schema_rs_reverse_core::codes;
     use proc_macro2::TokenStream;
+    use quote::ToTokens as _;
     use std::path::Path;
     use std::str::FromStr;
 
@@ -373,6 +377,73 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The codes, each once in a row, of the errors this crate's `Deserialize` and `json_schema_to_rust!` report for the Rust file
+    /// `source`.
+    fn source_codes(source: &str) -> Vec<String> {
+        let file: syn::File = syn::parse_file(source).expect("an example is Rust");
+        let mut found: Vec<String> = Vec::new();
+        for item in file.items {
+            let expanded: syn::Result<TokenStream> = match item {
+                syn::Item::Macro(item) if item.mac.path.is_ident("json_schema_to_rust") => {
+                    json_schema_to_rust_impl(item.mac.tokens).map_err(|error| {
+                        codes::coded(error, code(diagnostics::INVALID_MACRO_INPUT))
+                    })
+                }
+                item => syn::parse2::<syn::DeriveInput>(item.into_token_stream())
+                    .and_then(|input: syn::DeriveInput| {
+                        let derives: bool = input.attrs.iter().any(|attr: &syn::Attribute| {
+                            attr.path().is_ident("derive")
+                                && attr
+                                    .parse_args::<syn::Path>()
+                                    .is_ok_and(|path: syn::Path| path.is_ident("Deserialize"))
+                        });
+                        if derives {
+                            expand_deserialize(&input)
+                        } else {
+                            Ok(TokenStream::new())
+                        }
+                    })
+                    .map_err(|error| codes::coded(error, codes::INVALID_ATTRIBUTE)),
+            };
+            if let Err(errors) = expanded {
+                found.extend(errors.into_iter().map(|error: syn::Error| {
+                    codes::split(&error.to_string()).map_or_else(
+                        || format!("no code: {error}"),
+                        |(number, _): (u16, &str)| format!("JSRS{number:05}"),
+                    )
+                }));
+            }
+        }
+        found.dedup();
+        found
+    }
+
+    /// The registry's Rust examples of this crate's compile errors: the CLI's tests run the others
+    /// (reverse codegen's).
+    #[test]
+    fn registry_examples_report_their_diagnostic_and_their_fix_does_not() {
+        let mut expected: Vec<(&str, Vec<String>, Vec<String>)> = Vec::new();
+        let mut actual: Vec<(&str, Vec<String>, Vec<String>)> = Vec::new();
+        for diagnostic in diagnostics::ALL {
+            if diagnostic.area == diagnostics::Area::ReverseCodegen {
+                continue;
+            }
+            if let Some(diagnostics::Example::Rust { failing, fixed, .. }) = diagnostic.example() {
+                expected.push((
+                    diagnostic.code,
+                    vec![diagnostic.code.to_string()],
+                    Vec::new(),
+                ));
+                actual.push((diagnostic.code, source_codes(failing), source_codes(fixed)));
+            }
+        }
+        assert!(
+            !expected.is_empty(),
+            "the registry has examples of this crate's errors"
+        );
+        assert_eq!(expected, actual);
     }
 
     #[test]

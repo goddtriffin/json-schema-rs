@@ -5972,13 +5972,26 @@ Every error and warning the library, the CLI and the playground report has an en
   `error[CODE] name: schema: <message>`.
 - **The playground** shows each problem's code and name before its message, linked to its page; its
   report JSON carries `code` and `name`.
-- **Entries can carry a fix and an example.** `Diagnostic::fix` is a sentence or two on how to fix it;
-  `Diagnostic::example` is an input that reports it and the same input fixed (`Example::Schema`, or
-  `Example::Instance` with its schema, or `Example::InstanceText` for an instance refused while its text is
-  read, with `reject_duplicate_keys` on). Both are optional: an entry gets them when a short, true one
-  exists. A test runs every example through the library and checks that the failing input reports the
-  entry and the fixed one reports neither it nor any error, so the website never shows an example that
-  stopped working.
+- **Every entry says how to fix it, and most show it.** `Diagnostic::fix` is a sentence or two on what to change,
+  or on what to do instead when the input is not at fault (a bug, a full disk). The registry does not compile an
+  entry without one. `Diagnostic::example` is an input that reports the entry and the same input fixed, of the
+  kind the reader has in front of them: `Example::Schema`; `Example::Instance` with its schema (or
+  `Example::InstanceText`, for an instance refused while its text is read, with `reject_duplicate_keys` on);
+  `Example::Rust`; `Example::Command`, a `jsonschemars` command line and the files it reads, where the options are
+  at fault; and `Example::File`, one of those files, where the options only make the problem reachable.
+- **Every example is run.** The failing input reports its entry and nothing else, and the fixed one neither it nor
+  any error, so the website never shows an example that stopped working. The library's tests run schemas
+  and instances; the macro crate's run the Rust its derive and `json_schema_to_rust!` refuse; the CLI's run the
+  command lines and the Rust that reverse codegen reads, as the CLI always has `from-rust` and the library may not.
+- **An entry without an example is on a list with the reason** (`WITHOUT_EXAMPLE` in the registry's tests): it needs
+  a compiled program (its own calls, generated code at run time, custom keywords, a hand-written `ToJsonSchema` or
+  a transform), crates of two releases, a feature that is off by default, a retriever, the playground's page, or a
+  bug or missing Cargo; its input is too large to show or is not text; or it is the CLI's closing line. The test
+  fails for an entry in neither place and for one in both.
+- **Help text is not in a program that doesn't ask for it.** `Diagnostic` holds only what a message needs. Fixes and
+  examples are in a table of their own that only `fix`, `example` and the entry's serialization read, so the linker
+  drops it from the CLI, the playground's wasm and any program that only reports diagnostics. Rejected: fields of
+  `Diagnostic`, which put every text in each of them.
 - **Compile errors carry the label in their message** (goddtriffin/json-schema-rs#792): rustc prints
   `error: [JSRS05031] unknown-attribute-key: <message>`, so the severity is not repeated, and there is no
   link, which would add a line to every error. `json_schema_to_rust!` depends on the library and labels from

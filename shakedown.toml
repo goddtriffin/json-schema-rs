@@ -28,7 +28,12 @@ routes = [
   "/privacy",
   "/terms",
   "/diagnostics",
+  # One page per kind of example: an instance, a schema, Rust source, a command line and one of its files.
   "/diagnostics/jsrs04015-min-length",
+  "/diagnostics/jsrs02001-unknown-keyword",
+  "/diagnostics/jsrs05019-unknown-rust-type",
+  "/diagnostics/jsrs03014-unknown-replacement-target",
+  "/diagnostics/jsrs01025-openapi-reference-cycle",
 ]
 
 [smoke]
