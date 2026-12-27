@@ -643,6 +643,197 @@ mod compiled {
         fn a_marker_is_one_type_however_its_path_is_spelled() {
             assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
         }
+
+        mod nested {
+            use super::{ToJsonSchema, assert_parity};
+
+            compiled_and_text! {
+                SOURCE;
+                use std::hash::DefaultHasher as Renamed;
+                pub struct Plain;
+                pub type Alias = Plain;
+                pub const LENGTH: usize = 3;
+                pub struct Fixed<const N: usize>;
+                pub struct Borrowed<'a>(&'a u8);
+                #[derive(ToJsonSchema)]
+                pub struct Wrap<T> { t: T }
+                #[derive(ToJsonSchema)]
+                pub struct Paths {
+                    name: Wrap<std::marker::PhantomData<Vec<Plain>>>,
+                    path: Wrap<std::marker::PhantomData<Vec<self::Plain>>>,
+                    pointer: Wrap<std::marker::PhantomData<*const Plain>>,
+                    pointer_by_path: Wrap<std::marker::PhantomData<*const self::Plain>>,
+                    function: Wrap<std::marker::PhantomData<fn(Plain)>>,
+                    function_by_path: Wrap<std::marker::PhantomData<fn(self::Plain)>>,
+                    borrowing: Wrap<std::marker::PhantomData<fn(&str)>>,
+                    borrowing_by_name: Wrap<std::marker::PhantomData<for<'a> fn(&'a mut u8)>>,
+                    not_borrowing: Wrap<std::marker::PhantomData<fn(&'static str)>>,
+                    foreign_function: Wrap<std::marker::PhantomData<unsafe extern "C" fn()>>,
+                    key: Wrap<std::marker::PhantomData<std::collections::HashMap<Plain, u8>>>,
+                }
+                #[derive(ToJsonSchema)]
+                pub struct Aliases {
+                    name: Wrap<std::marker::PhantomData<Plain>>,
+                    alias: Wrap<std::marker::PhantomData<Alias>>,
+                    alias_in_vec: Wrap<std::marker::PhantomData<Vec<Alias>>>,
+                    renamed: Wrap<std::marker::PhantomData<Renamed>>,
+                    not_renamed: Wrap<std::marker::PhantomData<std::hash::DefaultHasher>>,
+                    by_module: Wrap<
+                        std::marker::PhantomData<std::collections::hash_map::DefaultHasher>
+                    >,
+                }
+                #[derive(ToJsonSchema)]
+                pub struct Arguments {
+                    text: Wrap<std::marker::PhantomData<&'static str>>,
+                    lifetime: Wrap<std::marker::PhantomData<Borrowed<'static>>>,
+                    named_length: Wrap<std::marker::PhantomData<Fixed<LENGTH>>>,
+                    length: Wrap<std::marker::PhantomData<Fixed<3>>>,
+                }
+                #[derive(ToJsonSchema)]
+                pub struct Marked<T> {
+                    list: Wrap<std::marker::PhantomData<Vec<T>>>,
+                    function: Wrap<std::marker::PhantomData<fn() -> T>>,
+                    owner: std::marker::PhantomData<T>,
+                }
+                #[derive(ToJsonSchema)]
+                pub struct Parameters {
+                    byte: Marked<u8>,
+                    text: Marked<String>,
+                    plain: Marked<Plain>,
+                }
+            }
+
+            #[test]
+            fn a_marker_is_one_type_however_the_paths_in_it_are_spelled() {
+                assert_parity::<Paths>(SOURCE, module_path!(), Some("Paths"));
+            }
+
+            #[test]
+            fn an_alias_or_renamed_import_in_a_marker_is_the_type_it_means() {
+                assert_parity::<Aliases>(SOURCE, module_path!(), Some("Aliases"));
+            }
+
+            #[test]
+            fn lifetimes_and_constants_in_a_marker_are_printed_as_the_compiler_prints_them() {
+                assert_parity::<Arguments>(SOURCE, module_path!(), Some("Arguments"));
+            }
+
+            #[test]
+            fn a_type_parameter_inside_a_marker_is_the_type_it_is_bound_to() {
+                assert_parity::<Parameters>(SOURCE, module_path!(), Some("Parameters"));
+            }
+        }
+
+        mod hashers {
+            use super::{ToJsonSchema, assert_parity};
+
+            compiled_and_text! {
+                SOURCE;
+                use std::collections::hash_map::RandomState as Renamed;
+                pub type Alias = std::hash::RandomState;
+                #[derive(ToJsonSchema)]
+                pub struct Wrap<T> { t: T }
+                #[derive(ToJsonSchema)]
+                pub struct Defaults {
+                    default: Wrap<std::collections::HashSet<u8>>,
+                    renamed: Wrap<std::collections::HashSet<u8, Renamed>>,
+                    alias: Wrap<std::collections::HashSet<u8, Alias>>,
+                    map: Wrap<std::collections::HashMap<String, u8, Renamed>>,
+                }
+                pub mod own {
+                    use super::ToJsonSchema;
+                    pub struct RandomState;
+                    #[derive(ToJsonSchema)]
+                    pub struct Own {
+                        default: super::Wrap<std::collections::HashSet<u8>>,
+                        own: super::Wrap<std::collections::HashSet<u8, RandomState>>,
+                    }
+                }
+            }
+
+            #[test]
+            fn the_default_hasher_under_another_name_is_left_out() {
+                assert_parity::<Defaults>(SOURCE, module_path!(), Some("Defaults"));
+            }
+
+            #[test]
+            fn a_type_of_the_file_named_as_the_default_hasher_is_a_hasher_of_its_own() {
+                assert_parity::<own::Own>(SOURCE, module_path!(), Some("own::Own"));
+            }
+        }
+
+        /// The names under `$defs` of the schema of `Holder`.
+        fn definitions(text: &str) -> Vec<String> {
+            super::super::schema_of(text, Some("Holder"))["$defs"]
+                .as_object()
+                .expect("definitions")
+                .keys()
+                .cloned()
+                .collect()
+        }
+
+        /// The derive gives one definition for each trait: `dyn_Tr0` and `dyn_Tr1`.
+        #[test]
+        fn trait_objects_written_in_two_places_are_two_types() {
+            let actual: Vec<String> = definitions(
+                "mod m { pub trait Tr {} pub type Alias = dyn Tr; }
+                 mod n { pub trait Tr {} pub type Alias = dyn Tr; }
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Holder {
+                     a: Wrap<std::marker::PhantomData<dyn m::Tr>>,
+                     b: Wrap<std::marker::PhantomData<m::Alias>>,
+                     c: Wrap<std::marker::PhantomData<n::Alias>>,
+                 }",
+            );
+            let expected: Vec<String> = vec![
+                "Wrap_for_PhantomData_for_dyn_Tr0".to_owned(),
+                "Wrap_for_PhantomData_for_dyn_Tr1".to_owned(),
+                "Wrap_for_PhantomData_for_dyn_Tr2".to_owned(),
+            ];
+            assert_eq!(expected, actual);
+        }
+
+        /// The derive names what `T::Out` is: `Wrap_for_PhantomData_for_String` and `…_u8`.
+        #[test]
+        fn an_associated_type_of_two_types_is_two_types() {
+            let actual: Vec<String> = definitions(
+                "trait Tr { type Out; }
+                 impl Tr for u8 { type Out = u8; }
+                 impl Tr for String { type Out = String; }
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Marked<T: Tr> {
+                     out: Wrap<std::marker::PhantomData<T::Out>>,
+                 }
+                 #[derive(ToJsonSchema)] struct Holder { a: Marked<u8>, b: Marked<String> }",
+            );
+            let expected: Vec<String> = vec![
+                "Marked_for_String".to_owned(),
+                "Marked_for_u8".to_owned(),
+                "Wrap_for_PhantomData_for_Out0".to_owned(),
+                "Wrap_for_PhantomData_for_Out1".to_owned(),
+            ];
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_type_of_another_file_is_one_type_by_each_path_and_apart_from_its_namesakes() {
+            let actual: Vec<String> = definitions(
+                "mod ids;
+                 mod keys;
+                 use ids::Id;
+                 #[derive(ToJsonSchema)] struct Wrap<T> { t: T }
+                 #[derive(ToJsonSchema)] struct Holder {
+                     name: Wrap<std::marker::PhantomData<Vec<Id>>>,
+                     path: Wrap<std::marker::PhantomData<Vec<crate::ids::Id>>>,
+                     other: Wrap<std::marker::PhantomData<Vec<keys::Id>>>,
+                 }",
+            );
+            let expected: Vec<String> = vec![
+                "Wrap_for_PhantomData_for_Vec_for_Id0".to_owned(),
+                "Wrap_for_PhantomData_for_Vec_for_Id1".to_owned(),
+            ];
+            assert_eq!(expected, actual);
+        }
     }
 
     mod std_types_by_path {

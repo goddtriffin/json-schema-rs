@@ -43,8 +43,13 @@ pub(super) enum Missing {
     /// No declaration or import gives it.
     #[default]
     Unknown,
-    /// It is in this module, whose items are in another file.
-    OtherFile(String),
+    /// It is in a module whose items are in another file.
+    OtherFile {
+        /// The module's name.
+        module: String,
+        /// Its own path, from the root of this file.
+        path: Vec<String>,
+    },
     /// This glob (`use other::*`) may give it, but what it imports is not in the file.
     Glob(String),
     /// It passes through more than [`USE_LIMIT`] `use`s.
@@ -625,17 +630,28 @@ impl<'f> Names<'f> {
                     },
                     name => match self.lookup_in(module, name, depth) {
                         Some(found) => found,
-                        None => {
-                            return Resolved::Missing(match self.other_file(module) {
-                                Some(module) => Missing::OtherFile(module),
-                                None => self.blind_glob(std::iter::once(module)),
-                            });
-                        }
+                        None => Resolved::Missing(match self.other_file(module) {
+                            Some(module_name) => Missing::OtherFile {
+                                module: module_name,
+                                path: self
+                                    .file
+                                    .scope_path(module)
+                                    .into_iter()
+                                    .map(unraw)
+                                    .chain([name.to_owned()])
+                                    .collect(),
+                            },
+                            None => self.blind_glob(std::iter::once(module)),
+                        }),
                     },
                 },
                 Resolved::Extern(mut path) => {
                     path.push(segment.to_owned());
                     Resolved::Extern(path)
+                }
+                Resolved::Missing(Missing::OtherFile { module, mut path }) => {
+                    path.push(segment.to_owned());
+                    Resolved::Missing(Missing::OtherFile { module, path })
                 }
                 Resolved::Missing(_) => return at,
                 Resolved::Item(_)
@@ -985,7 +1001,7 @@ impl<'f> Names<'f> {
 }
 
 /// A crate path with `core` and `alloc` read as `std`.
-fn normalized(path: &[String]) -> Vec<String> {
+pub(super) fn normalized(path: &[String]) -> Vec<String> {
     let mut path: Vec<String> = path.to_vec();
     if let Some(first) = path.first_mut()
         && matches!(first.as_str(), "core" | "alloc")

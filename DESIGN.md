@@ -5723,13 +5723,15 @@ dialect and setting.
 - **Identity as the compiler would print it.** A type's `schema_id` is the derive's: `module_path::Name`,
   with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
   `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
-  reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
-  are not lowered, since they may be types with no schema: a plain path to a type of the file or
-  of the table takes that type's full path, so `Plain` and `self::Plain` are one type. Anything else keeps
-  its written text without `r#`: an argument that is more than a plain path (`Vec<Plain>`), a type alias,
-  a lifetime, a const parameter, and a std or external type not in the table. `generic_name` cuts every
-  path to its last segment, so the text mostly gives the derive's name; it differs where only the text
-  shows (an alias's own name, two spellings of one `Vec<Plain>` as two definitions).
+  reference's lifetime dropped). Arguments that never reach a schema (a hasher,
+  a `PhantomData` marker, a time zone) may be types with no schema, so the ordinary resolver lowers them for
+  their name only: through aliases, imports and generic arguments, but not into a type's body, and with no
+  need of a derive. A type that only the compiler can name (`dyn` and `impl` types, associated types,
+  a `bool` or `char` const argument, macros, a type a glob of another file gives) keeps its written text. A
+  number that `generic_name` leaves out tells apart the same text in another scope or for other arguments:
+  two types are never one definition, but one type written in two places may be two, and an associated type
+  is named as written (`Out`). So may a std or external type that is not in the table when it is
+  imported by two paths.
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,

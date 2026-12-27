@@ -591,6 +591,45 @@ struct Defaulted {
     mapped: Page<std::collections::HashMap<String, u8>>,
 }
 
+type OtherName = NoSchema;
+type Callback = fn(OtherName) -> u8;
+const LENGTH: usize = 3;
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct Markers {
+    name: Wrapper<PhantomData<Vec<NoSchema>>>,
+    path: Wrapper<PhantomData<Vec<self::NoSchema>>>,
+    alias: Wrapper<PhantomData<OtherName>>,
+    text: Wrapper<PhantomData<&'static str>>,
+    length: Wrapper<PhantomData<[NoSchema; LENGTH]>>,
+    lifetime: Wrapper<PhantomData<Borrowed<'static>>>,
+    function: Wrapper<PhantomData<Callback>>,
+    hasher: Wrapper<std::collections::HashSet<u8, std::collections::hash_map::RandomState>>,
+}
+
+#[test]
+fn a_marker_is_named_by_the_type_it_means() {
+    let document: Value = document::<Markers>();
+    let expected: Vec<&str> = vec![
+        "Wrapper_for_HashSet_for_u8",
+        "Wrapper_for_PhantomData_for_Array_of_NoSchema_and_3",
+        "Wrapper_for_PhantomData_for_Borrowed_for_",
+        "Wrapper_for_PhantomData_for_NoSchema",
+        "Wrapper_for_PhantomData_for_Vec_for_NoSchema",
+        "Wrapper_for_PhantomData_for_fnTuple_of_NoSchema_u8",
+        "Wrapper_for_PhantomData_for_str",
+    ];
+    let mut actual: Vec<&str> = document["$defs"]
+        .as_object()
+        .expect("$defs")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(expected, actual);
+}
+
 /// Names come from rustc's `type_name`, which leaves out defaulted generic arguments: `Def<u8, 3>`
 /// is `Def` and `Page<HashMap<String, u8>>` has no `RandomState` in it. Pinned so a change in
 /// rustc fails here.
