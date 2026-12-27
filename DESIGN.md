@@ -4271,6 +4271,13 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
 - **A raw identifier is named without its `r#`**, which only Rust syntax needs: `struct r#type` is
   `$defs/type`, as a field `r#type` is the property `type` and as `type_name` prints it in a generic's
   arguments. The identity keeps the `r#` that `module_path!()` keeps; it only orders entries.
+- **`#[json_schema(rename = "T")]` replaces the Rust name** in `$defs`. The identity stays, so two types
+  with one name still get two entries. A generic type keeps its arguments: `rename = "Paged"` on `Page<T>`
+  gives `Paged_for_User`, since a name without them would give every instantiation the same one. A `from` or
+  `try_from` type has no definition to name, so there it is an error.
+- **`#[json_schema(inline)]` writes one type in place at each use**, as `inline_subschemas` does for every
+  type, with the same limits: a recursive type keeps its definition. With `id` it is an error, since a
+  resource is always referred to by its URI.
 - **Collision rule.** A name used once stays bare; when several entries share it, **every** one is suffixed
   (`Config0`, `Config1`) in identity order, skipping a suffixed name already taken. Nothing is first-wins and
   no schema is dropped.
@@ -5100,6 +5107,9 @@ draft 7. The derive emits none of them.
   URI must be absolute.
 - **`number_formats`** is written only by `json_schema_with` (a standalone number `json_schema()` has no
   generator). In the OpenAPI mapping `u64` has no format: OpenAPI defines no unsigned 64-bit one.
+- **`untagged_enum_variant_titles`** gives each untagged branch the variant's serde name as `title`, for tools
+  that name a union's members after it. The JSON does not hold the name, so it is off by default. A branch
+  that has a title keeps it. A branch that is a `$ref` gets the title beside it.
 
 #### Transforms
 
@@ -5592,6 +5602,14 @@ Serde's representations, variants in declaration order.
   other key for a `#[serde(other)]` variant) and holding `null` or `{}`. Elsewhere it is the string only (see
   *Adjacent tag as `{"Name": null}`* below). A tagged object
   accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
+- **`#[json_schema(repr)]`** describes an enum read and written by the `serde_repr` crate: the integers of
+  its variants, `{"type": "integer", "enum": [1, 2]}`. It is a key and not the default, because serde's own
+  derive writes the names of a `#[repr(u8)]` enum, and a derive cannot see which other derives the type has.
+  The integers are the discriminants, counted as Rust counts them, so `value` does not apply. What
+  `serde_repr` does not read is an error (`invalid-repr`): no `#[repr(<integer>)]`, a variant with fields, no
+  variants. So is a `#[serde(...)]` attribute, which `serde_repr` ignores, and its one exception,
+  `#[serde(other)]`, which makes every integer valid. A 128-bit `repr` is an error too: the model holds
+  integers of at most 64 bits.
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
   payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
@@ -5725,6 +5743,28 @@ Serde's representations, variants in declaration order.
 - **Checked by syntax, not by use**: a field serde skips or a `from` type's field is checked like any other,
   so a typo fails even where it would have no effect today. The `Deserialize` derive shares the attribute,
   reads only `crate` and leaves the rest to `ToJsonSchema`, since a type usually derives both.
+
+### Annotations and extra keywords
+
+`example`, `extend` and `deprecated` go on a struct, an enum or a named field.
+
+- **`example = <JSON literal>`** adds one entry to `examples`; repeat it for more. A field's list replaces the
+  one its type has. An example is not checked against the schema.
+- **`extend("name" = <JSON literal>, ...)`** writes keywords into the schema as given. A keyword the schema
+  has is replaced whole: `extend("minimum" = 1)` on a `u8` replaces its `minimum`, and `extend("properties" =
+  {})` drops every property. Rejected: merging (each keyword would need its own rule), and an error (changing
+  a keyword is a common reason to use `extend`). Nothing checks the result, as with `transform`, so `extend`
+  can make a schema that serde does not follow. A name given twice is an error.
+- **Rust's `#[deprecated]` gives `deprecated: true`**, as `#[json_schema(deprecated)]` does: forward codegen
+  writes the attribute for the keyword, so reading it gives the schema back.
+  `#[json_schema(deprecated = false)]` leaves it out. A variant's `#[deprecated]` is not read: a unit variant
+  is one value of an `enum` list, which has no place for an annotation. Nor is one on a tuple field, a
+  flattened field, or a `from` or `try_from` type.
+- **Order**: the other keys, then `deprecated`, `example` and `extend`, then `transform`, so `extend` wins over
+  `example` and a transform sees all of them.
+- **Merged into another object** (`#[serde(flatten)]`, an internally tagged payload), a type's `examples` and
+  `deprecated` are left out: they are about the whole value, and the merged object is another one. Its
+  `extend` keywords stay. On a flattened field, `example` and `extend` are errors, as `transform` is.
 
 ### `macro_rules!` fragments and `#[serde]` values
 

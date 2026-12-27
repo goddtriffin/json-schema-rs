@@ -203,6 +203,10 @@ pub struct ReverseCodeGenSettings {
     /// The `format` number types carry. `None` writes none.
     pub number_formats: Option<NumberFormats>,
 
+    /// Give each branch of an untagged enum, and of a `#[serde(untagged)]` variant, the variant's
+    /// serde name as its `title`. A branch that has a title keeps it.
+    pub untagged_enum_variant_titles: bool,
+
     /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
     /// document in the target dialect, once on the root (its definitions taken out) and once
     /// on each definition (those nested in a schema resource too). They change what
@@ -275,6 +279,13 @@ impl ReverseCodeGenSettingsBuilder {
         self
     }
 
+    /// Sets [`ReverseCodeGenSettings::untagged_enum_variant_titles`].
+    #[must_use]
+    pub fn untagged_enum_variant_titles(mut self, value: bool) -> Self {
+        self.settings.untagged_enum_variant_titles = value;
+        self
+    }
+
     /// Appends `transform` to [`ReverseCodeGenSettings::transforms`].
     #[must_use]
     pub fn transform(mut self, transform: impl GenTransform) -> Self {
@@ -312,6 +323,7 @@ mod tests {
                 inline_subschemas: true,
                 meta_schema: MetaSchema::Omit,
                 number_formats: Some(NumberFormats::OpenApi),
+                untagged_enum_variant_titles: true,
                 transforms: vec![Box::new(RemoveRefSiblings)],
             }
         );
@@ -323,6 +335,7 @@ mod tests {
                 .inline_subschemas(true)
                 .meta_schema(MetaSchema::Omit)
                 .number_formats(NumberFormats::OpenApi)
+                .untagged_enum_variant_titles(true)
                 .transform(RemoveRefSiblings)
                 .build()
         );

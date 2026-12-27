@@ -265,6 +265,16 @@ pub fn standalone_schema<T: ToJsonSchema + ?Sized>() -> ReverseCodeGenResult {
     function()
 }
 
+/// [`generic_name`] of a type with `#[json_schema(rename = "...")]`: `rename` in place of the
+/// type's own name (`Page<User>` renamed `Paged` is `Paged_for_User`).
+#[must_use]
+pub fn renamed_generic_name(rename: &str, type_name: &str) -> String {
+    let arguments: usize = type_name.find('<').unwrap_or(type_name.len());
+    let own: String = generic_name(&type_name[..arguments]);
+    let name: String = generic_name(type_name);
+    format!("{rename}{}", name.strip_prefix(&own).unwrap_or(&name))
+}
+
 /// The preferred `$defs` key of one instantiation of a derived generic type, from its
 /// [`std::any::type_name`]: each path is cut to its last segment, and the arguments are spelled
 /// out as schemars spells them (`Page<User>` is `Page_for_User`, `Pair<A, B>` is
@@ -535,6 +545,59 @@ impl DefaultLiteral<'_> {
     }
 }
 
+/// The keywords `deprecated`, `example` and `extend` set on a type or a field.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtraKeywords {
+    /// Sets `deprecated: true`.
+    pub deprecated: bool,
+    /// Each `#[json_schema(example = ...)]`, in order: `examples`.
+    pub examples: Vec<serde_json::Value>,
+    /// Each keyword of `#[json_schema(extend(...))]` and its value.
+    pub extend: Vec<(String, serde_json::Value)>,
+}
+
+/// Where the [`ExtraKeywords`] of a type or a field come from.
+#[derive(Debug, Clone, Copy)]
+pub enum Extras<'a> {
+    /// Built by a function (the derive's).
+    Built(fn() -> ExtraKeywords),
+    /// Built already.
+    Held(&'a ExtraKeywords),
+}
+
+/// `schema` with `extras` on top. `deprecated` and `examples` replace what the schema has, then
+/// each keyword of `extend` replaces the one of its name, whatever wrote it. A result that does
+/// not read as a schema is a [`ReverseCodeGenError::InvalidSchema`] reported to `generator`, and
+/// the schema is kept without `extend`.
+pub fn annotated(
+    generator: &mut SchemaGenerator,
+    mut schema: JsonSchema,
+    extras: Extras<'_>,
+) -> JsonSchema {
+    let ExtraKeywords {
+        deprecated,
+        examples,
+        extend,
+    } = match extras {
+        Extras::Built(build) => build(),
+        Extras::Held(held) => held.clone(),
+    };
+    if deprecated {
+        schema.deprecated = Some(true);
+    }
+    if !examples.is_empty() {
+        schema.examples = Some(examples);
+    }
+    if extend.is_empty() {
+        return schema;
+    }
+    transformed(generator, schema, &mut |value: &mut serde_json::Value| {
+        if let Some(object) = value.as_object_mut() {
+            object.extend(extend.clone());
+        }
+    })
+}
+
 /// How serde reads a field as an element of a positional sequence, where it cannot be absent
 /// except at the end.
 #[derive(Debug, Clone, Copy)]
@@ -594,6 +657,8 @@ pub struct FieldSpec<'a> {
     /// `#[json_schema(default = ...)]`: replaces the type's `default` (a non-finite float
     /// literal removes it).
     pub default: Option<DefaultLiteral<'a>>,
+    /// `#[json_schema(example = ..., extend(...))]` (see [`annotated`]).
+    pub extras: Option<Extras<'a>>,
     /// `#[json_schema(transform = expr)]`: runs `expr` on the field's schema (see
     /// [`transformed`]) after every other attribute.
     pub transform: Option<TransformFn>,
@@ -625,6 +690,7 @@ impl FieldSpec<'_> {
         pattern: None,
         deprecated: false,
         default: None,
+        extras: None,
         transform: None,
     };
 }
@@ -706,6 +772,9 @@ pub fn object_properties(
         schema.deprecated = field.deprecated.then_some(true).or(schema.deprecated);
         if let Some(default) = field.default {
             schema.default_value = default.to_value();
+        }
+        if let Some(extras) = field.extras {
+            schema = annotated(generator, schema, extras);
         }
         if let Some(transform) = field.transform {
             schema = transform(generator, schema);
@@ -3665,22 +3734,15 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec<'_>) -> Json
         };
         branch.description = doc_description(variant.doc).or(branch.description);
         if variant.untagged || matches!(spec.tagging, Tagging::Untagged { .. }) {
+            if generator.settings.untagged_enum_variant_titles && branch.title.is_none() {
+                branch.title = Some(variant.name.to_string());
+            }
             untagged.push(Schema::from(branch));
         } else {
             tagged.push(Schema::from(branch));
         }
     }
-    if !unit_names.is_empty() {
-        tagged.insert(0, Schema::from(string_values(unit_names)));
-    }
-    let tagged: Option<Schema> = match tagged.len() {
-        0 => None,
-        1 => tagged.pop(),
-        _ => Some(Schema::from(JsonSchema {
-            one_of: Some(tagged),
-            ..JsonSchema::default()
-        })),
-    };
+    let tagged: Option<Schema> = tagged_branches(tagged, unit_names);
     let mut branches: Vec<Schema> = tagged.into_iter().chain(untagged).collect();
     let (untagged_enum, one_of, flatten_single_entry): (bool, bool, bool) = match spec.tagging {
         Tagging::Untagged {
@@ -3727,6 +3789,22 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec<'_>) -> Json
             any_of: Some(branches),
             ..JsonSchema::default()
         }
+    }
+}
+
+/// The tagged variants' branches as one schema, if there are any: `unit_names`' shared branch, then
+/// `tagged`, under a `oneOf` when there is more than one.
+fn tagged_branches(mut tagged: Vec<Schema>, unit_names: Vec<serde_json::Value>) -> Option<Schema> {
+    if !unit_names.is_empty() {
+        tagged.insert(0, Schema::from(string_values(unit_names)));
+    }
+    match tagged.len() {
+        0 => None,
+        1 => tagged.pop(),
+        _ => Some(Schema::from(JsonSchema {
+            one_of: Some(tagged),
+            ..JsonSchema::default()
+        })),
     }
 }
 
@@ -4092,6 +4170,7 @@ fn internal_branch(
                     title: payload.title,
                     description: payload.description,
                     comment: payload.comment,
+                    extensions: payload.extensions,
                     ..JsonSchema::default()
                 }
             } else if is_plain_object(&payload) {
@@ -4139,12 +4218,13 @@ fn internal_branch(
 }
 
 /// Whether `schema` is the schema of a unit type ([`unit_schema`], [`unit_struct_schema`]) and
-/// nothing else but annotations.
+/// nothing else but annotations and keywords the model does not read.
 fn is_unit(schema: &JsonSchema) -> bool {
     let bare: JsonSchema = JsonSchema {
         title: None,
         description: None,
         comment: None,
+        extensions: BTreeMap::default(),
         ..schema.clone()
     };
     [null_unit(), buffered_unit(), buffered_unit_struct()].contains(&bare)
@@ -4372,6 +4452,33 @@ pub fn value_enum_schema(
     }
 }
 
+/// The schema of an enum with `#[json_schema(repr)]`: the integers `values`, its variants'
+/// discriminants, as `enum` (`const` for one), with the annotations `container`.
+#[must_use]
+pub fn repr_enum_schema(container: &ContainerSpec<'_>, values: &[i128]) -> JsonSchema {
+    let mut numbers: Vec<serde_json::Value> = values
+        .iter()
+        .filter_map(|&value: &i128| {
+            // The reader takes a `repr` of at most 64 bits.
+            u64::try_from(value)
+                .map(serde_json::Value::from)
+                .or_else(|_| i64::try_from(value).map(serde_json::Value::from))
+                .ok()
+        })
+        .collect();
+    let (enum_values, const_value) = if numbers.len() == 1 {
+        (None, numbers.pop())
+    } else {
+        (Some(numbers), None)
+    };
+    container.apply(JsonSchema {
+        type_: Some(JsonType::Integer.into()),
+        enum_values,
+        const_value,
+        ..JsonSchema::default()
+    })
+}
+
 /// The root document of a type: its `json_schema_root` from a default generator.
 ///
 /// # Errors
@@ -4416,6 +4523,32 @@ pub fn named_schema(
         Some(id) => generator.derived_resource_subschema(schema_id, name, id, body),
         None => generator.named_subschema(schema_id, name, body),
     }
+}
+
+/// [`named_schema`] of a type with `#[json_schema(inline)]`: its body, written where it is used.
+/// Only a type that refers back to itself has a definition, as under
+/// [`ReverseCodeGenSettings::inline_subschemas`](super::ReverseCodeGenSettings::inline_subschemas).
+pub fn inlined_schema(
+    generator: &mut SchemaGenerator,
+    schema_id: &str,
+    name: impl DefinitionName,
+    body: impl Fn(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    generator.named_subschema_inlined(schema_id, name, true, body)
+}
+
+/// [`named_flattened`] of a type with `#[json_schema(inline)]`: an internally tagged variant
+/// that holds it does not share its payload through a definition either.
+pub fn inlined_flattened(
+    generator: &mut SchemaGenerator,
+    schema_id: &str,
+    name: impl DefinitionName,
+    flattened: impl FnOnce(&mut SchemaGenerator) -> JsonSchema,
+    with: impl FnOnce(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    let schema: JsonSchema = named_flattened(generator, schema_id, name, flattened, with);
+    generator.inlined_name = None;
+    schema
 }
 
 /// The schema serde reads the named type `schema_id` as under `#[serde(flatten)]`: `flattened`
@@ -4657,6 +4790,7 @@ mod tests {
         pattern: None,
         deprecated: false,
         default: None,
+        extras: None,
         transform: None,
     };
 

@@ -107,7 +107,10 @@
 //! (default `::json_schema_rs`), and `bound`, where predicates that replace the inferred `T:
 //! ToJsonSchema` bounds of a generic type (each type parameter the schema reads; a skipped field, a
 //! `schema_with` field or `PhantomData<T>` reads none). Each instantiation of a generic type is a
-//! definition of its own, named schemars-style, using Rust type names (`Page_for_User`). A key the
+//! definition of its own, named schemars-style, using Rust type names (`Page_for_User`). `rename`
+//! sets a type's name in `$defs` and `inline` writes it in place at each use; `example`, `extend` and
+//! `deprecated` (also Rust's `#[deprecated]`) add keywords to a type or a named field; `repr`
+//! describes an enum that `serde_repr` reads as its integers. A key the
 //! derive does not take where it is written (on the container, a field or a variant), a key given
 //! twice, or a value of the wrong type is a compile error at that key or value, which lists the
 //! keys that position takes and suggests the nearest.

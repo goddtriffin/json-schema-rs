@@ -2373,6 +2373,24 @@ enum Shape {
     MACRO_VERSION_MISMATCH: "JSRS05040", "macro-version-mismatch", Error, Active,
         "`json-schema-rs-macro` and `json-schema-rs` are different releases.",
         fix: "Pin both crates to the same exact version with `=` in `Cargo.toml`.";
+    INVALID_REPR: "JSRS05041", "invalid-repr", Error, Active,
+        "`#[json_schema(repr)]` is on an enum that `serde_repr` does not read as its integers.",
+        fix: "Give the enum a `#[repr(...)]` with an integer type of at most 64 bits, unit variants only and no serde attribute, or remove `repr`.",
+        example: Example::Rust {
+            failing: "#[derive(ToJsonSchema)]
+#[json_schema(repr)]
+enum Level {
+    Low = 1,
+    High = 2,
+}",
+            fixed: "#[derive(ToJsonSchema)]
+#[json_schema(repr)]
+#[repr(u8)]
+enum Level {
+    Low = 1,
+    High = 2,
+}",
+        };
 
     // 06 $ref
     RETRIEVAL_DISABLED: "JSRS06001", "retrieval-disabled", Error, Active,

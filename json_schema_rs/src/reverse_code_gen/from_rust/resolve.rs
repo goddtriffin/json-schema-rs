@@ -18,14 +18,15 @@ use super::names::{
 };
 use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
-    self, AdjacentContent, FlattenedKeys, LeafVTable, NumberLiteral, Positional, Tagging,
+    self, AdjacentContent, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral, Positional,
+    Tagging,
 };
 use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
-    Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue, FieldModel,
-    NewtypeModel, NumericLiteral, ObjectModel, ReadsAbsent, Required, SchemaOf,
-    Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantModel,
-    VariantReads, VariantShape,
+    Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
+    ExtraKeywords as ModelExtras, FieldModel, NewtypeModel, NumericLiteral, ObjectModel,
+    ReadsAbsent, ReprValue, Required, SchemaOf, Tagging as ModelTagging, TakenKeys, TypeModel,
+    TypeRef, VariantClosure, VariantModel, VariantReads, VariantShape,
 };
 use json_schema_rs_reverse_core::reader::read_source_model;
 use json_schema_rs_reverse_core::source::{
@@ -1820,6 +1821,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 unraw(ident)
             },
             resource_id: None,
+            inline: false,
             body: DefBody::Pending,
         });
         self.queue.push_back(Pending {
@@ -2036,7 +2038,25 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         };
         let env: &Env = &pending.env;
         let at: Span = model.ident.span();
-        let (body, resource_id): (DefBody, Option<String>) = match &model.body {
+        let (body, resource_id): (DefBody, Option<String>) = self.def_body(&model.body, env, at);
+        let def: &mut Def = &mut self.graph.defs[pending.def];
+        def.body = body;
+        def.resource_id = resource_id;
+        if let Some(container) = model.body.container() {
+            def.inline = container.inline;
+            if let Some(rename) = &container.rename {
+                def.name = if pending.env.params.is_empty() {
+                    rename.clone()
+                } else {
+                    derive_support::renamed_generic_name(rename, def.self_id)
+                };
+            }
+        }
+    }
+
+    /// A derived type's body and resource id.
+    fn def_body(&mut self, body: &Body<'_>, env: &Env, at: Span) -> (DefBody, Option<String>) {
+        match body {
             Body::Forwarded(ty) => (DefBody::Forwarded(self.lower_parsed(ty, at, env)), None),
             Body::Newtype(newtype) => self.newtype(newtype, env),
             Body::Object {
@@ -2080,6 +2100,15 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 let container: LContainer = self.container(container);
                 let id: Option<String> = container.id.clone();
                 (DefBody::Unit { container }, id)
+            }
+            Body::Repr { container, values } => {
+                let container: LContainer = self.container(container);
+                let id: Option<String> = container.id.clone();
+                let values: Vec<i128> = values
+                    .iter()
+                    .filter_map(|value: &ReprValue<'_>| self.discriminant(value))
+                    .collect();
+                (DefBody::Repr { container, values }, id)
             }
             Body::ValueEnum {
                 container,
@@ -2125,10 +2154,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     id,
                 )
             }
-        };
-        let def: &mut Def = &mut self.graph.defs[pending.def];
-        def.body = body;
-        def.resource_id = resource_id;
+        }
     }
 
     /// A newtype struct's body and resource id.
@@ -2212,6 +2238,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if let Some(transform) = &container.transform {
             self.transform_error(transform);
         }
+        let extras: Option<ExtraKeywords> = self.extras(&container.extras);
         LContainer {
             title: container.title.clone(),
             description: match &container.description {
@@ -2223,7 +2250,52 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             },
             comment: container.comment.clone(),
             id: container.id.clone(),
+            flattened_extras: extras.as_ref().and_then(|extras: &ExtraKeywords| {
+                (!extras.extend.is_empty()).then(|| ExtraKeywords {
+                    extend: extras.extend.clone(),
+                    ..ExtraKeywords::default()
+                })
+            }),
+            extras,
         }
+    }
+
+    /// The keywords `example` and `extend` add, with a container's `deprecated`, if any.
+    fn extras(&mut self, extras: &ModelExtras) -> Option<ExtraKeywords> {
+        (!extras.is_empty()).then(|| ExtraKeywords {
+            deprecated: extras.deprecated,
+            examples: extras
+                .examples
+                .iter()
+                .map(|tokens: &TokenStream| self.json(tokens, "example"))
+                .collect(),
+            extend: extras
+                .extend
+                .iter()
+                .map(|(key, tokens)| (key.value(), self.json(tokens, "extend")))
+                .collect(),
+        })
+    }
+
+    /// A variant's discriminant, or a report that its expression is no integer literal.
+    fn discriminant(&mut self, value: &ReprValue<'_>) -> Option<i128> {
+        if value.value.is_none() {
+            let variant: &syn::Variant = value.variant;
+            self.report(
+                DiagnosticKind::Macro,
+                variant.discriminant.as_ref().map_or_else(
+                    || variant.ident.span(),
+                    |(_, expr): &(syn::Token![=], Expr)| expr.span(),
+                ),
+                format!(
+                    "the discriminant of `{}` follows from a Rust expression, which only compiled \
+                     code can evaluate",
+                    variant.ident
+                ),
+                Some("write the discriminant as an integer literal"),
+            );
+        }
+        value.value
     }
 
     /// A struct's or struct variant's fields.
@@ -2313,6 +2385,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     DefaultValue::Bool(lit) => LDefault::Bool(lit.value),
                     DefaultValue::Number(literal) => LDefault::Number(number(literal)),
                 }),
+            extras: self.extras(&field.extras),
         }
     }
 
@@ -2470,22 +2543,20 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     fn value(&mut self, value: &EnumValue) -> LValue {
         match value {
             EnumValue::Name(lit) => LValue::Name(lit.value()),
-            EnumValue::Json(tokens) => {
-                let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-                let mut at: usize = 0;
-                match json_value(&trees, &mut at, 0) {
-                    Ok(value) if at == trees.len() => LValue::Json(value),
-                    Ok(_) => {
-                        self.value_error(trees[at].span());
-                        LValue::Json(Value::Null)
-                    }
-                    Err(span) => {
-                        self.value_error(span.unwrap_or_else(|| tokens.span()));
-                        LValue::Json(Value::Null)
-                    }
-                }
-            }
+            EnumValue::Json(tokens) => LValue::Json(self.json(tokens, "value")),
         }
+    }
+
+    /// The JSON literal `tokens` of the attribute `key`; `null`, reported, for anything else.
+    fn json(&mut self, tokens: &TokenStream, key: &str) -> Value {
+        let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+        let mut at: usize = 0;
+        match json_value(&trees, &mut at, 0) {
+            Ok(value) if at == trees.len() => return value,
+            Ok(_) => self.value_error(trees[at].span(), key),
+            Err(span) => self.value_error(span.unwrap_or_else(|| tokens.span()), key),
+        }
+        Value::Null
     }
 
     /// Reports a `#[json_schema(transform = expr)]`, whose Rust code rewrites the schema.
@@ -2501,13 +2572,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         );
     }
 
-    /// Reports a `value = ...` that is not a JSON literal.
-    fn value_error(&mut self, span: Span) {
+    /// Reports a value of the attribute `key` that is not a JSON literal.
+    fn value_error(&mut self, span: Span, key: &str) {
         self.report(
             DiagnosticKind::Macro,
             span,
-            "this `value` holds a Rust expression, which only compiled code can evaluate"
-                .to_owned(),
+            format!("this `{key}` holds a Rust expression, which only compiled code can evaluate"),
             Some("write the value as a JSON literal (`\"text\"`, `1`, `true`, `null`, `[..]`, `{..}`)"),
         );
     }

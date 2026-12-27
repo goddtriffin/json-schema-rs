@@ -20859,6 +20859,7 @@ mod tests {
             pattern: None,
             deprecated: false,
             default: None,
+            extras: None,
             transform: None,
         }
     }

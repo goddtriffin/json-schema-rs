@@ -12,9 +12,9 @@ use crate::codes::{self, Code};
 use crate::depth;
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
-    EnumValue, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel, Positional,
-    ReadsAbsent, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure,
-    VariantKeys, VariantModel, VariantReads, VariantShape,
+    EnumValue, ExtraKeywords, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel,
+    Positional, ReadsAbsent, ReprValue, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef,
+    VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape,
 };
 use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
@@ -120,29 +120,57 @@ enum ValueKind {
     Number,
     /// `key = <literal>`, a string, boolean, integer or float literal.
     Default,
-    /// `key = <JSON literal>`, read by [`variant_value_tokens`].
+    /// `key = <JSON literal>` (see [`JsonSchemaMeta`]).
     Json,
+    /// `key("name" = <JSON literal>, ...)` (see [`extend_entries`]).
+    Extend,
     /// `key = <expression>`, not a string literal: a transform (see [`transform_value`]).
     Transform,
 }
 
-const CONTAINER_KEYS: [(&str, ValueKind); 7] = [
+const CONTAINER_KEYS: [(&str, ValueKind); 12] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("transform", ValueKind::Transform),
 ];
 
-const NEWTYPE_KEYS: [(&str, ValueKind); 15] = [
+const ENUM_KEYS: [(&str, ValueKind); 13] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
+    ("repr", ValueKind::Flag),
+    ("transform", ValueKind::Transform),
+];
+
+const NEWTYPE_KEYS: [(&str, ValueKind); 20] = [
+    ("crate", ValueKind::String),
+    ("bound", ValueKind::String),
+    ("id", ValueKind::String),
+    ("title", ValueKind::String),
+    ("description", ValueKind::String),
+    ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("minimum", ValueKind::Number),
     ("maximum", ValueKind::Number),
     ("exclusive_minimum", ValueKind::Number),
@@ -154,19 +182,24 @@ const NEWTYPE_KEYS: [(&str, ValueKind); 15] = [
     ("transform", ValueKind::Transform),
 ];
 
-const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 9] = [
+const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 14] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("one_of", ValueKind::Flag),
     ("flatten_single_entry", ValueKind::Flag),
     ("transform", ValueKind::Transform),
 ];
 
-const FIELD_KEYS: [(&str, ValueKind); 18] = [
+const FIELD_KEYS: [(&str, ValueKind); 20] = [
     ("required", ValueKind::Flag),
     ("with", ValueKind::String),
     ("schema_with", ValueKind::String),
@@ -184,6 +217,8 @@ const FIELD_KEYS: [(&str, ValueKind); 18] = [
     ("min_items", ValueKind::Count),
     ("max_items", ValueKind::Count),
     ("unique_items", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("transform", ValueKind::Transform),
 ];
 
@@ -220,7 +255,8 @@ enum Position {
 impl Position {
     fn keys(self) -> &'static [(&'static str, ValueKind)] {
         match self {
-            Position::Struct | Position::Enum => &CONTAINER_KEYS,
+            Position::Struct => &CONTAINER_KEYS,
+            Position::Enum => &ENUM_KEYS,
             Position::Newtype => &NEWTYPE_KEYS,
             Position::UntaggedEnum => &UNTAGGED_ENUM_KEYS,
             Position::Forwarded => &[("crate", ValueKind::String), ("bound", ValueKind::String)],
@@ -267,6 +303,9 @@ fn places_taking(key: &str) -> Vec<&'static str> {
         }
         if takes(Position::UntaggedEnum) {
             places.push("untagged enums");
+        }
+        if takes(Position::Enum) {
+            places.push("enums without `#[serde(untagged)]`");
         }
     }
     if takes(Position::Field) {
@@ -368,17 +407,68 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
-/// The arguments of one `#[json_schema(...)]` attribute, parsed once per [`read_model`] call
-/// (see [`PARSED`]).
+/// One argument of a `#[json_schema(...)]` attribute. The value of `value = ...` and
+/// `example = ...` is JSON in `serde_json::json!` syntax (`{"a": null}` is no Rust expression),
+/// so its tokens up to the next top-level comma are kept as written, in an [`Expr::Verbatim`].
+struct JsonSchemaMeta(Meta);
+
+impl Parse for JsonSchemaMeta {
+    fn parse(input: ParseStream<'_>) -> SynResult<Self> {
+        let ahead = input.fork();
+        let json: bool = ahead
+            .call(Ident::parse_any)
+            .is_ok_and(|key: Ident| key == "value" || key == "example")
+            && ahead.peek(Token![=]);
+        if !json {
+            return input.parse().map(JsonSchemaMeta);
+        }
+        let key: Ident = input.call(Ident::parse_any)?;
+        let eq_token: Token![=] = input.parse()?;
+        let tokens: TokenStream2 = json_tokens(input)?;
+        if tokens.is_empty() {
+            return Err(Error::new_spanned(
+                &key,
+                codes::INVALID_ATTRIBUTE_VALUE
+                    .label(format!("json_schema({key} = ...) requires a JSON literal")),
+            ));
+        }
+        Ok(JsonSchemaMeta(Meta::NameValue(syn::MetaNameValue {
+            path: key.into(),
+            eq_token,
+            value: Expr::Verbatim(tokens),
+        })))
+    }
+}
+
+/// The tokens of `input` up to the next top-level comma.
 #[inline]
-fn json_schema_metas(attr: &Attribute) -> SynResult<Rc<Punctuated<Meta, Token![,]>>> {
+fn json_tokens(input: ParseStream<'_>) -> SynResult<TokenStream2> {
+    let mut tokens: TokenStream2 = TokenStream2::new();
+    while !input.is_empty() && !input.peek(Token![,]) {
+        tokens.extend(std::iter::once(input.parse::<proc_macro2::TokenTree>()?));
+    }
+    Ok(tokens)
+}
+
+/// The arguments of one `#[json_schema(...)]` attribute.
+#[inline]
+fn parse_json_schema_metas(attr: &Attribute) -> SynResult<Vec<Meta>> {
+    let metas: Punctuated<JsonSchemaMeta, Token![,]> =
+        attr.parse_args_with(Punctuated::parse_terminated)?;
+    Ok(metas
+        .into_iter()
+        .map(|JsonSchemaMeta(meta): JsonSchemaMeta| meta)
+        .collect())
+}
+
+/// [`parse_json_schema_metas`], parsed once per [`read_model`] call (see [`PARSED`]).
+#[inline]
+fn json_schema_metas(attr: &Attribute) -> SynResult<Rc<[Meta]>> {
     let key: usize = std::ptr::from_ref(attr) as usize;
     if let Some(known) = PARSED.with_borrow(|parsed| parsed.json_schema.get(&key).cloned()) {
         return known;
     }
-    let metas: SynResult<Rc<Punctuated<Meta, Token![,]>>> = attr
-        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        .map(Rc::new);
+    let metas: SynResult<Rc<[Meta]>> = parse_json_schema_metas(attr).map(Rc::from);
     PARSED.with_borrow_mut(|parsed| parsed.json_schema.insert(key, metas.clone()));
     metas
 }
@@ -538,9 +628,110 @@ fn check_value(meta: &Meta, key: &str, kind: ValueKind) -> SynResult<()> {
         ValueKind::Count => count_value(meta, key).map(drop),
         ValueKind::Number => number_value(meta, key).map(drop),
         ValueKind::Default => default_value(meta).map(drop),
-        ValueKind::Json => Ok(()),
+        ValueKind::Json => json_tokens_value(meta, key).map(drop),
+        ValueKind::Extend => extend_entries(meta).map(drop),
         ValueKind::Transform => transform_value(meta).map(drop),
     }
+}
+
+/// The tokens of `key = <JSON literal>`.
+#[inline]
+fn json_tokens_value(meta: &Meta, key: &str) -> SynResult<TokenStream2> {
+    if let Meta::NameValue(nv) = meta
+        && let Expr::Verbatim(tokens) = &nv.value
+    {
+        return Ok(tokens.clone());
+    }
+    Err(value_error(
+        meta,
+        format!("json_schema({key} = ...) requires a JSON literal"),
+    ))
+}
+
+/// The keywords of `extend("name" = <JSON literal>, ...)`, in order: at least one, each a string
+/// literal given once in the list.
+#[inline]
+fn extend_entries(meta: &Meta) -> SynResult<Vec<(LitStr, TokenStream2)>> {
+    let usage = || "json_schema(extend(...)) takes keywords as `\"name\" = <JSON literal>`, separated by commas";
+    let Meta::List(list) = meta else {
+        return Err(value_error(meta, usage()));
+    };
+    let entries: Vec<(LitStr, TokenStream2)> = list.parse_args_with(|input: ParseStream<'_>| {
+        let mut entries: Vec<(LitStr, TokenStream2)> = Vec::new();
+        while !input.is_empty() {
+            let invalid = |error: Error| {
+                Error::new(error.span(), codes::INVALID_ATTRIBUTE_VALUE.label(usage()))
+            };
+            let name: LitStr = input.parse().map_err(invalid)?;
+            input.parse::<Token![=]>().map_err(invalid)?;
+            let tokens: TokenStream2 = json_tokens(input)?;
+            if tokens.is_empty() {
+                return Err(Error::new_spanned(
+                    &name,
+                    codes::INVALID_ATTRIBUTE_VALUE.label(usage()),
+                ));
+            }
+            if entries
+                .iter()
+                .any(|(known, _)| known.value() == name.value())
+            {
+                return Err(Error::new_spanned(
+                    &name,
+                    codes::DUPLICATE_ATTRIBUTE_KEY.label(format!(
+                        "json_schema(extend(...)) sets `{}` twice",
+                        name.value()
+                    )),
+                ));
+            }
+            entries.push((name, tokens));
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(entries)
+    })?;
+    if entries.is_empty() {
+        return Err(value_error(meta, usage()));
+    }
+    Ok(entries)
+}
+
+/// The keywords `attrs` add with `example = ...` (one per example) and `extend(...)`, and
+/// whether they mark a container `deprecated`.
+#[inline]
+fn read_extras(attrs: &[Attribute], deprecated: bool) -> SynResult<ExtraKeywords> {
+    let mut examples: Vec<TokenStream2> = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("json_schema") {
+            continue;
+        }
+        for meta in json_schema_metas(attr)?.iter() {
+            if meta.path().is_ident("example") {
+                examples.push(json_tokens_value(meta, "example")?);
+            }
+        }
+    }
+    let extend: Vec<(LitStr, TokenStream2)> = json_schema_arg(attrs, "extend")?
+        .map_or_else(|| Ok(Vec::new()), |meta: Meta| extend_entries(&meta))?;
+    Ok(ExtraKeywords {
+        deprecated,
+        examples,
+        extend,
+    })
+}
+
+/// Whether an item with `attrs` is deprecated: by its `#[json_schema(deprecated)]` (`false` says
+/// no), else by Rust's own `#[deprecated]`.
+#[inline]
+fn is_deprecated(attrs: &[Attribute]) -> SynResult<bool> {
+    json_schema_arg(attrs, "deprecated")?.map_or_else(
+        || {
+            Ok(attrs
+                .iter()
+                .any(|attr: &Attribute| attr.path().is_ident("deprecated")))
+        },
+        |meta: Meta| flag_value(&meta, "deprecated"),
+    )
 }
 
 /// The expression of `transform = expr`: any expression whose value is a
@@ -589,7 +780,8 @@ fn push_error(errors: &mut Option<Error>, error: Error) {
 }
 
 /// Checks the `#[json_schema(...)]` attributes in `attrs` at `position`: each key is one the
-/// position takes (at its span otherwise), appears once, and has a value of its type.
+/// position takes (at its span otherwise), appears once (`example` may repeat), and has a value
+/// of its type.
 #[inline]
 fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Error>) {
     let mut seen: Vec<Ident> = Vec::new();
@@ -597,7 +789,7 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let metas: Rc<Punctuated<Meta, Token![,]>> = match json_schema_metas(attr) {
+        let metas: Rc<[Meta]> = match json_schema_metas(attr) {
             Ok(metas) => metas,
             Err(error) => {
                 push_error(errors, error);
@@ -625,7 +817,7 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
                 push_error(errors, unknown_key(key, position));
                 continue;
             };
-            if seen.contains(key) {
+            if name != "example" && seen.contains(key) {
                 push_error(
                     errors,
                     Error::new_spanned(
@@ -683,9 +875,7 @@ fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
             };
             check_attrs(&input.attrs, container, &mut errors);
             for variant in &data_enum.variants {
-                if let Err(error) = variant_value_tokens(variant) {
-                    push_error(&mut errors, error);
-                }
+                check_attrs(&variant.attrs, Position::Variant, &mut errors);
                 let field_position: Position = match &variant.fields {
                     Fields::Named(_) => Position::Field,
                     Fields::Unnamed(_) | Fields::Unit => Position::VariantField,
@@ -855,12 +1045,6 @@ fn field_pattern(field: &Field) -> SynResult<Option<String>> {
     field_str_attr(field, "pattern")
 }
 
-/// `#[json_schema(deprecated)]` (or `deprecated = true` / `false`) on a field.
-#[inline]
-fn field_deprecated(field: &Field) -> SynResult<bool> {
-    json_schema_flag(&field.attrs, "deprecated")
-}
-
 /// Extracts `default = <literal>` from a field's `#[json_schema(...)]` attribute (see
 /// [`default_value`]).
 #[inline]
@@ -974,7 +1158,7 @@ struct Parsed {
     /// Each `#[serde(...)]` attribute list's arguments, by the list's address and length.
     serde: HashMap<(usize, usize), SynResult<Rc<[SerdeArg]>>, ByAddress>,
     /// Each `#[json_schema(...)]` attribute's arguments, by the attribute's address.
-    json_schema: HashMap<usize, SynResult<Rc<Punctuated<Meta, Token![,]>>>, ByAddress>,
+    json_schema: HashMap<usize, SynResult<Rc<[Meta]>>, ByAddress>,
     /// Whether the input is anyone's text ([`read_source_model`]), so that the types and paths in
     /// its strings are measured before they are parsed.
     untrusted: bool,
@@ -1253,52 +1437,14 @@ fn variant_external_name(variant: &Variant, rule: Option<RenameRule>) -> SynResu
     }))
 }
 
-/// The tokens of `#[json_schema(value = <JSON literal>)]` on an enum variant, if present.
-///
-/// The value is any JSON literal in `serde_json::json!` syntax (`"x"`, `1`, `-3`, `1.5`,
-/// `true`, `null`, `[1, 2]`, `{"a": 1}`), so the tokens up to the next top-level comma are
-/// kept as written and expanded through `json!` in the generated code. `value` is the only
-/// argument a variant takes; any other is an error, as is a second `value`.
+/// The tokens of `#[json_schema(value = <JSON literal>)]` on an enum variant, if present: any
+/// JSON literal in `serde_json::json!` syntax (`"x"`, `1`, `-3`, `1.5`, `true`, `null`, `[1, 2]`,
+/// `{"a": 1}`), expanded through `json!` in the generated code.
 #[inline]
 fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
-    let mut found: Option<TokenStream2> = None;
-    for attr in &variant.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        attr.parse_args_with(|input: syn::parse::ParseStream| {
-            while !input.is_empty() {
-                let key: Ident = input.call(Ident::parse_any)?;
-                if key != "value" {
-                    return Err(unknown_key(&key, Position::Variant));
-                }
-                if found.is_some() {
-                    return Err(Error::new_spanned(
-                        &key,
-                        codes::DUPLICATE_ATTRIBUTE_KEY.label("json_schema key `value` given twice"),
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let mut tokens: TokenStream2 = TokenStream2::new();
-                while !input.is_empty() && !input.peek(Token![,]) {
-                    tokens.extend(std::iter::once(input.parse::<proc_macro2::TokenTree>()?));
-                }
-                if tokens.is_empty() {
-                    return Err(Error::new_spanned(
-                        &key,
-                        codes::INVALID_ATTRIBUTE_VALUE
-                            .label("json_schema(value = ...) requires a JSON literal"),
-                    ));
-                }
-                found = Some(tokens);
-                if !input.is_empty() {
-                    input.parse::<Token![,]>()?;
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(found)
+    json_schema_arg(&variant.attrs, "value")?
+        .map(|meta: Meta| json_tokens_value(&meta, "value"))
+        .transpose()
 }
 
 /// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of
@@ -1337,29 +1483,18 @@ pub fn crate_path(attrs: &[Attribute]) -> SynResult<syn::Path> {
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let mut found: Option<syn::Path> = None;
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("crate") {
-                let value: LitStr = string_literal(&meta)?;
-                found = Some(
-                    parse_text::<syn::Path>(&value.value()).map_err(|(code, _)| {
-                        Error::new(
-                            value.span(),
-                            code.label(format!("`{}` is not a Rust path", value.value())),
-                        )
-                    })?,
-                );
-            } else if meta.input.peek(Token![=]) {
-                let _: Expr = meta.value()?.parse()?;
-            } else if meta.input.peek(syn::token::Paren) {
-                let content;
-                syn::parenthesized!(content in meta.input);
-                let _: TokenStream2 = content.parse()?;
+        // Parsed without [`PARSED`]: other derives call this outside a [`read_model`] call.
+        for meta in parse_json_schema_metas(attr)? {
+            if !meta.path().is_ident("crate") {
+                continue;
             }
-            Ok(())
-        })?;
-        if let Some(path) = found {
-            return Ok(path);
+            let value: &LitStr = string_value(&meta, "crate")?;
+            return parse_text::<syn::Path>(&value.value()).map_err(|(code, _)| {
+                Error::new(
+                    value.span(),
+                    code.label(format!("`{}` is not a Rust path", value.value())),
+                )
+            });
         }
     }
     Ok(syn::parse_quote!(::json_schema_rs))
@@ -1755,7 +1890,8 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
     })
 }
 
-/// Reads `title`, `description` (or doc comments), `comment` and `id` from a container.
+/// Reads a container's annotations: `title`, `description` (or doc comments), `comment`, `id`,
+/// `rename`, `inline`, `deprecated`, `example`, `extend` and `transform`.
 #[inline]
 fn read_container(attrs: &[Attribute]) -> SynResult<Container<'_>> {
     let id: Option<String> = container_id(attrs)?;
@@ -1764,8 +1900,47 @@ fn read_container(attrs: &[Attribute]) -> SynResult<Container<'_>> {
         description: container_description(attrs)?,
         comment: container_comment(attrs)?,
         id,
+        rename: container_rename(attrs)?,
+        inline: container_inline(attrs)?,
+        extras: read_extras(attrs, is_deprecated(attrs)?)?,
         transform: transform_attr(attrs)?,
     })
+}
+
+/// The container's `#[json_schema(rename = "...")]`: the name of its definition.
+#[inline]
+fn container_rename(attrs: &[Attribute]) -> SynResult<Option<String>> {
+    let Some(name) = str_attr(attrs, "rename")? else {
+        return Ok(None);
+    };
+    if name.value().is_empty() {
+        return Err(Error::new_spanned(
+            &name,
+            codes::INVALID_ATTRIBUTE_VALUE
+                .label("json_schema(rename = \"...\") requires a name that is not empty"),
+        ));
+    }
+    Ok(Some(name.value()))
+}
+
+/// Whether the container is `#[json_schema(inline)]`. One with an `id` is a schema resource of
+/// its own, which is never written in place, so the two together are an error.
+#[inline]
+fn container_inline(attrs: &[Attribute]) -> SynResult<bool> {
+    let Some(meta) = json_schema_arg(attrs, "inline")? else {
+        return Ok(false);
+    };
+    let inline: bool = flag_value(&meta, "inline")?;
+    if inline && json_schema_arg(attrs, "id")?.is_some() {
+        return Err(Error::new_spanned(
+            meta.path(),
+            codes::MISPLACED_ATTRIBUTE_KEY.label(
+                "json_schema key `inline` does not apply to a type with an `id`: its schema is a \
+                 resource of its own, always referred to; remove one of the two",
+            ),
+        ));
+    }
+    Ok(inline)
 }
 
 /// A newtype (`struct Name(T);`), or a `transparent` struct read as `field`: `T` with the
@@ -1826,13 +2001,24 @@ fn read_object<'a>(
         }
         if serde_has(&field.attrs, "flatten")? {
             // A flattened field's keys merge into the enclosing object: there is no schema of
-            // the field's own to rewrite, so a `transform` there would do nothing.
-            if let Some(meta) = json_schema_arg(&field.attrs, "transform")? {
-                return Err(Error::new_spanned(
-                    meta.path(), codes::MISPLACED_ATTRIBUTE_KEY.label("json_schema key `transform` does not apply to a `#[serde(flatten)]` field: \
-                     its keys merge into the enclosing object, which has no schema of the \
-                     field's own; put `transform` on the flattened type or on this struct"),
-                ));
+            // the field's own to change, so these keys would do nothing.
+            for key in ["example", "extend", "transform"] {
+                if let Some(meta) = json_schema_arg(&field.attrs, key)? {
+                    // An example describes a whole value, so a flattened type's is left out.
+                    let place: &str = if key == "example" {
+                        "this struct"
+                    } else {
+                        "the flattened type or on this struct"
+                    };
+                    return Err(Error::new_spanned(
+                        meta.path(),
+                        codes::MISPLACED_ATTRIBUTE_KEY.label(format!(
+                            "json_schema key `{key}` does not apply to a `#[serde(flatten)]` \
+                             field: its keys merge into the enclosing object, which has no schema \
+                             of the field's own; put `{key}` on {place}"
+                        )),
+                    ));
+                }
             }
             let ty: TypeRef<'a> = match field_str_attr(field, "with")? {
                 Some(with) => {
@@ -1967,9 +2153,11 @@ fn read_field(
     let max_length: Option<u64> = field_max_length(field)?;
     let unique_items: bool = json_schema_flag(&field.attrs, "unique_items")?;
     let pattern: Option<LitStr> = field_pattern(field)?.map(|p: String| LitStr::new(&p, span));
-    let deprecated: bool = field_deprecated(field)?;
+    let deprecated: bool = is_deprecated(&field.attrs)?;
     let aliases: Vec<LitStr> = serde_aliases(&field.attrs, &key, span)?;
     let default: Option<DefaultValue> = field_default(field)?;
+    // The field's `deprecated` is a keyword of its own above.
+    let extras: ExtraKeywords = read_extras(&field.attrs, false)?;
     let transform: Option<Expr> = transform_attr(&field.attrs)?;
     Ok(FieldModel {
         key: key_lit,
@@ -1991,6 +2179,7 @@ fn read_field(
         pattern,
         deprecated,
         default,
+        extras,
         transform,
     })
 }
@@ -2008,6 +2197,9 @@ fn read_enum<'a>(
     data_enum: &'a syn::DataEnum,
 ) -> SynResult<Body<'a>> {
     let container: Container = read_container(attrs)?;
+    if json_schema_flag(attrs, "repr")? {
+        return read_repr_enum(name, attrs, data_enum, container);
+    }
     let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
     let fields_rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all_fields")?;
     let tag: Option<String> = serde_str(attrs, "tag")?;
@@ -2088,6 +2280,147 @@ fn read_enum<'a>(
         spec,
         keys,
     })
+}
+
+/// The integer types of `#[repr(...)]` whose every value is a JSON number of ours.
+const REPR_INTEGERS: [&str; 10] = [
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
+];
+
+/// The enum `name` with `#[json_schema(repr)]`: its values are its discriminants, as `serde_repr`
+/// (or an impl like it) reads and writes them.
+///
+/// A derive cannot see which impl of serde's traits a type has, so what `serde_repr` takes is
+/// checked here: a `#[repr(...)]` of an integer type, and unit variants only. It reads no serde
+/// attribute but `#[serde(other)]`, so an attribute here means serde's own derive, or does nothing;
+/// `other` makes every integer valid, which a list of values does not say.
+#[inline]
+fn read_repr_enum<'a>(
+    name: &Ident,
+    attrs: &[Attribute],
+    data_enum: &'a syn::DataEnum,
+    container: Container<'a>,
+) -> SynResult<Body<'a>> {
+    if !has_integer_repr(attrs)? {
+        return Err(Error::new_spanned(
+            name,
+            codes::INVALID_REPR.label(format!(
+                "json_schema(repr) requires `#[repr(...)]` with an integer type of at most 64 bits: {}",
+                one_of(&REPR_INTEGERS)
+            )),
+        ));
+    }
+    if data_enum.variants.is_empty() {
+        return Err(Error::new_spanned(
+            name,
+            codes::INVALID_REPR.label("json_schema(repr) requires at least one variant"),
+        ));
+    }
+    let serde_attr = |attrs: &[Attribute]| -> Option<Attribute> {
+        attrs
+            .iter()
+            .find(|attr: &&Attribute| attr.path().is_ident("serde"))
+            .cloned()
+    };
+    let no_serde: &str = "json_schema(repr) takes no `#[serde(...)]` attribute: `serde_repr` \
+                          ignores it, and serde's own derive reads names, not integers";
+    if let Some(attr) = serde_attr(attrs) {
+        return Err(Error::new_spanned(
+            attr,
+            codes::INVALID_REPR.label(no_serde),
+        ));
+    }
+    let mut values: Vec<ReprValue<'a>> = Vec::new();
+    // The value of the next variant without a discriminant, while it is known.
+    let mut next: Option<i128> = Some(0);
+    for variant in &data_enum.variants {
+        if !matches!(variant.fields, Fields::Unit) {
+            return Err(Error::new_spanned(
+                variant,
+                codes::INVALID_REPR
+                    .label("json_schema(repr) applies to an enum of unit variants only"),
+            ));
+        }
+        if serde_has(&variant.attrs, "other")? {
+            return Err(Error::new_spanned(
+                variant,
+                codes::INVALID_REPR.label(
+                    "json_schema(repr) does not support `#[serde(other)]`, which makes \
+                     every integer valid; use `schema_with` where the enum is used, or implement `ToJsonSchema`",
+                ),
+            ));
+        }
+        if let Some(attr) = serde_attr(&variant.attrs) {
+            return Err(Error::new_spanned(
+                attr,
+                codes::INVALID_REPR.label(no_serde),
+            ));
+        }
+        if let Some(meta) = json_schema_arg(&variant.attrs, "value")? {
+            return Err(Error::new_spanned(
+                &meta,
+                codes::INVALID_REPR.label(
+                    "json_schema(repr) takes each value from the variant's \
+                     discriminant, so `value` does not apply",
+                ),
+            ));
+        }
+        let value: Option<i128> = match &variant.discriminant {
+            None => next,
+            Some((_, expr)) => integer_literal(expr),
+        };
+        next = value.and_then(|value: i128| value.checked_add(1));
+        values.push(ReprValue { variant, value });
+    }
+    Ok(Body::Repr { container, values })
+}
+
+/// Whether a `#[repr(...)]` in `attrs` names one of [`REPR_INTEGERS`].
+#[inline]
+fn has_integer_repr(attrs: &[Attribute]) -> SynResult<bool> {
+    let mut found: bool = false;
+    for attr in attrs {
+        if !attr.path().is_ident("repr") {
+            continue;
+        }
+        let metas: Punctuated<Meta, Token![,]> =
+            attr.parse_args_with(Punctuated::parse_terminated)?;
+        found |= metas.iter().any(|meta: &Meta| {
+            REPR_INTEGERS
+                .iter()
+                .any(|name: &&str| meta.path().is_ident(name))
+        });
+    }
+    Ok(found)
+}
+
+/// The value of an integer literal, optionally negated, in any number of parentheses; `None` for
+/// any other expression.
+#[inline]
+fn integer_literal(expr: &Expr) -> Option<i128> {
+    let mut expr: &Expr = expr;
+    let mut negative: bool = false;
+    loop {
+        match expr {
+            Expr::Group(group) => expr = &group.expr,
+            Expr::Paren(paren) => expr = &paren.expr,
+            Expr::Unary(syn::ExprUnary {
+                op: syn::UnOp::Neg(_),
+                expr: inner,
+                ..
+            }) => {
+                negative = !negative;
+                expr = inner;
+            }
+            Expr::Lit(syn::ExprLit {
+                lit: Lit::Int(lit), ..
+            }) => {
+                let value: i128 = lit.base10_parse().ok()?;
+                return Some(if negative { -value } else { value });
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// The keys of the enum `name` (`data_enum`, of which serde reads `variants`) under

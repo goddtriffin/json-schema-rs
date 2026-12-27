@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn values_that_are_not_strings_are_errors_at_the_value() {
-        let sources: [&str; 8] = [
+        let sources: [&str; 7] = [
             "#[serde(rename = 1)] struct S { a: u8 }",
             "#[serde(rename(deserialize = 1))] struct S { a: u8 }",
             "#[serde(rename_all = 1)] struct S { a: u8 }",
@@ -826,7 +826,6 @@ mod tests {
             "struct S { #[serde(deserialize_with = 1)] a: u8 }",
             "struct S { #[serde(skip_serializing_if = 1)] a: u8 }",
             "enum E { #[serde(rename = 1)] A }",
-            "#[json_schema(crate = 1)] struct S { a: u8 }",
         ];
         let expected: Vec<Vec<(String, usize, usize)>> = sources
             .iter()
@@ -842,6 +841,19 @@ mod tests {
             .iter()
             .map(|source: &&str| derive_errors(source))
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_crate_that_is_not_a_string_is_an_error_at_the_value() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS05034] invalid-attribute-value: json_schema(crate = ...) requires a string literal"
+                .to_string(),
+            1,
+            22,
+        )];
+        let actual: Vec<(String, usize, usize)> =
+            derive_errors("#[json_schema(crate = 1)] struct S { a: u8 }");
         assert_eq!(expected, actual);
     }
 
