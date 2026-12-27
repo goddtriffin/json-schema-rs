@@ -162,6 +162,36 @@ struct CodeDocumentedOnce {
     a: Code,
 }
 
+/// A derived type with a URI `$id`; its root schema also names 2020-12 in `$schema`.
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/named.json")]
+#[expect(dead_code)]
+struct Named {
+    name: String,
+}
+
+/// A hand-written list that embeds the root schema of [`Named`].
+#[derive(Deserialize)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct NamedList(Vec<Named>);
+
+impl ToJsonSchema for NamedList {
+    fn json_schema() -> ReverseCodeGenResult {
+        let named: Value = serde_json::to_value(Named::json_schema()?).expect("json");
+        Ok(
+            serde_json::from_value::<JsonSchema>(json!({"type": "array", "items": named}))
+                .expect("valid schema"),
+        )
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsNamedList {
+    list: NamedList,
+}
+
 /// The document `T` generates for `target`, with `inline_subschemas` off and on.
 fn generated<T: ToJsonSchema>(target: TargetDialect) -> [GeneratedSchema; 2] {
     [false, true].map(|inline_subschemas: bool| {
@@ -309,6 +339,18 @@ fn a_resource_at_an_aliased_field_agrees_with_serde() {
     ];
     let expected = serde_verdicts::<Aliased>(&EVERY_TARGET, &instances);
     let actual = schema_verdicts::<Aliased>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_derived_root_schema_embedded_by_hand_agrees_with_serde() {
+    let instances: [Value; 3] = [
+        json!({"list": [{"name": "s"}]}),
+        json!({"list": [{"name": 1}]}),
+        json!({"list": [{}]}),
+    ];
+    let expected = serde_verdicts::<HoldsNamedList>(&EVERY_TARGET, &instances);
+    let actual = schema_verdicts::<HoldsNamedList>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 

@@ -161,7 +161,8 @@ enum Rewrite {
     ArrayItems,
     /// Only what the target's draft ignores and the model would read: each of
     /// [`INERT_KEYWORDS`] the draft does not define becomes its [`inert_key`], and what a `$ref`
-    /// hides is dropped ([`is_dropped_beside_ref`]). Subschemas are found as for
+    /// hides ([`is_dropped_beside_ref`]) or a `$schema` that switches nothing
+    /// ([`names_another_draft`]) is dropped. Subschemas are found as for
     /// [`Rewrite::ArrayItems`].
     Inert,
 }
@@ -224,7 +225,8 @@ struct Unit {
     /// The plain-name anchors it declares inside dropped values, each with where it is declared
     /// and what a ref naming it lifts.
     anchors: BTreeMap<String, Vec<(String, Hidden)>>,
-    /// Whether an identifier it holds in data was spelled for the model ([`spell_model_id`]).
+    /// Whether an identifier it holds was spelled for the model ([`spell_model_id`],
+    /// [`spell_entered_id`]), or a `$schema` its draft ignores was dropped.
     respelled: bool,
 }
 
@@ -242,7 +244,7 @@ struct Hidden {
 
 impl Unit {
     /// Whether the conversion changed this resource: a location moved or was dropped, or an
-    /// identifier was respelled.
+    /// identifier was respelled or a `$schema` dropped ([`Self::respelled`]).
     fn changed(&self) -> bool {
         self.respelled
             || self
@@ -660,9 +662,10 @@ pub(super) fn hold_inert_keywords(
 }
 
 /// The first reserved key ([`inert_original`]) of any object in `value`, at any depth, and
-/// whether any holds a keyword inert for `target`, one a `$ref` hides in its `dialect`, or an
-/// identifier the model reads otherwise: a cheap check that spares the walk of a schema with nothing
-/// to rewrite.
+/// whether any holds a keyword inert for `target`, one a `$ref` hides in its `dialect`, an
+/// identifier the model reads otherwise, or a `$schema` the walk may drop
+/// ([`names_another_draft`]): a cheap check that spares the walk of a schema with nothing to
+/// rewrite.
 fn scan_for_inert(
     value: &Value,
     target: TargetDialect,
@@ -675,7 +678,7 @@ fn scan_for_inert(
         match value {
             Value::Object(object) => {
                 let hides: bool = hides_ref_siblings(object, dialect);
-                inert |= misspells_model_id(object, dialect);
+                inert |= misspells_model_id(object, dialect) || names_another_draft(object, target);
                 for (key, child) in object {
                     if inert_original(target, key).is_some() {
                         return (Some(key.clone()), inert);
@@ -1303,16 +1306,19 @@ fn walk(
         // A subschema whose own `$schema` switches its dialect (an embedded resource) is read by
         // the rules of embedded resources, not converted here. One whose `$schema` switches
         // nothing (no `id` in draft 4, where a `$id` opens no resource) is read in this draft,
-        // which ignores that `$schema`, so it is dropped and the subschema converted.
+        // which ignores that `$schema`, so it is dropped and the subschema converted. In the
+        // target's draft only one the converter would report goes.
         if !root_node && object.contains_key("$schema") {
             if embedded_spec_version(object, dialect).is_some() {
                 let changes: Changes = rewrite_embedded_id(object, pass, within);
+                if rewrite == Rewrite::Inert && region != Region::Document && !within.data {
+                    walked.units[unit].respelled |=
+                        name_embedded_resource_by_model_id(object, dialect);
+                }
                 record_moves(&mut walked.units[unit].moves, &changes, &old, &new);
                 continue;
             }
-            if rewrite == Rewrite::OwnDraft {
-                object.remove("$schema");
-            }
+            walked.units[unit].respelled |= drop_idle_schema_keyword(object, pass, within);
         }
         if rewrite == Rewrite::Inert && within.data && !within.instance {
             walked.units[unit].respelled |= spell_model_id(object, dialect);
@@ -1811,9 +1817,27 @@ fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> 
         .map(str::to_string)
 }
 
+/// Drops the `$schema` of `object`, a subschema whose `$schema` switches nothing, as `pass` says:
+/// [`Rewrite::Inert`] only one the converter would report ([`names_another_draft`]), and never in
+/// data. Returns whether that alone makes the walk's result one to keep.
+fn drop_idle_schema_keyword(object: &mut Map<String, Value>, pass: Pass, within: Within) -> bool {
+    match pass.rewrite {
+        Rewrite::OwnDraft => {
+            object.remove("$schema");
+            false
+        }
+        Rewrite::Inert if !within.data && names_another_draft(object, pass.target) => {
+            object.remove("$schema");
+            true
+        }
+        Rewrite::Inert | Rewrite::ArrayItems => false,
+    }
+}
+
 /// Rewrites the identifiers of `object`, the root of an embedded resource with a `$schema` of its
 /// own, for the model. [`Rewrite::Inert`] only holds a `$id` beside the draft-4 `id` that names
-/// the resource: `inline_subschema` spells that `id` later, outside this pass.
+/// the resource: `inline_subschema` spells that `id` later, outside this pass, and [`walk`] itself
+/// does in an unknown keyword a ref enters, which `inline_subschema` leaves alone.
 fn rewrite_embedded_id(object: &mut Map<String, Value>, pass: Pass, within: Within) -> Changes {
     if pass.rewrite == Rewrite::Inert {
         if !within.data {
@@ -1917,6 +1941,17 @@ fn drop_ignored_ids<'t>(mut value: &mut Value, mut keyword: &'t str, tokens: &'t
         keyword = token;
     }
     dropped
+}
+
+/// Whether the `$schema` of `object` names a draft this crate knows, but not that of a draft 4-7
+/// `target`: the converter reports one that opens no resource there. 2019-09 allows it anywhere.
+fn names_another_draft(object: &Map<String, Value>, target: TargetDialect) -> bool {
+    target != TargetDialect::Draft201909
+        && object
+            .get("$schema")
+            .and_then(Value::as_str)
+            .and_then(SpecVersion::from_schema_uri)
+            .is_some_and(|named: SpecVersion| Some(named) != target.spec_version())
 }
 
 /// Whether `object`, read as `dialect`, holds a `$ref` that hides what stands beside it (draft 7
@@ -3425,6 +3460,175 @@ mod tests {
         let actual: Value = model(
             TargetDialect::Draft202012,
             &json!({"$schema": DRAFT_2019_09, "properties": {"n": nested}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The `$schema` of each draft this crate knows from draft 4 on, except draft 5.
+    const KNOWN_SCHEMAS: [&str; 5] = [
+        DRAFT_04,
+        "http://json-schema.org/draft-06/schema#",
+        DRAFT_07,
+        DRAFT_2019_09,
+        DRAFT_2020_12,
+    ];
+
+    #[test]
+    fn a_nested_schema_keyword_beside_a_dollar_id_is_ignored_on_draft_04() {
+        let instances: [Value; 2] = [json!(["x"]), json!([1])];
+        let read: Vec<bool> = vec![true, false];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> = vec![vec![[read.clone(), read.clone(), read]]; 10];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> = KNOWN_SCHEMAS
+            .iter()
+            .flat_map(|schema: &&str| {
+                let nested: Value =
+                    json!({"$schema": schema, "$id": "https://example.com/n", "type": "string"});
+                [
+                    json!({"items": nested}),
+                    json!({"items": {"$ref": "#/definitions/N"}, "definitions": {"N": nested}}),
+                ]
+            })
+            .map(|standalone: Value| {
+                verdicts_beside_target_reading_on(
+                    &[TargetDialect::Draft04],
+                    &standalone,
+                    &instances,
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 4 reads the subschema in draft 4, against the base around it: a ref below its `$id`
+    /// names the root's definition, and its `prefixItems` is unknown.
+    #[test]
+    fn a_nested_schema_keyword_beside_a_dollar_id_switches_neither_draft_nor_base_on_draft_04() {
+        let read: Vec<bool> = vec![true, false];
+        let expected: Vec<[Vec<bool>; 3]> = vec![[read.clone(), read.clone(), read]];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft04],
+            &json!({
+                "properties": {"p": {
+                    "$schema": DRAFT_2020_12,
+                    "$id": "https://example.com/n",
+                    "prefixItems": [{"type": "boolean"}],
+                    "items": {"$ref": "#/definitions/A"},
+                    "definitions": {"A": {"type": "integer"}}
+                }},
+                "definitions": {"A": {"type": "string"}}
+            }),
+            &[json!({"p": ["x"]}), json!({"p": [1]})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The converter reports a `$schema` that opens no resource unless it names the target's own
+    /// draft, so one that names another known draft is dropped and that one is kept.
+    #[test]
+    fn a_nested_schema_keyword_that_opens_no_resource_is_dropped_unless_it_names_the_target() {
+        let expected: Vec<Value> = [
+            DRAFT_04,
+            "http://json-schema.org/draft-06/schema#",
+            DRAFT_07,
+        ]
+        .into_iter()
+        .flat_map(|own: &str| {
+            KNOWN_SCHEMAS.map(|schema: &str| {
+                if schema == own {
+                    json!({"items": {"$schema": schema, "type": "string"}})
+                } else {
+                    json!({"items": {"type": "string"}})
+                }
+            })
+        })
+        .collect();
+        let actual: Vec<Value> = [
+            TargetDialect::Draft04,
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+        ]
+        .into_iter()
+        .flat_map(|target: TargetDialect| {
+            KNOWN_SCHEMAS.map(|schema: &str| {
+                let written: Value = document(
+                    target,
+                    &json!({"items": {"$schema": schema, "type": "string"}}),
+                )
+                .expect("a document");
+                written["properties"]["s"].clone()
+            })
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_schema_keyword_beside_a_dollar_id_leaves_no_inert_key_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_04,
+            "type": "object",
+            "properties": {"s": {"items": {
+                "$id": "https://example.com/n",
+                "prefixItems": [{"type": "string"}]
+            }}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft04,
+            &json!({"items": {
+                "$schema": DRAFT_2020_12,
+                "$id": "https://example.com/n",
+                "prefixItems": [{"type": "string"}]
+            }}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The draft-4 `id` opens a draft 7 resource, in an unknown keyword a ref enters.
+    #[test]
+    fn an_embedded_resource_a_ref_leads_to_is_named_by_its_id_beside_a_dollar_id_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_04,
+            "type": "object",
+            "properties": {"s": {"$ref": "#/definitions/Inlined"}},
+            "definitions": {"Inlined": {
+                "prefixItems": [{"definitions": {"A": {
+                    "$id": "https://example.com/n",
+                    "id": "b",
+                    "enum": ["c"]
+                }}}],
+                "items": {"$ref": "#/definitions/Inlined/prefixItems/0"}
+            }}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft04,
+            &json!({
+                "prefixItems": [{"definitions": {"A": {
+                    "$schema": DRAFT_07,
+                    "$id": "https://example.com/n",
+                    "id": "b",
+                    "const": "c"
+                }}}],
+                "items": {"$ref": "#/prefixItems/0"}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unknown_nested_schema_keyword_is_reported_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft04,
+                keyword: "$schema".to_string(),
+                pointer: "/properties/s/items".to_string(),
+            }]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft04,
+            &json!({"items": {
+                "$schema": "https://example.com/meta",
+                "$id": "https://example.com/n",
+                "type": "string"
+            }}),
         );
         assert_eq!(expected, actual);
     }

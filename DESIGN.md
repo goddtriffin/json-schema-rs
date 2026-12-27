@@ -4599,9 +4599,14 @@ as a separate document.
   the anchor and dynamic-anchor walks, identifier detection) calls `opens_embedded_resource`: a `$schema`
   names a subschema's dialect only where the enclosing draft's id keyword is a string with a non-empty part
   before `#` and no `$ref` beside it hides it, which is where the registry opens a resource. Elsewhere the
-  subschema reads as its surroundings. The standalone root of `inline_subschema` is the one exception (its
-  own `$schema` always names its draft). Rejected: switching on `$schema` alone, which made `schema()` and
-  `to_value()` disagree with the parser and registry.
+  subschema reads as its surroundings. The standalone root of `inline_subschema` is the one exception (its own
+  `$schema` always names its draft). In a standalone read in a draft 4-7 target's draft, a nested `$schema`
+  that opens no resource (a draft 4 subschema with a `$id` and no `id`, or any subschema without an
+  identifier) is ignored, as the standalone validator ignores it, so `hold_inert_keywords` drops one that
+  names another known draft (`upgrade::names_another_draft`): the converter would report it, though its
+  removal changes no verdict. This is what a hand-written type gets when it embeds a derived root schema. One
+  that names the target's draft is kept, and one this crate does not know stays an error. Rejected: switching
+  on `$schema` alone, which made `schema()` and `to_value()` disagree with the parser and registry.
 - **Fragment ids become `$anchor` from 2019-09.** From 2019-09 `$id` must not carry a non-empty fragment
   ([2019-09 core
   §8.2.2](https://json-schema.org/draft/2019-09/draft-handrews-json-schema-02.html#rfc.section.8.2.2); the

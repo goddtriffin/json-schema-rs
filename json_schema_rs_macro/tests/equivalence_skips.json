@@ -602,6 +602,12 @@
   {
     "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
     "kind": "HandWrittenImpl",
+    "reason": "`NamedList` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsNamedList"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
     "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
     "type": "InTypeAndList"
   },

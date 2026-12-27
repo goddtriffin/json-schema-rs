@@ -2058,9 +2058,11 @@ impl SchemaGenerator {
     /// [`ReverseCodeGenError::InvalidSchema`]. There too, on a draft 4-7 target, the asserting
     /// keywords beside a `$ref` are dropped (those drafts ignore them): a dropped subschema that a
     /// ref names moves into the document's `definitions`, and a ref to a dropped map or list of
-    /// schemas is a [`ReverseCodeGenError::UnrepresentableKeyword`]. On a draft-04 target a schema
-    /// without `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources
-    /// and anchors. On a draft 4-7 target, a hand-written `$anchor` names nothing there, and is
+    /// schemas is a [`ReverseCodeGenError::UnrepresentableKeyword`]. A nested `$schema` that opens
+    /// no resource (nothing names the subschema, or in draft 4 only a `$id`) is ignored on a draft
+    /// 4-7 target too, so one that names another draft this crate knows is dropped. On a draft-04
+    /// target a schema without `$schema` reads draft 4's `id` as its identifier, at any depth,
+    /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` names nothing there, and is
     /// dropped; a `$ref` only it (or, on draft 4, a fragment `$id`) would satisfy is reported as
     /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
     /// [`drop_inert_anchors`]).
@@ -34145,9 +34147,19 @@ mod tests {
             .collect()
     }
 
+    /// The error for the ref `#a` on `dialect`, a draft that ignores the `$anchor` `a` it names.
+    fn ref_to_inert_anchor(dialect: TargetDialect) -> Vec<ReverseCodeGenError> {
+        vec![ReverseCodeGenError::RefToInertAnchor {
+            dialect,
+            keyword: "$anchor".to_string(),
+            anchor: "a".to_string(),
+            reference: "#a".to_string(),
+        }]
+    }
+
     /// An `$anchor` under a `$schema`-only draft-07 subschema is the model's anchor, so draft 7
-    /// writes it as a fragment `$id`, and every target that can write the `$schema` keeps the ref
-    /// to it resolving.
+    /// writes it as a fragment `$id`, and 2019-09 and later keep the ref to it resolving. Drafts 4
+    /// and 6 ignore the `$schema` and the `$anchor`, so there the ref names nothing.
     #[test]
     fn a_schema_only_draft_07_anchor_keeps_its_verdicts_on_every_target() {
         let standalone: serde_json::Value = serde_json::json!({"properties": {
@@ -34158,19 +34170,10 @@ mod tests {
             serde_json::json!({"s": {"p": 1}}),
             serde_json::json!({"s": {"p": "s"}}),
         ];
-        let pointer: &str = "/definitions/Inlined/properties/x";
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema"],
-                pointer,
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema"],
-                pointer,
-            )),
+            Err(ref_to_inert_anchor(TargetDialect::Draft04)),
+            Err(ref_to_inert_anchor(TargetDialect::Draft06)),
             Ok(agree.clone()),
             Ok(agree.clone()),
             Ok(agree.clone()),
@@ -34205,7 +34208,8 @@ mod tests {
     /// A fragment-only `$id` (`#b`) opens no resource, as the registry reads it, so the
     /// draft-07 `$schema` beside it names nothing: `x` is read as the model's 2020-12, where
     /// `#b` is the anchor `b` beside the `$anchor` `a`. No target writes two anchors in one
-    /// schema, so each reports it rather than write a document whose ref dangles.
+    /// schema, so each reports it rather than write a document whose ref dangles; drafts 4 and 6
+    /// ignore the `$anchor`, so they report the ref to it.
     #[test]
     fn a_fragment_id_beside_an_anchor_under_a_draft_07_schema_is_unrepresentable_on_every_target() {
         let standalone: serde_json::Value = anchor_beside_a_fragment_id(Some("#b"), true);
@@ -34217,16 +34221,8 @@ mod tests {
         let defs: &str = "/$defs/Inlined/properties/x";
         let components: &str = "/components/schemas/Inlined/properties/x";
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema", "$anchor"],
-                pointer,
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema", "$anchor"],
-                pointer,
-            )),
+            Err(ref_to_inert_anchor(TargetDialect::Draft04)),
+            Err(ref_to_inert_anchor(TargetDialect::Draft06)),
             Err(unrepresentable(
                 TargetDialect::Draft07,
                 &["$anchor"],
@@ -34251,8 +34247,9 @@ mod tests {
     }
 
     /// An empty `$id` (`""`) and a fragment `$id` that is itself the anchor (`#a`) open no
-    /// resource either, so `x` is read as the model: every target that can write the
-    /// `$schema` keeps the ref to `a` resolving, with the model's verdicts.
+    /// resource either, so `x` is read as the model: every target but
+    /// `OpenAPI` 3.0 keeps the ref to `a` resolving, with the model's verdicts, save that drafts 4
+    /// and 6 ignore an `$anchor`.
     #[test]
     fn an_empty_or_anchor_fragment_id_under_a_draft_07_schema_keeps_its_verdicts_on_every_target() {
         /// Each target's verdicts, or the keywords it cannot express.
@@ -34261,7 +34258,6 @@ mod tests {
             serde_json::json!({"s": {"p": 1}}),
             serde_json::json!({"s": {"p": "s"}}),
         ];
-        let pointer: &str = "/definitions/Inlined/properties/x";
         let components: &str = "/components/schemas/Inlined/properties/x";
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected = |anchor: bool| -> Outcomes {
@@ -34270,17 +34266,16 @@ mod tests {
             } else {
                 &["$schema", "$id"]
             };
+            let below_07 = |dialect: TargetDialect| {
+                if anchor {
+                    Err(ref_to_inert_anchor(dialect))
+                } else {
+                    Ok(agree.clone())
+                }
+            };
             vec![
-                Err(unrepresentable(
-                    TargetDialect::Draft04,
-                    &["$schema"],
-                    pointer,
-                )),
-                Err(unrepresentable(
-                    TargetDialect::Draft06,
-                    &["$schema"],
-                    pointer,
-                )),
+                below_07(TargetDialect::Draft04),
+                below_07(TargetDialect::Draft06),
                 Ok(agree.clone()),
                 Ok(agree.clone()),
                 Ok(agree.clone()),
@@ -34368,7 +34363,7 @@ mod tests {
     }
 
     /// A `$recursiveAnchor` under a `$schema`-only 2019-09 `not` is read in the dialect around it,
-    /// so 2020-12 and `OpenAPI` 3.1 write it in place (an unknown keyword there) and 2019-09 hoists
+    /// so 2020-12, `OpenAPI` 3.1 and drafts 4 to 7 write it in place (an unknown keyword there) and 2019-09 hoists
     /// it as the anchor it declares.
     #[test]
     fn a_schema_only_2019_09_recursive_anchor_keeps_its_verdicts_on_every_target() {
@@ -34381,21 +34376,9 @@ mod tests {
             [serde_json::json!({"s": 1}), serde_json::json!({"s": "x"})];
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema"],
-                "/properties/s/not",
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema"],
-                "/properties/s/not",
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft07,
-                &["$schema"],
-                "/properties/s/not",
-            )),
+            Ok(agree.clone()),
+            Ok(agree.clone()),
+            Ok(agree.clone()),
             Ok(agree.clone()),
             Ok(agree.clone()),
             Err(unrepresentable(
@@ -34426,12 +34409,12 @@ mod tests {
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Err(unrepresentable(
                 TargetDialect::Draft04,
-                &["$schema", "$dynamicAnchor"],
+                &["$dynamicAnchor"],
                 pointer,
             )),
             Err(unrepresentable(
                 TargetDialect::Draft06,
-                &["$schema", "$dynamicAnchor"],
+                &["$dynamicAnchor"],
                 pointer,
             )),
             Err(unrepresentable(
@@ -35888,10 +35871,10 @@ mod tests {
     }
 
     /// The standalone, the model and the document agree on every target. On draft 4 `id`
-    /// names the resource, so `u` is a string. On 2019-09, 2020-12 and `OpenAPI` 3.1 the
+    /// names the resource, so `u` is a string. On drafts 6 to 2020-12 and `OpenAPI` 3.1 the
     /// subschema with only `id` is no resource there, so its `$schema` reads nothing and the
-    /// ref dangles: all three reject every instance. Drafts 6-7 and `OpenAPI` 3.0 cannot hold
-    /// a `$schema` below the root.
+    /// ref dangles: all three reject every instance. `OpenAPI` 3.0 cannot hold a `$schema`
+    /// below the root.
     #[test]
     fn a_nested_draft_04_resource_with_its_own_schema_keeps_the_standalones_verdicts() {
         let unrepresentable =
@@ -35902,8 +35885,8 @@ mod tests {
             };
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Ok(vec![vec![true, false, false]; 3]),
-            Err(vec![unrepresentable(TargetDialect::Draft06, "$schema")]),
-            Err(vec![unrepresentable(TargetDialect::Draft07, "$schema")]),
+            Ok(vec![vec![false, false, false]; 3]),
+            Ok(vec![vec![false, false, false]; 3]),
             Ok(vec![vec![false, false, false]; 3]),
             Ok(vec![vec![false, false, false]; 3]),
             Err(vec![
