@@ -676,6 +676,7 @@ json_schema_rs_macro/tests/derive_internal_tag_index.rs	OwnedBorrowed	4911	59d85
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlattenedMap	2993	f5f7a37af7d642f6
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlattenedFlattening	2990	c6f19e3de2e1708a
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	OwnField	3680	59584f9de4981776
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlattenedOption	2992	a57bb5f63f2ff5ec
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	BorrowedOwned	5721	d3520df248fed24c
 json_schema_rs_macro/tests/derive_recursive_from.rs	TreeSet	1410	bb1a99554dae9ff4
 json_schema_rs_macro/tests/derive_recursive_from.rs	Checked	1375	c530c53b62afc987

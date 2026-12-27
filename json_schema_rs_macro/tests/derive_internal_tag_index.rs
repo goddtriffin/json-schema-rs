@@ -375,6 +375,13 @@ struct OwnField {
     rest: BTreeMap<String, Value>,
 }
 
+/// [`OwnField`] flattened as an `Option`, whose schema leaves the part out.
+#[derive(Deserialize, ToJsonSchema)]
+struct FlattenedOption {
+    #[serde(flatten)]
+    outer: Option<OwnField>,
+}
+
 /// Owned copies inside a borrowed one.
 #[derive(Deserialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -458,6 +465,25 @@ fn an_internal_tag_in_any_other_borrowed_copy_is_described_by_names_only() {
     assert_stricter_on_indexes_only::<UntaggedVariant>(|inner: Value| json!({"inner": inner}));
     assert_stricter_on_indexes_only::<FlattenedMap>(|inner: Value| json!({"key": inner}));
     assert_stricter_on_indexes_only::<FlattenedFlattening>(|inner: Value| json!({"inner": inner}));
+}
+
+#[test]
+fn an_internal_tag_in_a_flattened_option_that_flattens_reads_a_variant_index() {
+    let instances: Vec<Value> = [json!("A"), json!(0), json!(2)]
+        .map(|tag: Value| json!({"inner": {"t": tag, "x": 1}}))
+        .to_vec();
+    let expected: Vec<bool> = vec![true, true, false];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| {
+            serde_json::from_str::<FlattenedOption>(&instance.to_string())
+                .expect("a part that does not read is `None`")
+                .outer
+                .is_some()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+    assert_agrees::<FlattenedOption>(&instances);
 }
 
 #[test]

@@ -5499,7 +5499,8 @@ Serde's representations, variants in declaration order.
 - **Internal tag as a variant index in a borrowed copy.** serde reads the index from a borrowed copy too, but
   there the schema accepts only the names, stricter than serde. This covers an internally tagged enum anywhere
   inside a variant of an untagged enum or a `#[serde(untagged)]` variant, a flattened map's value, or an own
-  field of a flattened struct that itself flattens, however deep (newtype and tuple variants, `Option`, `Box`,
+  field of a flattened struct that itself flattens (except one flattened as an `Option`, whose part is left
+  out of the schema, so any value passes), however deep (newtype and tuple variants, `Option`, `Box`,
   sequences, maps, tagged payloads, nested untagged enums), up to where an owned copy starts, inside which
   the index is accepted. Only the index form is lost: every name-tagged value serde reads is accepted. That is
   deliberate: serde never writes an index, and untagged enums are common. The indexes would turn the tag of
