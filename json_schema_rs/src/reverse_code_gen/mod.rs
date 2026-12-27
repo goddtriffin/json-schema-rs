@@ -5814,6 +5814,13 @@ fn walk_inert_anchors(
         name.filter(|name: &&str| !name.is_empty() && !model_anchors.contains(*name))
             .map(str::to_string)
     };
+    let record_unread =
+        |keyword: &str, value: &serde_json::Value, resource: usize, found: &mut InertAnchors| {
+            if reading.tables.position(keyword).is_none() {
+                record_held_anchor(keyword, value, resource, naming, model_anchors, found);
+                record_anchors_in_data(value, resource, naming, model_anchors, found);
+            }
+        };
     let mut stack: Vec<(RefNode<'_>, usize)> = vec![(RefNode::Typed(schema), 0)];
     let mut is_root: bool = true;
     while let Some((node, resource)) = stack.pop() {
@@ -5850,10 +5857,7 @@ fn walk_inert_anchors(
                 }
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
-                    if reading.tables.position(keyword).is_none() {
-                        record_held_id(keyword, value, resource, model_anchors, &mut found);
-                        record_anchors_in_data(value, resource, naming, model_anchors, &mut found);
-                    }
+                    record_unread(keyword, value, resource, &mut found);
                     push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
                 }
                 stack.extend(
@@ -5890,10 +5894,7 @@ fn walk_inert_anchors(
                     found.dropped.entry((resource, name)).or_insert("$id");
                 }
                 for (keyword, value) in object.iter_mut() {
-                    if reading.tables.position(keyword).is_none() {
-                        record_held_id(keyword, value, resource, model_anchors, &mut found);
-                        record_anchors_in_data(value, resource, naming, model_anchors, &mut found);
-                    }
+                    record_unread(keyword, value, resource, &mut found);
                     push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
                 }
             }
@@ -5902,24 +5903,32 @@ fn walk_inert_anchors(
     found
 }
 
-/// Records, in `found`, the anchor the `value` of `keyword` would declare as dropped in `resource`
-/// when it is a fragment-only draft-4 `$id` the model holds inert: it stays, and names nothing.
-fn record_held_id(
-    keyword: &str,
+/// Records, in `found`, the anchor the `value` of `key` would declare as dropped in `resource`
+/// when the model holds it inert for the draft whose identifier keyword is `naming`: a `$anchor`,
+/// or a fragment-only draft-4 `$id`. It stays, and names nothing.
+fn record_held_anchor(
+    key: &str,
     value: &serde_json::Value,
     resource: usize,
+    naming: &'static str,
     model_anchors: &HashSet<String>,
     found: &mut InertAnchors,
 ) {
-    if upgrade::inert_original(TargetDialect::Draft04, keyword) == Some("$id")
-        && let Some(name) = fragment_name(value.as_str())
+    let held: Option<(&'static str, Option<&str>)> = if key == upgrade::inert_key("$anchor") {
+        Some(("$anchor", value.as_str()))
+    } else if naming == "id" && key == upgrade::inert_key("$id") {
+        Some(("$id", fragment_name(value.as_str())))
+    } else {
+        None
+    };
+    if let Some((keyword, Some(name))) = held
         && !name.is_empty()
         && !model_anchors.contains(name)
     {
         found
             .dropped
             .entry((resource, name.to_string()))
-            .or_insert("$id");
+            .or_insert(keyword);
     }
 }
 
@@ -5938,6 +5947,7 @@ fn record_anchors_in_data(
     model_anchors: &HashSet<String>,
     found: &mut InertAnchors,
 ) {
+    let held_anchor: String = upgrade::inert_key("$anchor");
     let held_id: String = upgrade::inert_key("$id");
     let mut stack: Vec<&serde_json::Value> = vec![value];
     while let Some(value) = stack.pop() {
@@ -5947,8 +5957,10 @@ fn record_anchors_in_data(
                     continue;
                 }
                 if !object.contains_key("$ref") {
-                    let anchor: Option<&str> =
-                        object.get("$anchor").and_then(serde_json::Value::as_str);
+                    let anchor: Option<&str> = object
+                        .get(&held_anchor)
+                        .or_else(|| object.get("$anchor"))
+                        .and_then(serde_json::Value::as_str);
                     let id: Option<&str> = if naming == "id" {
                         let id: Option<&serde_json::Value> =
                             object.get(&held_id).or_else(|| object.get("$id"));
