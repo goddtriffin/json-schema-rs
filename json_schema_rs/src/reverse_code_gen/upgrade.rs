@@ -53,7 +53,7 @@
 //! draft's (2020-12 core §9.3), so in draft 4 its `id` becomes `$id`, as the `id` of a standalone
 //! draft-4 resource does. Neither is a schema held under a key no draft defines, except that the two
 //! walks in the target's draft enter the unknown keywords a ref resolves into
-//! ([`enter_named_values`]). The draft-level rules that are not keywords (draft-4 integers, asserted
+//! ([`follow_refs`]). The draft-level rules that are not keywords (draft-4 integers, asserted
 //! `format` and content keywords) are not converted, as the converter does not convert them either.
 
 use super::dialect::{Source, asserts_nothing, defines, entered_data};
@@ -70,9 +70,9 @@ use crate::json_schema::{
     Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
 };
 use serde_json::{Map, Value};
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
+use std::rc::Rc;
 
 /// The prefix of the key under which the model holds a keyword of a standalone read in a draft
 /// 4-7 or 2019-09 target that the target's draft does not define, while 2020-12 does: an unknown
@@ -171,6 +171,34 @@ struct Pass {
     target: TargetDialect,
 }
 
+/// When a conversion that knows every lift from the start would walk something. Of several
+/// resources or anchors with one name, the first is the one named.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    /// Even for the standalone and then for each round of what its refs enter, and one more for
+    /// what is lifted out of those.
+    turn: usize,
+    /// How many lifts it is inside. The lifts of one turn are walked in the order they are queued,
+    /// so those inside another come after all that are not.
+    depth: usize,
+    /// Those lifts, the outermost first: the [`DroppedKeyword::index`] of each, and its location as
+    /// written.
+    lifts: Vec<(usize, Rc<str>)>,
+}
+
+impl Order {
+    /// The order of the lift of `location` out of the keyword dropped here at `index`.
+    fn lifted(&self, index: usize, location: &str) -> Rc<Self> {
+        let mut lifts: Vec<(usize, Rc<str>)> = self.lifts.clone();
+        lifts.push((index, Rc::from(location)));
+        Rc::new(Order {
+            turn: self.turn | 1,
+            depth: lifts.len(),
+            lifts,
+        })
+    }
+}
+
 /// One schema resource of the standalone (the standalone itself, or a nested `$id`).
 struct Unit {
     /// JSON Pointer of its root in the standalone as written.
@@ -179,19 +207,31 @@ struct Unit {
     converted: String,
     /// The resource it is embedded in.
     parent: Option<usize>,
+    /// When it was found. Those of one walk are in the order they were found.
+    order: Rc<Order>,
     /// Its `$id` (draft-04 `id`), when it is a resource.
     id: Option<String>,
     /// The old place (relative to this resource) of every location recorded, and the new one.
     moves: BTreeMap<String, Moved>,
     /// The resources embedded in it, by the old place of their root.
     resources: BTreeMap<String, usize>,
-    /// For a resource inside a dropped value: the JSON Pointer as written of the outermost
-    /// resource root of that value that holds it, which a ref naming it lifts whole.
-    dropped: Option<String>,
-    /// The plain-name anchors it declares inside dropped values, each with the JSON Pointer as
-    /// written of what a ref naming it lifts (the anchored subschema, or the outermost dropped
-    /// resource root that holds it).
-    anchors: BTreeMap<String, String>,
+    /// For a resource inside a dropped value: what a ref naming it lifts.
+    dropped: Option<Hidden>,
+    /// The plain-name anchors it declares inside dropped values, each with where it is declared
+    /// and what a ref naming it lifts.
+    anchors: BTreeMap<String, Vec<(String, Hidden)>>,
+}
+
+/// What a ref to something inside a dropped value lifts.
+#[derive(Clone)]
+struct Hidden {
+    /// The JSON Pointer as written of the outermost resource root of the dropped value that holds
+    /// it, or of the anchored subschema when there is none.
+    lift: String,
+    /// When it was found.
+    order: Rc<Order>,
+    /// The length of the location as written of the dropped keyword.
+    keyword: usize,
 }
 
 impl Unit {
@@ -207,6 +247,7 @@ impl Unit {
             written,
             converted,
             parent,
+            order: Rc::default(),
             id,
             moves: BTreeMap::new(),
             resources: BTreeMap::new(),
@@ -252,10 +293,19 @@ enum Region {
 #[derive(Default)]
 struct Walked {
     units: Vec<Unit>,
+    /// The order of this walk.
+    order: Rc<Order>,
+    /// How many dropped keywords were found.
+    dropped: usize,
     lifts: VecDeque<Lift>,
-    /// The refs, and the keywords a ref may enter (none of either for [`Rewrite::OwnDraft`], whose
-    /// refs [`find_refs`] finds).
+    /// The value of each dropped keyword, by its location as written.
+    drops: BTreeMap<String, DroppedKeyword>,
     refs: Vec<Found>,
+    /// Which of `refs` each walk found, by the location as written it started from.
+    found: BTreeMap<String, Vec<Range<usize>>>,
+    /// The names of the anchors found in dropped values since the last look.
+    new_anchors: Vec<String>,
+    /// The keywords a ref may enter (none for [`Rewrite::OwnDraft`]).
     enterable: Vec<Enterable>,
     /// The location as written of each schema object walked in data, which several refs may reach.
     seen_in_data: HashSet<String>,
@@ -293,6 +343,17 @@ impl Enterable {
     }
 }
 
+/// The value of a dropped keyword.
+struct DroppedKeyword {
+    unit: usize,
+    /// The keyword's JSON Pointer before conversion, relative to its schema resource.
+    old: String,
+    /// When it was found, and how many dropped keywords were found before it.
+    order: Rc<Order>,
+    index: usize,
+    value: Value,
+}
+
 /// A dropped subschema a ref names, to move into the `$defs` of its schema resource.
 struct Lift {
     unit: usize,
@@ -300,6 +361,7 @@ struct Lift {
     old: String,
     /// Its JSON Pointer in the standalone as written.
     written: String,
+    order: Rc<Order>,
     /// The subschema, as written.
     value: Value,
 }
@@ -514,22 +576,24 @@ fn rewrite(
         rewrite,
         target,
     };
-    // Each round lifts the dropped subschemas the previous one found named by a ref (a lifted
-    // one may name more); a lifted location is never found again, so this ends.
+    // A conversion finds every dropped subschema a ref names, through the ones it lifts, but
+    // where each belongs in `$defs` depends on all of them (one may hold another found before
+    // it), so the one that writes the result starts with the whole set.
     let mut lifted: BTreeSet<String> = BTreeSet::new();
-    let (value, mut errors): (Value, Vec<ReverseCodeGenError>) = loop {
+    let (mut value, units, found): (Value, Vec<Unit>, Vec<Found>) = loop {
         let mut value: Value = original.clone();
-        let (units, found): (Vec<Unit>, Vec<Found>) = convert(&mut value, pass, &lifted);
+        let known: usize = lifted.len();
+        let (units, found): (Vec<Unit>, Vec<Found>) =
+            convert(&mut value, original, pass, &mut lifted);
         if rewrite != Rewrite::OwnDraft && !units.iter().any(Unit::moved) {
             return Vec::new();
         }
-        let (errors, wanted): (Vec<ReverseCodeGenError>, BTreeSet<String>) =
-            rewrite_refs(&mut value, original, &units, &found, &lifted, pass);
-        if wanted.is_empty() {
-            break (value, errors);
+        if lifted.len() == known {
+            break (value, units, found);
         }
-        lifted.extend(wanted);
     };
+    let mut errors: Vec<ReverseCodeGenError> =
+        rewrite_refs(&mut value, original, &units, &found, &lifted, pass);
     match serde_json::from_value::<JsonSchema>(value) {
         Ok(converted) => {
             *schema = JsonSchema {
@@ -555,10 +619,16 @@ pub(super) fn invalid_schema(
     }
 }
 
-/// Converts every schema object of `root` as `pass` says, moving each dropped subschema at a
-/// `lifted` location (JSON Pointer as written) into the `$defs` of its schema resource, and
-/// returns each schema resource with where its locations went, and every ref.
-fn convert(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>) -> (Vec<Unit>, Vec<Found>) {
+/// Converts every schema object of `root` (`original` before conversion) as `pass` says, moving
+/// each dropped subschema at a `lifted` location (JSON Pointer as written) into the `$defs` of its
+/// schema resource, and returns each schema resource with where its locations went, and every ref.
+/// Adds to `lifted` each other dropped subschema a ref names.
+fn convert(
+    root: &mut Value,
+    original: &Value,
+    pass: Pass,
+    lifted: &mut BTreeSet<String>,
+) -> (Vec<Unit>, Vec<Found>) {
     let id: Option<String> = root
         .as_object()
         .and_then(|object: &Map<String, Value>| named_resource(object, pass));
@@ -578,33 +648,40 @@ fn convert(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>) -> (Vec<Unit
     };
     walk(top, true, pass, lifted, &mut walked);
     place_lifts(root, pass, lifted, &mut walked);
+    follow_refs(root, original, pass, lifted, &mut walked);
     if pass.rewrite == Rewrite::OwnDraft {
         let refs: Vec<Found> = find_refs(root, &walked.units, pass);
         return (walked.units, refs);
     }
-    enter_named_values(root, pass, lifted, &mut walked);
     (walked.units, walked.refs)
 }
 
-/// Walks what the refs of `root` make schemas, as the registry reads it (see
-/// [`super::unknown_keywords`]): the value of each unknown keyword a ref resolves into, those held
+/// Walks what the refs of `root` (`original` before conversion) make schemas, and what those refs
+/// name in turn.
+///
+/// Outside [`Rewrite::OwnDraft`] that is, as the registry reads it (see
+/// [`super::unknown_keywords`]), the value of each unknown keyword a ref resolves into, those held
 /// inert included, and each value a ref names inside a data keyword, where nothing is renamed.
+/// Once no ref enters more, each dropped subschema a ref names is added to `lifted` and lifted.
 ///
 /// Each ref is resolved to the one location it names. The converter, which writes back what is
 /// renamed here, matches the same refs by the tokens that end a location, whatever resource they
 /// resolve in: a resolved location always ends with its ref's tokens, so it enters every keyword
 /// entered here. Matching by tokens here too would enter other keywords than it does, since the
 /// standalone's refs gain tokens when it becomes a definition.
-fn enter_named_values(
+fn follow_refs(
     root: &mut Value,
+    original: &Value,
     pass: Pass,
-    lifted: &BTreeSet<String>,
+    lifted: &mut BTreeSet<String>,
     walked: &mut Walked,
 ) {
-    if walked.enterable.is_empty() {
+    if walked.enterable.is_empty() && walked.drops.is_empty() {
         return;
     }
-    let mut resources: Resources = Resources::new(depth_within(root));
+    let enters: bool = pass.rewrite != Rewrite::OwnDraft;
+    let mut resources: Resources = Resources::new(depth_within(original));
+    let mut pending: Pending = Pending::default();
     // The opaque keywords all lie outside every entered value, so they come in the first round,
     // before any location is named, or with what a later round lifts out of an entered value.
     // Each keyword and each location a ref names (both as written) meet once, whichever is found
@@ -613,52 +690,51 @@ fn enter_named_values(
     // Each named location, with the length of the part its ref starts from (its resource's own
     // location): a ref passes only through what lies past it.
     let mut named: BTreeSet<(String, usize)> = BTreeSet::new();
-    // The pointers of refs whose URI names no resource found yet, by that URI.
-    let mut unplaced: HashMap<[String; 2], Vec<String>> = HashMap::new();
+    // The refs whose URI names no resource found yet, by that URI.
+    let mut unplaced: HashMap<[String; 2], Vec<usize>> = HashMap::new();
+    // The refs into resources inside dropped values, by the root of each as written. Lifting one
+    // reads it again, as another resource or as none.
+    let mut hidden: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    // The refs to read, and how many were ever put there.
+    let mut unread: Vec<usize> = Vec::new();
     let mut read: usize = 0;
+    let mut turn: usize = 0;
     loop {
-        let mut reached: Vec<Enterable> = Vec::new();
-        for keyword in std::mem::take(&mut walked.enterable) {
-            let below: String = format!("{}/", keyword.written);
-            let mut rests = named
-                .range((keyword.written.clone(), 0)..=(keyword.written.clone(), usize::MAX))
-                .chain(
-                    named
-                        .range((below.clone(), 0)..)
-                        .take_while(|(location, _)| location.starts_with(&below)),
-                )
-                .map(|(location, _)| &location[keyword.written.len()..]);
-            if keyword.data {
-                reached.extend(rests.map(|rest: &str| keyword.at(rest)));
-            } else if rests.next().is_some() {
-                reached.push(keyword);
-                continue;
-            }
-            waiting.insert(keyword.written.clone(), keyword);
+        let mut reached: Vec<Enterable> = named_keywords(&named, &mut waiting, walked);
+        for uris in resources.add(&walked.units) {
+            unread.extend(unplaced.remove(&uris).unwrap_or_default());
+            pending.retry(&Missing::Resource(uris));
+        }
+        for name in std::mem::take(&mut walked.new_anchors) {
+            pending.retry(&Missing::Anchor(name));
+        }
+        if enters {
+            unread.extend(read..walked.refs.len());
+            read = walked.refs.len();
         }
         let mut locations: Vec<(String, usize)> = Vec::new();
-        for (unit, uris) in resources.add(&walked.units) {
-            let pointers: Vec<String> = unplaced.remove(&uris).unwrap_or_default();
-            let root: &str = &walked.units[unit].written;
-            locations.extend(
-                pointers
-                    .iter()
-                    .map(|pointer| (format!("{root}{pointer}"), root.len())),
-            );
-        }
-        for found in &walked.refs[read..] {
-            match resources.target(&found.reference, found.unit) {
+        for index in unread.drain(..) {
+            let found: &Found = &walked.refs[index];
+            match resources.target(&found.reference, found.unit, &walked.units, lifted) {
                 Some((Named::Unit(unit), pointer, _)) => {
-                    let root: &str = &walked.units[unit].written;
-                    locations.push((format!("{root}{pointer}"), root.len()));
+                    let Unit {
+                        written, dropped, ..
+                    } = &walked.units[unit];
+                    let location: String = format!("{written}{pointer}");
+                    if dropped.is_some() {
+                        hidden
+                            .entry(written.clone())
+                            .or_default()
+                            .push((index, location.clone()));
+                    }
+                    locations.push((location, written.len()));
                 }
-                Some((Named::Unplaced(uris), pointer, _)) => {
-                    unplaced.entry(uris).or_default().push(pointer);
+                Some((Named::Unplaced(uris), _, _)) => {
+                    unplaced.entry(uris).or_default().push(index);
                 }
                 None => {}
             }
         }
-        read = walked.refs.len();
         for (location, start) in locations {
             let place: (String, usize) = (location, start);
             if named.contains(&place) {
@@ -668,42 +744,227 @@ fn enter_named_values(
             named.insert(place);
         }
         if reached.is_empty() {
-            break;
+            let wanted: BTreeSet<String> = refs_into_drops(
+                &mut pending,
+                original,
+                pass.dialect,
+                &resources,
+                lifted,
+                walked,
+            );
+            if wanted.is_empty() {
+                break;
+            }
+            for location in &wanted {
+                for root in at_or_below(&hidden, location) {
+                    for (index, location) in hidden.remove(&root).unwrap_or_default() {
+                        named.remove(&(location, root.len()));
+                        unread.push(index);
+                    }
+                }
+            }
+            forget_below(&wanted, walked, &mut pending.stale);
+            lifted.extend(wanted.iter().cloned());
+            queue_wanted(&wanted, lifted, walked);
+            place_lifts(root, pass, lifted, walked);
+            continue;
         }
-        for Enterable {
+        turn += 2;
+        walked.order = Rc::new(Order {
+            turn,
+            ..Order::default()
+        });
+        enter(root, reached, pass, lifted, walked);
+    }
+}
+
+/// Walks each value of `reached` in `root`, and what is lifted out of them.
+fn enter(
+    root: &mut Value,
+    reached: Vec<Enterable>,
+    pass: Pass,
+    lifted: &BTreeSet<String>,
+    walked: &mut Walked,
+) {
+    for Enterable {
+        old,
+        new,
+        written,
+        converted,
+        unit,
+        data,
+        in_data,
+        opaque: _,
+    } in reached
+    {
+        let Some(value) = root
+            .pointer_mut(&converted)
+            .filter(|value: &&mut Value| !data || value.is_object())
+        else {
+            continue;
+        };
+        let node: Node<'_> = Node {
+            value,
             old,
             new,
             written,
             converted,
             unit,
-            data,
-            in_data,
-            opaque: _,
-        } in reached
-        {
-            let Some(value) = root
-                .pointer_mut(&converted)
-                .filter(|value: &&mut Value| !data || value.is_object())
-            else {
-                continue;
-            };
-            let node: Node<'_> = Node {
-                value,
-                old,
-                new,
-                written,
-                converted,
-                unit,
-                region: if data {
-                    Region::Entered
-                } else {
-                    Region::Unclassified
-                },
-                in_data: in_data || data,
-            };
-            walk(node, false, pass, lifted, walked);
+            region: if data {
+                Region::Entered
+            } else {
+                Region::Unclassified
+            },
+            in_data: in_data || data,
+        };
+        walk(node, false, pass, lifted, walked);
+    }
+    place_lifts(root, pass, lifted, walked);
+}
+
+/// The new enterable keywords that one of the `named` locations lies in or below. The others are
+/// added to `waiting`, as are all those in data, which a later ref may enter elsewhere.
+fn named_keywords(
+    named: &BTreeSet<(String, usize)>,
+    waiting: &mut BTreeMap<String, Enterable>,
+    walked: &mut Walked,
+) -> Vec<Enterable> {
+    let mut reached: Vec<Enterable> = Vec::new();
+    for keyword in std::mem::take(&mut walked.enterable) {
+        let below: String = format!("{}/", keyword.written);
+        let mut rests = named
+            .range((keyword.written.clone(), 0)..=(keyword.written.clone(), usize::MAX))
+            .chain(
+                named
+                    .range((below.clone(), 0)..)
+                    .take_while(|(location, _)| location.starts_with(&below)),
+            )
+            .map(|(location, _)| &location[keyword.written.len()..]);
+        if keyword.data {
+            reached.extend(rests.map(|rest: &str| keyword.at(rest)));
+        } else if rests.next().is_some() {
+            reached.push(keyword);
+            continue;
         }
-        place_lifts(root, pass, lifted, walked);
+        waiting.insert(keyword.written.clone(), keyword);
+    }
+    reached
+}
+
+/// Forgets what was read below each location of `wanted` when a part of it was lifted before the
+/// whole: the whole is read again, where that part may be data. The refs found there go to `stale`.
+fn forget_below(wanted: &BTreeSet<String>, walked: &mut Walked, stale: &mut HashSet<usize>) {
+    for location in wanted {
+        let below: String = format!("{location}/");
+        for start in starting_with(&walked.found, &below) {
+            stale.extend(walked.found.remove(&start).into_iter().flatten().flatten());
+        }
+        for keyword in starting_with(&walked.drops, &below) {
+            walked.drops.remove(&keyword);
+        }
+    }
+}
+
+/// The keys of `map` that start with `prefix`.
+fn starting_with<T>(map: &BTreeMap<String, T>, prefix: &str) -> Vec<String> {
+    map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .map(|(key, _): (&String, &T)| key)
+        .take_while(|key: &&String| key.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+/// The JSON Pointers among the keys of `map` that are `location` or below it.
+fn at_or_below<T>(map: &BTreeMap<String, T>, location: &str) -> Vec<String> {
+    let mut keys: Vec<String> = starting_with(map, location);
+    keys.retain(|key: &String| holds(location, key));
+    keys
+}
+
+/// The refs (indexes into [`Walked::refs`]) that may name a dropped value.
+#[derive(Default)]
+struct Pending {
+    /// The ones to look at next: the ones a lift was for (what one names may be dropped again
+    /// inside the lifted value), and the ones whose target was missing until now.
+    next: Vec<usize>,
+    /// How many refs were ever looked at.
+    followed: usize,
+    /// The ones that name nothing found yet, by what is missing.
+    missing: HashMap<Missing, Vec<usize>>,
+    /// The ones found in a value that was since lifted as part of a larger one.
+    stale: HashSet<usize>,
+}
+
+/// What a ref needs before it names anything.
+#[derive(PartialEq, Eq, Hash)]
+enum Missing {
+    /// A resource with this URI.
+    Resource([String; 2]),
+    /// An anchor with this name.
+    Anchor(String),
+}
+
+impl Pending {
+    /// Looks again at the refs that waited for `found`.
+    fn retry(&mut self, found: &Missing) {
+        self.next
+            .extend(self.missing.remove(found).unwrap_or_default());
+    }
+}
+
+/// The locations as written of what to lift for the refs of `pending` that name a dropped
+/// subschema of `original` not yet `lifted`. Those refs stay in `pending`.
+fn refs_into_drops(
+    pending: &mut Pending,
+    original: &Value,
+    dialect: Dialect,
+    resources: &Resources,
+    lifted: &BTreeSet<String>,
+    walked: &Walked,
+) -> BTreeSet<String> {
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    let mut refs: Vec<usize> = std::mem::take(&mut pending.next);
+    refs.extend(pending.followed..walked.refs.len());
+    pending.followed = walked.refs.len();
+    for index in refs {
+        if pending.stale.contains(&index) {
+            continue;
+        }
+        let found: &Found = &walked.refs[index];
+        match destination(found, &walked.units, resources, lifted) {
+            Destination::Dropped(location) => {
+                if !lifted.contains(&location)
+                    && !names_schema_container(original, &location, dialect)
+                {
+                    pending.next.push(index);
+                    wanted.insert(location);
+                }
+            }
+            Destination::Unmoved => {
+                if let Some(missing) = resources.missing(found, &walked.units, lifted) {
+                    pending.missing.entry(missing).or_default().push(index);
+                }
+            }
+            Destination::Moved { .. } => {}
+        }
+    }
+    wanted
+}
+
+/// Queues in `walked.lifts` each outermost location of `wanted`, all of them in `lifted`, from
+/// the dropped keyword that holds it.
+fn queue_wanted(wanted: &BTreeSet<String>, lifted: &BTreeSet<String>, walked: &mut Walked) {
+    for location in wanted {
+        let holder: Option<(&str, &DroppedKeyword)> = ancestors(location)
+            .chain([location.as_str()])
+            .rev()
+            .find_map(|at: &str| Some((at, walked.drops.get(at)?)));
+        if let Some((keyword, drop)) = holder
+            && !is_lifted_above(lifted, location, keyword.len())
+        {
+            let tail: &str = &location[keyword.len()..];
+            walked.lifts.extend(lift(drop, tail, location));
+        }
     }
 }
 
@@ -849,13 +1110,9 @@ fn walk(
     let Pass {
         dialect, rewrite, ..
     } = pass;
-    let Walked {
-        units,
-        lifts,
-        refs,
-        enterable,
-        seen_in_data,
-    } = walked;
+    let known: usize = walked.units.len();
+    let known_refs: usize = walked.refs.len();
+    let start: String = top.written.clone();
     let model: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
     let mut stack: Vec<Node<'_>> = vec![top];
     let mut is_root: bool = standalone_root;
@@ -883,10 +1140,10 @@ fn walk(
             continue;
         }
         let Value::Object(object) = value else {
-            units[unit].moves.insert(old, Moved::To(new));
+            walked.units[unit].moves.insert(old, Moved::To(new));
             continue;
         };
-        if in_data && !seen_in_data.insert(written.clone()) {
+        if in_data && !walked.seen_in_data.insert(written.clone()) {
             continue;
         }
         // A subschema whose own `$schema` switches its dialect (an embedded resource) is read by
@@ -899,7 +1156,7 @@ fn walk(
                 if rewrite != Rewrite::Inert {
                     name_embedded_resource_by_model_id(object, dialect);
                 }
-                units[unit].moves.insert(old, Moved::To(new));
+                walked.units[unit].moves.insert(old, Moved::To(new));
                 continue;
             }
             if rewrite == Rewrite::OwnDraft {
@@ -909,21 +1166,15 @@ fn walk(
         let (unit, old, new): (usize, String, String) =
             match named_resource(object, pass).filter(|_| !root_node) {
                 Some(id) => {
-                    let child: usize = units.len();
-                    units[unit].moves.insert(old.clone(), Moved::To(new));
-                    units[unit].resources.insert(old, child);
-                    units.push(Unit::new(
-                        written.clone(),
-                        converted.clone(),
-                        Some(unit),
-                        Some(id),
-                    ));
+                    let resource: Unit =
+                        Unit::new(written.clone(), converted.clone(), Some(unit), Some(id));
+                    let child: usize = embed(resource, unit, [old, new], &mut walked.units);
                     (child, String::new(), String::new())
                 }
                 None => (unit, old, new),
             };
         if rewrite != Rewrite::OwnDraft {
-            refs.extend(refs_of(object, &converted, unit));
+            walked.refs.extend(refs_of(object, &converted, unit));
         }
         // `inline_subschema` reads identifiers outside entered values only: here, one beside a
         // `$ref` that hides it is dropped, and a draft-4 `id` is spelled `$id`.
@@ -939,9 +1190,18 @@ fn walk(
         } else {
             rewrite_object(object, pass, model)
         };
-        record_moves(&mut units[unit].moves, &changes, &old, &new);
-        queue_lifts(&changes.dropped, [&old, &written], unit, lifted, lifts);
-        scan_dropped(&changes.dropped, &written, unit, dialect, lifted, units);
+        if rewrite == Rewrite::OwnDraft {
+            walked.refs.extend(refs_of(object, &converted, unit));
+        }
+        record_moves(&mut walked.units[unit].moves, &changes, &old, &new);
+        keep_dropped(
+            changes.dropped,
+            [&old, &written],
+            unit,
+            dialect,
+            lifted,
+            walked,
+        );
         let paths: [&str; 4] = [&old, &new, &written, &converted];
         push_children(
             object,
@@ -950,8 +1210,61 @@ fn walk(
             paths,
             (unit, region, in_data),
             &mut stack,
-            enterable,
+            &mut walked.enterable,
         );
+    }
+    record_walk(start, known, known_refs, walked);
+}
+
+/// Records what the walk from `start` (as written) found: the units from `known` on, and the refs
+/// from `known_refs` on.
+fn record_walk(start: String, known: usize, known_refs: usize, walked: &mut Walked) {
+    for unit in &mut walked.units[known..] {
+        unit.order = Rc::clone(&walked.order);
+    }
+    let found: Range<usize> = known_refs..walked.refs.len();
+    walked.found.entry(start).or_default().push(found);
+}
+
+/// Adds the schema resource `child` to `units`, embedded in `parent` at `paths` (old and new, as in
+/// [`Node`]), and returns its index.
+fn embed(child: Unit, parent: usize, paths: [String; 2], units: &mut Vec<Unit>) -> usize {
+    let [old, new] = paths;
+    let index: usize = units.len();
+    units[parent].moves.insert(old.clone(), Moved::To(new));
+    units[parent].resources.insert(old, index);
+    units.push(child);
+    index
+}
+
+/// Records in `walked` the `dropped` keywords of the schema object at `paths` (old, as written, as
+/// in [`Node`]) in `unit`: what a ref to a location inside one needs, and what to lift out of them.
+fn keep_dropped(
+    dropped: Vec<(String, Value)>,
+    paths: [&str; 2],
+    unit: usize,
+    dialect: Dialect,
+    lifted: &BTreeSet<String>,
+    walked: &mut Walked,
+) {
+    let [old, written] = paths;
+    scan_dropped(&dropped, written, unit, dialect, lifted, walked);
+    for (key, value) in dropped {
+        let token: String = escape_pointer_token(&key);
+        let location: String = format!("{written}/{token}");
+        let keyword: DroppedKeyword = DroppedKeyword {
+            unit,
+            old: format!("{old}/{token}"),
+            order: Rc::clone(&walked.order),
+            index: walked.dropped,
+            value,
+        };
+        walked.dropped += 1;
+        for target in outermost_under(lifted, &location) {
+            let tail: &str = &target[location.len()..];
+            walked.lifts.extend(lift(&keyword, tail, target));
+        }
+        walked.drops.insert(location, keyword);
     }
 }
 
@@ -1062,6 +1375,7 @@ fn push_children<'a>(
 /// walks it there.
 fn place_lifts(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>, walked: &mut Walked) {
     while let Some(lift) = walked.lifts.pop_front() {
+        walked.order = lift.order;
         let resource: String = walked.units[lift.unit].converted.clone();
         let Some(new) = insert_definition(root, &resource, &lift.old, lift.value) else {
             continue;
@@ -1084,35 +1398,20 @@ fn place_lifts(root: &mut Value, pass: Pass, lifted: &BTreeSet<String>, walked: 
     }
 }
 
-/// Queues each subschema of the `dropped` keywords of the schema object at `paths` (old, as
-/// written, as in [`Node`]) in `unit` whose location as written is among the outermost of
-/// `lifted`.
-fn queue_lifts(
-    dropped: &[(String, Value)],
-    paths: [&str; 2],
-    unit: usize,
-    lifted: &BTreeSet<String>,
-    lifts: &mut VecDeque<Lift>,
-) {
-    let [old, written] = paths;
-    for (key, value) in dropped {
-        let token: String = escape_pointer_token(key);
-        let prefix: String = format!("{written}/{token}");
-        for target in outermost_under(lifted, &prefix) {
-            let tail: &str = &target[prefix.len()..];
-            if let Some(found) = value
-                .pointer(tail)
-                .filter(|found: &&Value| found.is_object() || found.is_boolean())
-            {
-                lifts.push_back(Lift {
-                    unit,
-                    old: format!("{old}/{token}{tail}"),
-                    written: target.clone(),
-                    value: found.clone(),
-                });
-            }
-        }
-    }
+/// The lift of the subschema `tail` below the value of the dropped `keyword`, at `location` as
+/// written. `None` when it is no schema.
+fn lift(keyword: &DroppedKeyword, tail: &str, location: &str) -> Option<Lift> {
+    let value: &Value = keyword
+        .value
+        .pointer(tail)
+        .filter(|found: &&Value| found.is_object() || found.is_boolean())?;
+    Some(Lift {
+        unit: keyword.unit,
+        old: format!("{}{tail}", keyword.old),
+        written: location.to_string(),
+        order: keyword.order.lifted(keyword.index, location),
+        value: value.clone(),
+    })
 }
 
 /// Records, as units of their own, the schema resources (nested `$id`s) in the values of the
@@ -1125,11 +1424,12 @@ fn scan_dropped(
     unit: usize,
     dialect: Dialect,
     lifted: &BTreeSet<String>,
-    units: &mut Vec<Unit>,
+    walked: &mut Walked,
 ) {
+    let units: &mut Vec<Unit> = &mut walked.units;
     for (key, value) in dropped {
         let prefix: String = format!("{written}/{}", escape_pointer_token(key));
-        let skipped: Vec<&String> = outermost_under(lifted, &prefix);
+        let keyword: usize = prefix.len();
         let mut stack: Vec<Dropped<'_>> = Vec::new();
         match dialect.keyword(key).and_then(|k| k.subschemas) {
             Some(position) => push_dropped(position, (value, prefix, unit, None), &mut stack),
@@ -1139,14 +1439,18 @@ fn scan_dropped(
             let Value::Object(object) = node else {
                 continue;
             };
-            if skipped.iter().any(|outer: &&String| holds(outer, &at)) {
+            if is_lifted(lifted, &at, keyword) {
                 continue;
             }
             if let Some(id) = resource_id(object, dialect) {
                 let child: usize = units.len();
                 let outermost: String = root.clone().unwrap_or_else(|| at.clone());
                 units.push(Unit {
-                    dropped: Some(outermost.clone()),
+                    dropped: Some(Hidden {
+                        lift: outermost.clone(),
+                        order: Rc::clone(&walked.order),
+                        keyword,
+                    }),
                     ..Unit::new(at.clone(), String::new(), Some(here), Some(id))
                 });
                 here = child;
@@ -1171,10 +1475,19 @@ fn scan_dropped(
                 .into_iter()
                 .filter(|name: &&str| !name.is_empty() && !name.starts_with('/'))
             {
+                walked.new_anchors.push(name.to_string());
                 units[here]
                     .anchors
                     .entry(name.to_string())
-                    .or_insert_with(|| lift.clone());
+                    .or_default()
+                    .push((
+                        at.clone(),
+                        Hidden {
+                            lift: lift.clone(),
+                            order: Rc::clone(&walked.order),
+                            keyword,
+                        },
+                    ));
             }
             // A subschema whose own `$schema` switches its dialect is not read in this draft.
             if embedded_spec_version(object, dialect).is_some() {
@@ -1293,17 +1606,38 @@ fn holds(outer: &str, inner: &str) -> bool {
 }
 
 /// The locations of `lifted` at or below `prefix` that no other one of them holds.
-fn outermost_under<'a>(lifted: &'a BTreeSet<String>, prefix: &str) -> Vec<&'a String> {
-    let mut outermost: Vec<&String> = Vec::new();
-    for target in lifted
+fn outermost_under<'a>(
+    lifted: &'a BTreeSet<String>,
+    prefix: &'a str,
+) -> impl Iterator<Item = &'a String> {
+    lifted
         .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
-        .take_while(|target: &&String| target.starts_with(prefix))
-    {
-        if holds(prefix, target) && !outermost.iter().any(|outer| holds(outer, target)) {
-            outermost.push(target);
-        }
-    }
-    outermost
+        .take_while(move |target: &&String| target.starts_with(prefix))
+        .filter(move |target: &&String| {
+            holds(prefix, target) && !is_lifted_above(lifted, target, prefix.len())
+        })
+}
+
+/// The JSON Pointers that hold `pointer`, without itself, the outermost first.
+fn ancestors(pointer: &str) -> impl DoubleEndedIterator<Item = &str> {
+    pointer
+        .match_indices('/')
+        .map(|(end, _): (usize, &str)| &pointer[..end])
+}
+
+/// Whether `lifted` has a location that holds `location` (without itself) and is `from` bytes long
+/// or more: one in the dropped keyword whose location is that long.
+fn is_lifted_above(lifted: &BTreeSet<String>, location: &str, from: usize) -> bool {
+    !lifted.is_empty()
+        && ancestors(location)
+            .rev()
+            .take_while(|outer: &&str| outer.len() >= from)
+            .any(|outer: &str| lifted.contains(outer))
+}
+
+/// [`is_lifted_above`], or `location` itself is lifted.
+fn is_lifted(lifted: &BTreeSet<String>, location: &str, from: usize) -> bool {
+    lifted.contains(location) || is_lifted_above(lifted, location, from)
 }
 
 /// The identifier with which `object` starts a schema resource of its own in `pass`: as
@@ -1551,9 +1885,8 @@ fn array_items_to_prefix_items(object: &mut Map<String, Value>, changes: &mut Ch
 }
 
 /// Rewrites every ref in `root` (`original` converted by [`convert`] into `units`) that names a
-/// moved location of the standalone. Returns an error for each that names a dropped location with
-/// no schema to lift (a container of schemas, or one already `lifted`), and the JSON Pointer as
-/// written of each other dropped location it found named. `found` are its refs.
+/// moved location of the standalone, and returns an error for each that names a dropped location,
+/// which is one with no schema: `lifted` has the others. `found` are its refs.
 fn rewrite_refs(
     root: &mut Value,
     original: &Value,
@@ -1561,47 +1894,75 @@ fn rewrite_refs(
     found: &[Found],
     lifted: &BTreeSet<String>,
     pass: Pass,
-) -> (Vec<ReverseCodeGenError>, BTreeSet<String>) {
+) -> Vec<ReverseCodeGenError> {
     let resources: Resources = Resources::of(
         units,
         found.iter().map(|found: &Found| found.reference.as_str()),
     );
     let mut errors: Vec<ReverseCodeGenError> = Vec::new();
-    let mut wanted: BTreeSet<String> = BTreeSet::new();
     for found in found {
-        // The dropped location (as written) to lift so the ref keeps its target.
-        let location: String = match resources.resolve(&found.reference, found.unit) {
-            // A resource inside a dropped value: its outermost dropped resource root.
-            Some((unit, _, _)) if let Some(root) = &units[unit].dropped => root.clone(),
-            Some((unit, pointer, uri)) => match moved_to(units, unit, &pointer) {
-                Some((Moved::To(moved), written)) if moved != pointer => {
-                    if names_container_in_lift(original, lifted, &written, pass.dialect) {
-                        errors.push(unrepresentable_ref(found, pass.target));
-                    } else if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
-                        object.insert(
-                            found.keyword.to_string(),
-                            Value::String(format!("{uri}#{}", pointer_to_fragment(&moved))),
-                        );
-                    }
-                    continue;
+        match destination(found, units, &resources, lifted) {
+            Destination::Moved { written, .. }
+                if names_container_in_lift(original, lifted, &written, pass.dialect) =>
+            {
+                errors.push(unrepresentable_ref(found, pass.target));
+            }
+            Destination::Moved { reference, .. } => {
+                if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
+                    object.insert(found.keyword.to_string(), Value::String(reference));
                 }
-                // A pointer that crosses a nested `$id` inside the dropped value lifts the
-                // outermost such resource root whole, so the rest resolves in that resource.
-                Some((Moved::Dropped, written)) => dropped_root(units, &written).unwrap_or(written),
-                Some((Moved::To(_), _)) | None => continue,
-            },
-            None => match dropped_anchor(&found.reference, found.unit, units, &resources) {
-                Some(location) => location,
-                None => continue,
-            },
-        };
-        if lifted.contains(&location) || names_schema_container(original, &location, pass.dialect) {
-            errors.push(unrepresentable_ref(found, pass.target));
-        } else {
-            wanted.insert(location);
+            }
+            Destination::Dropped(_) => errors.push(unrepresentable_ref(found, pass.target)),
+            Destination::Unmoved => {}
         }
     }
-    (errors, wanted)
+    errors
+}
+
+/// Where what a ref names went.
+enum Destination {
+    /// Nowhere, or it is no location of the standalone.
+    Unmoved,
+    Moved {
+        /// The ref to its new place.
+        reference: String,
+        /// Its JSON Pointer as written.
+        written: String,
+    },
+    /// It was dropped: the JSON Pointer as written of what to lift so the ref keeps its target.
+    Dropped(String),
+}
+
+/// Where what `found` names went (see [`rewrite_refs`]).
+fn destination(
+    found: &Found,
+    units: &[Unit],
+    resources: &Resources,
+    lifted: &BTreeSet<String>,
+) -> Destination {
+    let Some((unit, pointer, uri)) = resources.resolve(&found.reference, found.unit, units, lifted)
+    else {
+        return dropped_anchor(found, units, resources, lifted)
+            .map_or(Destination::Unmoved, Destination::Dropped);
+    };
+    // A resource inside a dropped value: its outermost dropped resource root.
+    if let Some(hidden) = &units[unit].dropped {
+        return Destination::Dropped(hidden.lift.clone());
+    }
+    match moved_to(units, unit, &pointer) {
+        Some((Moved::To(moved), written)) if moved != pointer => Destination::Moved {
+            reference: format!("{uri}#{}", pointer_to_fragment(&moved)),
+            written,
+        },
+        // A pointer that crosses a nested `$id` inside the dropped value lifts the outermost such
+        // resource root whole, so the rest resolves in that resource.
+        Some((Moved::Dropped, written)) => Destination::Dropped(
+            resources
+                .dropped_root(&written, units, lifted)
+                .unwrap_or(written),
+        ),
+        Some((Moved::To(_), _)) | None => Destination::Unmoved,
+    }
 }
 
 /// The error for a ref whose target `target` cannot hold.
@@ -1630,33 +1991,30 @@ fn names_container_in_lift(
         .any(|(value, rest): (&Value, &str)| names_schema_container(value, rest, dialect))
 }
 
-/// The outermost root (as written) of a resource inside a dropped value that holds the JSON
-/// Pointer `written` (as written), if any.
-fn dropped_root(units: &[Unit], written: &str) -> Option<String> {
-    units
-        .iter()
-        .filter(|unit: &&Unit| holds(&unit.written, written))
-        .find_map(|unit: &Unit| unit.dropped.clone())
-}
-
-/// What to lift (as written) for `reference`, read in `unit`, when it names a plain-name anchor
-/// declared inside a dropped value. `None` for any other ref.
+/// What to lift (as written) for `found` when it names a plain-name anchor declared inside a
+/// dropped value and not `lifted` yet. `None` for any other ref.
 fn dropped_anchor(
-    reference: &str,
-    unit: usize,
+    found: &Found,
     units: &[Unit],
     resources: &Resources,
+    lifted: &BTreeSet<String>,
 ) -> Option<String> {
-    let (uri, name): (&str, &str) = reference.split_once('#')?;
+    let (uri, name): (&str, &str) = found.reference.split_once('#')?;
     if name.is_empty() || name.starts_with('/') {
         return None;
     }
     let named: usize = if uri.is_empty() {
-        unit
+        resources.latest(found.unit, units)
     } else {
-        *resources.by_uri.get(&resources.uris(uri, unit)?)?
+        resources.unit_at(&resources.uris(uri, found.unit)?, units, lifted)?
     };
-    units[named].anchors.get(name).cloned()
+    units[named]
+        .anchors
+        .get(name)?
+        .iter()
+        .filter(|(at, hidden): &&(String, Hidden)| !is_lifted(lifted, at, hidden.keyword))
+        .min_by_key(|(_, hidden): &&(String, Hidden)| &hidden.order)
+        .map(|(_, hidden): &(String, Hidden)| hidden.lift.clone())
 }
 
 /// Every ref in the converted standalone `root`, with the schema resource it is read in; its
@@ -1723,8 +2081,11 @@ struct Resources {
     /// Each unit's URI: the bases themselves for a standalone without an `$id` that resolves, and
     /// `None` for a nested `$id` that does not resolve.
     placed: Vec<Option<Placed>>,
-    /// The first unit with each URI.
-    by_uri: HashMap<[String; 2], usize>,
+    /// The units with each URI, in order.
+    by_uri: HashMap<[String; 2], Vec<usize>>,
+    /// The last unit added with each root as written: a lift walks again what was read as part of
+    /// a dropped value, or of a value lifted before.
+    by_root: HashMap<String, usize>,
 }
 
 /// The resource a ref names.
@@ -1741,7 +2102,58 @@ impl Resources {
             bases: placeholder_bases(depth),
             placed: Vec::new(),
             by_uri: HashMap::new(),
+            by_root: HashMap::new(),
         }
+    }
+
+    /// The unit that now has the root of `unit`.
+    fn latest(&self, unit: usize, units: &[Unit]) -> usize {
+        self.by_root
+            .get(&units[unit].written)
+            .copied()
+            .unwrap_or(unit)
+    }
+
+    /// Whether `unit` still describes what is at its root: no later one does, and it is in no
+    /// dropped value that was `lifted` since.
+    fn is_current(&self, unit: usize, units: &[Unit], lifted: &BTreeSet<String>) -> bool {
+        let Unit {
+            written, dropped, ..
+        } = &units[unit];
+        self.latest(unit, units) == unit
+            && !dropped
+                .as_ref()
+                .is_some_and(|hidden: &Hidden| is_lifted(lifted, written, hidden.keyword))
+    }
+
+    /// The first unit with the URIs `uris`.
+    fn unit_at(
+        &self,
+        uris: &[String; 2],
+        units: &[Unit],
+        lifted: &BTreeSet<String>,
+    ) -> Option<usize> {
+        self.by_uri
+            .get(uris)?
+            .iter()
+            .copied()
+            .filter(|&unit: &usize| self.is_current(unit, units, lifted))
+            .min_by_key(|&unit: &usize| &units[unit].order)
+    }
+
+    /// The outermost root (as written) of a resource inside a dropped value that holds the JSON
+    /// Pointer `written` (as written), if any.
+    fn dropped_root(
+        &self,
+        written: &str,
+        units: &[Unit],
+        lifted: &BTreeSet<String>,
+    ) -> Option<String> {
+        ancestors(written)
+            .chain([written])
+            .filter_map(|root: &str| self.by_root.get(root).copied())
+            .filter(|&unit: &usize| self.is_current(unit, units, lifted))
+            .find_map(|unit: usize| Some(units[unit].dropped.as_ref()?.lift.clone()))
     }
 
     /// `units`, with bases deep enough for `references`, the refs to resolve against them.
@@ -1760,10 +2172,9 @@ impl Resources {
         resources
     }
 
-    /// Adds the units of `units` past those added before, and returns those whose URI is new, each
-    /// with it.
-    fn add(&mut self, units: &[Unit]) -> Vec<(usize, [String; 2])> {
-        let mut added: Vec<(usize, [String; 2])> = Vec::new();
+    /// Adds the units of `units` past those added before, and returns their URIs.
+    fn add(&mut self, units: &[Unit]) -> Vec<[String; 2]> {
+        let mut added: Vec<[String; 2]> = Vec::new();
         // A unit comes after the one it is embedded in.
         for (index, unit) in units.iter().enumerate().skip(self.placed.len()) {
             let here: Option<Placed> = match (unit.parent, unit.id.as_deref()) {
@@ -1775,12 +2186,11 @@ impl Resources {
                     .and_then(|from: &Placed| place(from, id).ok()),
                 (Some(_), None) => None,
             };
-            if let Some(uris) = here.as_ref().map(uri_texts)
-                && let Entry::Vacant(vacant) = self.by_uri.entry(uris.clone())
-            {
-                vacant.insert(index);
-                added.push((index, uris));
+            if let Some(uris) = here.as_ref().map(uri_texts) {
+                self.by_uri.entry(uris.clone()).or_default().push(index);
+                added.push(uris);
             }
+            self.by_root.insert(unit.written.clone(), index);
             self.placed.push(here);
         }
         added
@@ -1795,8 +2205,15 @@ impl Resources {
     /// The resource a ref read in `unit` names, the JSON Pointer it names there, and its URI part
     /// (empty for a fragment-only ref). `None` for a plain-name fragment and a ref whose URI does
     /// not resolve.
-    fn target<'r>(&self, reference: &'r str, unit: usize) -> Option<(Named, String, &'r str)> {
+    fn target<'r>(
+        &self,
+        reference: &'r str,
+        unit: usize,
+        units: &[Unit],
+        lifted: &BTreeSet<String>,
+    ) -> Option<(Named, String, &'r str)> {
         if let Some(pointer) = same_document_pointer(reference) {
+            let unit: usize = self.latest(unit, units);
             return Some((Named::Unit(unit), pointer.into_owned(), ""));
         }
         let (uri, fragment): (&str, &str) = reference.split_once('#').unwrap_or((reference, ""));
@@ -1808,16 +2225,34 @@ impl Resources {
             return None;
         }
         let uris: [String; 2] = self.uris(uri, unit)?;
-        let named: Named = match self.by_uri.get(&uris) {
-            Some(&named) => Named::Unit(named),
+        let named: Named = match self.unit_at(&uris, units, lifted) {
+            Some(named) => Named::Unit(named),
             None => Named::Unplaced(uris),
         };
         Some((named, pointer, uri))
     }
 
+    /// What `found` lacks to name anything: `None` when it names a location, or never can.
+    fn missing(&self, found: &Found, units: &[Unit], lifted: &BTreeSet<String>) -> Option<Missing> {
+        match self.target(&found.reference, found.unit, units, lifted) {
+            Some((Named::Unplaced(uris), _, _)) => Some(Missing::Resource(uris)),
+            Some((Named::Unit(_), _, _)) => None,
+            None => {
+                let (_, name): (&str, &str) = found.reference.split_once('#')?;
+                Some(Missing::Anchor(name.to_string()))
+            }
+        }
+    }
+
     /// [`Resources::target`] when it is a unit of the standalone.
-    fn resolve<'r>(&self, reference: &'r str, unit: usize) -> Option<(usize, String, &'r str)> {
-        match self.target(reference, unit)? {
+    fn resolve<'r>(
+        &self,
+        reference: &'r str,
+        unit: usize,
+        units: &[Unit],
+        lifted: &BTreeSet<String>,
+    ) -> Option<(usize, String, &'r str)> {
+        match self.target(reference, unit, units, lifted)? {
             (Named::Unit(unit), pointer, uri) => Some((unit, pointer, uri)),
             (Named::Unplaced(_), _, _) => None,
         }
@@ -1867,6 +2302,7 @@ fn moved_to(units: &[Unit], unit: usize, pointer: &str) -> Option<(Moved, String
 
 #[cfg(test)]
 mod tests {
+    use super::{Dialect, Pass, Rewrite, convert};
     use crate::json_schema::{
         JsonSchema, JsonSchemaParseError, JsonSchemaSettings, JsonType, Schema, SpecVersion,
     };
@@ -1875,6 +2311,7 @@ mod tests {
         TargetDialect,
     };
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
 
     const DRAFT_04: &str = "http://json-schema.org/draft-04/schema#";
     const DRAFT_07: &str = "http://json-schema.org/draft-07/schema#";
@@ -5476,6 +5913,275 @@ mod tests {
             .iter()
             .map(|target: &TargetDialect| unrepresentable(*target, &standalone))
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Schemas hidden beside a `$ref`, each naming the next, by pointer, anchor and URI. The last
+    /// names `last`.
+    fn hidden_chain(last: &Value) -> Value {
+        json!({
+            "definitions": {"t": {}},
+            "properties": {
+                "x": {"$ref": "#/properties/a/not"},
+                "a": {"$ref": "#/definitions/t", "not": {"$ref": "#b"}},
+                "b": {"$ref": "#/definitions/t", "not": {"$id": "#b", "allOf": [{"$ref": "http://e.x/c"}]}},
+                "c": {"$ref": "#/definitions/t", "not": {
+                    "$id": "http://e.x/c",
+                    "allOf": [{"$ref": "http://e.x/d#/allOf/0/not"}]
+                }},
+                "d": {"$ref": "#/definitions/t", "not": {
+                    "$id": "http://e.x/d",
+                    "allOf": [{"$ref": "#", "not": last}]
+                }}
+            }
+        })
+    }
+
+    #[test]
+    fn one_conversion_finds_every_hidden_schema_a_chain_of_refs_names() {
+        let expected: Vec<Vec<&str>> = vec![
+            vec![
+                "/properties/a/not",
+                "/properties/b/not",
+                "/properties/c/not",
+                "/properties/d/not",
+                "/properties/d/not/allOf/0/not",
+            ];
+            2
+        ];
+        let standalone: Value = hidden_chain(&json!({"type": "string"}));
+        let found: Vec<BTreeSet<String>> = [Rewrite::OwnDraft, Rewrite::Inert]
+            .into_iter()
+            .map(|rewrite: Rewrite| {
+                let pass: Pass = Pass {
+                    dialect: Dialect::for_spec_version(SpecVersion::Draft07),
+                    rewrite,
+                    target: TargetDialect::Draft07,
+                };
+                let mut lifted: BTreeSet<String> = BTreeSet::new();
+                convert(&mut standalone.clone(), &standalone, pass, &mut lifted);
+                lifted
+            })
+            .collect();
+        let actual: Vec<Vec<&str>> = found
+            .iter()
+            .map(|lifted: &BTreeSet<String>| lifted.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_chain_of_refs_through_hidden_schemas_keeps_its_last_schema() {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 2];
+        let standalone: Value = hidden_chain(&json!({"type": "string"}));
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading_on(
+            &[TargetDialect::Draft06, TargetDialect::Draft07],
+            &standalone,
+            &[json!({"x": "a"}), json!({"x": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_loop_of_refs_through_hidden_schemas_moves_each_into_the_definitions() {
+        let standalone: Value = json!({
+            "definitions": {"t": {}},
+            "properties": {
+                "x": {"$ref": "#/properties/a/items"},
+                "a": {"$ref": "#/definitions/t", "items": {"items": {"$ref": "#/properties/b/items"}}},
+                "b": {"$ref": "#/definitions/t", "items": {"items": {"$ref": "#/properties/a/items"}}}
+            }
+        });
+        let expected: Value = json!({
+            "$schema": DRAFT_07,
+            "type": "object",
+            "properties": {"s": {"properties": {
+                "x": {"$ref": "#/definitions/properties-a-items"},
+                "a": {"$ref": "#/definitions/t"},
+                "b": {"$ref": "#/definitions/t"}
+            }}},
+            "definitions": {
+                "t": {},
+                "properties-a-items": {"items": {"$ref": "#/definitions/properties-b-items"}},
+                "properties-b-items": {"items": {"$ref": "#/definitions/properties-a-items"}}
+            }
+        });
+        let actual: Value = document(TargetDialect::Draft07, &standalone).expect("generated");
+        assert_eq!(expected, actual);
+    }
+
+    /// The names of the definitions of the draft 7 document with `standalone` inlined.
+    fn definition_names(standalone: &Value) -> Vec<String> {
+        document(TargetDialect::Draft07, standalone).expect("generated")["definitions"]
+            .as_object()
+            .expect("definitions")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// `x` is moved before `not`, which holds it and in which it is data, so its ref names nothing.
+    #[test]
+    fn a_ref_in_a_part_moved_before_the_whole_moves_nothing_when_the_whole_makes_it_data() {
+        let expected: Value = json!({
+            "Inlined": {"$ref": "#/$defs/Inlined/else"},
+            "a": {"$ref": "#/$defs/not/default/x"},
+            "allOf-0": {"$ref": "#/$defs/not/default/x/enum/0"},
+            "b": {"$ref": "#/$defs/allOf-0"},
+            "not": {"default": {"x": {
+                "$ref": "#/$defs/Inlined/not",
+                "enum": [{"$ref": "#/$defs/Inlined/if"}]
+            }}}
+        });
+        let standalone: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$ref": "#/else",
+            "definitions": {
+                "a": {"$ref": "#/not/default/x"},
+                "b": {"$ref": "#/allOf/0"}
+            },
+            "allOf": [{"$ref": "#/not/default/x/enum/0"}],
+            "not": {"default": {"x": {
+                "$ref": "#/not",
+                "enum": [{"$ref": "#/if"}]
+            }}},
+            "if": {}
+        });
+        let mut document: Value =
+            document(TargetDialect::Draft201909, &standalone).expect("generated");
+        let actual: Value = document["$defs"].take();
+        assert_eq!(expected, actual);
+    }
+
+    /// `items` is moved before the value of `a`, which holds it and is no schema, and names a schema
+    /// in a resource that has to move first.
+    #[test]
+    fn a_ref_in_a_part_moved_before_the_whole_is_not_followed_once_the_whole_is_no_schema() {
+        let expected: Vec<&str> = vec![
+            "Inlined",
+            "allOf-0-definitions-c-unevaluatedItems",
+            "not-definitions-b-if-default",
+            "not-not-dependentSchemas",
+        ];
+        let standalone: Value = json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "allOf": [{"definitions": {"c": {"unevaluatedItems": {
+                "$id": "http://e.x/a",
+                "$ref": "#/not/not/dependentSchemas",
+                "allOf": [true]
+            }}}}],
+            "not": {
+                "$ref": "#/not/definitions/b/if/default",
+                "definitions": {"b": {
+                    "$ref": "#/not/not/dependentSchemas/a/items",
+                    "if": {"default": {"$ref": "#/not/not/dependentSchemas"}}
+                }},
+                "not": {"dependentSchemas": {"a": {"items": {
+                    "$ref": "#/allOf/0/definitions/c/unevaluatedItems/allOf/0"
+                }}}}
+            }
+        });
+        let document: Value = document(TargetDialect::Draft07, &standalone).expect("generated");
+        let actual: Vec<&String> = document["definitions"]
+            .as_object()
+            .expect("definitions")
+            .keys()
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The anchor stands below an `$id` that names nothing once `contains` is moved, so its ref
+    /// names nothing in the first round, and moves `b` with the part of it another ref names.
+    #[test]
+    fn a_ref_to_an_anchor_found_only_in_a_moved_value_is_followed_with_the_other_refs() {
+        let expected: Value = json!({
+            "Inlined": {},
+            "a": {"$ref": "#anc"},
+            "b": {"$ref": "#/$defs/contains-dependencies-b/x-foo"},
+            "contains": {"$ref": "#/definitions/missing"},
+            "contains-dependencies-b": {
+                "$anchor": "anc",
+                "x-foo": {"$ref": "#/$defs/Inlined/contains/dependencies/c/not"}
+            }
+        });
+        let standalone: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "definitions": {
+                "a": {"$ref": "#anc"},
+                "b": {"$ref": "#/contains/dependencies/b/x-foo"}
+            },
+            "contains": {
+                "id": "http://e.x/c",
+                "$ref": "#/definitions/missing",
+                "dependencies": {
+                    "b": {"id": "#anc", "x-foo": {"$ref": "#/contains/dependencies/c/not"}},
+                    "c": {"not": {}}
+                }
+            }
+        });
+        let mut document: Value =
+            document(TargetDialect::Draft202012, &standalone).expect("generated");
+        let actual: Value = document["$defs"].take();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `$id` stands beside a `$ref`, so it names nothing once its schema is moved, and the ref
+    /// to it enters no `x`.
+    #[test]
+    fn a_ref_to_an_ignored_id_in_a_hidden_schema_enters_nothing_once_that_schema_is_moved() {
+        let expected: Vec<&str> = vec!["Inlined", "properties-a-not", "t"];
+        let actual: Vec<String> = definition_names(&json!({
+            "definitions": {"t": {}},
+            "properties": {
+                "a": {"$ref": "#/definitions/t", "not": {
+                    "$id": "http://e.x/b",
+                    "$ref": "#/definitions/t",
+                    "x": {"$ref": "#/properties/c/not"}
+                }},
+                "c": {"$ref": "#/definitions/t", "not": {}},
+                "d": {"$ref": "#/properties/a/not"},
+                "e": {"$ref": "http://e.x/b#/x/y"}
+            }
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_two_hidden_schemas_share_moves_the_one_entered_first() {
+        let expected: Vec<&str> = vec!["Inlined", "prefixItems-0-not"];
+        let actual: Vec<String> = definition_names(&json!({
+            "$ref": "#/prefixItems/0/x",
+            "dependentSchemas": {"a": {
+                "$ref": "#/x",
+                "allOf": [{"items": [{"$id": "http://e.x/b"}]}],
+                "dependentSchemas": {"b": {"x": {"y": {"$ref": "http://e.x/b"}}}}
+            }},
+            "prefixItems": [
+                {"$ref": "#/x", "not": {"$id": "http://e.x/b"}},
+                {"items": {"$ref": "#/dependentSchemas/a/dependentSchemas/b/x/y"}}
+            ]
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    /// Moving `contains` finds the second resource before `allOf` is moved, whose resource is the
+    /// first even so: the second stays hidden, and no two schemas share the `$id`.
+    #[test]
+    fn a_ref_to_an_id_two_hidden_schemas_share_moves_only_the_one_that_comes_first() {
+        let expected: Vec<&str> = vec!["not-allOf-0", "not-contains"];
+        let standalone: Value = json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "not": {
+                "$ref": "#/not/contains",
+                "allOf": [{"$id": "http://e.x/a#"}],
+                "contains": {
+                    "$ref": "http://e.x/a",
+                    "if": {"$id": "http://e.x/a#", "type": "array"}
+                }
+            }
+        });
+        let actual: Vec<String> = definition_names(&standalone);
         assert_eq!(expected, actual);
     }
 

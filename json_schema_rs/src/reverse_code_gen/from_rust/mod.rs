@@ -283,11 +283,13 @@ pub fn rust_to_json_schema(
     let roots: Vec<RootCandidate> = root_candidates(&file);
     let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
+    let root_option: Option<(&str, syn::Result<syn::Type>)> =
+        options.root.map(|root: &str| (root, parse_text(root)));
     let mut lowerer: Lowerer<'_, '_> =
         Lowerer::new(&file, source.module_path, &models, &dropped, &roots);
-    let (root, text): (Option<_>, String) = if let Some(root) = options.root {
-        match parse_text::<syn::Type>(root) {
-            Ok(ty) => (Some(lowerer.lower_option(&ty)), root.trim().to_owned()),
+    let (root, text): (Option<_>, String) = if let Some((root, ty)) = &root_option {
+        match ty {
+            Ok(ty) => (Some(lowerer.lower_option(ty)), root.trim().to_owned()),
             Err(error) => {
                 lowerer.report_without_place(
                     DiagnosticKind::Syntax,

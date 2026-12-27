@@ -4514,10 +4514,18 @@ as a separate document.
   when it has no target, while the document has dropped that ref. Rejected: holding a hidden keyword under an
   inert key. The reserved keys would grow to every keyword, and the converter would have to tell a hidden
   sibling from one the model means when it wraps the `$ref` in an `allOf`.
+- **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
+  so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
+  value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
+  conversion, which knows them all from the start, writes the result, since the definitions' names depend on
+  the order they are moved in. Of several hidden resources or anchors with one name, a ref names the one the
+  second conversion meets first, so the first conversion keeps that order (`upgrade::Order`) for what it finds
+  out of turn. Otherwise it would move a schema the result has no ref to, and with it a second resource with
+  the same `$id`. Rejected: one conversion for each link of the chain, which is quadratic.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword
-  it lands in (`upgrade::enter_named_values`). The hoister, `ref_tails` and the converter match a ref's
+  it lands in (`upgrade::follow_refs`). The hoister, `ref_tails` and the converter match a ref's
   pointer against the end of a keyword's location (`RefPointers`), which covers every exact match, so whatever
   the renaming walks enter, the converter enters as well. Rejected: matching by the end of the location in the
   renaming walks too. They run before the schema moves under `$defs`, so the same ref matches other keywords
@@ -5722,14 +5730,20 @@ dialect and setting.
   file being read is not built with this crate's features.
 - **Identity as the compiler would print it.** A type's `schema_id` is the derive's: `module_path::Name`,
   with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
-  `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
-  reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
-  are not lowered, since they may be types with no schema: a plain path to a type of the file or
-  of the table takes that type's full path, so `Plain` and `self::Plain` are one type. Anything else keeps
-  its written text without `r#`: an argument that is more than a plain path (`Vec<Plain>`), a type alias,
-  a lifetime, a const parameter, and a std or external type not in the table. `generic_name` cuts every
-  path to its last segment, so the text mostly gives the derive's name; it differs where only the text
-  shows (an alias's own name, two spellings of one `Vec<Plain>` as two definitions).
+  `type_name` the instantiation would have (trailing arguments equal to their defaults left out, lifetimes
+  `'_`, a reference's lifetime dropped unless a function pointer declares it, by itself or through the
+  arguments of an alias). Arguments that never reach a schema (a hasher, a `PhantomData` marker, a time zone)
+  may be types with no schema, so the ordinary resolver lowers them for their name only: through aliases,
+  imports and generic arguments, but not into a type's body, and with no need of a derive. A type that only
+  the compiler can name (`dyn` and `impl` types, associated types, macros, a type a glob of another file
+  gives, and one with a const argument other than an unsigned integer literal or a constant defined as one, so
+  `true`, `'a'`, `{-1}`, `{1 + 2}` and `{self::N}`) keeps its written text. A number that `generic_name`
+  leaves out tells apart the places it is written, and in one place the arguments of the parameters it may
+  depend on: every lifetime, the types and constants it mentions, and all of them when it holds a macro.
+  So two types are never one definition, but one type written in two places is two, and an associated type
+  is named as written (`Out`). A std or external type that is not in the table may also be two when it is
+  imported by two paths. Rejected: comparing scope and text, as the same text can be two types there (a
+  macro defined again, a `dyn` whose lifetime comes from the type around it).
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,

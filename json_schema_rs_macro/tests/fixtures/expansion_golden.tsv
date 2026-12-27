@@ -661,6 +661,7 @@ json_schema_rs_macro/tests/derive_generics.rs	User	2519	99ae75150524a779
 json_schema_rs_macro/tests/derive_generics.rs	Users	3002	3d60dda6cad66e37
 json_schema_rs_macro/tests/derive_generics.rs	Def	2886	c9cc95409b24857b
 json_schema_rs_macro/tests/derive_generics.rs	Defaulted	3054	bcbc4b575767b275
+json_schema_rs_macro/tests/derive_generics.rs	Markers	6028	3bc9f5c3fc6b5064
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	Inner	5432	e1cca8d56018ea91
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	Outer	4777	7b8d83d8c5055a1f
 json_schema_rs_macro/tests/derive_internal_tag_index.rs	Wrapper	4197	3d837cc47ebc1447
