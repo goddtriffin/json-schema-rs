@@ -1325,11 +1325,24 @@ fn fields_written_differ(fields: &Fields) -> SynResult<bool> {
     for field in fields {
         if attrs_written_differ(&field.attrs)?
             || (tuple && serde_has(&field.attrs, "skip_serializing_if")?)
+            || required_without_null(field)?
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether `field` is an `Option` that `#[json_schema(required)]` makes nullable to read and that
+/// serde writes only when it is `Some`.
+#[inline]
+fn required_without_null(field: &Field) -> SynResult<bool> {
+    Ok(field_omitted(field)? == Omitted::WhenNone
+        && json_schema_flag(&field.attrs, "required")?
+        && !serde_has(&field.attrs, "serialize_with")?
+        && !serde_has(&field.attrs, "with")?
+        && field_str_attr(field, "with")?.is_none()
+        && field_str_attr(field, "schema_with")?.is_none())
 }
 
 /// Whether serde only reads or only writes the field or variant with `attrs`, or names it
@@ -1527,6 +1540,20 @@ fn omitted_elements(fields: &[&Field]) -> SynResult<Vec<bool>> {
         omitted
     } else {
         Vec::new()
+    })
+}
+
+/// The type whose schema the element `field` of a tuple has: its own, or the inner type of an
+/// `Option` that serde writes only when it is `Some`.
+#[inline]
+fn element_type(field: &Field) -> SynResult<&Type> {
+    let never_null: bool = reads_written()
+        && field_omitted(field)? == Omitted::WhenNone
+        && strips_option(field, false, false)?;
+    Ok(if never_null {
+        optional_inner_type(&field.ty)
+    } else {
+        &field.ty
     })
 }
 
@@ -1939,13 +1966,16 @@ fn schema_type(field: &Field) -> SynResult<TypeRef<'_>> {
 /// type's schema. Only an optional field is stripped, where an absent key stands for `None`; a
 /// `#[json_schema(required)]` one (`is_required`) is not, nor a `deserialize_with` or `with` one
 /// without a default, which serde requires (it does not read an absent key as `None` through
-/// the function): there `None` is `null`.
+/// the function): there `None` is `null`. A required one is stripped when serde writes it only if
+/// it is `Some`.
 #[inline]
 fn strips_option(field: &Field, is_required: bool, container_default: bool) -> SynResult<bool> {
     let custom_deserializer: bool =
         serde_has(&field.attrs, "deserialize_with")? || serde_has(&field.attrs, "with")?;
     let has_default: bool = container_default || serde_has(&field.attrs, "default")?;
-    Ok(is_option_type(&field.ty) && !is_required && (has_default || !custom_deserializer))
+    let nullable: bool =
+        is_required && !(reads_written() && field_omitted(field)? == Omitted::WhenNone);
+    Ok(is_option_type(&field.ty) && !nullable && (has_default || !custom_deserializer))
 }
 
 /// The variants of `data_enum` serde reads (not `skip` or `skip_deserializing`).
@@ -2053,10 +2083,9 @@ pub fn read_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
         (read_model_in(input, &parsed)?, written_differs(input)?)
     };
     if differs {
-        // An error is one serde's own `Serialize` derive has too: the type is only read.
-        model.written = read_model_in(input, &ParsedScope::new(false, true))
-            .ok()
-            .map(Box::new);
+        // An error here must not stop the derive of a type that is only read, and serde's own
+        // `Serialize` derive may accept the type: the schema of what it writes reports it.
+        model.written = Some(read_model_in(input, &ParsedScope::new(false, true)).map(Box::new));
     }
     Ok(model)
 }
@@ -2205,7 +2234,10 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
         Fields::Unnamed(unnamed) => {
             let read: Vec<&Field> = read_tuple_fields(unnamed.unnamed.iter())?;
             let required: usize = required_tuple_len(&read, serde_has(attrs, "default")?)?;
-            let items: Vec<&Type> = read.iter().map(|field: &&Field| &field.ty).collect();
+            let items: Vec<&Type> = read
+                .iter()
+                .map(|field: &&Field| element_type(field))
+                .collect::<SynResult<Vec<&Type>>>()?;
             Body::Tuple {
                 container,
                 items,
@@ -3026,7 +3058,12 @@ fn read_enum_spec<'a>(
                 let omitted: Vec<bool> = omitted_elements(&read)?;
                 let items: Vec<TypeRef<'a>> = read
                     .into_iter()
-                    .map(schema_type)
+                    .map(|field: &Field| {
+                        Ok(match schema_type(field)? {
+                            TypeRef::Written(_) => TypeRef::Written(element_type(field)?),
+                            parsed @ TypeRef::Parsed(_) => parsed,
+                        })
+                    })
                     .collect::<SynResult<Vec<TypeRef<'a>>>>()?;
                 VariantShape::Tuple {
                     items,

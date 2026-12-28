@@ -5646,14 +5646,17 @@ serde_json writes for the type validates, and the schema is as tight as that all
   `serialize_with` to `deserialize_with`) and dropping those that act only on input (`alias`, `default`, `from`).
   Everything after it is shared. Rejected: a second reader, which would drift from the first.
 - **A type read and written alike is described once.** A scan of the attributes decides, so most types expand to
-  one description. Others carry both, and the setting picks one while generating. An error only in the written view
-  is reported by `from_rust` when that contract is asked for; the derive describes the reading view instead, so a
-  type that only derives `Deserialize` still compiles.
+  one description. Others carry both, and the setting picks one while generating.
+- **An error only in the written view** (a wrong attribute on a `skip_deserializing` field) is reported when that
+  contract is asked for: by `from_rust` as a diagnostic, by the derive as an `InvalidWrittenType` with the same code
+  and message. Rejected: a compile error, which would break a type that is only read; and the reading schema, which
+  can reject what serde writes.
 - **One contract per document.** The generator holds it, so every definition has the same one. A hand-written
   `json_schema` has no generator: a derived type it asks for is described as read.
 - **Required** is every written field, an `Option` (as `null`) and one with a `default` included. Only
   `skip_serializing_if` makes a field optional, over `#[json_schema(required)]` too. When its function is
-  `Option::is_none` on an `Option`, `null` is dropped from the field's schema; any other function may let it through.
+  `Option::is_none` on an `Option`, `null` is dropped from the field's schema, a tuple's element included; any other
+  function may let it through.
 - **`into`** gives the target type's schema; the type's own `json_schema` annotations stay off it, as for `from`.
 - **Tuples:** serde leaves out an element with `skip_serializing_if` and moves the later ones up, so each position
   accepts every element that can end there.

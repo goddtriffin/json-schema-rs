@@ -7,9 +7,14 @@ mod dialects;
 mod support;
 
 use dialects::{OLD_DRAFTS, validates, without_nullable};
+use json_schema_rs::diagnostics::HasDiagnostic;
+use json_schema_rs::reverse_code_gen::from_rust::{
+    FromRustError, FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema,
+};
 use json_schema_rs::{
-    AdditionalProperties, Contract, JsonSchema, MetaSchema, ReverseCodeGenResult,
-    ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ToJsonSchema, validate,
+    AdditionalProperties, Contract, GeneratedSchemaResult, JsonSchema, MetaSchema,
+    ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings, Schema, SchemaGenerator,
+    TargetDialect, ToJsonSchema, validate,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Serialize;
@@ -213,6 +218,55 @@ compiled_and_text! {
     );
 
     #[derive(ToJsonSchema, Serialize)]
+    pub struct RequiredButOmitted {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[json_schema(required)]
+        pub part: Option<Part>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[json_schema(required)]
+        pub nested: Option<Option<u8>>,
+        #[serde(skip_serializing_if = "Option::is_none", serialize_with = "as_itself")]
+        #[json_schema(required)]
+        pub custom: Option<u8>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum OmitsInVariant {
+        Pair(
+            u8,
+            #[serde(skip_serializing_if = "Option::is_none")] Option<String>,
+        ),
+        Nested(
+            u8,
+            #[serde(skip_serializing_if = "Option::is_none")] Option<Option<bool>>,
+        ),
+        Custom(
+            u8,
+            #[serde(skip_serializing_if = "Option::is_none", serialize_with = "as_itself")]
+            Option<bool>,
+        ),
+        Given(
+            u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[json_schema(with = "Option<bool>")]
+            Option<bool>,
+        ),
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct GivenTypes {
+        #[serde(rename(serialize = "partOut"))]
+        #[json_schema(with = "Part")]
+        pub part: Value,
+        #[serde(skip_deserializing)]
+        #[json_schema(with = "Vec<Part>")]
+        pub only_written: Value,
+        #[serde(skip_serializing)]
+        #[json_schema(with = "String")]
+        pub only_read: u8,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
     pub struct Page<T> {
         #[serde(rename(serialize = "itemsOut"))]
         pub items: Vec<T>,
@@ -261,8 +315,10 @@ fn as_text<S: serde::Serializer>(value: &u8, serializer: S) -> Result<S::Ok, S::
     serializer.collect_str(value)
 }
 
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's signature")]
-fn as_itself<S: serde::Serializer>(value: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+fn as_itself<T: Serialize, S: serde::Serializer>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     value.serialize(serializer)
 }
 
@@ -673,6 +729,309 @@ fn a_tuple_that_omits_elements_validates() {
         &[Omits(1, None, true), Omits(1, Some(2), true)],
         &[json!([1]), json!([1, 2, true, 3]), json!(["a", true])],
     );
+}
+
+#[test]
+fn a_tuple_element_omitted_when_none_is_never_null() {
+    let expected: Value = json!([
+        byte(),
+        {"anyOf": [byte(), {"type": "boolean"}]},
+        {"type": "boolean"}
+    ]);
+    let actual: Value = written_schema::<Omits>()["prefixItems"].clone();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_required_field_omitted_when_none_is_never_null() {
+    check(
+        "RequiredButOmitted",
+        &[
+            RequiredButOmitted {
+                part: None,
+                nested: None,
+                custom: None,
+            },
+            RequiredButOmitted {
+                part: Some(part()),
+                nested: Some(Some(1)),
+                custom: Some(1),
+            },
+            RequiredButOmitted {
+                part: None,
+                nested: Some(None),
+                custom: None,
+            },
+        ],
+        &[json!({"part": null}), json!({"nested": "a"})],
+    );
+}
+
+#[test]
+fn a_variant_element_omitted_when_none_is_never_null() {
+    check(
+        "OmitsInVariant",
+        &[
+            OmitsInVariant::Pair(1, None),
+            OmitsInVariant::Pair(1, Some("a".to_string())),
+            OmitsInVariant::Nested(1, None),
+            OmitsInVariant::Nested(1, Some(None)),
+            OmitsInVariant::Nested(1, Some(Some(true))),
+            OmitsInVariant::Custom(1, Some(true)),
+            OmitsInVariant::Given(1, Some(true)),
+        ],
+        &[json!({"Pair": [1, null]}), json!({"Nested": [1, 2]})],
+    );
+}
+
+#[test]
+fn with_gives_a_written_field_its_schema() {
+    let part: Value = serde_json::to_value(part()).expect("serialize");
+    check(
+        "GivenTypes",
+        &[GivenTypes {
+            part: part.clone(),
+            only_written: json!([part]),
+            only_read: 1,
+        }],
+        &[
+            json!({"partOut": {"part_in": 1}, "only_written": []}),
+            json!({"partOut": part, "only_written": [1]}),
+            json!({"partOut": part}),
+        ],
+    );
+}
+
+// `from_rust` cannot run the closures.
+#[derive(ToJsonSchema, Serialize)]
+#[json_schema(transform = |schema: &mut Value| schema["x-required"] = schema["required"].clone())]
+struct Transformed {
+    #[serde(rename(serialize = "out"))]
+    #[json_schema(transform = |schema: &mut Value| schema["x-type"] = schema["type"].clone())]
+    renamed: Option<bool>,
+    #[serde(skip_deserializing)]
+    #[json_schema(transform = |schema: &mut Value| schema["x-type"] = schema["type"].clone())]
+    only_written: bool,
+}
+
+#[test]
+fn a_transform_gets_the_written_schema() {
+    let expected: Value = json!({
+        "type": "object",
+        "properties": {
+            "out": {"type": ["boolean", "null"], "x-type": ["boolean", "null"]},
+            "only_written": {"type": "boolean", "x-type": "boolean"}
+        },
+        "required": ["out", "only_written"],
+        "x-required": ["out", "only_written"]
+    });
+    let actual: Value = written_schema::<Transformed>();
+    assert_eq!(expected, actual);
+}
+
+compiled_and_text! {
+    INVALID_WRITTEN;
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct Point {
+        pub x: u8,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct BadWith {
+        pub a: u8,
+        #[serde(skip_serializing)]
+        pub pw: u8,
+        #[serde(skip_deserializing)]
+        #[json_schema(with = "Vec<u8")]
+        pub p: u8,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct BadFlatten {
+        pub a: u8,
+        #[serde(skip_serializing)]
+        pub pw: u8,
+        #[serde(flatten, skip_deserializing)]
+        #[json_schema(extend("x-a" = 1))]
+        pub p: Point,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum BadValue {
+        #[json_schema(value = "A")]
+        A,
+        #[serde(skip_deserializing)]
+        B(u8),
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(from = "Point")]
+    pub struct ReadsPoint {
+        #[serde(skip_deserializing)]
+        #[json_schema(with = "Vec<u8")]
+        pub p: u8,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct HoldsBad {
+        pub list: Vec<BadWith>,
+        pub again: BadWith,
+        #[serde(flatten)]
+        pub flattened: BadFlatten,
+        pub value: Option<BadValue>,
+    }
+}
+
+/// The code and message of each error of the derive's `Contract::Serialize` schema of `T`.
+fn derive_errors<T: ToJsonSchema>() -> Vec<(&'static str, String)> {
+    SchemaGenerator::new(serialize_settings())
+        .into_root_schema_for::<T>()
+        .expect_err("errors")
+        .iter()
+        .map(|error: &ReverseCodeGenError| (error.diagnostic().code, error.to_string()))
+        .collect()
+}
+
+/// Asserts that the derive and `from_rust` report `message`, with `code`, for the
+/// `Contract::Serialize` schema of `T`, written `written` in `INVALID_WRITTEN`.
+fn check_invalid<T: ToJsonSchema>(written: &str, code: &'static str, message: &str) {
+    let source: RustSource<'_> = RustSource {
+        text: INVALID_WRITTEN,
+        module_path: "from_rust_contract",
+    };
+    let options: FromRustOptions<'_> = FromRustOptions {
+        root: Some(written),
+        settings: serialize_settings(),
+    };
+    let from_rust: Vec<(&'static str, String)> = rust_to_json_schema(&source, &options)
+        .err()
+        .map_or_default(|error: FromRustError| {
+            error
+                .diagnostics
+                .iter()
+                .map(|error: &SourceDiagnostic| (error.diagnostic().code, error.message.clone()))
+                .collect()
+        });
+    let prefix: String =
+        format!("`from_rust_contract::{written}` has no schema of what serde writes: ");
+    let expected: [Vec<(&'static str, String)>; 2] = [
+        vec![(code, format!("{prefix}{message}"))],
+        vec![(code, message.to_string())],
+    ];
+    let actual: [Vec<(&'static str, String)>; 2] = [derive_errors::<T>(), from_rust];
+    assert_eq!(expected, actual);
+}
+
+const BAD_WITH: &str = "json_schema(with = \"Vec<u8\"): expected `,`";
+const BAD_FLATTEN: &str = "json_schema key `extend` does not apply to a `#[serde(flatten)]` \
+                           field: its keys merge into the enclosing object, which has no schema \
+                           of the field's own; put `extend` on the flattened type or on this \
+                           struct";
+const BAD_VALUE: &str =
+    "json_schema(value = ...) applies to the variants of an enum of unit variants only";
+
+#[test]
+fn a_wrong_with_on_an_only_written_field_is_reported() {
+    check_invalid::<BadWith>("BadWith", "JSRS05036", BAD_WITH);
+}
+
+#[test]
+fn a_misplaced_key_on_an_only_written_flattened_field_is_reported() {
+    check_invalid::<BadFlatten>("BadFlatten", "JSRS05032", BAD_FLATTEN);
+}
+
+#[test]
+fn a_value_beside_an_only_written_data_variant_is_reported() {
+    check_invalid::<BadValue>("BadValue", "JSRS05032", BAD_VALUE);
+}
+
+#[test]
+fn a_type_read_as_another_reports_the_errors_of_its_written_fields() {
+    check_invalid::<ReadsPoint>("ReadsPoint", "JSRS05036", BAD_WITH);
+}
+
+/// Each type once, wherever it is used.
+#[test]
+fn a_type_that_holds_types_with_wrong_written_attributes_reports_each() {
+    let expected: Vec<(&str, String)> = [
+        ("JSRS05036", "BadWith", BAD_WITH),
+        ("JSRS05032", "BadValue", BAD_VALUE),
+        ("JSRS05032", "BadFlatten", BAD_FLATTEN),
+    ]
+    .map(|(code, name, message): (&str, &str, &str)| {
+        let name: String = format!("from_rust_contract::{name}");
+        (
+            code,
+            format!("`{name}` has no schema of what serde writes: {message}"),
+        )
+    })
+    .to_vec();
+    let actual: Vec<(&str, String)> = derive_errors::<HoldsBad>();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn types_with_wrong_written_attributes_have_a_reading_schema() {
+    let read = |generator: fn(SchemaGenerator) -> GeneratedSchemaResult| -> Value {
+        let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+            contract: Some(Contract::Deserialize),
+            ..serialize_settings()
+        };
+        as_value(&generator(SchemaGenerator::new(settings)))["schema"].clone()
+    };
+    let object: Value = json!({
+        "type": "object",
+        "properties": {"a": byte(), "pw": byte()},
+        "required": ["a", "pw"]
+    });
+    let point: Value = json!({"type": "object", "properties": {"x": byte()}, "required": ["x"]});
+    let expected: [Value; 5] = [
+        object.clone(),
+        object.clone(),
+        json!({"const": "A"}),
+        point,
+        json!({
+            "type": "object",
+            "properties": {
+                "list": {"type": "array", "items": {"$ref": "#/$defs/BadWith"}},
+                "again": {"$ref": "#/$defs/BadWith"},
+                "value": {"$ref": "#/$defs/BadValue"},
+                "a": byte(),
+                "pw": byte()
+            },
+            "required": ["list", "again", "a", "pw"],
+            "$defs": {"BadWith": object, "BadValue": {"const": "A"}}
+        }),
+    ];
+    let actual: [Value; 5] = [
+        read(SchemaGenerator::into_root_schema_for::<BadWith>),
+        read(SchemaGenerator::into_root_schema_for::<BadFlatten>),
+        read(SchemaGenerator::into_root_schema_for::<BadValue>),
+        read(SchemaGenerator::into_root_schema_for::<ReadsPoint>),
+        read(SchemaGenerator::into_root_schema_for::<HoldsBad>),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn serde_writes_the_types_whose_written_schema_is_reported() {
+    let expected: [Value; 3] = [
+        json!({"a": 1, "p": 1}),
+        json!({"a": 1, "x": 1}),
+        json!({"B": 1}),
+    ];
+    let actual: [Value; 3] = [
+        serde_json::to_value(BadWith { a: 1, pw: 1, p: 1 }),
+        serde_json::to_value(BadFlatten {
+            a: 1,
+            pw: 1,
+            p: Point { x: 1 },
+        }),
+        serde_json::to_value(BadValue::B(1)),
+    ]
+    .map(|written| written.expect("serialize"));
+    assert_eq!(expected, actual);
 }
 
 #[test]

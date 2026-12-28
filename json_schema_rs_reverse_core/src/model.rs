@@ -4,7 +4,10 @@
 
 use proc_macro2::TokenStream;
 use std::ops::Deref;
-use syn::{Expr, ExprPath, Generics, Ident, LitBool, LitStr, Path, Type, Variant, WherePredicate};
+use syn::{
+    Expr, ExprPath, Generics, Ident, LitBool, LitStr, Path, Result as SynResult, Type, Variant,
+    WherePredicate,
+};
 
 /// A derived type: its name, generics, library path, bounds and schema body.
 pub struct TypeModel<'a> {
@@ -19,8 +22,9 @@ pub struct TypeModel<'a> {
     /// How the type's schema is built.
     pub body: Body<'a>,
     /// The type as serde writes it, its [`TypeModel::body`] one that describes a written value.
-    /// `None` when `body` describes that too, or when serde cannot write the type.
-    pub written: Option<Box<TypeModel<'a>>>,
+    /// `None` when `body` describes that too; an error when only the written type has one, which
+    /// matters only to a schema of what serde writes.
+    pub written: Option<SynResult<Box<TypeModel<'a>>>>,
 }
 
 /// The predicates the impls of a generic type add.

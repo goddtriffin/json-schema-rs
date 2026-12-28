@@ -1161,6 +1161,7 @@ json_schema_rs/tests/from_rust_additional_properties.rs	UsesStandIn	4244	f2de051
 json_schema_rs/tests/from_rust_additional_properties.rs	TagsStandIn	3894	89f3188aa837e72e
 json_schema_rs/tests/from_rust_additional_properties.rs	Rewritten	2755	7954025a199f9798
 json_schema_rs/tests/from_rust_additional_properties.rs	FlattensRewritten	3474	a479ee47d06ea90a
+json_schema_rs/tests/from_rust_contract.rs	Transformed	5602	975ac2ffabe9fbd4
 json_schema_rs/tests/from_rust_contract.rs	HoldsHandWritten	2980	56ceb5f85eb0ce5d
 json_schema_rs_website/reverse/basic.rs	ServerConfig	4087	66e54674729c163c
 json_schema_rs_website/reverse/collections.rs	Order	4969	d8554589a9cc9e85

@@ -5170,6 +5170,41 @@ pub fn writes(generator: &SchemaGenerator) -> bool {
     generator.writes()
 }
 
+/// The schema of what serde writes for the type `T`, whose attributes have `errors` (each a
+/// diagnostic code and a message) only as it is written: reports each as a
+/// [`ReverseCodeGenError::InvalidWrittenType`].
+pub fn invalid_written<T: ?Sized>(
+    generator: &mut SchemaGenerator,
+    errors: &[(&'static str, &str)],
+) -> JsonSchema {
+    generator.report_new_errors(
+        errors
+            .iter()
+            .map(
+                |(code, message): &(&'static str, &str)| ReverseCodeGenError::InvalidWrittenType {
+                    type_name: std::any::type_name::<T>().to_string(),
+                    code,
+                    message: (*message).to_string(),
+                },
+            )
+            .collect(),
+    );
+    JsonSchema::default()
+}
+
+/// [`invalid_written`] for the root type `T`.
+///
+/// # Errors
+///
+/// Always, with each of `errors`.
+pub fn invalid_written_root<T: ?Sized>(
+    mut generator: SchemaGenerator,
+    errors: &[(&'static str, &str)],
+) -> super::GeneratedSchemaResult {
+    let schema: JsonSchema = invalid_written::<T>(&mut generator, errors);
+    generator.into_root_schema(schema)
+}
+
 /// Whether serde reads the value being built from an owned buffered copy
 /// ([`Reader::Buffered`]), where an externally tagged unit variant is also read from a
 /// single-key object.

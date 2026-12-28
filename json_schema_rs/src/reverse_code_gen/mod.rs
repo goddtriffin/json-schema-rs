@@ -1450,8 +1450,8 @@ impl SchemaGenerator {
     ///   default [`ToJsonSchema::json_schema_with`] (which stops at the first
     ///   [`ReverseCodeGenError::RecursiveJsonSchema`]), by the derive
     ///   ([`ReverseCodeGenError::UnflattenableReference`],
-    ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`]),
-    ///   and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
+    ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`],
+    ///   [`ReverseCodeGenError::InvalidWrittenType`]), and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
     /// - a [`ReverseCodeGenError::InvalidSchema`] per schema whose `$recursiveRef` or
     ///   `$dynamicAnchor` rewrite does not read back, nested past

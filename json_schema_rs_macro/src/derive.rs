@@ -4,6 +4,7 @@
 //! `json-schema-rs-reverse-core` reads the type and its attributes into a `TypeModel`; this
 //! module emits the impls from the model and reads no attribute itself.
 
+use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
     Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
     ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Omitted, Positional,
@@ -146,7 +147,11 @@ pub fn expand_to_json_schema(input: &DeriveInput) -> SynResult<TokenStream2> {
 /// ([`TypeModel::written`]), each method has both and picks by the generator's contract.
 fn expand_body(model: &TypeModel) -> TokenStream2 {
     let name: &Ident = model.ident;
-    let written: Option<&TypeModel> = model.written.as_deref();
+    let (written, invalid): (Option<&TypeModel>, Option<&syn::Error>) = match &model.written {
+        Some(Ok(written)) => (Some(written), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
     let generics: Generics = bounded_generics(
         model.generics,
         &[Some(&model.bound), written.map(|model| &model.bound)]
@@ -155,6 +160,13 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
             .collect::<Vec<&Bound>>(),
     );
     let read: Shape = type_shape(name, &model.body);
+    if let Some(error) = invalid {
+        return type_impl(
+            name,
+            &generics,
+            invalid_written(name, &generics, read, error),
+        );
+    }
     match (read, written.map(|model| type_shape(name, &model.body))) {
         (Shape::Forwarded(ty), None) => {
             type_impl(name, &generics, forwarded_methods(name, &generics, ty))
@@ -236,6 +248,49 @@ fn picked(read: TokenStream2, written: &TokenStream2, generator: &TokenStream2) 
     let support: TokenStream2 = support();
     quote! {
         if #support::writes(#generator) { #written } else { #read }
+    }
+}
+
+/// The methods of a type of the shape `read` whose attributes have `error` only as serde writes
+/// it: they report it under the serialize contract.
+fn invalid_written(name: &Ident, generics: &Generics, read: Shape, error: &syn::Error) -> Methods {
+    let support: TokenStream2 = support();
+    let errors: Vec<TokenStream2> = error
+        .clone()
+        .into_iter()
+        .map(|error: syn::Error| {
+            let text: String = error.to_string();
+            // Every error of the reader has a code.
+            let (code, message): (u16, &str) = codes::split(&text).unwrap_or((0, &text));
+            let code: String = format!("JSRS{code:05}");
+            quote! { (#code, #message) }
+        })
+        .collect();
+    let schema: TokenStream2 =
+        quote! { #support::invalid_written::<Self>(generator, &[#(#errors),*]) };
+    let generator: TokenStream2 = quote! { generator };
+    match read {
+        Shape::Named(read) => {
+            let shape: NamedShape = NamedShape {
+                body: picked(read.body, &schema, &generator),
+                flattened_body: read
+                    .flattened_body
+                    .map(|body: TokenStream2| picked(body, &schema, &generator)),
+                ..read
+            };
+            named_methods(name, generics, shape, false)
+        }
+        Shape::Forwarded(ty) => {
+            let read: Methods = forwarded_methods(name, generics, ty);
+            let root: TokenStream2 =
+                quote! { #support::invalid_written_root::<Self>(generator, &[#(#errors),*]) };
+            Methods {
+                root: picked(read.root, &root, &quote! { &generator }),
+                with: picked(read.with, &schema, &generator),
+                flattened: picked(read.flattened, &schema, &generator),
+                ..read
+            }
+        }
     }
 }
 
