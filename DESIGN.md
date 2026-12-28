@@ -2621,8 +2621,10 @@ deserialize → serialize round trip writes back exactly the keys the instance h
   read the same value as the types they lead to, so for one value each of those types is visited once,
   however many union variants or cycles lead to it, and the answer for a nested value is kept. Following
   every path instead doubles the work per level of a union whose variants name the union itself
-  (`{"default": 1, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]}`). Held types also depend on the keys the
-  structs around them took, so the number of visits per value is capped; past it there is no impl.
+  (`{"default": 1, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]}`). A held type is asked about the whole object,
+  not about the keys the structs around it leave: it names none of theirs and takes any key it does not name
+  (see *allOf*), so the answer is the same. Asking per set of keys left would visit a type once per set, of
+  which there can be exponentially many.
 - **Rejected: materializing the default** (`#[serde(default = "fn")]`): every defaulted option would be
   written back out, so `{"tabWidth": 4}` would come back as a different instance, and a required field's
   absence (an invalid instance) would be accepted. typify, go-jsonschema, jsonschema2pojo, NJsonSchema,

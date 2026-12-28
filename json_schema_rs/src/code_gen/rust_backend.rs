@@ -24267,6 +24267,84 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
+    /// The defaults `generated` implements `Default` from, with their types.
+    fn written_defaults(generated: &str) -> Vec<&str> {
+        generated
+            .lines()
+            .filter(|line| line.starts_with("json_schema_rs::schema_default!"))
+            .collect()
+    }
+
+    /// However many variants come before the one that takes the default, it is found.
+    #[test]
+    fn schema_defaults_union_whose_last_of_many_variants_takes_the_default() {
+        let variants: Vec<serde_json::Value> = (0..17_000)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {format!("k{i}"): {"type": "integer"}},
+                    "additionalProperties": false
+                })
+            })
+            .collect();
+        let schema: serde_json::Value = serde_json::json!({
+            "title": "Wide",
+            "type": "object",
+            "properties": {"u": {"default": {"k16999": 1}, "anyOf": variants}}
+        });
+        let generated: String = generate_with_schema_defaults(&schema.to_string(), false);
+        let expected: Vec<&str> = vec![
+            r#"json_schema_rs::schema_default!(UAnyOf, "{\"k16999\":1}");"#,
+            r#"json_schema_rs::schema_default!(Wide, "{\"u\":{\"k16999\":1}}");"#,
+        ];
+        let actual: Vec<&str> = written_defaults(&generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// An object whose default is `{"u": 7}`, where `u` is the first of `length` unions, each a
+    /// variant of the one before: only the last one's variant is an integer.
+    fn chain_of_unions(length: usize) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = (0..length)
+            .map(|i| {
+                let union: serde_json::Value = serde_json::json!({
+                    "anyOf": [{"$ref": format!("#/$defs/u{}", i + 1)}, {"type": "string"}]
+                });
+                (format!("u{i}"), union)
+            })
+            .collect();
+        definitions.insert(format!("u{length}"), serde_json::json!({"type": "integer"}));
+        serde_json::json!({
+            "title": "Deep",
+            "type": "object",
+            "properties": {"u": {"$ref": "#/$defs/u0"}},
+            "default": {"u": 7},
+            "$defs": definitions
+        })
+    }
+
+    /// The search follows a chain of types without recursing, so a long one does not overflow the
+    /// stack. The longer default here is not written only because the validator, which checks it
+    /// too, stops at its own depth limit.
+    #[test]
+    fn schema_defaults_long_chain_of_unions() {
+        let expected: Vec<Vec<String>> = vec![
+            vec![r#"json_schema_rs::schema_default!(Deep, "{\"u\":7}");"#.to_string()],
+            Vec::new(),
+        ];
+        let actual: Vec<Vec<String>> = [100, 5_000]
+            .into_iter()
+            .map(|length| {
+                let generated: String =
+                    generate_with_schema_defaults(&chain_of_unions(length).to_string(), true);
+                written_defaults(&generated)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// The root itself a recursive array newtype keeps its `default` too.
     #[test]
     fn schema_defaults_recursive_root_array_newtype() {
