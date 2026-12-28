@@ -2178,6 +2178,13 @@ fn metaschema_shape(
     }
 }
 
+#[cfg(all(test, feature = "codegen"))]
+thread_local! {
+    /// How many schemas this thread has compiled: a test's measure of work that no other load on
+    /// the machine changes.
+    pub(crate) static COMPILED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'r, 'a> Compiler<'r, 'a> {
     fn new(registry: &'r Registry<'a>) -> Self {
         let ref_targets: IntSet<(usize, Scope)> = registry
@@ -2484,6 +2491,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
     }
 
     fn compile_node(&mut self, pending: &Pending<'r>) -> Node {
+        #[cfg(all(test, feature = "codegen"))]
+        COMPILED_NODES.with(|count| count.set(count.get() + 1));
         let scope: Scope = match pending.source {
             Source::Bool(_) => pending.scope,
             Source::Typed(s) => self.registry.enter(pending.scope, s),

@@ -25594,6 +25594,141 @@ pub use super::shared::Root;
         String::from_utf8(output.per_schema[0].clone()).unwrap()
     }
 
+    /// How many schemas generating `document` compiles.
+    fn compiled_schemas(document: &serde_json::Value) -> usize {
+        let count = || crate::validator::COMPILED_NODES.with(std::cell::Cell::get);
+        let before: usize = count();
+        generate_validating(&document.to_string());
+        count() - before
+    }
+
+    /// `n` object definitions that each reach the next through a conjunction of two schemas. Every
+    /// one holds a `$dynamicRef`.
+    fn definitions_with_a_dynamic_reference_each(n: usize) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| {
+                let definition: serde_json::Value = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "x": {"$dynamicRef": "#T"},
+                        "n": {"allOf": [
+                            {"$ref": format!("#/$defs/d{}", (i + 1) % n)},
+                            {"maxProperties": 3}
+                        ]},
+                        "m": {"$ref": format!("#/$defs/d{}", (7 * i + 3) % n), "minProperties": 1}
+                    }
+                });
+                (format!("d{i}"), definition)
+            })
+            .collect();
+        definitions.insert(
+            "T".to_string(),
+            serde_json::json!({"$dynamicAnchor": "T", "type": "string"}),
+        );
+        serde_json::json!({"$ref": "#/$defs/d0", "$defs": definitions})
+    }
+
+    /// `n` object definitions that each reach the next through a described wrapper. Only the last
+    /// one holds a `$dynamicRef`.
+    fn wrappers_above_one_dynamic_reference(n: usize) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| {
+                let definition: serde_json::Value = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "n": {
+                            "allOf": [{"$ref": format!("#/$defs/d{}", i + 1)}],
+                            "description": "d"
+                        }
+                    }
+                });
+                (format!("d{i}"), definition)
+            })
+            .collect();
+        definitions.insert(
+            format!("d{n}"),
+            serde_json::json!({"type": "object", "properties": {"x": {"$dynamicRef": "#T"}}}),
+        );
+        definitions.insert(
+            "T".to_string(),
+            serde_json::json!({"$dynamicAnchor": "T", "type": "string"}),
+        );
+        serde_json::json!({"$ref": "#/$defs/d0", "$defs": definitions})
+    }
+
+    /// Codegen compiles each schema a fixed number of times, not once per conjunction that reaches
+    /// it: as many more schemas from 40 to 60 definitions as from 20 to 40.
+    #[test]
+    fn schemas_compiled_grow_linearly_with_dynamic_references() {
+        let shapes: [fn(usize) -> serde_json::Value; 2] = [
+            definitions_with_a_dynamic_reference_each,
+            wrappers_above_one_dynamic_reference,
+        ];
+        let expected: [usize; 2] =
+            shapes.map(|shape| 2 * compiled_schemas(&shape(40)) - compiled_schemas(&shape(20)));
+        let actual: [usize; 2] = shapes.map(|shape| compiled_schemas(&shape(60)));
+        assert_eq!(expected, actual);
+    }
+
+    /// The validation targets in `generated`.
+    fn validation_targets(generated: &str) -> Vec<&str> {
+        generated
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("&[\""))
+            .collect()
+    }
+
+    /// A schema that only a sibling of a draft-07 `$ref` names is not evaluated there, so the
+    /// property validates at it too.
+    #[test]
+    fn schema_named_beside_a_ref_that_ignores_its_siblings_stays_a_target() {
+        let generated: String = generate_validating(
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"$ref":"old"}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"old":{"$id":"old","$schema":"http://json-schema.org/draft-07/schema#","maxProperties":5,"type":"object","allOf":[{"$ref":"A","allOf":[{"$ref":"B"}]}]},"A":{"$id":"A","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"##,
+        );
+        let expected: Vec<&str> = vec![
+            r##"&["https://x.test/old#", "https://x.test/B#"],"##,
+            r##"&["#"],"##,
+            r##"&["https://x.test/A#"],"##,
+            r##"&["https://x.test/B#"],"##,
+            r##"&["https://x.test/old#"],"##,
+        ];
+        let actual: Vec<&str> = validation_targets(&generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// A dialect without the applicator vocabulary evaluates no `allOf`, so a schema named only
+    /// there stays a target too.
+    #[test]
+    fn schema_named_in_an_all_of_its_dialect_ignores_stays_a_target() {
+        let meta: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/meta",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": {
+                "https://json-schema.org/draft/2020-12/vocab/core": true,
+                "https://json-schema.org/draft/2020-12/vocab/validation": true
+            }
+        });
+        let schema: Schema = serde_json::from_str(
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"allOf":[{"$ref":"plain"}],"maxProperties":5}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://example.com/meta","allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"##,
+        )
+        .unwrap();
+        let documents: std::collections::BTreeMap<String, serde_json::Value> =
+            std::collections::BTreeMap::from([("https://example.com/meta".to_string(), meta)]);
+        let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
+        let output: super::GenerateRustOutput =
+            generate_rust(input, &CodeGenSettings::default()).unwrap();
+        let generated: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: Vec<&str> = vec![
+            r##"&["#/allOf/0/properties/p", "https://x.test/B#"],"##,
+            r##"&["#"],"##,
+            r##"&["https://x.test/B#"],"##,
+            r##"&["https://x.test/plain#"],"##,
+        ];
+        let actual: Vec<&str> = validation_targets(&generated);
+        assert_eq!(expected, actual);
+    }
+
     /// The root redirects the `$dynamicRef` of the schema it names, so it has a type of its own that
     /// validates at `#`, not at `list`.
     #[test]

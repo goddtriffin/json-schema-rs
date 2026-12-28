@@ -3952,8 +3952,13 @@ from it.
   rejects. So when one of those resources declares an anchor the root's compiled schema uses dynamically, the root
   gets a type of its own that validates at the root (`Builder::scope_keeper`). Every other root stays shared, so
   schemas without dynamic references generate the same code. Only roots need this: any other type read on its own
-  has no outer scope, and one read inside a root is judged by the root's validator. For the same reason, a type
-  with a dynamic reference below never lists a second target that it already reaches through a wrapper.
+  has no outer scope, and one read inside a root is judged by the root's validator. For the same reason, when a
+  resource of the registry declares such an anchor, no type lists a second target that it already reaches
+  through a wrapper. One question per document is enough: where no dynamic reference is below, that second
+  check only repeats the first, and looking below each conjunction makes codegen quadratic.
+- **Reached means evaluated.** A target counts as reached only through keywords the validator evaluates there:
+  not through `allOf` beside a `$ref` whose draft ignores its siblings, or in a dialect without the applicator
+  vocabulary. Otherwise a check the first target never makes would be dropped.
 - **Identity.** With the setting on, a schema object with an assertion or applicator the type graph does not
   model (`multipleOf`, `not`, `if`, `patternProperties`, `dependentRequired`, ...; every non-annotation dialect
   keyword in `extensions`) stays in its conjunction instead of being dropped as shapeless, so

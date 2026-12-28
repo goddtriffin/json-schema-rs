@@ -27,7 +27,7 @@ use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{
     ContentMode, Dialect, FormatMode, IntegerSemantics, JsonSchema, JsonSchemaSettings, JsonType,
-    RefSiblings, Registry, Schema, SchemaRef, Scope, TypeSet,
+    RefSiblings, Registry, Schema, SchemaRef, Scope, TypeSet, VocabularyKind,
 };
 use crate::number;
 use crate::validator::CompiledSchema;
@@ -598,7 +598,6 @@ pub(crate) fn build<'r>(
             chains: RefCell::new(HashMap::new()),
             chain_ends: RefCell::new(HashMap::new()),
             dynamic_anchors: OnceCell::new(),
-            dynamic_below: RefCell::new(HashMap::new()),
             plain_nullable: None,
         };
         let roots: SchemaRoots = builder.build_schema().map_err(|e| CodeGenError::Batch {
@@ -752,8 +751,6 @@ struct Builder<'g, 'r> {
     chain_ends: RefCell<HashMap<ConjunctKey, Rc<ChainEnd<'r>>>>,
     /// [`Registry::any_resource_may_redirect_dynamic_references`], asked once.
     dynamic_anchors: OnceCell<bool>,
-    /// [`Builder::uses_dynamic_scope`] by schema address.
-    dynamic_below: RefCell<HashMap<usize, bool>>,
     /// The inner node of the node being built when it is a plain nullable union's `Option`
     /// (see [`TypeGraph::plain_nullables`]).
     plain_nullable: Option<TypeId>,
@@ -926,10 +923,11 @@ impl<'r> Builder<'_, 'r> {
     /// cycle the first one stays. `None` for an empty conjunction (any value) or when a conjunct
     /// has no location (its pointer starts with [`BUILT`]).
     ///
-    /// With a dynamic reference below, a conjunct reached from an earlier one through schemas
-    /// that are not conjuncts is left out too: read on its own it would lose the resources those
-    /// schemas are in, and could reject what the earlier one accepts. (Without one, the second
-    /// check is only redundant.)
+    /// When a resource of the registry can redirect a dynamic reference, a conjunct reached from
+    /// an earlier one through schemas that are not conjuncts is left out too: read on its own it
+    /// would lose the resources those schemas are in, and could reject what the earlier one
+    /// accepts. That is asked once per document, not per conjunction: where no dynamic reference
+    /// is below, the second check is only redundant, and finding out walks everything below.
     fn validation_target(
         &self,
         flat: &Flat<'r>,
@@ -948,18 +946,11 @@ impl<'r> Builder<'_, 'r> {
             };
             return Some((target, vec![(self.document_root, keeper.scope)]));
         }
-        let (target, sources) = self.conjunct_targets(flat, false)?;
-        if target.uris.len() > 1
+        let through: bool = flat.conjuncts.len() > 1
             && *self
                 .dynamic_anchors
-                .get_or_init(|| self.registry.any_resource_may_redirect_dynamic_references())
-            && sources
-                .iter()
-                .any(|&(schema, scope)| self.uses_dynamic_scope(schema, scope))
-        {
-            return self.conjunct_targets(flat, true);
-        }
-        Some((target, sources))
+                .get_or_init(|| self.registry.any_resource_may_redirect_dynamic_references());
+        self.conjunct_targets(flat, through)
     }
 
     /// [`Builder::validation_target`] of a conjunction without a scope keeper. A conjunct counts
@@ -995,7 +986,8 @@ impl<'r> Builder<'_, 'r> {
             }
             let mut from: Vec<(&'r JsonSchema, Scope)> = vec![(c.schema, c.scope)];
             while let Some((s, scope)) = from.pop() {
-                for (applied, scope) in self.applied_in_place(s, scope) {
+                let as_flattened: bool = std::ptr::eq(s, c.schema);
+                for (applied, scope) in self.applied_in_place(s, scope, as_flattened) {
                     let first: bool = reached.insert(address(applied));
                     if through && first && !kept.contains(&address(applied)) {
                         from.push((applied, scope));
@@ -1016,14 +1008,31 @@ impl<'r> Builder<'_, 'r> {
 
     /// The schema objects `s` (evaluated in `scope`) applies to the same instance through `$ref`,
     /// `allOf` and the one-entry `anyOf` / `oneOf` flattened into the conjunction, each with its
-    /// scope.
-    fn applied_in_place(&self, s: &'r JsonSchema, scope: Scope) -> Vec<(&'r JsonSchema, Scope)> {
+    /// scope. Beside a `$ref` whose dialect ignores its siblings, only the target.
+    ///
+    /// A dialect without the applicator vocabulary applies no `allOf`, but [`Builder::walk`]
+    /// flattens it all the same. `as_flattened` follows it too: for a conjunct, what flattening
+    /// took from it is no assertion of its own.
+    fn applied_in_place(
+        &self,
+        s: &'r JsonSchema,
+        scope: Scope,
+        as_flattened: bool,
+    ) -> Vec<(&'r JsonSchema, Scope)> {
+        let dialect: Dialect = self.registry.dialect(scope);
         let mut out: Vec<(&'r JsonSchema, Scope)> = Vec::new();
-        if let Some(ref_str) = s.ref_.as_deref()
-            && let Ok(resolved) = self.registry.resolve(scope, ref_str)
-            && let SchemaRef::Object(target) = resolved.schema
-        {
-            out.push((target, self.registry.enter(resolved.scope, target)));
+        if let Some(ref_str) = s.ref_.as_deref() {
+            if let Ok(resolved) = self.registry.resolve(scope, ref_str)
+                && let SchemaRef::Object(target) = resolved.schema
+            {
+                out.push((target, self.registry.enter(resolved.scope, target)));
+            }
+            if dialect.ref_siblings == RefSiblings::Ignored {
+                return out;
+            }
+        }
+        if !as_flattened && !dialect.vocabulary_active(VocabularyKind::Applicator) {
+            return out;
         }
         let single_entries = [&s.any_of, &s.one_of]
             .into_iter()
@@ -1039,20 +1048,6 @@ impl<'r> Builder<'_, 'r> {
             }
         }
         out
-    }
-
-    /// Whether a dynamic reference is reachable from `schema`. `false` when it does not compile
-    /// (embedding it reports why).
-    fn uses_dynamic_scope(&self, schema: &'r JsonSchema, scope: Scope) -> bool {
-        let address: usize = std::ptr::from_ref(schema) as usize;
-        if let Some(&known) = self.dynamic_below.borrow().get(&address) {
-            return known;
-        }
-        let uses: bool =
-            CompiledSchema::with_schema_entries(self.registry, &[vec![(schema, scope)]])
-                .is_ok_and(|(compiled, _)| compiled.uses_dynamic_scope);
-        self.dynamic_below.borrow_mut().insert(address, uses);
-        uses
     }
 
     /// The conjunct to put before those of `flat`, the conjunction of the root `seed`, so that
@@ -1089,7 +1084,7 @@ impl<'r> Builder<'_, 'r> {
                 continue;
             }
             wrappers.insert(scope);
-            stack.extend(self.applied_in_place(s, scope));
+            stack.extend(self.applied_in_place(s, scope, false));
         }
         wrappers.retain(|wrapper| {
             entered.iter().any(|scope| scope != wrapper)
