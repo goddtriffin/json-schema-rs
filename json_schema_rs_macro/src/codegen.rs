@@ -843,7 +843,7 @@ mod tests {
             (
                 "[JSRS03039] unknown-macro-setting: unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
-                 `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, `extra_attrs`, \
+                 `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `coerce_types`, `remove_additional`, `apply_defaults`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
                  `lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
                  `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"

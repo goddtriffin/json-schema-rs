@@ -1420,6 +1420,14 @@ enum Contact {
     UNPARSABLE_GENERATED_CODE: "JSRS03044", "unparsable-generated-code", Error, Active,
         "The code `json_schema_to_rust!` generated is not valid Rust: a bug in json-schema-rs.",
         fix: "Report it at https://github.com/goddtriffin/json-schema-rs/issues with the schema.";
+    CHANGE_WITHOUT_VALIDATION: "JSRS03045", "change-without-validation", Error, Active,
+        "A setting that changes a value before validating it is on, but the types do not validate.",
+        fix: "Turn on `self_validating`, or turn the setting off.",
+        example: Example::Command {
+            files: &[ExampleFile { path: "page.json", text: r#"{"title": "Page", "type": "object", "properties": {"size": {"type": "integer"}}}"# }],
+            failing: "jsonschemars generate rust page.json -o out --cgs-coerce-types scalars --cgs-self-validating false",
+            fixed: "jsonschemars generate rust page.json -o out --cgs-coerce-types scalars",
+        };
 
     // 04 validation
     TYPE: "JSRS04001", "type", Error, Active,

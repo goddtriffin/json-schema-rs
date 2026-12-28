@@ -3735,6 +3735,106 @@ fn cli_generate_rust_read_write_only_defaults_to_follow_required() {
     assert_eq!(expected, actual);
 }
 
+/// What `generate rust` with `flags` gives for a `Page` counted from 1 and nothing else: whether
+/// it succeeds, the static its types validate and change values through, and the error output.
+fn cli_page_static(flags: &[&str]) -> (bool, String, String) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schema: PathBuf = dir.path().join("page.json");
+    std::fs::write(
+        &schema,
+        r#"{"title":"Page","type":"object","properties":{"page":{"type":"integer","default":1}},"additionalProperties":false}"#,
+    )
+    .expect("write schema");
+    let out: PathBuf = dir.path().join("out");
+    let output = Command::new(jsonschemars_bin())
+        .args(["generate", "rust", "-o"])
+        .arg(&out)
+        .args(flags)
+        .arg(&schema)
+        .output()
+        .expect("run jsonschemars");
+    let generated: String = std::fs::read_to_string(out.join("page.rs")).unwrap_or_default();
+    let at: usize = generated.find("static ").unwrap_or(generated.len());
+    (
+        output.status.success(),
+        generated[at..].to_string(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_generate_rust_change_flags_make_the_static_change_values() {
+    let documents = |json: &str| -> String {
+        format!(
+            "static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {{
+            uri: \"file:///page.json\",
+            json: r#\"{json}\"#,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        }},
+    ],
+    &[
+        &[\"#\"],
+    ],
+)"
+        )
+    };
+    let plain: String = documents(
+        r#"{"additionalProperties":false,"properties":{"page":{"type":"integer"}},"type":"object"}"#,
+    );
+    let with_default: String = documents(
+        r#"{"additionalProperties":false,"properties":{"page":{"default":1,"type":"integer"}},"type":"object"}"#,
+    );
+    let changing = |arguments: &str| -> String { format!("\n.changing({arguments});\n\n") };
+    let expected: Vec<(bool, String, String)> = [
+        format!("{plain};\n\n"),
+        plain.clone() + &changing("Some(json_schema_rs::CoerceTypes::Scalars), None, false"),
+        plain + &changing("None, Some(json_schema_rs::RemoveAdditional::Disallowed), false"),
+        with_default + &changing(
+            "Some(json_schema_rs::CoerceTypes::Arrays), Some(json_schema_rs::RemoveAdditional::Undeclared), true",
+        ),
+    ]
+    .into_iter()
+    .map(|text| (true, text, String::new()))
+    .collect();
+    let actual: Vec<(bool, String, String)> = [
+        &[][..],
+        &["--cgs-coerce-types", "scalars"],
+        &["--cgs-remove-additional", "disallowed"],
+        &[
+            "--cgs-coerce-types",
+            "arrays",
+            "--cgs-remove-additional",
+            "undeclared",
+            "--cgs-apply-defaults",
+        ],
+    ]
+    .into_iter()
+    .map(cli_page_static)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_change_flags_without_self_validation_are_reported() {
+    let expected: (bool, String, String) = (
+        false,
+        String::new(),
+        "error[JSRS03045] change-without-validation: the settings cannot be applied: `coerce_types` changes a value before validating it, so it needs `self_validating`\nerror[JSRS03045] change-without-validation: the settings cannot be applied: `apply_defaults` changes a value before validating it, so it needs `self_validating`\nFor more information about JSRS03045, see https://jsonschemars.com/diagnostics/jsrs03045-change-without-validation\n"
+            .to_string(),
+    );
+    let actual: (bool, String, String) = cli_page_static(&[
+        "--cgs-self-validating",
+        "false",
+        "--cgs-coerce-types",
+        "scalars",
+        "--cgs-apply-defaults",
+    ]);
+    assert_eq!(expected, actual);
+}
+
 #[cfg(feature = "uuid")]
 #[test]
 fn cli_generate_rust_format_types_follow_dialect_types_asserted_uuid() {

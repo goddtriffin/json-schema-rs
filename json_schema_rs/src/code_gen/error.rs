@@ -250,6 +250,10 @@ pub enum CustomizationError {
     InvalidRustTypeParameters { location: String },
     /// An `x-rust-type` extension's parameter is neither a schema object nor `true`.
     InvalidRustTypeParameter { location: String, index: usize },
+    /// `coerce_types`, `remove_additional` or `apply_defaults` (`setting`) is on without
+    /// [`CodeGenSettings::self_validating`](crate::CodeGenSettings::self_validating): no
+    /// generated type would validate a value, so none would change it.
+    ChangeWithoutValidation { setting: &'static str },
 }
 
 impl fmt::Display for CustomizationError {
@@ -364,6 +368,10 @@ impl fmt::Display for CustomizationError {
                 "{}: parameter {index} is not a schema object or `true`",
                 escaped(location)
             ),
+            CustomizationError::ChangeWithoutValidation { setting } => write!(
+                f,
+                "`{setting}` changes a value before validating it, so it needs `self_validating`"
+            ),
         }
     }
 }
@@ -399,6 +407,7 @@ impl crate::diagnostics::HasDiagnostic for CustomizationError {
             CustomizationError::UnknownRustTypeCrate { .. } => d::UNKNOWN_RUST_TYPE_CRATE,
             CustomizationError::InvalidRustTypeParameters { .. } => d::INVALID_RUST_TYPE_PARAMETERS,
             CustomizationError::InvalidRustTypeParameter { .. } => d::INVALID_RUST_TYPE_PARAMETER,
+            CustomizationError::ChangeWithoutValidation { .. } => d::CHANGE_WITHOUT_VALIDATION,
         }
     }
 }

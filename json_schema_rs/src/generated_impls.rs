@@ -335,6 +335,59 @@ macro_rules! constrained_newtypes {
     };
 }
 
+/// `TryFrom<serde_json::Value>` for every constrained newtype of a static that changes values
+/// ([`TypeValidators::changing`](crate::TypeValidators::changing)), one row per newtype: its entry
+/// in the static, then its name. That read changes the value, where the newtype's `Deserialize`
+/// and its `TryFrom` the type it wraps only validate; it is also what
+/// [`Validated`](crate::Validated) reads through.
+///
+/// ```
+/// use json_schema_rs::{CoerceTypes, EmbeddedDocument, EmbeddedDocumentKind, TypeValidators};
+/// use serde_json::json;
+///
+/// static VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+///     None,
+///     &[EmbeddedDocument {
+///         uri: "json-schema:///",
+///         json: r#"{"type":"integer","minimum":1}"#,
+///         kind: EmbeddedDocumentKind::Parsed(None),
+///     }],
+///     &[&["json-schema:///#"]],
+/// )
+/// .changing(Some(CoerceTypes::Scalars), None, false);
+///
+/// #[derive(Debug, serde::Serialize)]
+/// #[serde(transparent)]
+/// pub struct Page(u8);
+///
+/// json_schema_rs::constrained_newtypes!(VALIDATORS { 0 => integer Page(u8) });
+/// json_schema_rs::newtypes_from_json!(VALIDATORS { 0 => Page });
+///
+/// assert_eq!(Page::try_from(json!("7")).map(Page::into_inner).ok(), Some(7));
+/// assert!(serde_json::from_value::<Page>(json!("7")).is_err());
+/// ```
+#[macro_export]
+macro_rules! newtypes_from_json {
+    ($validators:ident { $($index:expr => $name:ident),+ $(,)? }) => {
+        $($crate::newtypes_from_json!(@row $name, $validators, $index);)+
+    };
+    // As in `self_validating_types!`: the item is resolved outside the block that imports the
+    // names the impl uses.
+    (@row $name:ident, $validators:ident, $index:expr) => {
+        const _: () = {
+            #[allow(deprecated)]
+            type __Item = $name;
+
+            const _: () = {
+                use ::core::convert::TryFrom;
+                use ::core::result::Result;
+
+                $crate::self_validating!(@try_from __Item, $validators, $index);
+            };
+        };
+    };
+}
+
 /// `impl Default` for a generated type from its schema's `default`, written as JSON. Codegen
 /// writes it only for a value that satisfies the type's schema (checked when generating), so the
 /// value always deserializes.

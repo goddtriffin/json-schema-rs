@@ -10,10 +10,10 @@ use super::utils::{
 use clap::ArgMatches;
 use json_schema_rs::diagnostics;
 use json_schema_rs::{
-    CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, Discriminators,
-    FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, ReadWriteOnly, Schema, TypePatch,
-    UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, file_uri, generate_rust,
-    schema_value_from_str, shown_key,
+    CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CoerceTypes, CrateSpec, DedupeMode,
+    Discriminators, FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, ReadWriteOnly,
+    RemoveAdditional, Schema, TypePatch, UniqueItemsType, UnknownCrates, UnknownProperties,
+    Visibility, file_uri, generate_rust, schema_value_from_str, shown_key,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -240,6 +240,19 @@ fn type_customizations(
             _ => ReadWriteOnly::FollowRequired,
         });
     }
+    if let Some(mode) = flag("cgs-coerce-types") {
+        b = b.coerce_types(match mode {
+            "arrays" => CoerceTypes::Arrays,
+            _ => CoerceTypes::Scalars,
+        });
+    }
+    if let Some(mode) = flag("cgs-remove-additional") {
+        b = b.remove_additional(match mode {
+            "undeclared" => RemoveAdditional::Undeclared,
+            _ => RemoveAdditional::Disallowed,
+        });
+    }
+    b = b.apply_defaults(matches.get_flag("cgs-apply-defaults"));
     let many = |name: &str| -> Vec<String> {
         matches
             .get_many::<String>(name)

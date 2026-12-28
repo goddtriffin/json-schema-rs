@@ -26,7 +26,7 @@ use crate::json_schema::{
     RegistryDocumentKind, SchemaRef, Scope,
 };
 use crate::validator::{
-    CompiledEntries, CompiledSchema, EmbeddedDocument, EmbeddedDocumentKind, NodeId,
+    CompiledEntries, CompiledSchema, EmbeddedDocument, EmbeddedDocumentKind, Mutations, NodeId,
     TypeValidators, validation_classes,
 };
 use serde_json::Value;
@@ -58,6 +58,8 @@ pub(crate) struct EmbeddedSet {
     /// Per document URI as read, where an id opens a resource (JSON Pointer segments): the
     /// pruned document keeps those ids on the path to a compiled schema.
     resources: HashMap<String, Vec<Vec<String>>>,
+    /// The changes the types make to a value before they validate it.
+    mutations: Mutations,
 }
 
 /// Maps the `file:` URIs of documents (and of the schemas in them) to their path relative to the
@@ -109,10 +111,11 @@ impl FileRebase {
     }
 }
 
-/// The embedded documents of every input's registry.
+/// The embedded documents of every input's registry, for types that make `mutations`.
 pub(crate) fn embedded_sets(
     registries: &[Registry<'_>],
     retrieval_settings: &JsonSchemaSettings,
+    mutations: Mutations,
 ) -> CodeGenResult<Vec<EmbeddedSet>> {
     let settings: Option<DialectSettings> = non_default(retrieval_settings.dialect_settings());
     let rebase: Arc<FileRebase> = Arc::new(FileRebase::new(registries.iter().flat_map(|r| {
@@ -188,6 +191,7 @@ pub(crate) fn embedded_sets(
                 rebase,
                 root_bases,
                 resources,
+                mutations,
             })
         })
         .collect()
@@ -237,7 +241,7 @@ pub(crate) fn validation_keys<'r>(
         // The schema objects in the input's own registry; the embedded documents when they do
         // not compile there (a `$ref` the registry resolved only through an entry), which
         // reports a schema the validator cannot compile as the generated static would.
-        let entries: CompiledEntries = if let Ok(entries) =
+        let mut entries: CompiledEntries = if let Ok(entries) =
             CompiledSchema::with_schema_entries(&registries[schema], &group.schemas)
         {
             entries
@@ -269,6 +273,8 @@ pub(crate) fn validation_keys<'r>(
                 }
             })?
         };
+        // Types that change values differently are different types (`validation_classes`).
+        entries.0.mutations = sets[schema].mutations;
         compiled.push((schema, entries));
     }
     let schemas: Vec<&CompiledSchema> = compiled.iter().map(|(_, (schema, _))| schema).collect();
@@ -455,7 +461,7 @@ impl BufferValidators {
         let mut out: String = String::new();
         for (&schema, entries) in &self.sets {
             let name: String = self.static_name(schema);
-            items.render_lists(&mut out, rt, &name);
+            items.render_lists(&mut out, rt, &name, sets[schema].mutations);
             let (documents, entries): (Vec<OwnedDocument>, Vec<Vec<String>>) =
                 embedding(&sets[schema], entries).map_err(|e| CodeGenError::Batch {
                     index: schema,
@@ -489,7 +495,11 @@ impl BufferValidators {
                 let list: Vec<String> = uris.iter().map(|u| string_literal(u)).collect();
                 let _ = writeln!(out, "        &[{}],", list.join(", "));
             }
-            out.push_str("    ],\n);\n\n");
+            out.push_str("    ],\n)");
+            if set.mutations.any() {
+                let _ = write!(out, "\n.changing({})", mutations_tokens(rt, set.mutations));
+            }
+            out.push_str(";\n\n");
         }
         Ok(out)
     }
@@ -533,6 +543,7 @@ fn embedding(
                 &mut value,
                 kept.get(read.uri.as_str()).unwrap_or(&none),
                 &resources,
+                set.mutations.apply_defaults,
             );
             let json: String =
                 serde_json::to_string(&value).map_err(|e| CodeGenError::EmbedSerialization {
@@ -603,6 +614,39 @@ pub(super) fn embedded_validators(
     Some(checked())
 }
 
+/// Runs `check` on the static generated code holds for `entries` of `set`: over the documents
+/// [`embedding`] embeds, changing values as `set` asks. `None` when they do not compile.
+#[cfg(test)]
+pub(super) fn with_embedded_static<T>(
+    set: &EmbeddedSet,
+    entries: &[Vec<String>],
+    check: impl FnOnce(&TypeValidators<'_>) -> T,
+) -> Option<T> {
+    let (documents, embedded_entries) = embedding(set, entries).ok()?;
+    let documents: Vec<EmbeddedDocument<'_>> = documents
+        .iter()
+        .map(|d| EmbeddedDocument {
+            uri: &d.uri,
+            json: &d.json,
+            kind: d.kind,
+        })
+        .collect();
+    let uris: Vec<Vec<&str>> = embedded_entries
+        .iter()
+        .map(|e| e.iter().map(String::as_str).collect())
+        .collect();
+    let types: Vec<&[&str]> = uris.iter().map(Vec::as_slice).collect();
+    let Mutations {
+        coerce_types,
+        remove_additional,
+        apply_defaults,
+    } = set.mutations;
+    let validators: TypeValidators<'_> = TypeValidators::new(set.settings, &documents, &types)
+        .changing(coerce_types, remove_additional, apply_defaults);
+    validators.check().ok()?;
+    Some(check(&validators))
+}
+
 /// Per check (a schema `default` and the target of its type), whether the value satisfies the
 /// target, as the generated type's own validation would check it. `false` for a check whose
 /// schemas do not compile.
@@ -667,6 +711,8 @@ struct ValidatedRows {
     types: Vec<String>,
     /// `1 => string Name(String)`
     newtypes: Vec<String>,
+    /// The newtypes again, as `1 => Name`.
+    newtype_names: Vec<String>,
 }
 
 impl ValidatedItems {
@@ -684,19 +730,28 @@ impl ValidatedItems {
         let rows: &mut ValidatedRows = self.statics.entry(validators.clone()).or_default();
         rows.newtypes
             .push(format!("{index} => {kind} {name}({inner})"));
+        rows.newtype_names.push(format!("{index} => {name}"));
     }
 
     /// Appends the lists of the static `validators`: one `json_schema_rs::self_validating_types!`
-    /// and one `json_schema_rs::constrained_newtypes!`, each left out when it has no rows.
-    fn render_lists(&self, out: &mut String, rt: &str, validators: &str) {
-        let Some(ValidatedRows { types, newtypes }) = self.statics.get(validators) else {
+    /// and one `json_schema_rs::constrained_newtypes!`, then one
+    /// `json_schema_rs::newtypes_from_json!` when the types make `mutations` (only a
+    /// `TryFrom<serde_json::Value>` changes a value). A list without rows is left out.
+    fn render_lists(&self, out: &mut String, rt: &str, validators: &str, mutations: Mutations) {
+        let Some(ValidatedRows {
+            types,
+            newtypes,
+            newtype_names,
+        }) = self.statics.get(validators)
+        else {
             return;
         };
-        for (list, rows) in [
-            ("self_validating_types", types),
-            ("constrained_newtypes", newtypes),
+        for (list, rows, written) in [
+            ("self_validating_types", types, true),
+            ("constrained_newtypes", newtypes, true),
+            ("newtypes_from_json", newtype_names, mutations.any()),
         ] {
-            if rows.is_empty() {
+            if rows.is_empty() || !written {
                 continue;
             }
             let _ = writeln!(out, "{rt}::{list}!({validators} {{");
@@ -812,6 +867,27 @@ pub(crate) fn raw_string(s: &str) -> String {
     format!("r{fence}\"{s}\"{fence}")
 }
 
+/// The arguments of `TypeValidators::changing`.
+fn mutations_tokens(rt: &str, mutations: Mutations) -> String {
+    let field = |value: Option<String>| -> String {
+        value.map_or_else(|| "None".to_string(), |v| format!("Some({v})"))
+    };
+    format!(
+        "{}, {}, {}",
+        field(
+            mutations
+                .coerce_types
+                .map(|v| format!("{rt}::CoerceTypes::{v:?}"))
+        ),
+        field(
+            mutations
+                .remove_additional
+                .map(|v| format!("{rt}::RemoveAdditional::{v:?}"))
+        ),
+        mutations.apply_defaults
+    )
+}
+
 /// `None`, or the `DialectSettings` struct literal.
 fn dialect_settings_tokens(rt: &str, settings: Option<DialectSettings>) -> String {
     let Some(s) = settings else {
@@ -855,7 +931,7 @@ fn dialect_settings_tokens(rt: &str, settings: Option<DialectSettings>) -> Strin
 mod tests {
     use super::{EmbeddedSet, FileRebase, compile, embedded_sets, embedding};
     use crate::json_schema::{InputFormat, JsonSchemaSettings, Registry, Schema};
-    use crate::validator::CompiledEntries;
+    use crate::validator::{CompiledEntries, Mutations};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
@@ -885,8 +961,12 @@ mod tests {
             .retriever(documents)
             .build(&schema)
             .expect("builds");
-        let sets: Vec<EmbeddedSet> =
-            embedded_sets(&[registry], &JsonSchemaSettings::default()).expect("embeds");
+        let sets: Vec<EmbeddedSet> = embedded_sets(
+            &[registry],
+            &JsonSchemaSettings::default(),
+            Mutations::default(),
+        )
+        .expect("embeds");
         #[expect(
             clippy::redundant_closure_for_method_calls,
             reason = "the method path is bound to one `TypeValidators` lifetime; the closure is not"
@@ -976,7 +1056,8 @@ mod tests {
             .retriever(others)
             .build(&schema)
             .expect("builds");
-        let mut sets: Vec<EmbeddedSet> = embedded_sets(&[registry], settings).expect("embeds");
+        let mut sets: Vec<EmbeddedSet> =
+            embedded_sets(&[registry], settings, Mutations::default()).expect("embeds");
         sets.remove(0)
     }
 

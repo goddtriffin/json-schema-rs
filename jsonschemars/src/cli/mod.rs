@@ -524,6 +524,26 @@ fn generate_args(command: Command) -> Command {
                 .help("Codegen Settings: what a required property marked readOnly or writeOnly (OpenAPI: sent only in responses / only in requests) becomes: follow-required = a required field, as `required` says; optional = an Option field, so one type holds both requests and responses (validate() still checks `required`) (default: follow-required)"),
         )
         .arg(
+            Arg::new("cgs-coerce-types")
+                .long("cgs-coerce-types")
+                .value_name("MODE")
+                .value_parser(["scalars", "arrays"])
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first convert each value to a type its schema asks for, as `validate --coerce-types` does (a plain from_str or from_value never changes a value); needs --cgs-self-validating true (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-remove-additional")
+                .long("cgs-remove-additional")
+                .value_name("MODE")
+                .value_parser(["disallowed", "undeclared"])
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first remove members, as `validate --remove-additional` does (a plain from_str or from_value never changes a value): disallowed = those its schema forbids; undeclared = also those it does not declare, in an object where it declares some; needs --cgs-self-validating true (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-apply-defaults")
+                .long("cgs-apply-defaults")
+                .action(clap::ArgAction::SetTrue)
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first insert the `default` of every missing property, as `validate --apply-defaults` does (a plain from_str or from_value never changes a value); needs --cgs-self-validating true (default: off)"),
+        )
+        .arg(
             Arg::new("cgs-derive")
                 .long("cgs-derive")
                 .value_name("PATH")
@@ -676,7 +696,7 @@ fn validate_args(command: Command) -> Command {
                 .value_name("MODE")
                 .value_parser(["disallowed", "undeclared"])
                 .conflicts_with("output")
-                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those no properties or patternProperties declares), and print the payload as changed to stdout when it conforms"),
+                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those it does not declare, in an object where it declares some), and print the payload as changed to stdout when it conforms"),
         )
         .arg(
             Arg::new("apply-defaults")
