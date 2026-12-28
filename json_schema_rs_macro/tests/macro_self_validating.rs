@@ -61,3 +61,20 @@ fn newtype_rejects_a_value_violating_its_schema() {
     let actual: bool = Name::try_from("A").is_err();
     assert_eq!(expected, actual);
 }
+
+mod root_redirecting_a_dynamic_reference {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"$id":"https://example.com/strings","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##
+    );
+}
+
+#[test]
+fn root_that_only_wraps_a_ref_redirects_the_dynamic_reference_below_it() {
+    use root_redirecting_a_dynamic_reference::schema_0::Root as Strings;
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        Strings::try_from(serde_json::json!(["a"])).is_ok(),
+        Strings::try_from(serde_json::json!([1])).is_ok(),
+    );
+    assert_eq!(expected, actual);
+}

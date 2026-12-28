@@ -8,8 +8,8 @@
 //! must change each value as its schemas, compiled from the documents as read, do. A root that
 //! only holds `allOf` or `$ref` validates as the schemas it names, with or without these settings,
 //! so its errors have the same instance locations and problems but start their keyword locations
-//! there; any other root's errors must be equal whole. Such a root is compared only with those
-//! schemas when a dynamic reference is below them.
+//! there; any other root's errors must be equal whole. (A root whose resource redirects a dynamic
+//! reference below it validates as its own schema.)
 
 use super::input::{CachingRetriever, CodeGenInput};
 use super::merge_check_tests::{
@@ -52,8 +52,8 @@ struct Report {
     roots: usize,
     /// Of those roots, the ones that validate as their own schema, so with equal errors.
     whole_roots: usize,
-    /// Of the others, the ones with a dynamic reference: not compared with `validate_mut`.
-    scopes_lost: usize,
+    /// Of the others, the ones with a dynamic reference below them.
+    dynamic_wrappers: usize,
     root_instances: usize,
     /// Of those instances, the ones the settings changed.
     changed: usize,
@@ -232,15 +232,12 @@ fn check_generation(
         return;
     };
     as_read.mutations = mutations;
-    // The schemas such a root names are entered without it, so a dynamic reference below them
-    // resolves without its resource, with or without these settings.
-    let loses_scope: bool = !whole && as_read.uses_dynamic_scope;
     let compared = with_embedded_static(&sets[0], &targets, |validators| {
         #[expect(clippy::expect_used, reason = "checked by `with_embedded_static`")]
         let (embedded, embedded_nodes): CompiledEntries = validators.compile().expect("compiles");
         report.roots += 1;
         report.whole_roots += usize::from(whole);
-        report.scopes_lost += usize::from(loses_scope);
+        report.dynamic_wrappers += usize::from(!whole && as_read.uses_dynamic_scope);
         for instance in instances {
             let (outcome, value): (Outcome, Value) = library_outcome(&library, instance);
             let mut changed: Value = instance.clone();
@@ -255,7 +252,7 @@ fn check_generation(
                 without_keyword_locations(&outcome) == without_keyword_locations(&actual.0)
                     && value == actual.1
             };
-            if !equal && !loses_scope {
+            if !equal {
                 report.mismatches.push(format!(
                     "{name}: {instance}: `validate_mut` {expected:?}, the type {actual:?}"
                 ));
@@ -282,10 +279,10 @@ const TYPES: usize = 12;
 /// Asserts that `report` compared something and found no difference.
 fn assert_equal(report: Report) {
     println!(
-        "roots {} ({} whole, {} without their scope), instances {} ({} changed), instances of every type {}",
+        "roots {} ({} whole, {} others above a dynamic reference), instances {} ({} changed), instances of every type {}",
         report.roots,
         report.whole_roots,
-        report.scopes_lost,
+        report.dynamic_wrappers,
         report.root_instances,
         report.changed,
         report.type_instances

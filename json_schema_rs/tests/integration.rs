@@ -1778,6 +1778,7 @@ const SCENARIOS: &[&str] = &[
     "read_write_only_optional",
     "changed_before_validating",
     "denied_keys_beside_typed_keys",
+    "root_dynamic_scope",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2141,6 +2142,77 @@ fn denied_keys_beside_typed_keys(default_code_gen: &CodeGenSettings) -> Scenario
         ),
     ]);
     (lib_rs, files, DENIED_KEYS_MAIN)
+}
+
+/// Roots that only wrap a schema in another resource, with a dynamic reference below: which
+/// instances each generated root takes. In every module but `unredirected`, a resource outside
+/// the wrapped schema's redirects the reference to one that rejects the last instance.
+fn root_dynamic_scope(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "referenced",
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "all_of",
+            r##"{"$id":"https://x.test/root","allOf":[{"$ref":"list"}],"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"object","properties":{"v":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "between",
+            r##"{"$id":"https://x.test/root","$ref":"mid","$defs":{"mid":{"$id":"mid","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "nullable",
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":["object","null"],"properties":{"v":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "recursive",
+            r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://x.test/root","$recursiveAnchor":true,"allOf":[{"$ref":"tree"},{"maxProperties":1}],"$defs":{"tree":{"$id":"tree","$recursiveAnchor":true,"type":"object","properties":{"v":{"$recursiveRef":"#"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "unredirected",
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$anchor":"T","type":"string"},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+    ]);
+    let main_rs = r#"use serde_json::{Value, json};
+
+/// Which of `instances` `read` takes.
+fn taken<T, E>(instances: &[Value], read: impl Fn(Value) -> Result<T, E>) -> Vec<bool> {
+    instances.iter().map(|instance| read(instance.clone()).is_ok()).collect()
+}
+
+fn main() {
+    let lists: [Value; 2] = [json!(["a"]), json!([1])];
+    let objects: [Value; 2] = [json!({"v": "a"}), json!({"v": 1})];
+    let trees: [Value; 2] = [json!({"v": {"v": {}}}), json!({"v": {"a": 1, "b": 1}})];
+    let expected: Vec<(&str, Vec<bool>)> = vec![
+        ("referenced", vec![true, false]),
+        ("all_of", vec![true, false]),
+        ("list read on its own", vec![true, true]),
+        ("between", vec![true, false]),
+        ("nullable", vec![true, false]),
+        ("recursive", vec![true, false]),
+        ("unredirected", vec![true, true]),
+    ];
+    let actual: Vec<(&str, Vec<bool>)> = vec![
+        ("referenced", taken(&lists, compile_test::referenced::Root::try_from)),
+        ("all_of", taken(&objects, compile_test::all_of::Root::try_from)),
+        ("list read on its own", taken(&objects, compile_test::all_of::List::try_from)),
+        ("between", taken(&lists, compile_test::between::Root::try_from)),
+        ("nullable", taken(&objects, compile_test::nullable::RootInner::try_from)),
+        ("recursive", taken(&trees, compile_test::recursive::Root::try_from)),
+        ("unredirected", taken(&lists, compile_test::unredirected::Root::try_from)),
+    ];
+    assert_eq!(expected, actual);
+}
+"#;
+    (lib_rs, files, main_rs)
 }
 
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
@@ -5642,6 +5714,7 @@ fn main() {
         }
         "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
         "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
+        "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };
 

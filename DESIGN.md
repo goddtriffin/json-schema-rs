@@ -3944,6 +3944,14 @@ from it.
   minus any an earlier conjunct already reaches (validating that one validates it). The type mask is not part of
   it: the Rust type already rejects other JSON types. A node with no single location (any value, or a property
   both `then` and `else` define) has no target and no methods; its parent's validator covers it.
+- **A root that only wraps `allOf` or `$ref` keeps its place in the dynamic scope.** Such a root shapes nothing,
+  so it shares the type of the schema it names and validates there. That leaves out the resources evaluation goes
+  through on the way, and a `$dynamicRef` / `$recursiveRef` below could resolve elsewhere, accepting what the root
+  rejects. So when one of those resources declares an anchor the root's compiled schema uses dynamically, the root
+  gets a type of its own that validates at the root (`Builder::scope_keeper`). Every other root stays shared, so
+  schemas without dynamic references generate the same code. Only roots need this: any other type read on its own
+  has no outer scope, and one read inside a root is judged by the root's validator. For the same reason, a type
+  with a dynamic reference below never lists a second target that it already reaches through a wrapper.
 - **Identity.** With the setting on, a schema object with an assertion or applicator the type graph does not
   model (`multipleOf`, `not`, `if`, `patternProperties`, `dependentRequired`, ...; every non-annotation dialect
   keyword in `extensions`) stays in its conjunction instead of being dropped as shapeless, so
@@ -4060,7 +4068,10 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 - **Objects and arrays only.** Scalar unions are decided by JSON type, and their variant order (integers before
   numbers) is not their branch order.
 - **No dynamic scope.** With `$dynamicRef` / `$recursiveRef`, the same union at the same value can decide
-  differently in different scopes, so nothing is recorded.
+  differently in different scopes, so nothing is recorded. Limit: such a union then tries its variants each from
+  its own resource, so where an outer resource redirects a dynamic reference inside a variant, deserializing can
+  reject a value the schema accepts. An entry point never accepts one the schema rejects: it validates the
+  whole value first.
 - **Any recorded choice is true.** It is the union's own verdict at that value wherever it was evaluated (inside a
   failing branch, `not`, `if`).
 - **A union that chose differently at the same value records nothing.** Only an
@@ -4105,8 +4116,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
 - **`validate_mut`'s own walk.** The static's compiled schema changes the value at the entry of the type, then
   validates it, then reads it. A root type that validates as its own schema gives `validate_mut`'s verdict, value
   and errors. A root that only wraps `allOf` or `$ref` validates as the schemas it names, with these settings off
-  too. So it can report one error twice, or with a keyword location that starts at the named schema; and with a
-  `$dynamicRef` below, the root's resource is not in the dynamic scope, so its verdict can differ. Checked by
+  too, so it can report one error twice, or with a keyword location that starts at the named schema. (One that
+  redirects a dynamic reference below validates as its own schema, see
+  [Self-validating types](#self-validating-types).) Checked by
   `code_gen/mutation_check_tests.rs` over the official test suite and the benchmark fixtures, and on compiled
   types by `json_schema_rs_macro/tests/macro_changing_values.rs`.
 - **An alias gets no changes.** A nullable root (`pub type Root = Option<RootInner>;`) and a root that is a plain

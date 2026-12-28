@@ -30,9 +30,10 @@ use crate::json_schema::{
     RefSiblings, Registry, Schema, SchemaRef, Scope, TypeSet,
 };
 use crate::number;
+use crate::validator::CompiledSchema;
 use crate::validator::content::{Content, ContentCodecs};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -46,6 +47,10 @@ mod skip {
     pub(super) const ANNOTATIONS: u8 = 1 << 2;
     pub(super) const ANY_OF: u8 = 1 << 3;
     pub(super) const ONE_OF: u8 = 1 << 4;
+    /// Set on a root that only wraps other schemas and is kept for its place in the dynamic
+    /// scope ([`super::Builder::scope_keeper`]): it shapes nothing, and its node validates there
+    /// alone.
+    pub(super) const KEEPS_SCOPE: u8 = 1 << 5;
 }
 
 /// One schema object of a conjunction.
@@ -581,6 +586,7 @@ pub(crate) fn build<'r>(
             sources: &mut sources,
             memo: &mut memo,
             registry,
+            document_root: root_object(schema),
             raw,
             settings,
             conversions: &conversions,
@@ -591,14 +597,14 @@ pub(crate) fn build<'r>(
             queue: Vec::new(),
             chains: RefCell::new(HashMap::new()),
             chain_ends: RefCell::new(HashMap::new()),
+            dynamic_anchors: OnceCell::new(),
+            dynamic_below: RefCell::new(HashMap::new()),
             plain_nullable: None,
         };
-        let roots: SchemaRoots = builder
-            .build_schema(schema)
-            .map_err(|e| CodeGenError::Batch {
-                index,
-                source: Box::new(e),
-            })?;
+        let roots: SchemaRoots = builder.build_schema().map_err(|e| CodeGenError::Batch {
+            index,
+            source: Box::new(e),
+        })?;
         graph.schemas.push(roots);
     }
     let mut seen: HashSet<CustomizationError> = HashSet::new();
@@ -724,6 +730,8 @@ struct Builder<'g, 'r> {
     sources: &'g mut TargetSources<'r>,
     memo: &'g mut HashMap<(usize, NodeKey), TypeId>,
     registry: &'r Registry<'r>,
+    /// The document's root schema.
+    document_root: &'r JsonSchema,
     raw: &'r RawSubschemas,
     settings: &'g CodeGenSettings,
     /// [`CodeGenSettings::conversions`] as [`conversion_keys`] gives them.
@@ -742,20 +750,18 @@ struct Builder<'g, 'r> {
     chains: RefCell<HashMap<ConjunctKey, Option<Rc<Chain<'r>>>>>,
     /// The end of each `$ref` chain, flattened once.
     chain_ends: RefCell<HashMap<ConjunctKey, Rc<ChainEnd<'r>>>>,
+    /// [`Registry::any_resource_may_redirect_dynamic_references`], asked once.
+    dynamic_anchors: OnceCell<bool>,
+    /// [`Builder::uses_dynamic_scope`] by schema address.
+    dynamic_below: RefCell<HashMap<usize, bool>>,
     /// The inner node of the node being built when it is a plain nullable union's `Option`
     /// (see [`TypeGraph::plain_nullables`]).
     plain_nullable: Option<TypeId>,
 }
 
 impl<'r> Builder<'_, 'r> {
-    fn build_schema(&mut self, document: &'r Schema) -> CodeGenResult<SchemaRoots> {
-        // A boolean root seeds the conjunction the way a boolean `allOf` branch does: `true`
-        // contributes nothing (any value), `false` makes it unsatisfiable.
-        let schema: &'r JsonSchema = match document {
-            Schema::Object(schema) => schema,
-            Schema::Bool(true) => empty_schema(),
-            Schema::Bool(false) => unsatisfiable_schema(),
-        };
+    fn build_schema(&mut self) -> CodeGenResult<SchemaRoots> {
+        let schema: &'r JsonSchema = self.document_root;
         let root_scope: Scope = self.registry.enter(self.registry.root_scope(), schema);
         let root_conjunct: Conjunct<'r> = Conjunct {
             schema,
@@ -833,7 +839,17 @@ impl<'r> Builder<'_, 'r> {
     /// The id for `request`: an existing node with the same conjunction, or a reserved one queued
     /// for building. Records `context`'s name proposals on it.
     fn request(&mut self, request: Request<'r>, context: &Context) -> CodeGenResult<TypeId> {
-        let flat: Flat<'r> = self.flatten(request.conjuncts)?;
+        let seed: Option<Conjunct<'r>> = match request.conjuncts.as_slice() {
+            [seed] if context.is_root && self.settings.validates() => Some(seed.clone()),
+            _ => None,
+        };
+        let mut flat: Flat<'r> = self.flatten(request.conjuncts)?;
+        if let Some(keeper) = seed.and_then(|seed| self.scope_keeper(&seed, &flat)) {
+            for (before, _) in &mut flat.annotation_only {
+                *before += usize::from(!keeper.skips(skip::ANNOTATIONS));
+            }
+            flat.conjuncts.insert(0, keeper);
+        }
         let mut keys: Vec<(usize, u8)> = flat.conjuncts.iter().map(Conjunct::key).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -909,9 +925,50 @@ impl<'r> Builder<'_, 'r> {
     /// validating the earlier one validates it. Conjuncts come in discovery order, so in a
     /// cycle the first one stays. `None` for an empty conjunction (any value) or when a conjunct
     /// has no location (its pointer starts with [`BUILT`]).
+    ///
+    /// With a dynamic reference below, a conjunct reached from an earlier one through schemas
+    /// that are not conjuncts is left out too: read on its own it would lose the resources those
+    /// schemas are in, and could reject what the earlier one accepts. (Without one, the second
+    /// check is only redundant.)
     fn validation_target(
         &self,
         flat: &Flat<'r>,
+    ) -> Option<(ValidationTarget, Vec<(&'r JsonSchema, Scope)>)> {
+        if let Some(keeper) = flat
+            .conjuncts
+            .first()
+            .filter(|c| c.skips(skip::KEEPS_SCOPE))
+        {
+            let uri: String = self.registry.location_uri(keeper.scope, &[])?;
+            let target: ValidationTarget = ValidationTarget {
+                schema: self.schema_index,
+                local: uri.starts_with("json-schema:"),
+                uris: vec![uri],
+                class: self.class,
+            };
+            return Some((target, vec![(self.document_root, keeper.scope)]));
+        }
+        let (target, sources) = self.conjunct_targets(flat, false)?;
+        if target.uris.len() > 1
+            && *self
+                .dynamic_anchors
+                .get_or_init(|| self.registry.any_resource_may_redirect_dynamic_references())
+            && sources
+                .iter()
+                .any(|&(schema, scope)| self.uses_dynamic_scope(schema, scope))
+        {
+            return self.conjunct_targets(flat, true);
+        }
+        Some((target, sources))
+    }
+
+    /// [`Builder::validation_target`] of a conjunction without a scope keeper. A conjunct counts
+    /// as reached from an earlier one directly, or with `through` also through schemas that are
+    /// not conjuncts.
+    fn conjunct_targets(
+        &self,
+        flat: &Flat<'r>,
+        through: bool,
     ) -> Option<(ValidationTarget, Vec<(&'r JsonSchema, Scope)>)> {
         if flat.conjuncts.is_empty() {
             return None;
@@ -921,33 +978,28 @@ impl<'r> Builder<'_, 'r> {
         let mut uris: Vec<String> = Vec::new();
         let mut sources: Vec<(&'r JsonSchema, Scope)> = Vec::new();
         let mut local: bool = false;
+        let kept: HashSet<usize> = flat
+            .conjuncts
+            .iter()
+            .filter(|_| through)
+            .map(|c| address(c.schema))
+            .collect();
         for c in &flat.conjuncts {
-            let s: &'r JsonSchema = c.schema;
-            if !reached.contains(&address(s)) {
+            if !reached.contains(&address(c.schema)) {
                 let pointer: JsonPointer = JsonPointer::try_from(c.pointer.as_str()).ok()?;
                 let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
                 let uri: String = self.registry.location_uri(c.scope, &segments)?;
                 local |= uri.starts_with("json-schema:");
                 uris.push(uri);
-                sources.push((s, c.scope));
+                sources.push((c.schema, c.scope));
             }
-            if let Some(ref_str) = s.ref_.as_deref()
-                && let Ok(resolved) = self.registry.resolve(c.scope, ref_str)
-                && let SchemaRef::Object(target) = resolved.schema
-            {
-                reached.insert(address(target));
-            }
-            let single_entries = [&s.any_of, &s.one_of]
-                .into_iter()
-                .filter(|_| self.settings.flatten_single_entry_combinators)
-                .filter_map(|list| match list.as_deref() {
-                    Some(entry @ [_]) => Some(entry),
-                    _ => None,
-                })
-                .flatten();
-            for branch in s.all_of.iter().flatten().chain(single_entries) {
-                if let Schema::Object(b) = branch {
-                    reached.insert(address(b));
+            let mut from: Vec<(&'r JsonSchema, Scope)> = vec![(c.schema, c.scope)];
+            while let Some((s, scope)) = from.pop() {
+                for (applied, scope) in self.applied_in_place(s, scope) {
+                    let first: bool = reached.insert(address(applied));
+                    if through && first && !kept.contains(&address(applied)) {
+                        from.push((applied, scope));
+                    }
                 }
             }
         }
@@ -960,6 +1012,121 @@ impl<'r> Builder<'_, 'r> {
             },
             sources,
         ))
+    }
+
+    /// The schema objects `s` (evaluated in `scope`) applies to the same instance through `$ref`,
+    /// `allOf` and the one-entry `anyOf` / `oneOf` flattened into the conjunction, each with its
+    /// scope.
+    fn applied_in_place(&self, s: &'r JsonSchema, scope: Scope) -> Vec<(&'r JsonSchema, Scope)> {
+        let mut out: Vec<(&'r JsonSchema, Scope)> = Vec::new();
+        if let Some(ref_str) = s.ref_.as_deref()
+            && let Ok(resolved) = self.registry.resolve(scope, ref_str)
+            && let SchemaRef::Object(target) = resolved.schema
+        {
+            out.push((target, self.registry.enter(resolved.scope, target)));
+        }
+        let single_entries = [&s.any_of, &s.one_of]
+            .into_iter()
+            .filter(|_| self.settings.flatten_single_entry_combinators)
+            .filter_map(|list| match list.as_deref() {
+                Some(entry @ [_]) => Some(entry),
+                _ => None,
+            })
+            .flatten();
+        for branch in s.all_of.iter().flatten().chain(single_entries) {
+            if let Schema::Object(b) = branch {
+                out.push((b, self.registry.enter(scope, b)));
+            }
+        }
+        out
+    }
+
+    /// Whether a dynamic reference is reachable from `schema`. `false` when it does not compile
+    /// (embedding it reports why).
+    fn uses_dynamic_scope(&self, schema: &'r JsonSchema, scope: Scope) -> bool {
+        let address: usize = std::ptr::from_ref(schema) as usize;
+        if let Some(&known) = self.dynamic_below.borrow().get(&address) {
+            return known;
+        }
+        let uses: bool =
+            CompiledSchema::with_schema_entries(self.registry, &[vec![(schema, scope)]])
+                .is_ok_and(|(compiled, _)| compiled.uses_dynamic_scope);
+        self.dynamic_below.borrow_mut().insert(address, uses);
+        uses
+    }
+
+    /// The conjunct to put before those of `flat`, the conjunction of the root `seed`, so that
+    /// its node validates at the root, or `None` when validating at the conjuncts gives the same
+    /// verdict.
+    ///
+    /// A root that only wraps `$ref` or `allOf` is no conjunct, so its node validates at the
+    /// schemas it names, and shares their node. But the dynamic scope holds every resource
+    /// evaluation went through: validating there leaves out the resources of the root and of the
+    /// wrappers between, and a `$dynamicRef` or `$recursiveRef` below that one of them redirects
+    /// goes elsewhere. Then the root gets a node of its own that validates where it is.
+    fn scope_keeper(&self, seed: &Conjunct<'r>, flat: &Flat<'r>) -> Option<Conjunct<'r>> {
+        let address = |s: &JsonSchema| std::ptr::from_ref(s) as usize;
+        let kept: HashSet<usize> = flat.conjuncts.iter().map(|c| address(c.schema)).collect();
+        if flat.never
+            || kept.is_empty()
+            || kept.contains(&address(seed.schema))
+            || self.converts(flat)
+        {
+            return None;
+        }
+        // The resources of the wrappers evaluation goes through before it reaches a conjunct,
+        // and those of the conjuncts it reaches from them.
+        let mut wrappers: BTreeSet<Scope> = BTreeSet::new();
+        let mut entered: BTreeSet<Scope> = BTreeSet::new();
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<(&'r JsonSchema, Scope)> = vec![(seed.schema, seed.scope)];
+        while let Some((s, scope)) = stack.pop() {
+            if !visited.insert(address(s)) {
+                continue;
+            }
+            if kept.contains(&address(s)) {
+                entered.insert(scope);
+                continue;
+            }
+            wrappers.insert(scope);
+            stack.extend(self.applied_in_place(s, scope));
+        }
+        wrappers.retain(|wrapper| {
+            entered.iter().any(|scope| scope != wrapper)
+                && self.registry.may_redirect_dynamic_references(*wrapper)
+        });
+        if wrappers.is_empty() {
+            return None;
+        }
+        // A schema that does not compile is reported where it is embedded.
+        let Ok((compiled, _)) =
+            CompiledSchema::with_schema_entries(self.registry, &[vec![(seed.schema, seed.scope)]])
+        else {
+            return None;
+        };
+        let redirects = |scope: &Scope| {
+            compiled.dynamic_anchors.contains_key(scope)
+                || compiled.recursive_anchors.contains_key(scope)
+        };
+        if !wrappers.iter().any(redirects) {
+            return None;
+        }
+        let consumed: u8 = skip::REF | skip::ALL_OF | skip::ANY_OF | skip::ONE_OF;
+        // Siblings its draft ignores beside a `$ref` neither shape nor describe the type.
+        let ignores_siblings: bool = seed.schema.ref_.is_some()
+            && self.registry.dialect(seed.scope).ref_siblings == RefSiblings::Ignored;
+        Some(if ignores_siblings {
+            Conjunct {
+                schema: empty_schema(),
+                skip: consumed | skip::KEEPS_SCOPE | skip::ANNOTATIONS,
+                ..seed.clone()
+            }
+        } else {
+            Conjunct {
+                skip: consumed | skip::KEEPS_SCOPE,
+                ..seed.clone()
+            }
+        })
     }
 
     /// The `$defs` / `definitions` key of `flat`'s first schema when `flat` is that definition's
@@ -1292,16 +1459,17 @@ impl<'r> Builder<'_, 'r> {
                 // inside an `anyOf` / `oneOf` changes a value.
                 keeps_changes = c.skip != skipped && self.settings.mutations().any();
             }
-            let keep: bool = !drop_self
-                && (contributes(s, c.skip, self.registry.dialect(c.scope))
-                    || (is_seed
-                        && !had_ref
-                        && !c.skips(skip::ANNOTATIONS)
-                        && has_annotations(s, id_annotation(&c, self.registry)))
-                    || (self.settings.validates()
-                        && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
-                    || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
-                    || keeps_changes);
+            let keep: bool = c.skips(skip::KEEPS_SCOPE)
+                || !drop_self
+                    && (contributes(s, c.skip, self.registry.dialect(c.scope))
+                        || (is_seed
+                            && !had_ref
+                            && !c.skips(skip::ANNOTATIONS)
+                            && has_annotations(s, id_annotation(&c, self.registry)))
+                        || (self.settings.validates()
+                            && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
+                        || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
+                        || keeps_changes);
             if keep {
                 if !c.skips(skip::ANNOTATIONS) {
                     annotated += 1;
@@ -1535,6 +1703,19 @@ impl<'r> Builder<'_, 'r> {
                 dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
             })
         })
+    }
+
+    /// Whether [`Builder::converted`] gives `flat` a user's type.
+    fn converts(&self, flat: &Flat<'r>) -> bool {
+        let [conjunct] = flat.conjuncts.as_slice() else {
+            return false;
+        };
+        if self.conversions.is_empty() {
+            return false;
+        }
+        let key: Value = conversion_key(conjunct.schema);
+        let matches = |key: &Value| self.conversions.iter().any(|(k, _)| k == key);
+        matches(&key) || without_null_type(key).is_some_and(|key| matches(&key))
     }
 
     /// The node of a subschema one of [`CodeGenSettings::conversions`] matches: the user's type
@@ -2256,7 +2437,14 @@ impl<'r> Builder<'_, 'r> {
             .map(|(branch, _)| branch)
             .collect();
         if let [(index, value)] = rest.as_slice() {
-            let mut conjuncts: Vec<Conjunct<'r>> = carried.clone();
+            // The root stays with the value's type: `null` aside, it is the root's type.
+            let mut conjuncts: Vec<Conjunct<'r>> = flat
+                .conjuncts
+                .iter()
+                .filter(|c| c.skips(skip::KEEPS_SCOPE))
+                .chain(&carried)
+                .cloned()
+                .collect();
             conjuncts.push(value.clone());
             let inner: TypeId = self.request(
                 Request { conjuncts, mask },
@@ -2734,6 +2922,17 @@ impl<'r> Builder<'_, 'r> {
     }
 }
 
+/// The schema object of a document's root. A boolean root seeds the conjunction the way a
+/// boolean `allOf` branch does: `true` contributes nothing (any value), `false` makes it
+/// unsatisfiable.
+fn root_object(document: &Schema) -> &JsonSchema {
+    match document {
+        Schema::Object(schema) => schema,
+        Schema::Bool(true) => empty_schema(),
+        Schema::Bool(false) => unsatisfiable_schema(),
+    }
+}
+
 /// An empty schema object, for a `true` branch.
 fn empty_schema() -> &'static JsonSchema {
     static EMPTY: std::sync::OnceLock<JsonSchema> = std::sync::OnceLock::new();
@@ -3195,6 +3394,8 @@ fn first_union<'r>(flat: &Flat<'r>) -> Option<(usize, UnionKind, &'r [Schema])> 
 /// conjunct's dialect spells it); `default` only with `defaults`.
 fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> Annotations {
     let mut a: Annotations = Annotations::default();
+    // A root with a node of its own is not the resource it names, whose type has that `$id`.
+    let own_id_only: bool = flat.conjuncts.iter().any(|c| c.skips(skip::KEEPS_SCOPE));
     for c in flat.annotation_sources() {
         let s: &JsonSchema = c.schema;
         if a.title.is_none() {
@@ -3212,7 +3413,7 @@ fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> A
                 .extend(examples.iter().cloned());
         }
         a.deprecated = merge_deprecated(a.deprecated, s.deprecated);
-        if a.id.is_none() {
+        if a.id.is_none() && (!own_id_only || c.skips(skip::KEEPS_SCOPE)) {
             a.id = id_annotation(c, registry).map(str::to_string);
         }
         if defaults && a.default.is_none() {
