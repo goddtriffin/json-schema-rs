@@ -3,13 +3,80 @@
 use json_schema_rs::{
     CodeGenInput, CodeGenSettings, CompileError, CompileErrors, CompiledSchema, DedupeMode,
     FormatTypes, GenerateRustOutput, JsonSchema, JsonType, MapType, ModelNameSource, Registry,
-    RegistryError, RegistryErrors, Schema, SchemaError, SpecVersion, UniqueItemsType,
+    RegistryError, RegistryErrors, Schema, SchemaError, SpecVersion, TypePatch, UniqueItemsType,
     UnknownProperties, ValidateError, Visibility, generate_rust, validate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Twelve of thirteen documents define a type the next document also uses, so `shared.rs` has twelve
+/// statics: each one's lists come just above it, in number order (`2` before `10`).
+#[test]
+fn shared_file_writes_each_row_list_above_its_own_static() {
+    let schemas: Vec<Schema> = (0..13)
+        .map(|document: usize| {
+            let mut properties: serde_json::Value = serde_json::json!({
+                "item": {"$ref": format!("#/$defs/Item{document}")},
+                "code": {"$ref": format!("#/$defs/Code{document}")},
+            });
+            if let Some(previous) = document.checked_sub(1) {
+                properties["previous_item"] =
+                    serde_json::json!({"$ref": format!("{previous}.json#/$defs/Item{previous}")});
+                properties["previous_code"] =
+                    serde_json::json!({"$ref": format!("{previous}.json#/$defs/Code{previous}")});
+            }
+            let schema: serde_json::Value = serde_json::json!({
+                "title": format!("Document{document}"),
+                "type": "object",
+                "properties": properties,
+                "$defs": {
+                    format!("Item{document}"): {
+                        "type": "object",
+                        "properties": {format!("n{document}"): {"type": "integer"}},
+                    },
+                    format!("Code{document}"): {"type": "string", "minLength": document + 1},
+                },
+            });
+            Schema::try_from(schema.to_string().as_str()).expect("parse schema")
+        })
+        .collect();
+    let mut input: CodeGenInput<'_> = CodeGenInput::new();
+    for (document, schema) in schemas.iter().enumerate() {
+        input = input.schema_at(format!("file:///schemas/{document}.json"), schema);
+    }
+    let output: GenerateRustOutput =
+        generate_rust(input, &CodeGenSettings::builder().build()).expect("generate");
+    let shared: String =
+        String::from_utf8(output.shared.expect("types two documents use are shared"))
+            .expect("utf8");
+    let expected: Vec<String> = (0..12)
+        .flat_map(|document: usize| {
+            [
+                format!("json_schema_rs::self_validating_types!(TYPE_VALIDATORS{document} {{"),
+                format!("    1 => Item{document},"),
+                format!("json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS{document} {{"),
+                format!("    0 => string Code{document}(String),"),
+                format!("static TYPE_VALIDATORS{document}:"),
+            ]
+        })
+        .collect();
+    let actual: Vec<String> = shared
+        .split_once("json_schema_rs::self_validating_types!")
+        .map(|(types, _)| &shared[types.len()..])
+        .expect("a list")
+        .lines()
+        .filter(|line: &&str| line.contains("TYPE_VALIDATORS") || line.contains(" => "))
+        .map(
+            |line: &str| match line.split_once(": json_schema_rs::TypeValidators") {
+                Some((declared, _)) => format!("{declared}:"),
+                None => line.to_string(),
+            },
+        )
+        .collect();
+    assert_eq!(expected, actual);
+}
 
 #[test]
 fn integration_schema_with_deprecated_property_parses_and_generates() {
@@ -1641,6 +1708,8 @@ const SCENARIOS: &[&str] = &[
     "examples_annotation",
     "deprecated_property",
     "deprecated_types",
+    "struct_patched_to_deserialize",
+    "union_patched_to_deserialize",
     "self_reference_root",
     "self_reference_defs",
     "mutual_recursion_defs",
@@ -1783,12 +1852,50 @@ fn generate_single(schema_json: &str, settings: &CodeGenSettings) -> Vec<u8> {
     output.per_schema[0].clone()
 }
 
+/// `default_code_gen` with a patch that renames the type `S` to `Deserialize`.
+fn patched_to_deserialize(default_code_gen: &CodeGenSettings) -> CodeGenSettings {
+    let mut settings: CodeGenSettings = default_code_gen.clone();
+    settings.patches.insert(
+        "S".to_string(),
+        TypePatch {
+            rename: Some("Deserialize".to_string()),
+            ..TypePatch::default()
+        },
+    );
+    settings
+}
+
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
 /// schema and its `main` asserts one value (typically the instance's serde round trip).
 #[expect(clippy::too_many_lines)]
 fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) -> ScenarioFiles {
     let (schema_json, code_gen, main_rs): (&str, CodeGenSettings, &'static str) =
         match scenario_name {
+            // A schema-derived name is never `Deserialize`; a patch's is, next to the imported derive.
+            "struct_patched_to_deserialize" => (
+                r##"{"title":"Holder","type":"object","properties":{"s":{"$ref":"#/$defs/S"}},"required":["s"],"$defs":{"S":{"title":"S","type":"object","properties":{"n":{"type":"integer","minimum":1}},"required":["n"]}}}"##,
+                patched_to_deserialize(default_code_gen),
+                r#"fn main() {
+    let read: compile_test::Deserialize = serde_json::from_value(serde_json::json!({"n": 1})).unwrap();
+    let holder: compile_test::Holder = serde_json::from_value(serde_json::json!({"s": read})).unwrap();
+    let expected: serde_json::Value = serde_json::json!({"s": {"n": 1}});
+    let actual: serde_json::Value = serde_json::to_value(&holder).unwrap();
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "union_patched_to_deserialize" => (
+                r##"{"title":"Holder","type":"object","properties":{"s":{"$ref":"#/$defs/S"}},"required":["s"],"$defs":{"S":{"title":"S","oneOf":[{"type":"string"},{"type":"integer"}]}}}"##,
+                patched_to_deserialize(default_code_gen),
+                r#"fn main() {
+    let read: compile_test::Deserialize = serde_json::from_str("1").unwrap();
+    let holder: compile_test::Holder = serde_json::from_value(serde_json::json!({"s": read})).unwrap();
+    let expected: serde_json::Value = serde_json::json!({"s": 1});
+    let actual: serde_json::Value = serde_json::to_value(&holder).unwrap();
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
             "self_reference_root" => (
                 r##"{"title":"Node","type":"object","properties":{"value":{"type":"integer"},"next":{"$ref":"#"},"children":{"type":"array","items":{"$ref":"#"}}},"required":["value"]}"##,
                 default_code_gen.clone(),

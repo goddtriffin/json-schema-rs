@@ -443,11 +443,19 @@ impl BufferValidators {
         })
     }
 
-    /// The statics, after compiling each one as the generated code will (an error here is a
-    /// schema the validator cannot use, reported at generation time).
-    pub(crate) fn render(&self, rt: &str, sets: &[EmbeddedSet]) -> CodeGenResult<String> {
+    /// The statics, each under its lists of `items`, after compiling each one as the generated
+    /// code will (an error here is a schema the validator cannot use, reported at generation
+    /// time).
+    pub(crate) fn render(
+        &self,
+        rt: &str,
+        sets: &[EmbeddedSet],
+        items: &ValidatedItems,
+    ) -> CodeGenResult<String> {
         let mut out: String = String::new();
         for (&schema, entries) in &self.sets {
+            let name: String = self.static_name(schema);
+            items.render_lists(&mut out, rt, &name);
             let (documents, entries): (Vec<OwnedDocument>, Vec<Vec<String>>) =
                 embedding(&sets[schema], entries).map_err(|e| CodeGenError::Batch {
                     index: schema,
@@ -456,8 +464,7 @@ impl BufferValidators {
             let set: &EmbeddedSet = &sets[schema];
             let _ = writeln!(
                 out,
-                "static {}: {rt}::TypeValidators<'static> = {rt}::TypeValidators::new(",
-                self.static_name(schema)
+                "static {name}: {rt}::TypeValidators<'static> = {rt}::TypeValidators::new("
             );
             let _ = writeln!(out, "    {},", dialect_settings_tokens(rt, set.settings));
             out.push_str("    &[\n");
@@ -646,7 +653,7 @@ fn compile<T>(
 }
 
 /// The items of a buffer that validate through its statics, collected as they are rendered and
-/// written as one list per static, just above the statics (see [`ValidatedItems::render`]).
+/// written as lists just above the static they index (see [`BufferValidators::render`]).
 #[derive(Debug, Default)]
 pub(crate) struct ValidatedItems {
     /// Static → the rows of its lists.
@@ -679,26 +686,25 @@ impl ValidatedItems {
             .push(format!("{index} => {kind} {name}({inner})"));
     }
 
-    /// One `json_schema_rs::self_validating_types!` and one
-    /// `json_schema_rs::constrained_newtypes!` per static, each left out when it has no rows.
-    pub(crate) fn render(&self, rt: &str) -> String {
-        let mut out: String = String::new();
-        for (validators, ValidatedRows { types, newtypes }) in &self.statics {
-            for (list, rows) in [
-                ("self_validating_types", types),
-                ("constrained_newtypes", newtypes),
-            ] {
-                if rows.is_empty() {
-                    continue;
-                }
-                let _ = writeln!(out, "{rt}::{list}!({validators} {{");
-                for row in rows {
-                    let _ = writeln!(out, "    {row},");
-                }
-                out.push_str("});\n\n");
+    /// Appends the lists of the static `validators`: one `json_schema_rs::self_validating_types!`
+    /// and one `json_schema_rs::constrained_newtypes!`, each left out when it has no rows.
+    fn render_lists(&self, out: &mut String, rt: &str, validators: &str) {
+        let Some(ValidatedRows { types, newtypes }) = self.statics.get(validators) else {
+            return;
+        };
+        for (list, rows) in [
+            ("self_validating_types", types),
+            ("constrained_newtypes", newtypes),
+        ] {
+            if rows.is_empty() {
+                continue;
             }
+            let _ = writeln!(out, "{rt}::{list}!({validators} {{");
+            for row in rows {
+                let _ = writeln!(out, "    {row},");
+            }
+            out.push_str("});\n\n");
         }
-        out
     }
 }
 

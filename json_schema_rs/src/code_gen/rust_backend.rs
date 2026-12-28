@@ -304,7 +304,8 @@ enum ItemKey {
 
 /// How a derive names `ToJsonSchema`: bare, through the buffer's import, or by its path under
 /// `macros` when an item or root alias is named `ToJsonSchema`, which the import would clash with.
-/// (The `Deserialize` derive is always imported: [`RESERVED_NAMES`] keeps the name from every item.)
+/// (The `Deserialize` derive is always imported. [`RESERVED_NAMES`] keeps the name from every item
+/// but one a patch renames, and that one compiles: the import brings in only a macro.)
 fn to_json_schema_derive(placed: &Placement, macros: &str) -> String {
     let clashes: bool = placed
         .items
@@ -3910,8 +3911,7 @@ fn render_buffer(
         Home::Shared => None,
     };
     if let (Some(validators), Some(sets)) = (&validators, sets) {
-        body.push_str(&imports.validated.render(&plan.runtime));
-        body.push_str(&validators.render(&plan.runtime, sets)?);
+        body.push_str(&validators.render(&plan.runtime, sets, &imports.validated)?);
     }
     if !imports.builders.is_empty() {
         let _ = writeln!(

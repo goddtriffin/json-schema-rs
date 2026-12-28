@@ -1,8 +1,8 @@
 //! The `deserialize_union!`, `deserialize_validated!`, `deserialize_tagged!`, `constrained_newtype!`,
-//! `self_validating_types!` and `constrained_newtypes!` macros expanded outside this crate, as generated code expands them. They live here because clippy's
-//! `allow_attributes` (forbidden in this crate) fires on an in-crate expansion's
-//! `#[allow(deprecated)]` but skips external macros; that `#[allow]` is covered by the
-//! generated-code gate's `deprecated_types` scenario.
+//! `self_validating_types!` and `constrained_newtypes!` macros expanded outside this crate, as
+//! generated code expands them. They live here because clippy's `allow_attributes` (forbidden in
+//! this crate) fires on an in-crate expansion's `#[allow(deprecated)]` but skips external macros;
+//! that `#[allow]` is covered by the generated-code gate's `deprecated_types` scenario.
 
 use json_schema_rs::{
     EmbeddedDocument, EmbeddedDocumentKind, Schema, TypeValidationError, TypeValidators,
