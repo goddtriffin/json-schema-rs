@@ -3978,7 +3978,7 @@ from it.
   `TypeValidationError`, never `Self::Error`: an enum with a variant `Error` would make `Self::Error` ambiguous.
 - **Macros compile for every name codegen gives a type.** A schema may name a type `TryFrom`, `From` or `D`, and
   `macro_rules!` paths resolve where the macro is called, so the macros generated code calls write absolute paths
-  (`::core::result::Result`) and `__`-prefixed generics. The two row lists instead alias each type outside a block
+  (`::core::result::Result`), and `__`-prefixed generics where a type's name is in scope. The two row lists instead alias each type outside a block
   that imports the names the impls use, since `self_validating!` and `constrained_newtype!` write them bare; rustdoc
   shows the type, not the alias. The files themselves write `Option`, `Vec`, `String` and the other
   `RESERVED_NAMES` bare, so a patch that renames a type to one of those may not compile.
