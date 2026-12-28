@@ -2615,6 +2615,12 @@ deserialize → serialize round trip writes back exactly the keys the instance h
   for it. `schema_defaults` adds an `impl Default` built from the defaults, to every struct, enum,
   union and newtype whose schema (or, for a struct, a property) has one, recursive array and map
   newtypes (`struct A(pub Vec<A>)`) included.
+- **Whether a default fits the Rust type is a graph search.** `Option`, `Box`, a union and a held type
+  read the same value as the types they lead to, so for one value each of those types is visited once,
+  however many union variants or cycles lead to it, and the answer for a nested value is kept. Following
+  every path instead doubles the work per level of a union whose variants name the union itself
+  (`{"default": 1, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]}`). Held types also depend on the keys the
+  structs around them took, so the number of visits per value is capped; past it there is no impl.
 - **Rejected: materializing the default** (`#[serde(default = "fn")]`): every defaulted option would be
   written back out, so `{"tabWidth": 4}` would come back as a different instance, and a required field's
   absence (an invalid instance) would be accepted. typify, go-jsonschema, jsonschema2pojo, NJsonSchema,
