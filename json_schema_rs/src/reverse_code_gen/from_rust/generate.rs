@@ -7,12 +7,13 @@ use crate::json_schema::JsonSchema;
 use crate::reverse_code_gen::derive_support::{
     ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, ExtraKeywords, Extras, FieldSpec,
     FlattenSpec, FlattenedKeys, KeyWalk, KeysRef, LeafVTable, NewtypeSpec, NumberLiteral,
-    ObjectSpec, Positional, SchemaRef, Tagging, VariantClosure, VariantKeys, VariantReads,
+    ObjectSpec, Omitted, Positional, SchemaRef, Tagging, VariantClosure, VariantKeys, VariantReads,
     VariantShape, VariantSpec, WrittenOnly, annotated, enum_flattened_keys, enum_schema,
     forwarded_flattened_by_id, forwarded_flattened_keys_by_id, forwarded_schema_by_id,
     inlined_flattened, inlined_schema, left_open, named_flattened, named_root, named_schema,
     newtype_flattened, newtype_flattened_keys, newtype_schema, object_flattened_keys,
-    object_schema, repr_enum_schema, tuple_schema, unit_struct_schema, value_enum_schema,
+    object_schema, omitting_tuple_schema, repr_enum_schema, tuple_schema, unit_struct_schema,
+    value_enum_schema,
 };
 use crate::reverse_code_gen::{
     GeneratedSchemaResult, KeyNames, ReverseCodeGenError, SchemaGenerator, kernels,
@@ -137,6 +138,8 @@ pub(super) enum DefBody {
         items: Vec<NodeId>,
         /// How many of them the array must have.
         required: usize,
+        /// Which of them serde may leave out when it writes, if any.
+        omitted: Vec<bool>,
     },
     /// A unit struct.
     Unit {
@@ -259,12 +262,16 @@ pub(super) struct LField {
     pub(super) deprecated: bool,
     pub(super) default: Option<LDefault>,
     pub(super) extras: Option<ExtraKeywords>,
+    pub(super) omitted: Omitted,
+    pub(super) explicit_option: bool,
 }
 
 /// The named fields of a struct or struct variant ([`ObjectSpec`], owned).
 #[derive(Debug, Default)]
 pub(super) struct LObject {
     pub(super) name: String,
+    /// The key and value of the container's `#[serde(tag = "...")]`, when serde writes the object.
+    pub(super) tag: Option<(&'static str, String)>,
     pub(super) fields: Vec<LField>,
     pub(super) flattens: Vec<(String, NodeId)>,
     pub(super) denies: bool,
@@ -286,6 +293,8 @@ pub(super) enum LShape {
     Tuple {
         items: Vec<NodeId>,
         required: usize,
+        /// Which of them serde may leave out when it writes, if any.
+        omitted: Vec<bool>,
     },
     Struct(LObject),
 }
@@ -536,7 +545,11 @@ impl Graph {
     fn flattened_within(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
         match &self.nodes[id].kind {
             Kind::Leaf(table) => (table.flattened)(generator),
-            Kind::Optional(inner) | Kind::Wrapper(inner) => self.flattened(*inner, generator),
+            Kind::Optional(inner) => {
+                let schema: JsonSchema = self.flattened(*inner, generator);
+                kernels::flattened_option(generator, schema)
+            }
+            Kind::Wrapper(inner) => self.flattened(*inner, generator),
             Kind::Pair(first, second, names) => self.pair(*first, *second, names, true, generator),
             Kind::Bound(inner) => self.bound(*inner, true, generator),
             Kind::User(def) => {
@@ -806,13 +819,19 @@ impl Graph {
                 container,
                 items,
                 required,
+                omitted,
             } => {
                 let tys: Vec<Ty<'_>> = items.iter().map(|item: &NodeId| self.ty(*item)).collect();
                 let refs: Vec<SchemaRef<'_>> = tys
                     .iter()
                     .map(|ty: &Ty<'_>| SchemaRef::Dyn(ty as &dyn DynType))
                     .collect();
-                apply_container(container, tuple_schema(generator, &refs, *required))
+                let schema: JsonSchema = if omitted.is_empty() {
+                    tuple_schema(generator, &refs, *required)
+                } else {
+                    omitting_tuple_schema(generator, &refs, omitted)
+                };
+                apply_container(container, schema)
             }
             DefBody::Unit { container } => {
                 apply_container(container, unit_struct_schema(generator))
@@ -919,10 +938,20 @@ impl Graph {
     fn object_refs<'a>(&self, object: &'a LObject, tys: &'a ObjectTys<'a>) -> ObjectRefs<'a> {
         ObjectRefs {
             fields: object
-                .fields
+                .tag
                 .iter()
-                .zip(tys.fields.iter().zip(&tys.docs))
-                .map(|(field, (ty, doc))| field_spec(self, field, ty, doc))
+                .map(|(key, name): &(&'static str, String)| FieldSpec {
+                    key,
+                    constant: Some(name),
+                    ..FieldSpec::BLANK
+                })
+                .chain(
+                    object
+                        .fields
+                        .iter()
+                        .zip(tys.fields.iter().zip(&tys.docs))
+                        .map(|(field, (ty, doc))| field_spec(self, field, ty, doc)),
+                )
                 .chain(
                     object
                         .written
@@ -1036,10 +1065,22 @@ impl Graph {
             (LShape::SkippedNewtype { reads_absent }, _, _) => VariantShape::SkippedNewtype {
                 reads_absent: self.reads_absent_of(*reads_absent),
             },
-            (LShape::Tuple { required, .. }, _, _) => VariantShape::Tuple {
-                items,
-                required: *required,
-            },
+            (
+                LShape::Tuple {
+                    required, omitted, ..
+                },
+                _,
+                _,
+            ) => {
+                if omitted.is_empty() {
+                    VariantShape::Tuple {
+                        items,
+                        required: *required,
+                    }
+                } else {
+                    VariantShape::OmittingTuple { items, omitted }
+                }
+            }
             (LShape::Struct(lowered), _, Some(refs)) => {
                 VariantShape::Struct(object_spec(lowered, refs))
             }
@@ -1173,6 +1214,9 @@ fn field_spec<'a>(
         // The run-time path reports a `transform` instead of running it.
         transform: None,
         written_only: None,
+        omitted: field.omitted,
+        explicit_option: field.explicit_option,
+        constant: None,
     }
 }
 

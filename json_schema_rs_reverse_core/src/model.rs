@@ -18,6 +18,9 @@ pub struct TypeModel<'a> {
     pub bound: Bound<'a>,
     /// How the type's schema is built.
     pub body: Body<'a>,
+    /// The type as serde writes it, its [`TypeModel::body`] one that describes a written value.
+    /// `None` when `body` describes that too, or when serde cannot write the type.
+    pub written: Option<Box<TypeModel<'a>>>,
 }
 
 /// The predicates the impls of a generic type add.
@@ -30,7 +33,8 @@ pub enum Bound<'a> {
 
 /// The shape of a derived type's schema.
 pub enum Body<'a> {
-    /// `#[serde(from = "...")]` / `#[serde(try_from = "...")]`: the type serde reads instead.
+    /// `#[serde(from = "...")]` / `#[serde(try_from = "...")]`: the type serde reads instead
+    /// (`#[serde(into = "...")]` in [`TypeModel::written`]).
     Forwarded(Box<Type>),
     /// A newtype struct, or a `#[serde(transparent)]` struct read as its one field.
     Newtype(NewtypeModel<'a>),
@@ -52,6 +56,8 @@ pub enum Body<'a> {
         items: Vec<&'a Type>,
         /// How many leading items serde requires.
         required: usize,
+        /// See [`VariantShape::Tuple`]'s.
+        omitted: Vec<bool>,
     },
     /// A unit struct.
     Unit {
@@ -237,6 +243,27 @@ pub struct ObjectModel<'a> {
     pub denies: bool,
     /// What serde writes beside the keys of the fields it reads.
     pub written: Vec<WrittenOnly>,
+    /// In [`TypeModel::written`]: a struct's `#[serde(tag = "...")]`.
+    pub tag: Option<StructTag>,
+}
+
+/// The key of a struct's `#[serde(tag = "...")]`, which serde writes first.
+pub struct StructTag {
+    /// The key.
+    pub key: LitStr,
+    /// Its value: the struct's serde name.
+    pub name: LitStr,
+}
+
+/// Whether serde leaves a field out of the object it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Omitted {
+    /// Never.
+    Never,
+    /// `#[serde(skip_serializing_if = "...")]`.
+    Sometimes,
+    /// `#[serde(skip_serializing_if = "Option::is_none")]`: whenever it is `None`.
+    WhenNone,
 }
 
 /// What serde writes in an object and does not read back.
@@ -253,6 +280,8 @@ pub struct FlattenModel<'a> {
     pub field: String,
     /// The type whose flattened schema and keys it has.
     pub ty: TypeRef<'a>,
+    /// Whether serde may write nothing for it (`#[serde(skip_serializing_if = "...")]`).
+    pub omitted: bool,
 }
 
 /// A (non-flattened) named field.
@@ -267,6 +296,10 @@ pub struct FieldModel<'a> {
     pub required: Required<'a>,
     /// How serde reads it as an element of a struct variant's sequence.
     pub positional: Positional,
+    /// Whether serde leaves it out when it writes.
+    pub omitted: Omitted,
+    /// Whether it is an `Option` that serde itself writes, with the schema of an attribute.
+    pub explicit_option: bool,
     /// Its description lines.
     pub doc: Vec<Doc<'a>>,
     /// `minimum`.
@@ -407,6 +440,9 @@ pub enum VariantShape<'a> {
         items: Vec<TypeRef<'a>>,
         /// How many leading items serde requires.
         required: usize,
+        /// In [`TypeModel::written`]: whether serde may leave out each of `items`
+        /// (`#[serde(skip_serializing_if = "...")]`). Empty when it writes them all.
+        omitted: Vec<bool>,
     },
     /// A struct variant.
     Struct(ObjectModel<'a>),

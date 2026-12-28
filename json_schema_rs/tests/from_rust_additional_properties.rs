@@ -2,12 +2,15 @@
 //! rejects an unknown key and accepts every value serde writes, whatever the shape of the type,
 //! in every dialect, from the compiled derive and from source text alike.
 
+#[path = "from_rust_support/dialects.rs"]
+mod dialects;
 #[path = "from_rust_support/mod.rs"]
 mod support;
 
+use dialects::{OLD_DRAFTS, validates, without_nullable};
 use json_schema_rs::{
-    AdditionalProperties, JsonSchema, MetaSchema, ReverseCodeGenResult, ReverseCodeGenSettings,
-    Schema, SchemaGenerator, TargetDialect, ToJsonSchema, validate,
+    AdditionalProperties, Contract, JsonSchema, MetaSchema, ReverseCodeGenResult,
+    ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ToJsonSchema, validate,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Serialize;
@@ -728,19 +731,31 @@ compiled_and_text! {
         #[serde(flatten)]
         pub first: T,
     }
-}
 
-#[derive(Serialize)]
-pub struct WrittenAs {
-    x: u8,
-    more: u8,
-}
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct WrittenAs {
+        x: u8,
+        more: u8,
+    }
 
-#[derive(Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub struct WrittenLetters {
-    a: BTreeMap<String, u8>,
-    b: BTreeMap<String, u8>,
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(rename_all = "UPPERCASE")]
+    pub struct WrittenLetters {
+        a: std::collections::BTreeMap<String, u8>,
+        b: std::collections::BTreeMap<String, u8>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum WrittenEnum {
+        A { a: u8, more: u8 },
+        Z { b: u8, more: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(tag = "t", content = "c")]
+    pub enum WrittenAdjacent {
+        A { a: u8, more: u8 },
+    }
 }
 
 impl From<ConvertedLetters> for WrittenLetters {
@@ -752,12 +767,6 @@ impl From<ConvertedLetters> for WrittenLetters {
     }
 }
 
-#[derive(Serialize)]
-pub enum WrittenEnum {
-    A { a: u8, more: u8 },
-    Z { b: u8, more: u8 },
-}
-
 impl From<ConvertedEnum> for WrittenEnum {
     fn from(from: ConvertedEnum) -> WrittenEnum {
         match from {
@@ -765,12 +774,6 @@ impl From<ConvertedEnum> for WrittenEnum {
             ConvertedEnum::B { b } | ConvertedEnum::C(b, _) => WrittenEnum::Z { b, more: 1 },
         }
     }
-}
-
-#[derive(Serialize)]
-#[serde(tag = "t", content = "c")]
-pub enum WrittenAdjacent {
-    A { a: u8, more: u8 },
 }
 
 impl From<ConvertedAdjacent> for WrittenAdjacent {
@@ -827,20 +830,14 @@ fn tuple_payloads_reject_an_unknown_key_inside() {
     );
 }
 
-/// The dialects [`every_setting`] leaves out.
-const OLD_DRAFTS: [TargetDialect; 5] = [
-    TargetDialect::Draft00,
-    TargetDialect::Draft01,
-    TargetDialect::Draft02,
-    TargetDialect::Draft03,
-    TargetDialect::Draft05,
-];
-
 /// Every dialect, closed, with and without `inline_subschemas`.
 fn every_closed_setting() -> Vec<ReverseCodeGenSettings> {
-    let old_drafts = OLD_DRAFTS.map(|dialect: TargetDialect| ReverseCodeGenSettings {
-        dialect: Some(dialect),
-        ..ReverseCodeGenSettings::default()
+    let old_drafts = OLD_DRAFTS.into_iter().flat_map(|dialect: TargetDialect| {
+        [None, Some(Contract::Serialize)].map(|contract| ReverseCodeGenSettings {
+            dialect: Some(dialect),
+            contract,
+            ..ReverseCodeGenSettings::default()
+        })
     });
     every_setting()
         .into_iter()
@@ -851,35 +848,6 @@ fn every_closed_setting() -> Vec<ReverseCodeGenSettings> {
             ..settings
         })
         .collect()
-}
-
-/// `schema` with the `nullable` of `OpenAPI` 3.0 as a `type`, which the validator reads.
-fn without_nullable(schema: &Value) -> Value {
-    match schema {
-        Value::Object(object) => {
-            let mut object: serde_json::Map<String, Value> = object
-                .iter()
-                .map(|(key, value): (&String, &Value)| (key.clone(), without_nullable(value)))
-                .collect();
-            if object.get("nullable") == Some(&json!(true))
-                && let Some(of) = object.remove("type")
-            {
-                object.insert("type".to_string(), json!([of, "null"]));
-            }
-            Value::Object(object)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(without_nullable).collect()),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => schema.clone(),
-    }
-}
-
-/// Whether the validator applies the rules of `dialect`: it reads drafts 00 to 02 as draft 03,
-/// which lacks their `optional` and `requires`.
-fn validates(dialect: Option<TargetDialect>) -> bool {
-    !matches!(
-        dialect,
-        Some(TargetDialect::Draft00 | TargetDialect::Draft01 | TargetDialect::Draft02)
-    )
 }
 
 /// Asserts that in every dialect the closed schema of `T`, written `written`, is the same from

@@ -13,8 +13,8 @@ use crate::depth;
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
     EnumValue, ExtraKeywords, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel,
-    Positional, ReadsAbsent, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef,
-    VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
+    Omitted, Positional, ReadsAbsent, Required, SchemaOf, StructTag, Tagging, TakenKeys, TypeModel,
+    TypeRef, VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
 };
 use crate::rename_rule::{RenameRule, rename_rule_from_attrs, written_rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
@@ -1130,7 +1130,9 @@ fn serde_args(attrs: &[Attribute]) -> SynResult<Rc<[SerdeArg]>> {
     if let Some(known) = PARSED.with_borrow(|parsed| parsed.serde.get(&key).cloned()) {
         return known;
     }
-    let args: SynResult<Rc<[SerdeArg]>> = parse_serde_args(attrs).map(Rc::from);
+    let written: bool = reads_written();
+    let args: SynResult<Rc<[SerdeArg]>> = parse_serde_args(attrs)
+        .map(|args: Vec<SerdeArg>| Rc::from(if written { written_args(args) } else { args }));
     PARSED.with_borrow_mut(|parsed| parsed.serde.insert(key, args.clone()));
     args
 }
@@ -1173,6 +1175,8 @@ struct Parsed {
     /// Whether the input is anyone's text ([`read_source_model`]), so that the types and paths in
     /// its strings are measured before they are parsed.
     untrusted: bool,
+    /// Whether the input is read as serde writes it (see [`written_args`]).
+    written: bool,
 }
 
 thread_local! {
@@ -1187,9 +1191,10 @@ thread_local! {
 struct ParsedScope;
 
 impl ParsedScope {
-    fn new(untrusted: bool) -> Self {
+    fn new(untrusted: bool, written: bool) -> Self {
         PARSED.replace(Parsed {
             untrusted,
+            written,
             ..Parsed::default()
         });
         Self
@@ -1227,6 +1232,125 @@ fn parse_text<T: Parse>(text: &str) -> Result<T, (Code, Error)> {
 /// The [`SerdeArg::name`] of the name `rename` gives what serde writes: that of the plain form, or
 /// its `serialize = "..."`.
 const WRITTEN_NAME: &str = "rename(serialize)";
+
+/// The [`SerdeArg::name`] of a `rename_all` or `rename_all_fields` with a rule for each direction.
+const RULES_BY_DIRECTION: &str = "rename_all(...)";
+
+/// Whether the running call reads the input as serde writes it.
+#[inline]
+fn reads_written() -> bool {
+    PARSED.with_borrow(|parsed: &Parsed| parsed.written)
+}
+
+/// The arguments with which serde would read what a type with `args` writes. The rest of the
+/// reader then describes a written value with the rules it has for a read one.
+#[inline]
+fn written_args(args: Vec<SerdeArg>) -> Vec<SerdeArg> {
+    let mut written: Vec<SerdeArg> = Vec::with_capacity(args.len());
+    for mut arg in args {
+        let name: &str = match arg.name.as_str() {
+            "rename" | "alias" | "default" | "from" | "try_from" | "deserialize_with"
+            | "skip_deserializing" | "other" => continue,
+            WRITTEN_NAME => {
+                written.push(arg.clone());
+                "rename"
+            }
+            "skip_serializing" => "skip",
+            "into" => "from",
+            "serialize_with" => "deserialize_with",
+            _ => {
+                written.push(arg);
+                continue;
+            }
+        };
+        arg.name = name.to_string();
+        written.push(arg);
+    }
+    written
+}
+
+/// Whether serde may write the type `input` in another shape than it reads. Often `true` for no
+/// more than an attribute that names both the same; never `false` when they differ.
+#[inline]
+fn written_differs(input: &DeriveInput) -> SynResult<bool> {
+    let attrs: &[Attribute] = &input.attrs;
+    let read_as: Option<String> = match serde_str(attrs, "from")? {
+        Some(from) => Some(from),
+        None => serde_str(attrs, "try_from")?,
+    };
+    let forwarded: bool = read_as.is_some();
+    if read_as != serde_str(attrs, "into")? {
+        return Ok(true);
+    }
+    if forwarded || json_schema_flag(attrs, "repr")? {
+        return Ok(false);
+    }
+    if serde_has(attrs, RULES_BY_DIRECTION)? {
+        return Ok(true);
+    }
+    match &input.data {
+        syn::Data::Struct(data) => {
+            if matches!(data.fields, Fields::Named(_)) && serde_has(attrs, "tag")? {
+                return Ok(true);
+            }
+            let transparent: bool = serde_has(attrs, "transparent")?;
+            for field in &data.fields {
+                if transparent && serde_has(&field.attrs, "default")? {
+                    return Ok(true);
+                }
+            }
+            fields_written_differ(&data.fields)
+        }
+        syn::Data::Enum(data) => {
+            for variant in &data.variants {
+                if attrs_written_differ(&variant.attrs)?
+                    || serde_has(&variant.attrs, RULES_BY_DIRECTION)?
+                    || (serde_has(&variant.attrs, "alias")?
+                        && matches!(variant.fields, Fields::Unit))
+                    || fields_written_differ(&variant.fields)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        syn::Data::Union(_) => Ok(false),
+    }
+}
+
+/// [`written_differs`] for the fields of a struct or variant.
+#[inline]
+fn fields_written_differ(fields: &Fields) -> SynResult<bool> {
+    let tuple: bool = matches!(fields, Fields::Unnamed(unnamed) if unnamed.unnamed.len() > 1);
+    for field in fields {
+        if attrs_written_differ(&field.attrs)?
+            || (tuple && serde_has(&field.attrs, "skip_serializing_if")?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether serde only reads or only writes the field or variant with `attrs`, or names it
+/// differently.
+#[inline]
+fn attrs_written_differ(attrs: &[Attribute]) -> SynResult<bool> {
+    let one_way: bool = !serde_has(attrs, "skip")?
+        && serde_has(attrs, "skip_serializing")? != serde_has(attrs, "skip_deserializing")?;
+    Ok(one_way || serde_str(attrs, "rename")? != serde_str(attrs, WRITTEN_NAME)?)
+}
+
+/// The container's or variant's rule `key` (see [`rename_rule_from_attrs`]) for the keys the
+/// running call reads.
+#[inline]
+fn rename_rule(attrs: &[Attribute], key: &str) -> SynResult<Option<RenameRule>> {
+    if reads_written() {
+        written_rename_rule_from_attrs(attrs, key)
+    } else {
+        rename_rule_from_attrs(attrs, key)
+    }
+}
 
 /// The arguments of every `#[serde(...)]` attribute in `attrs`, parsed (see [`serde_args`]).
 #[inline]
@@ -1266,7 +1390,7 @@ fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
                         });
                     }
                 }
-                "into" if meta.input.peek(Token![=]) => {
+                "into" | "skip_serializing_if" if meta.input.peek(Token![=]) => {
                     if let Expr::Lit(syn::ExprLit {
                         lit: syn::Lit::Str(lit),
                         ..
@@ -1290,6 +1414,12 @@ fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
                     let content;
                     syn::parenthesized!(content in meta.input);
                     let _: TokenStream2 = content.parse()?;
+                    if name == "rename_all" || name == "rename_all_fields" {
+                        args.push(SerdeArg {
+                            name: RULES_BY_DIRECTION.to_string(),
+                            value: None,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -1380,6 +1510,44 @@ fn required_tuple_len(read: &[&Field], container_default: bool) -> SynResult<usi
         }
     }
     Ok(required)
+}
+
+/// Whether serde may leave out each of the tuple fields `fields` when it writes them, if any and
+/// if the running call reads the input as serde writes it.
+#[inline]
+fn omitted_elements(fields: &[&Field]) -> SynResult<Vec<bool>> {
+    if !reads_written() {
+        return Ok(Vec::new());
+    }
+    let omitted: Vec<bool> = fields
+        .iter()
+        .map(|field: &&Field| serde_has(&field.attrs, "skip_serializing_if"))
+        .collect::<SynResult<Vec<bool>>>()?;
+    Ok(if omitted.contains(&true) {
+        omitted
+    } else {
+        Vec::new()
+    })
+}
+
+/// Whether serde leaves `field` out of the object it writes.
+#[inline]
+fn field_omitted(field: &Field) -> SynResult<Omitted> {
+    if !serde_has(&field.attrs, "skip_serializing_if")? {
+        return Ok(Omitted::Never);
+    }
+    let path: String = serde_str(&field.attrs, "skip_serializing_if")?.unwrap_or_default();
+    let path: String = path.split_whitespace().collect();
+    let path: &str = path.strip_prefix("::").unwrap_or(&path);
+    let is_none: bool = matches!(
+        path,
+        "Option::is_none" | "std::option::Option::is_none" | "core::option::Option::is_none"
+    );
+    Ok(if is_none && is_option_type(&field.ty) {
+        Omitted::WhenNone
+    } else {
+        Omitted::Sometimes
+    })
 }
 
 /// Whether `variant` is a newtype variant whose field serde never reads: `serde_derive` reads it as
@@ -1880,18 +2048,36 @@ pub fn one_of(names: &[&str]) -> String {
 /// `serde` attribute it cannot read, a shape serde cannot deserialize, or a union.
 #[inline]
 pub fn read_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
-    read_model_in(input, &ParsedScope::new(false))
+    let (mut model, differs): (TypeModel<'_>, bool) = {
+        let parsed: ParsedScope = ParsedScope::new(false, false);
+        (read_model_in(input, &parsed)?, written_differs(input)?)
+    };
+    if differs {
+        // An error is one serde's own `Serialize` derive has too: the type is only read.
+        model.written = read_model_in(input, &ParsedScope::new(false, true))
+            .ok()
+            .map(Box::new);
+    }
+    Ok(model)
 }
 
-/// [`read_model`] for an input scanned from source text, which anyone may have written.
+/// The model of an input scanned from source text, which anyone may have written: as serde
+/// writes the type when `written`, else as it reads it. [`TypeModel::written`] is `None`.
 ///
 /// # Errors
 ///
 /// [`read_model`]'s, and a type, path or bound in a string that nests more than
 /// [`depth::SYNTAX_NESTING_LIMIT`] levels deep.
 #[cfg(feature = "source")]
-pub fn read_source_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
-    read_model_in(input, &ParsedScope::new(true))
+pub fn read_source_model(input: &DeriveInput, written: bool) -> SynResult<TypeModel<'_>> {
+    {
+        let parsed: ParsedScope = ParsedScope::new(true, false);
+        let model: TypeModel<'_> = read_model_in(input, &parsed)?;
+        if !written || !written_differs(input)? {
+            return Ok(model);
+        }
+    }
+    read_model_in(input, &ParsedScope::new(true, true))
 }
 
 /// The model of `input`, whose attributes are parsed once in `_parsed`.
@@ -1904,7 +2090,10 @@ fn read_model_in<'i>(input: &'i DeriveInput, parsed: &ParsedScope) -> SynResult<
 /// [`read_model_in`], syn's own errors still without a code.
 #[inline]
 fn read_uncoded<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<TypeModel<'i>> {
-    check_input_attrs(input)?;
+    // The first read has checked them, and an attribute may describe only what serde reads.
+    if !reads_written() {
+        check_input_attrs(input)?;
+    }
     let crate_path: syn::Path = crate_path(&input.attrs)?;
     let bound: Bound<'_> = read_bound(input)?;
     let body: Body<'_> = read_body(input)?;
@@ -1914,6 +2103,7 @@ fn read_uncoded<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<
         crate_path,
         bound,
         body,
+        written: None,
     })
 }
 
@@ -1968,7 +2158,7 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
     let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     Ok(match &data_struct.fields {
         Fields::Named(named) => {
-            let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
+            let rule: Option<RenameRule> = rename_rule(attrs, "rename_all")?;
             let rules: RenameRules = RenameRules {
                 read: rule,
                 written: written_rename_rule_from_attrs(attrs, "rename_all")?,
@@ -1982,8 +2172,17 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
             )?;
             // serde writes a struct's tag and ignores it when it reads.
             if let Some(tag) = serde_str(attrs, "tag")? {
-                spec.written
-                    .push(WrittenOnly::Key(LitStr::new(&tag, name.span())));
+                let key: LitStr = LitStr::new(&tag, name.span());
+                if reads_written() {
+                    let written: String =
+                        serde_str(attrs, "rename")?.unwrap_or_else(|| name.unraw().to_string());
+                    spec.tag = Some(StructTag {
+                        key,
+                        name: LitStr::new(&written, name.span()),
+                    });
+                } else {
+                    spec.written.push(WrittenOnly::Key(key));
+                }
             }
             let keys: Option<TakenKeys> = struct_taken_keys(named.named.iter(), rule)?.map(
                 |(keys, alias_groups): StructKeys| TakenKeys {
@@ -2011,6 +2210,7 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
                 container,
                 items,
                 required,
+                omitted: omitted_elements(&read)?,
             }
         }
         // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
@@ -2136,7 +2336,9 @@ fn read_object<'a>(
     let mut flattens: Vec<FlattenModel<'a>> = Vec::new();
     let mut written: Vec<WrittenOnly> = Vec::new();
     for field in fields {
-        written.extend(field_written_only(field, rules)?);
+        if !reads_written() {
+            written.extend(field_written_only(field, rules)?);
+        }
         if serde_skipped(&field.attrs)? {
             continue;
         }
@@ -2179,6 +2381,7 @@ fn read_object<'a>(
             flattens.push(FlattenModel {
                 field: field_name,
                 ty,
+                omitted: serde_has(&field.attrs, "skip_serializing_if")?,
             });
             continue;
         }
@@ -2190,6 +2393,7 @@ fn read_object<'a>(
         flattens,
         denies,
         written,
+        tag: None,
     })
 }
 
@@ -2301,12 +2505,18 @@ fn read_field(
     // The field's `deprecated` is a keyword of its own above.
     let extras: ExtraKeywords = read_extras(&field.attrs, false)?;
     let transform: Option<Expr> = transform_attr(&field.attrs)?;
+    let explicit_option: bool = !own_schema
+        && is_option_type(ty)
+        && !serde_has(&field.attrs, "with")?
+        && !serde_has(&field.attrs, "serialize_with")?;
     Ok(FieldModel {
         key: key_lit,
         aliases,
         schema,
         required,
         positional,
+        omitted: field_omitted(field)?,
+        explicit_option,
         doc,
         minimum,
         maximum,
@@ -2342,13 +2552,13 @@ fn read_enum<'a>(
     if json_schema_flag(attrs, "repr")? {
         return read_repr_enum(name, attrs, data_enum, container);
     }
-    let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
+    let rule: Option<RenameRule> = rename_rule(attrs, "rename_all")?;
     let rules: RenameRules = RenameRules {
         read: rule,
         written: written_rename_rule_from_attrs(attrs, "rename_all")?,
     };
     let fields_rules: RenameRules = RenameRules {
-        read: rename_rule_from_attrs(attrs, "rename_all_fields")?,
+        read: rename_rule(attrs, "rename_all_fields")?,
         written: written_rename_rule_from_attrs(attrs, "rename_all_fields")?,
     };
     let tag: Option<String> = serde_str(attrs, "tag")?;
@@ -2745,7 +2955,7 @@ fn read_variant_object<'a>(
     (fields_rules, denies): (RenameRules, bool),
 ) -> SynResult<ObjectModel<'a>> {
     let variant_rules: RenameRules = RenameRules {
-        read: rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rules.read),
+        read: rename_rule(&variant.attrs, "rename_all")?.or(fields_rules.read),
         written: written_rename_rule_from_attrs(&variant.attrs, "rename_all")?
             .or(fields_rules.written),
     };
@@ -2813,11 +3023,16 @@ fn read_enum_spec<'a>(
                 let read: Vec<&Field> = read_tuple_fields(unnamed.unnamed.iter())?;
                 // serde takes no `default` on an enum, so only a field's own counts.
                 let required: usize = required_tuple_len(&read, false)?;
+                let omitted: Vec<bool> = omitted_elements(&read)?;
                 let items: Vec<TypeRef<'a>> = read
                     .into_iter()
                     .map(schema_type)
                     .collect::<SynResult<Vec<TypeRef<'a>>>>()?;
-                VariantShape::Tuple { items, required }
+                VariantShape::Tuple {
+                    items,
+                    required,
+                    omitted,
+                }
             }
             Fields::Named(named) => VariantShape::Struct(read_variant_object(
                 name,
@@ -2952,11 +3167,11 @@ mod tests {
             deep_inputs()
                 .iter()
                 .map(|input: &syn::DeriveInput| {
-                    super::read_source_model(input)
+                    super::read_source_model(input, false)
                         .is_err_and(|error: syn::Error| error.to_string().contains("128 levels"))
                 })
                 .collect(),
-            super::read_source_model(&flat).is_ok(),
+            super::read_source_model(&flat, false).is_ok(),
         );
         assert_eq!(expected, actual);
     }

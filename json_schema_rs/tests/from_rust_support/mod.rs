@@ -4,13 +4,14 @@ use json_schema_rs::reverse_code_gen::from_rust::{
     FromRust, FromRustOptions, RustSource, rust_to_json_schema,
 };
 use json_schema_rs::{
-    AdditionalProperties, GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError,
+    AdditionalProperties, Contract, GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError,
     ReverseCodeGenSettings, SchemaGenerator, TargetDialect, ToJsonSchema,
 };
 use serde_json::{Value, json};
 
 /// Every dialect, each with and without `inline_subschemas`, the latter with
-/// `untagged_enum_variant_titles`, and once more with `additional_properties`.
+/// `untagged_enum_variant_titles`, and once more with `additional_properties`; all of it in both
+/// contracts.
 pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
     let dialects: [TargetDialect; 7] = [
         TargetDialect::Draft202012,
@@ -21,9 +22,11 @@ pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
         TargetDialect::OpenApi31,
         TargetDialect::OpenApi30,
     ];
-    dialects
+    let contracts: [Option<Contract>; 2] = [None, Some(Contract::Serialize)];
+    contracts
         .into_iter()
-        .flat_map(|dialect: TargetDialect| {
+        .flat_map(|contract: Option<Contract>| dialects.map(|dialect| (contract, dialect)))
+        .flat_map(|(contract, dialect)| {
             [
                 (false, None),
                 (true, None),
@@ -32,6 +35,7 @@ pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
             .map(
                 |(inline_subschemas, additional_properties)| ReverseCodeGenSettings {
                     dialect: Some(dialect),
+                    contract,
                     inline_subschemas,
                     untagged_enum_variant_titles: !inline_subschemas,
                     additional_properties,

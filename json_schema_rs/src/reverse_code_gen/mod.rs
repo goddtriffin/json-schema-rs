@@ -32,7 +32,7 @@ mod upgrade;
 pub use error::{ReverseCodeGenError, ReverseCodeGenResult};
 pub use generated::{GeneratedSchema, GeneratedSchemaResult};
 pub use settings::{
-    AdditionalProperties, MetaSchema, NumberFormats, ReverseCodeGenSettings,
+    AdditionalProperties, Contract, MetaSchema, NumberFormats, ReverseCodeGenSettings,
     ReverseCodeGenSettingsBuilder, TargetDialect,
 };
 
@@ -339,6 +339,8 @@ impl InlinedSchemas {
 #[derive(Debug, Clone)]
 struct InlineBody {
     schema: JsonSchema,
+    /// [`SchemaGenerator::flattened_option`] as building it left it.
+    option: bool,
     closure: Option<Closure>,
 }
 
@@ -596,16 +598,18 @@ pub struct SchemaGenerator {
     built_within: Option<usize>,
     /// The name of the last type [`SchemaGenerator::inline_named`] returned a schema of.
     inlined_name: Option<String>,
+    /// Whether the last flattened type is an `Option` ([`kernels::flattened_option`]).
+    flattened_option: bool,
     /// Whether the object being built is part of another one (a flattened field, an internally
-    /// tagged payload), which closes over it. Only set under
-    /// [`ReverseCodeGenSettings::additional_properties`].
+    /// tagged payload), which closes over it. Only set when
+    /// [`SchemaGenerator::tracks_keys`].
     merged: bool,
     /// Whether the payloads of the type being built stay open with it (see
     /// [`derive_support::left_open`]).
     open_throughout: bool,
     /// The last schema a derived type gave and what is known of its keys (see
-    /// [`SchemaGenerator::take_closure`]). Only set under
-    /// [`ReverseCodeGenSettings::additional_properties`].
+    /// [`SchemaGenerator::take_closure`]). Only set when
+    /// [`SchemaGenerator::tracks_keys`].
     closure: Option<(JsonSchema, Closure)>,
     /// The definition whose type the next [`SchemaGenerator::named_subschema`] writes in place,
     /// merged, instead of referring to it (see [`SchemaGenerator::named_reading`]).
@@ -724,7 +728,7 @@ impl SchemaGenerator {
         inline: bool,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        let reader: Reader = if self.reader == Reader::Buffered {
+        let reader: Reader = if self.buffered() {
             Reader::Buffered
         } else {
             Reader::Strict
@@ -775,6 +779,7 @@ impl SchemaGenerator {
                     schema_id.to_string(),
                     InlineBody {
                         schema: body.clone(),
+                        option: false,
                         closure: closure.clone(),
                     },
                 );
@@ -807,14 +812,14 @@ impl SchemaGenerator {
     ) -> JsonSchema {
         // serde hands a flattened field the parent's buffered entries, and an internally tagged
         // newtype's payload an owned copy of the map.
-        let denies: bool = self.denies_unknown();
+        let tracks: bool = self.tracks_keys();
         let (reader, slot): (Reader, usize) = match self.reader {
             Reader::Buffered => (Reader::Buffered, 1),
             // An untagged variant's payload.
-            Reader::Strict if denies => (Reader::Strict, 2),
+            Reader::Strict if tracks => (Reader::Strict, 2),
             Reader::Strict | Reader::FlatMap => (Reader::FlatMap, 0),
         };
-        if denies {
+        if tracks {
             let scope: &mut Scope = self.current_scope();
             if reader == Reader::Strict || scope.is_pending(schema_id) {
                 scope.copied_types.insert(schema_id.to_string());
@@ -825,6 +830,7 @@ impl SchemaGenerator {
             .cloned()
         {
             self.inlined_name = Some(name.definition_name().into_owned());
+            self.flattened_option = body.option;
             self.set_closure(&body.schema, body.closure);
             return body.schema;
         }
@@ -836,7 +842,7 @@ impl SchemaGenerator {
             .is_some_and(|&index| self.resources[index].built.is_none());
         // A definition closed over its own keys cannot stand for the type in another object, so
         // the body of a type that is still being built is built once more for this position.
-        let reentered: Option<usize> = if !denies && (pending_definition || pending_resource) {
+        let reentered: Option<usize> = if !tracks && (pending_definition || pending_resource) {
             Some(0)
         } else {
             self.inlining
@@ -861,10 +867,12 @@ impl SchemaGenerator {
         self.inlining.truncate(depth);
         self.built_within = self.built_within.filter(|&within| within <= depth);
         let closure: Option<Closure> = self.take_closure(&body);
+        let option: bool = self.flattened_option;
         self.current_scope().flattened_bodies[slot].insert(
             schema_id.to_string(),
             InlineBody {
                 schema: body.clone(),
+                option,
                 closure: closure.clone(),
             },
         );
@@ -883,6 +891,23 @@ impl SchemaGenerator {
             self.settings.additional_properties,
             Some(AdditionalProperties::Deny)
         )
+    }
+
+    /// Whether the schemas describe what serde writes ([`ReverseCodeGenSettings::contract`]).
+    pub(super) fn writes(&self) -> bool {
+        matches!(self.settings.contract, Some(Contract::Serialize))
+    }
+
+    /// Whether the keys of each object are kept for the objects it becomes part of: every closed
+    /// object needs them, and so does a written type that is closed on its own.
+    pub(super) fn tracks_keys(&self) -> bool {
+        self.denies_unknown() || self.writes()
+    }
+
+    /// Whether serde reads the value being built from an owned copy of the input. It writes no
+    /// value differently for being part of another.
+    pub(super) fn buffered(&self) -> bool {
+        self.reader == Reader::Buffered && !self.writes()
     }
 
     /// Whether the schema being built is in a resource below the document's own.
@@ -911,7 +936,7 @@ impl SchemaGenerator {
 
     /// What `build` returns for an object the caller closes, if it is to be closed.
     pub(super) fn as_part<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
-        self.merging(self.denies_unknown(), build)
+        self.merging(self.tracks_keys(), build)
     }
 
     /// What `build` returns with [`SchemaGenerator::merged`] as given.
@@ -987,9 +1012,10 @@ impl SchemaGenerator {
         build: &dyn Fn(&mut Self) -> JsonSchema,
     ) -> (JsonSchema, Option<String>) {
         self.inlined_name = None;
+        self.flattened_option = false;
         self.closure = None;
         let mut schema: JsonSchema = self.reading(reader, build);
-        if self.denies_unknown()
+        if self.tracks_keys()
             && let Some((index, "")) = schema.ref_.as_deref().and_then(parse_provisional_ref)
         {
             // A hand-written type that stands for a derived one refers to its definition, which
@@ -1068,7 +1094,7 @@ impl SchemaGenerator {
     /// [`SchemaGenerator::build_named`] for a definition or a resource: a value of its own, which
     /// may again merge the types being inlined around it.
     fn build_value(&mut self, build: impl FnOnce(&mut Self) -> JsonSchema) -> JsonSchema {
-        let inlining: Vec<String> = if self.denies_unknown() {
+        let inlining: Vec<String> = if self.tracks_keys() {
             std::mem::take(&mut self.inlining)
         } else {
             Vec::new()
@@ -1076,7 +1102,7 @@ impl SchemaGenerator {
         let open_throughout: bool = std::mem::take(&mut self.open_throughout);
         let body: JsonSchema = self.as_value(|generator: &mut Self| generator.build_named(build));
         self.open_throughout = open_throughout;
-        if self.denies_unknown() {
+        if self.tracks_keys() {
             self.inlining = inlining;
         }
         body
@@ -1097,7 +1123,7 @@ impl SchemaGenerator {
         name: impl DefinitionName,
         build: derive_support::SchemaRef<'_>,
     ) -> JsonSchema {
-        let key: (&'static str, bool) = (id, self.reader == Reader::Buffered);
+        let key: (&'static str, bool) = (id, self.buffered());
         let scope: &mut Scope = self.current_scope();
         if let Some(&index) = scope.forwarded_definitions.get(&key) {
             return ref_schema(provisional_ref(index));
@@ -1184,7 +1210,7 @@ impl SchemaGenerator {
         id: &str,
         build: impl Fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        let buffered: bool = self.reader == Reader::Buffered;
+        let buffered: bool = self.buffered();
         let strict: JsonSchema =
             self.resource_subschema(schema_id, derive_support::ByRef(&name), id, &build);
         if !buffered {
@@ -7269,7 +7295,7 @@ macro_rules! wide_integer_schema {
             }
 
             fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                if matches!(generator.reader(), Reader::Buffered | Reader::FlatMap) {
+                if reads_copy(generator) {
                     return derive_support::never_schema();
                 }
                 with_number_format(
@@ -7471,7 +7497,8 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
     /// serde hands a type it reads from its parent's map an object, never `null`, so this is
     /// `T`'s; its keys say that serde gives `None` when `T` rejects the object.
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
-        T::json_schema_flattened(generator)
+        let schema: JsonSchema = T::json_schema_flattened(generator);
+        kernels::flattened_option(generator, schema)
     }
 
     fn json_schema_flattened_keys(
@@ -7665,7 +7692,12 @@ string_key!(
 /// which serde's integer and `bool` readers reject, so such a key type reads no name at all
 /// (`serde-rs/serde#1183`).
 fn keys_from_copy(generator: &SchemaGenerator) -> bool {
-    matches!(generator.reader(), Reader::Buffered | Reader::FlatMap)
+    reads_copy(generator)
+}
+
+/// Whether serde reads the value being built from a copy of the input. A written value never is.
+fn reads_copy(generator: &SchemaGenerator) -> bool {
+    !generator.writes() && matches!(generator.reader(), Reader::Buffered | Reader::FlatMap)
 }
 
 impl ToJsonSchemaKey for bool {
@@ -21074,31 +21106,9 @@ mod tests {
         schema: derive_support::SchemaFn,
     ) -> derive_support::FieldSpec<'static> {
         derive_support::FieldSpec {
-            written_only: None,
             key,
-            aliases: &[],
             schema: derive_support::SchemaRef::Static(schema),
-            required: false,
-            positional: derive_support::Positional {
-                stripped_option: false,
-                serde_default: false,
-            },
-            doc: &[],
-            minimum: None,
-            maximum: None,
-            exclusive_minimum: None,
-            exclusive_maximum: None,
-            multiple_of: None,
-            min_items: None,
-            max_items: None,
-            unique_items: false,
-            min_length: None,
-            max_length: None,
-            pattern: None,
-            deprecated: false,
-            default: None,
-            extras: None,
-            transform: None,
+            ..derive_support::FieldSpec::BLANK
         }
     }
 

@@ -172,6 +172,49 @@ pub enum AdditionalProperties {
     Deny,
 }
 
+/// Which side of serde the schema of a Rust type describes, where the type's attributes make them
+/// differ.
+///
+/// # Example
+///
+/// ```
+/// use json_schema_rs::{
+///     Contract, GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator,
+/// };
+/// use json_schema_rs_macro::ToJsonSchema;
+///
+/// #[derive(serde::Serialize, ToJsonSchema)]
+/// struct User {
+///     #[serde(rename(serialize = "userName", deserialize = "user_name"))]
+///     name: String,
+///     nickname: Option<String>,
+/// }
+///
+/// let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+///     contract: Some(Contract::Serialize),
+///     ..Default::default()
+/// };
+/// let schema: GeneratedSchemaResult = SchemaGenerator::new(settings).into_root_schema_for::<User>();
+/// let expected: serde_json::Value = serde_json::json!({
+///     "$schema": "https://json-schema.org/draft/2020-12/schema",
+///     "type": "object",
+///     "properties": {
+///         "nickname": {"type": ["null", "string"]},
+///         "userName": {"type": "string"}
+///     },
+///     "required": ["userName", "nickname"]
+/// });
+/// let actual: serde_json::Value = serde_json::to_value(&schema.unwrap()).unwrap();
+/// assert_eq!(expected, actual);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Contract {
+    /// What `Deserialize` accepts.
+    Deserialize,
+    /// What `Serialize` writes.
+    Serialize,
+}
+
 /// How a [`SchemaGenerator`](super::SchemaGenerator) writes its document.
 ///
 /// [`Default`] is the spec-exact output: JSON Schema 2020-12 with the definitions in `$defs`.
@@ -223,6 +266,10 @@ pub struct ReverseCodeGenSettings {
     /// Whether objects accept unknown keys. `None` follows serde: they do, unless the type has
     /// `#[serde(deny_unknown_fields)]`.
     pub additional_properties: Option<AdditionalProperties>,
+
+    /// Whether the schemas describe what serde reads or what it writes. `None` is
+    /// [`Contract::Deserialize`].
+    pub contract: Option<Contract>,
 
     /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
     /// document in the target dialect, once on the root (its definitions taken out) and once
@@ -310,6 +357,13 @@ impl ReverseCodeGenSettingsBuilder {
         self
     }
 
+    /// Sets [`ReverseCodeGenSettings::contract`].
+    #[must_use]
+    pub fn contract(mut self, value: Contract) -> Self {
+        self.settings.contract = Some(value);
+        self
+    }
+
     /// Appends `transform` to [`ReverseCodeGenSettings::transforms`].
     #[must_use]
     pub fn transform(mut self, transform: impl GenTransform) -> Self {
@@ -349,6 +403,7 @@ mod tests {
                 number_formats: Some(NumberFormats::OpenApi),
                 untagged_enum_variant_titles: true,
                 additional_properties: Some(AdditionalProperties::Deny),
+                contract: Some(Contract::Serialize),
                 transforms: vec![Box::new(RemoveRefSiblings)],
             }
         );
@@ -362,6 +417,7 @@ mod tests {
                 .number_formats(NumberFormats::OpenApi)
                 .untagged_enum_variant_titles(true)
                 .additional_properties(AdditionalProperties::Deny)
+                .contract(Contract::Serialize)
                 .transform(RemoveRefSiblings)
                 .build()
         );

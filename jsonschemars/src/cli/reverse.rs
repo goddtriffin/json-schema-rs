@@ -9,8 +9,8 @@ use clap::{Arg, ArgMatches};
 use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
 use json_schema_rs::{
-    AdditionalProperties, FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats,
-    ReverseCodeGenSettings, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
+    AdditionalProperties, Contract, FromRust, FromRustError, FromRustOptions, MetaSchema,
+    NumberFormats, ReverseCodeGenSettings, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
     rust_to_json_schema,
 };
 use std::fmt::Write as _;
@@ -47,7 +47,7 @@ pub(crate) fn is_reverse_arg(id: &str) -> bool {
 }
 
 /// `--root` and the Reverse Codegen Settings (`rcgs-`) arguments of `generate json-schema`.
-pub(crate) fn reverse_args() -> [Arg; 9] {
+pub(crate) fn reverse_args() -> [Arg; 10] {
     [
         Arg::new("root")
             .long("root")
@@ -84,6 +84,11 @@ pub(crate) fn reverse_args() -> [Arg; 9] {
             .value_name("POLICY")
             .value_parser(["deny"])
             .help("Reverse Codegen Settings: whether the objects of structs and struct variants accept unknown keys: deny (they reject them, as if each type had #[serde(deny_unknown_fields)]) (default: as serde reads each type)"),
+        Arg::new("rcgs-contract")
+            .long("rcgs-contract")
+            .value_name("CONTRACT")
+            .value_parser(["deserialize", "serialize"])
+            .help("Reverse Codegen Settings: which side of serde the schema describes: deserialize (the values each type reads) or serialize (the values it writes) (default: deserialize)"),
         Arg::new("rcgs-transform")
             .long("rcgs-transform")
             .value_name("TRANSFORM")
@@ -124,6 +129,14 @@ fn reverse_settings(matches: &ArgMatches) -> ReverseCodeGenSettings {
         builder.untagged_enum_variant_titles(matches.get_flag("rcgs-untagged-enum-variant-titles"));
     if matches.contains_id("rcgs-additional-properties") {
         builder = builder.additional_properties(AdditionalProperties::Deny);
+    }
+    match matches
+        .get_one::<String>("rcgs-contract")
+        .map(String::as_str)
+    {
+        Some("deserialize") => builder = builder.contract(Contract::Deserialize),
+        Some("serialize") => builder = builder.contract(Contract::Serialize),
+        _ => {}
     }
     for name in matches
         .get_many::<String>("rcgs-transform")
