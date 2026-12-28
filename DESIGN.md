@@ -4175,14 +4175,14 @@ these lints includes it as is. The generated-code workspace test enforces it for
   (`option_option`, `wrong_self_convention`, ...) are checked too.
 - **One lint is allowed: `struct_field_names`** (`street_address` in `Address`). Field names are the schema's
   property keys; renaming them to please a naming lint would hide the key a field reads.
-- **Emitter rules this forces**, for example: `serde::Deserialize` is imported only where generated code names it
-  (a struct derives `json_schema_rs_macro::Deserialize` by path, whose expansion brings the trait into scope), and
-  `validate()` documents its errors under `# Errors`.
-- **The `ToJsonSchema` derive is imported once per file** (`use json_schema_rs_macro::ToJsonSchema;`, through the
-  set macro crate path) and named bare in every derive, which shortens every derive line. A buffer that
-  defines an item named `ToJsonSchema` keeps the full path, since the import would clash with it; renaming the
-  item instead would change a public type's name for a size gain. `Deserialize` stays by path: serde's
-  `Deserialize` is imported for the trait, and the derive of the same name would clash with it.
+- **Emitter rules this forces**, for example: an import is written only where the file uses it, and `validate()`
+  documents its errors under `# Errors`.
+- **The macro crate's derives are imported once per file** (`use json_schema_rs_macro::{Deserialize, ToJsonSchema};`,
+  through the set macro crate path) and named bare in every derive, which shortens every derive line. The
+  bare `Deserialize` always means that derive: code that needs serde's trait or derive (a value enum's hand-written
+  impl, a root newtype) writes `serde::Deserialize`. No generated item is ever named `Deserialize`
+  (`RESERVED_NAMES`). A buffer that defines an item named `ToJsonSchema` keeps that derive's full path, since the
+  import would clash with it; renaming the item instead would change a public type's name for a size gain.
 - **What else was weighed for size and left as is.** `skip_serializing_if = "Option::is_none"` on every optional
   field: serde has no container-level form, and a shorter one (`serde_with`, or a derive of our own) is a new
   dependency or a second serializer to keep in step with serde. `#[json_schema(...)]` descriptions are the
