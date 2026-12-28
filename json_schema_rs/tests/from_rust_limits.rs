@@ -359,11 +359,10 @@ fn copies_of_a_type_with_large_values_are_a_diagnostic() {
     const LINK: &str =
         "#[derive(ToJsonSchema)] #[json_schema(inline)] struct S$i { a: S$n, b: S$n }";
     const LAST: &str = "#[derive(ToJsonSchema)] struct S13 { a: u8 }";
-    let numbers: String = "1,".repeat(20_000);
     let text: String = "x".repeat(100_000);
-    let variants: String = joined(20_000, |n: usize| format!("V{n},"));
+    let variants: String = format!("A{text}, B,");
     let leaves: [String; 5] = [
-        format!("#[json_schema(inline, example = [{numbers}])] struct S13 {{ a: u8 }}"),
+        format!("#[json_schema(inline, example = [\"{text}\"])] struct S13 {{ a: u8 }}"),
         format!("#[json_schema(inline)] enum S13 {{ {variants} }}"),
         format!(
             "#[json_schema(inline)] struct S13 {{ #[json_schema(default = \"{text}\")] a: String }}"
@@ -371,7 +370,7 @@ fn copies_of_a_type_with_large_values_are_a_diagnostic() {
         format!("#[json_schema(inline, description = \"{text}\")] struct S13 {{ a: u8 }}"),
         // A newtype of a definition: a `$ref` with the examples beside it.
         format!(
-            "#[json_schema(inline, example = [{numbers}])] struct S13(D); \
+            "#[json_schema(inline, example = \"{text}\")] struct S13(D); \
              #[derive(ToJsonSchema)] struct D {{ a: u8 }}"
         ),
     ];

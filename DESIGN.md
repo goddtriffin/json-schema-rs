@@ -5606,8 +5606,8 @@ Serde's representations, variants in declaration order.
   its variants, `{"type": "integer", "enum": [1, 2]}`. It is a key and not the default, because serde's own
   derive writes the names of a `#[repr(u8)]` enum, and a derive cannot see which other derives the type has.
   The integers are the discriminants, counted as Rust counts them, so `value` does not apply. `from_rust`
-  evaluates literals and a `const` of the file set to one, as it does for array lengths. What
-  `serde_repr` does not read is an error (`invalid-repr`): no `#[repr(<integer>)]`, a variant with fields, no
+  evaluates literals and a `const` of the file set to one that is not negative, as it does for array lengths.
+  What `serde_repr` does not read is an error (`invalid-repr`): no `#[repr(<integer>)]`, a variant with fields, no
   variants. So is a `#[serde(...)]` attribute, which `serde_repr` ignores, and its one exception,
   `#[serde(other)]`, which makes every integer valid. A 128-bit `repr` is an error too: the model holds
   integers of at most 64 bits.

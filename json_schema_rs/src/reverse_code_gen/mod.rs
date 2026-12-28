@@ -590,10 +590,10 @@ pub struct SchemaGenerator {
     model_anchors: HashSet<String>,
     /// How serde reads the value being built.
     reader: Reader,
-    /// How many schemas the twins ([`SchemaGenerator::flattened_twin`]) hold, which `from_rust`
-    /// bounds: types that flatten each other have a twin for each set of keys hidden from them.
+    /// The bytes the schemas of the twins ([`SchemaGenerator::flattened_twin`]) take, which
+    /// `from_rust` bounds: types that flatten each other have a twin for each set of keys hidden from them.
     #[cfg(feature = "from-rust")]
-    twin_schemas: usize,
+    twin_bytes: usize,
 }
 
 /// `generated` as `transforms` rewrite it (none: unchanged, no clone and no walk), run on the
@@ -2493,7 +2493,8 @@ impl SchemaGenerator {
     pub(super) fn set_definition_body(&mut self, index: usize, body: JsonSchema) {
         #[cfg(feature = "from-rust")]
         if self.current_scope().twin_origins.contains_key(&index) {
-            self.twin_schemas += crate::json_schema::schema_count(&body);
+            self.twin_bytes += crate::json_schema::schema_count(&body) * size_of::<JsonSchema>()
+                + crate::json_schema::content_size(&body);
         }
         self.current_scope().definitions[index].body = Some(Schema::from(body));
     }
@@ -8406,6 +8407,29 @@ mod tests {
             },
         );
         (scope, super::ref_schema(reference))
+    }
+
+    #[cfg(feature = "from-rust")]
+    #[test]
+    fn a_twin_is_counted_with_what_it_holds() {
+        let mut generator: super::SchemaGenerator =
+            super::SchemaGenerator::new(ReverseCodeGenSettings::default());
+        generator.document.definitions.push(super::Definition {
+            identity: super::DefinitionIdentity::Twin(0),
+            name: "A".to_owned(),
+            body: None,
+            declares_identifier: false,
+        });
+        let key: super::TwinKey = (0, String::new(), super::HiddenKeys::default());
+        let (twin, _) = generator.flattened_twin(key);
+        let body: JsonSchema = JsonSchema {
+            description: Some("abc".to_owned()),
+            ..JsonSchema::default()
+        };
+        generator.set_definition_body(twin, body);
+        let expected: usize = size_of::<JsonSchema>() + 3;
+        let actual: usize = generator.twin_bytes;
+        assert_eq!(expected, actual);
     }
 
     /// The live definitions of `scope` by name, and the `$ref` of `body`.

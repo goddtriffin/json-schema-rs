@@ -2305,7 +2305,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                      code can evaluate",
                     variant.ident
                 ),
-                Some("write the discriminant as a literal, or a `const` of this file set to one"),
+                Some("write the discriminant as a literal, or a `const` of this file set to one that is not negative"),
             );
         }
         found

@@ -74,8 +74,8 @@ struct Progress {
     written: usize,
     /// How many of `written` are of copies.
     copies: usize,
-    /// The generator's `twin_schemas` when it was last read.
-    twins: usize,
+    /// The generator's `twin_bytes` when it was last read.
+    twin_bytes: usize,
     /// Whether each node's schema was built before, by node and [`Place`].
     seen: Vec<bool>,
     /// The [`content_size`] of a copy of each node's schema, once there is one, by node and
@@ -150,9 +150,9 @@ impl Guard {
         generator: &SchemaGenerator,
     ) {
         let mut progress: MutexGuard<'_, Progress> = self.progress();
-        let twins: usize = generator.twin_schemas - progress.twins;
-        progress.twins = generator.twin_schemas;
-        progress.copy(id, twins * SCHEMA);
+        let twins: usize = generator.twin_bytes - progress.twin_bytes;
+        progress.twin_bytes = generator.twin_bytes;
+        progress.copy(id, twins);
         if schema.ref_.is_some() {
             // A `$ref` has a size only with something beside it, such as `examples`.
             let content: usize = progress.content(id, place, schema, generator);

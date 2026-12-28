@@ -785,3 +785,19 @@ pub(super) fn values_eq(a: &Value, b: &Value) -> bool {
     }
     true
 }
+
+#[cfg(all(test, feature = "from-rust"))]
+mod tests {
+    use super::{JsonSchema, Value, content_size};
+
+    #[test]
+    fn content_size_counts_the_slots_of_an_array() {
+        let schema: JsonSchema = JsonSchema {
+            examples: Some(vec![Value::from(1), Value::from(2)]),
+            ..JsonSchema::default()
+        };
+        let expected: usize = 2 * size_of::<Value>();
+        let actual: usize = content_size(&schema);
+        assert_eq!(expected, actual);
+    }
+}
