@@ -204,6 +204,41 @@ jsonschemars generate rust -o src/generated schema.json
 Wrap a generated type in `json_schema_rs::Validated<T>` where a framework deserializes for you
 (`axum::Json<Validated<Pet>>`): deserializing it checks the whole schema.
 
+Generated types can change a value before they validate it, as [`validate_mut`](#validate-an-instance)
+does: `coerce_types`, `remove_additional` and `apply_defaults`, off by default
+(`--cgs-coerce-types scalars`, `--cgs-remove-additional disallowed`, `--cgs-apply-defaults`):
+
+```rust
+use json_schema_rs_macro::json_schema_to_rust;
+
+json_schema_to_rust!(
+    r#"{
+        "type": "object",
+        "properties": {
+            "page": { "type": "integer", "minimum": 1 },
+            "sort": { "type": "string", "default": "name" }
+        },
+        "additionalProperties": false
+    }"#,
+    coerce_types = Scalars,
+    remove_additional = Disallowed,
+    apply_defaults = true
+);
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use schema_0::Root;
+
+    let query: Root = Root::try_from(serde_json::json!({"page": "2", "utm": "x"}))?;
+    assert_eq!(serde_json::json!({"page": 2, "sort": "name"}), serde_json::to_value(&query)?);
+    Ok(())
+}
+```
+
+That happens where a type validates what it reads: `TryFrom<serde_json::Value>`, `Validated<T>`, and the
+`Deserialize` of constrained newtypes and unions. A struct's plain `Deserialize` validates nothing, so it
+changes only its newtype and union fields; use `Validated<T>`. `validate(&self)` checks the value as it is
+([details](DESIGN.md#changing-what-a-generated-type-reads)).
+
 ### OpenAPI input
 
 An OpenAPI 3.0, 3.1 or 3.2 document can be the input for validation and codegen. Set
