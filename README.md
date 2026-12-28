@@ -344,9 +344,11 @@ let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
   `#[json_schema(extend("additionalProperties" = true))]` on it. An `extend` that replaces the keys
   (`properties`, `allOf`, `$ref`, ...) leaves the type open too.
 - A `#[json_schema(transform = ...)]` sees and edits the closed schema, as with `deny_unknown_fields`.
-- OpenAPI 3.0 and drafts 0 to 3 cannot name the keys of one enum variant only. A struct that flattens an enum
-  accepts the keys of every variant there.
-- On drafts 4 to 7, a type with its own `id` that flattens an enum stays open where another type refers to it.
+- OpenAPI 3.0 and drafts 0 to 3 cannot name the keys of one enum variant only. A struct that flattens an
+  internally tagged or untagged enum accepts the keys of every variant there. So does one that flattens an
+  externally tagged enum with a variant that has an `alias` or is itself `untagged`.
+- On drafts 4 to 7, a type with its own `id` that flattens an enum stays open where another type refers to it. So
+  does a type that flattens an enum and is defined inside the resource of that `id`.
 
 ### Generate a schema from Rust source
 

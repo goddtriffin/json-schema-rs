@@ -1466,9 +1466,13 @@ fn written_as_other(attrs: &[Attribute]) -> SynResult<bool> {
 
 /// Whether serde writes a variant of `data_enum` that it does not read (`skip_deserializing`), or
 /// writes one under a name it does not read it by. `rules` are the container's `rename_all` for
-/// reading and writing.
+/// reading and writing, and `untagged` says whether it is untagged.
 #[inline]
-fn writes_unread_variant(data_enum: &syn::DataEnum, rules: RenameRules) -> SynResult<bool> {
+fn writes_unread_variant(
+    data_enum: &syn::DataEnum,
+    rules: RenameRules,
+    untagged: bool,
+) -> SynResult<bool> {
     for variant in &data_enum.variants {
         let attrs: &[Attribute] = &variant.attrs;
         if serde_has(attrs, "skip")? || serde_has(attrs, "skip_serializing")? {
@@ -1476,6 +1480,10 @@ fn writes_unread_variant(data_enum: &syn::DataEnum, rules: RenameRules) -> SynRe
         }
         if serde_skipped(attrs)? {
             return Ok(true);
+        }
+        if untagged || serde_has(attrs, "untagged")? {
+            // Its name is not written.
+            continue;
         }
         let read: String = variant_external_name(variant, rules.read)?;
         let written: String = variant_name(variant, WRITTEN_NAME, rules.written)?;
@@ -2339,7 +2347,6 @@ fn read_enum<'a>(
         read: rule,
         written: written_rename_rule_from_attrs(attrs, "rename_all")?,
     };
-    container.written_as_other |= writes_unread_variant(data_enum, rules)?;
     let fields_rules: RenameRules = RenameRules {
         read: rename_rule_from_attrs(attrs, "rename_all_fields")?,
         written: written_rename_rule_from_attrs(attrs, "rename_all_fields")?,
@@ -2347,6 +2354,7 @@ fn read_enum<'a>(
     let tag: Option<String> = serde_str(attrs, "tag")?;
     let content: Option<String> = serde_str(attrs, "content")?;
     let untagged: bool = serde_has(attrs, "untagged")?;
+    container.written_as_other |= writes_unread_variant(data_enum, rules, untagged)?;
     let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     let one_of: bool = json_schema_flag(attrs, "one_of")?;
     let flatten_single_entry: bool = json_schema_flag(attrs, "flatten_single_entry")?;

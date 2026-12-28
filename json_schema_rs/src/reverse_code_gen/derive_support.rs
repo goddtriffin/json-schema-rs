@@ -750,6 +750,17 @@ enum ClosingOverParts {
     Impossible,
 }
 
+/// Whether every dialect that [`ClosingOverParts::ListingKeys`] closes can write the one-key
+/// branches of the flattened externally tagged enum `inner`. A variant with aliases has a `oneOf` of
+/// its names as its branch, and drafts 0 to 3 cannot write a `oneOf` inside a `oneOf` exactly.
+fn has_plain_branches(inner: &JsonSchema) -> bool {
+    !inner
+        .one_of
+        .iter()
+        .flatten()
+        .any(|branch: &Schema| matches!(branch, Schema::Object(names) if names.one_of.is_some()))
+}
+
 /// How the object being built is closed over the keys its parts name.
 fn closing_over_parts(generator: &SchemaGenerator) -> ClosingOverParts {
     match generator.settings.written() {
@@ -1705,18 +1716,20 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
         .denies_unknown()
         .then(|| keys_of_object(spec, &properties, &flattens, &each_takes))
         .flatten();
-    // Whether this object, or the one it is part of, may be closed over the keys its parts evaluate.
-    let evaluates_parts: bool = closes_over.is_some()
-        && !spec.denies
-        && !generator.open_throughout
-        && closing_over_parts(generator) == ClosingOverParts::Unevaluated;
+    // How this object, or the one it is part of, may be closed over the keys its parts name.
+    let over_parts: Option<ClosingOverParts> =
+        (closes_over.is_some() && !spec.denies && !generator.open_throughout)
+            .then(|| closing_over_parts(generator));
+    let evaluates_parts: bool = over_parts == Some(ClosingOverParts::Unevaluated);
     for ((flatten, taken_keys), read) in spec.flattens.iter().zip(&each_takes).zip(flattens) {
         let (mut inner, name): (JsonSchema, Option<String>) = (read.schema, read.name);
         // A parent that ignores unknown keys ignores the variant keys after the first, too; a
         // `deny_unknown_fields` one rejects them, as the enum's one-key branches do, and so does
-        // one closed under `AdditionalProperties::Deny` over the keys its parts evaluate. One that
-        // names every key itself does not: draft 03 cannot write each enum's one-key branches.
-        if taken_keys.first_only && taken_keys.keys.len() > 1 && !spec.denies && !evaluates_parts {
+        // one closed under `AdditionalProperties::Deny`, where its dialect can write them.
+        let one_key: bool = spec.denies
+            || evaluates_parts
+            || over_parts == Some(ClosingOverParts::ListingKeys) && has_plain_branches(&inner);
+        if taken_keys.first_only && taken_keys.keys.len() > 1 && !one_key {
             inner = any_variant_key(inner);
         }
         let keys: &[&str] = taken_keys.keys;

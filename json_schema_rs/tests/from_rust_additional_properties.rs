@@ -589,6 +589,65 @@ compiled_and_text! {
     }
 
     #[derive(ToJsonSchema, Serialize, Clone)]
+    pub enum Payloads {
+        Q { q: u8 },
+        R(Color),
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    pub struct FlattensPayloads {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Payloads,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensPayloadsTwoDeep {
+        pub name: String,
+        #[serde(flatten)]
+        pub part: FlattensPayloads,
+        #[serde(flatten)]
+        pub point: Point,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(untagged, rename_all(serialize = "snake_case"))]
+    pub enum RenamesUntagged {
+        OneTwo { a: u8 },
+        #[serde(rename(serialize = "th"))]
+        Three { b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum RenamesUntaggedVariant {
+        Tagged { a: u8 },
+        #[serde(untagged, rename(serialize = "other"))]
+        Untagged { b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum WritesUnreadUntaggedVariant {
+        Tagged { a: u8 },
+        #[serde(untagged, skip_deserializing)]
+        Untagged { b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesUnreadUntaggedVariant {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<WritesUnreadUntaggedVariant>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(untagged, rename_all(serialize = "snake_case"))]
+    pub enum RenamesUnreadUntagged {
+        A { a: u8 },
+        #[serde(skip_deserializing)]
+        Both { a: u8, b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
     #[serde(into = "WrittenLetters")]
     pub struct ConvertedLetters {
         #[serde(flatten)]
@@ -1430,6 +1489,81 @@ fn a_flattened_optional_external_enum_is_closed_in_every_dialect() {
             json!({"id": 1, "z": 1}),
             json!({"id": 1, "A": {"a": 1}, "z": 1}),
         ],
+    );
+}
+
+#[test]
+fn a_flattened_external_enum_takes_one_variant_key_in_every_dialect() {
+    let written = || {
+        [Payloads::Q { q: 1 }, Payloads::R(color())]
+            .map(|part: Payloads| FlattensPayloads { id: 1, part })
+    };
+    check(
+        "FlattensPayloads",
+        &written(),
+        &[
+            json!({"id": 1, "Q": {"q": 1}, "R": {"red": 1}}),
+            json!({"id": 1, "Q": {"q": 1}, "z": 1}),
+            json!({"id": 1}),
+        ],
+    );
+    check(
+        "FlattensPayloadsTwoDeep",
+        &written().map(|part: FlattensPayloads| FlattensPayloadsTwoDeep {
+            name: "n".to_string(),
+            part,
+            point: point(),
+        }),
+        &[json!({"name": "n", "id": 1, "Q": {"q": 1}, "R": {"red": 1}, "x": 1})],
+    );
+}
+
+#[test]
+fn a_name_an_untagged_variant_does_not_write_leaves_the_enum_closed() {
+    check(
+        "RenamesUntagged",
+        &[
+            RenamesUntagged::OneTwo { a: 1 },
+            RenamesUntagged::Three { b: 1 },
+        ],
+        &[json!({"a": 1, "zz": 1}), json!({"b": 1, "zz": 1})],
+    );
+    check(
+        "RenamesUntaggedVariant",
+        &[
+            RenamesUntaggedVariant::Tagged { a: 1 },
+            RenamesUntaggedVariant::Untagged { b: 1 },
+        ],
+        &[
+            json!({"Tagged": {"a": 1, "zz": 1}}),
+            json!({"b": 1, "zz": 1}),
+        ],
+    );
+}
+
+#[test]
+fn an_untagged_variant_that_is_only_written_leaves_the_enum_open() {
+    check(
+        "FlattensWritesUnreadUntaggedVariant",
+        &[
+            WritesUnreadUntaggedVariant::Tagged { a: 1 },
+            WritesUnreadUntaggedVariant::Untagged { b: 1 },
+        ]
+        .map(
+            |part: WritesUnreadUntaggedVariant| FlattensWritesUnreadUntaggedVariant {
+                id: 1,
+                part: Some(part),
+            },
+        ),
+        &[],
+    );
+    check(
+        "RenamesUnreadUntagged",
+        &[
+            RenamesUnreadUntagged::A { a: 1 },
+            RenamesUnreadUntagged::Both { a: 1, b: 1 },
+        ],
+        &[],
     );
 }
 

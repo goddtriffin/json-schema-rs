@@ -816,12 +816,7 @@ impl SchemaGenerator {
         };
         if denies {
             let scope: &mut Scope = self.current_scope();
-            let pending: bool = scope.type_definitions.iter().any(|definitions| {
-                definitions
-                    .get(schema_id)
-                    .is_some_and(|index| scope.pending.contains(index))
-            });
-            if pending || reader == Reader::Strict {
+            if reader == Reader::Strict || scope.is_pending(schema_id) {
                 scope.copied_types.insert(schema_id.to_string());
             }
         }
@@ -834,11 +829,7 @@ impl SchemaGenerator {
             return body.schema;
         }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
-        let pending_definition: bool = scope.type_definitions.iter().any(|definitions| {
-            definitions
-                .get(schema_id)
-                .is_some_and(|index| scope.pending.contains(index))
-        });
+        let pending_definition: bool = scope.is_pending(schema_id);
         let pending_resource: bool = self
             .resource_indices
             .get(schema_id)
@@ -2721,6 +2712,15 @@ impl SchemaGenerator {
 }
 
 impl Scope {
+    /// Whether a definition of the named type `schema_id` is still being built.
+    fn is_pending(&self, schema_id: &str) -> bool {
+        self.type_definitions.iter().any(|definitions| {
+            definitions
+                .get(schema_id)
+                .is_some_and(|index| self.pending.contains(index))
+        })
+    }
+
     /// Rewrites the provisional resource refs in `body` and in this scope's definitions. Returns
     /// whether `body` holds draft 3's own forms (see the function `rewrite_refs`).
     fn rewrite_refs(
