@@ -19,7 +19,7 @@ mod table;
 
 use crate::diagnostics::{Area, Diagnostic};
 use crate::reverse_code_gen::{
-    GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
+    Contract, GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
 };
 use cfg::Dropped;
 use generate::Graph;
@@ -285,8 +285,14 @@ pub fn rust_to_json_schema(
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
     let root_option: Option<(&str, syn::Result<syn::Type>)> =
         options.root.map(|root: &str| (root, parse_text(root)));
-    let mut lowerer: Lowerer<'_, '_> =
-        Lowerer::new(&file, source.module_path, &models, &dropped, &roots);
+    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(
+        &file,
+        source.module_path,
+        &models,
+        &dropped,
+        &roots,
+        options.settings.contract == Some(Contract::Serialize),
+    );
     let (root, text): (Option<_>, String) = if let Some((root, ty)) = &root_option {
         match ty {
             Ok(ty) => (Some(lowerer.lower_option(ty)), root.trim().to_owned()),
@@ -523,7 +529,14 @@ pub(crate) fn item_root(
     };
     let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
-    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, &file_module, &models, &dropped, &[]);
+    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(
+        &file,
+        &file_module,
+        &models,
+        &dropped,
+        &[],
+        settings.contract == Some(Contract::Serialize),
+    );
     let root = lowerer.lower_item_as(item, &arguments);
     let root_name: String = lowerer.type_name_of(root).to_owned();
     let Lowered {

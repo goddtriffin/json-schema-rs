@@ -18,15 +18,16 @@ use super::names::{
 };
 use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
-    self, AdjacentContent, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral, Positional,
-    Tagging, WrittenOnly,
+    self, AdjacentContent, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral, Omitted,
+    Positional, Tagging, WrittenOnly,
 };
 use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
     Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
-    ExtraKeywords as ModelExtras, FieldModel, NewtypeModel, NumericLiteral, ObjectModel,
-    ReadsAbsent, Required, SchemaOf, Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef,
-    VariantClosure, VariantModel, VariantReads, VariantShape, WrittenOnly as ModelWrittenOnly,
+    ExtraKeywords as ModelExtras, FieldModel, FlattenModel, NewtypeModel, NumericLiteral,
+    ObjectModel, Omitted as ModelOmitted, ReadsAbsent, Required, SchemaOf, StructTag,
+    Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantModel,
+    VariantReads, VariantShape, WrittenOnly as ModelWrittenOnly,
 };
 use json_schema_rs_reverse_core::reader::{discriminant_value, read_source_model};
 use json_schema_rs_reverse_core::source::{
@@ -211,6 +212,8 @@ type Unnamed = (*const Type, Vec<(String, String)>);
 /// Lowers the file's types into a [`Graph`].
 #[expect(clippy::struct_excessive_bools, reason = "each is a mode of its own")]
 pub(super) struct Lowerer<'f, 'm> {
+    /// Whether the schemas describe what serde writes ([`Contract::Serialize`](crate::Contract)).
+    writes: bool,
     file: &'f SourceFile,
     module_path: &'f str,
     /// `module_path` without `r#`, as `type_name` prints it.
@@ -266,15 +269,18 @@ pub(super) struct Lowerer<'f, 'm> {
 }
 
 impl<'f, 'm> Lowerer<'f, 'm> {
-    /// A lowerer of `file`, whose root is the module `module_path`.
+    /// A lowerer of `file`, whose root is the module `module_path`, for the schemas of what serde
+    /// writes when `writes`, else of what it reads.
     pub(super) fn new(
         file: &'f SourceFile,
         module_path: &'f str,
         models: &'m Models<'f>,
         dropped: &'m Dropped,
         roots: &'m [RootCandidate],
+        writes: bool,
     ) -> Self {
         Self {
+            writes,
             file,
             module_path,
             type_path: module_path.replace("r#", ""),
@@ -402,6 +408,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         });
         self.known.nodes.insert(type_name, id);
         id
+    }
+
+    /// The node of an `Option` of node `inner`.
+    fn option_of(&mut self, inner: NodeId) -> NodeId {
+        let name: String = format!("core::option::Option<{}>", self.name_of(inner));
+        self.node(name, Kind::Optional(inner))
     }
 
     /// The node of a compiled type.
@@ -2013,20 +2025,21 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if cell.get().is_none() {
             self.warn_inactive(item);
             let file: &'f SourceFile = self.file;
-            let model: Option<TypeModel<'f>> = match read_source_model(&file.items[item].input) {
-                Ok(model) => Some(model),
-                Err(errors) => {
-                    for error in errors {
-                        // Every error of the reader has a code; the kind carries it apart from the message.
-                        let text: String = error.to_string();
-                        let (code, message): (u16, &str) =
-                            codes::split(&text).unwrap_or((0, &text));
-                        let kind: DiagnosticKind = DiagnosticKind::Attribute { code };
-                        self.report(kind, error.span(), message.to_owned(), None);
+            let model: Option<TypeModel<'f>> =
+                match read_source_model(&file.items[item].input, self.writes) {
+                    Ok(model) => Some(model),
+                    Err(errors) => {
+                        for error in errors {
+                            // Every error of the reader has a code; the kind carries it apart from the message.
+                            let text: String = error.to_string();
+                            let (code, message): (u16, &str) =
+                                codes::split(&text).unwrap_or((0, &text));
+                            let kind: DiagnosticKind = DiagnosticKind::Attribute { code };
+                            self.report(kind, error.span(), message.to_owned(), None);
+                        }
+                        None
                     }
-                    None
-                }
-            };
+                };
             let _ = cell.set(model);
         }
         cell.get().and_then(Option::as_ref)
@@ -2057,6 +2070,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     }
 
     /// A derived type's body and resource id.
+    #[expect(clippy::too_many_lines, reason = "one arm per body")]
     fn def_body(&mut self, body: &Body<'_>, env: &Env, at: Span) -> (DefBody, Option<String>) {
         match body {
             Body::Forwarded(ty) => (DefBody::Forwarded(self.lower_parsed(ty, at, env)), None),
@@ -2082,6 +2096,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 container,
                 items,
                 required,
+                omitted,
             } => {
                 let container: LContainer = self.container(container);
                 let id: Option<String> = container.id.clone();
@@ -2094,6 +2109,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                         container,
                         items,
                         required: *required,
+                        omitted: omitted.clone(),
                     },
                     id,
                 )
@@ -2316,6 +2332,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     fn object(&mut self, object: &ObjectModel<'_>, env: &Env, at: Span) -> LObject {
         LObject {
             name: object.label.clone(),
+            tag: object
+                .tag
+                .as_ref()
+                .map(|tag: &StructTag| (intern::str(&tag.key.value()), tag.name.value())),
             fields: object
                 .fields
                 .iter()
@@ -2324,7 +2344,15 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             flattens: object
                 .flattens
                 .iter()
-                .map(|flatten| (flatten.field.clone(), self.lower_ref(&flatten.ty, at, env)))
+                .map(|flatten: &FlattenModel<'_>| {
+                    let ty: NodeId = self.lower_ref(&flatten.ty, at, env);
+                    let ty: NodeId = if flatten.omitted {
+                        self.option_of(ty)
+                    } else {
+                        ty
+                    };
+                    (flatten.field.clone(), ty)
+                })
                 .collect(),
             denies: object.denies,
             written: object
@@ -2408,6 +2436,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     DefaultValue::Number(literal) => LDefault::Number(number(literal)),
                 }),
             extras: self.extras(&field.extras),
+            omitted: match field.omitted {
+                ModelOmitted::Never => Omitted::Never,
+                ModelOmitted::Sometimes => Omitted::Sometimes,
+                ModelOmitted::WhenNone => Omitted::WhenNone,
+            },
+            explicit_option: field.explicit_option,
         }
     }
 
@@ -2453,12 +2487,17 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ty: self.lower_ref(ty, name_span, env),
                 reads_absent: self.reads_absent(reads_absent, env),
             },
-            VariantShape::Tuple { items, required } => LShape::Tuple {
+            VariantShape::Tuple {
+                items,
+                required,
+                omitted,
+            } => LShape::Tuple {
                 items: items
                     .iter()
                     .map(|item: &TypeRef<'_>| self.lower_ref(item, name_span, env))
                     .collect(),
                 required: *required,
+                omitted: omitted.clone(),
             },
             VariantShape::Struct(object) => LShape::Struct(self.object(object, env, name_span)),
         };

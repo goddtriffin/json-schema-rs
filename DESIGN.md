@@ -5113,6 +5113,8 @@ draft 7. The derive emits none of them.
 - **`additional_properties`** decides whether derived objects accept unknown keys. Serde accepts them, so the
   default does. `Deny` closes every object: see
   [Closing every object](#closing-every-object). It is an enum in an `Option`, so another policy can join it.
+- **`contract`** decides whether the schema describes what serde reads (the default) or what it writes: see
+  [The serialize contract](#the-serialize-contract).
 
 #### Transforms
 
@@ -5189,10 +5191,11 @@ schemars' `Transform`, for output tools need in a shape the spec does not requir
 
 ### Serde contract
 
-The derived schema describes exactly what serde's derived `Deserialize` accepts, so a type moves from
+By default the derived schema describes exactly what serde's derived `Deserialize` accepts, so a type moves from
 schemars by changing only the derive name, and the schema accepts the type's own serialized output. Every
 serde attribute that changes accepted JSON is read, in its `deserialize = ...` form where it has one; `into`
-and `serialize_with` change only output and are ignored; `remote` is not modelled. Names follow serde's
+and `serialize_with` change only output and count only in
+[the serialize contract](#the-serialize-contract); `remote` is not modelled. Names follow serde's
 eight `rename_all` rules character for character (`rename_rule.rs`), `r#` stripped; an unknown rule is a
 compile error. Errors serde would raise only at run time (an internally tagged tuple variant) are compile
 errors at the attribute.
@@ -5224,7 +5227,7 @@ errors at the attribute.
   per name.
 - **`skip` in tuples:** a tuple struct or tuple variant is an array of exactly the fields serde reads, so a
   field marked `skip` or `skip_deserializing` takes no element (every field skipped: an empty array), as a
-  skipped named field takes no property. `skip_serializing` alone keeps its element: deserialize wins (#222).
+  skipped named field takes no property. `skip_serializing` alone keeps its element, as serde reads it.
   A newtype struct reads its one field whatever its attributes, as serde does. A newtype variant whose field
   is skipped reads as a unit variant (serde_derive's `effective_style`), except adjacently tagged, where
   serde reads an absent content as the field's type (optional for an `Option`, required otherwise), and a
@@ -5628,9 +5631,49 @@ decides the rest: **the schema never rejects what serde writes for the type**.
   and so does each such type defined inside its resource: the rewrite of `unevaluatedProperties` does not enter a
   nested resource. Rejected: an error, as the type generates without the setting.
 - **Not covered**: a value serde writes in another shape than it reads (`from` without the same `into`,
-  a field's `serialize_with`). The schema describes the reading side, with or without `Deny`.
+  a field's `serialize_with`). The default contract describes the reading side, with or without `Deny`;
+  [the serialize contract](#the-serialize-contract) describes the other.
   Inside an untagged enum or a flattened `Option`, the open schema may accept such a value by chance; closed, it
   does not. Rejected: leaving a type with `from` open, which opens every type that is only read.
+
+#### The serialize contract
+
+`Contract::Serialize` describes what serde's derived `Serialize` writes. One rule decides: **every value
+serde_json writes for the type validates, and the schema is as tight as that allows**.
+
+- **One reader, two views.** `reader.rs` reads the written view of a type by mapping each serde argument to the
+  reading one with the same effect (`rename(serialize)` to `rename`, `skip_serializing` to `skip`, `into` to `from`,
+  `serialize_with` to `deserialize_with`) and dropping those that act only on input (`alias`, `default`, `from`).
+  Everything after it is shared. Rejected: a second reader, which would drift from the first.
+- **A type read and written alike is described once.** A scan of the attributes decides, so most types expand to
+  one description. Others carry both, and the setting picks one while generating.
+- **An error only in the written view** (a wrong attribute on a `skip_deserializing` field) is reported when that
+  contract is asked for: by `from_rust` as a diagnostic, by the derive as an `InvalidWrittenType` with the same code
+  and message. Rejected: a compile error, which would break a type that is only read; and the reading schema, which
+  can reject what serde writes.
+- **One contract per document.** The generator holds it, so every definition has the same one. A hand-written
+  `json_schema` has no generator: a derived type it asks for is described as read.
+- **Required** is every written field, an `Option` (as `null`) and one with a `default` included. Only
+  `skip_serializing_if` makes a field optional, over `#[json_schema(required)]` too. When its function is
+  `Option::is_none` on an `Option`, `null` is dropped from the field's schema, a tuple's element included; any other
+  function may let it through.
+- **`into`** gives the target type's schema; the type's own `json_schema` annotations stay off it, as for `from`.
+- **Tuples:** serde leaves out an element with `skip_serializing_if` and moves the later ones up, so each position
+  accepts every element that can end there.
+- **`deny_unknown_fields`** closes the written object as well, as in schemars: its keys are known. An object that
+  flattens a map stays open. The openings `Deny` needs because reading and writing differ are not made.
+- **Buffering limits do not apply:** a flattened `u128` or a map with number keys cannot be read back, but is
+  written.
+- **Two parts that write one key** (a flattened struct with a key of its parent) accept any value for that key when
+  both names are known. A flattened map that holds a key of its parent is not modelled.
+- **A flattened `Option` of a struct** makes that struct's keys optional one by one, not together.
+- **NaN and infinities** are the exception to the rule: serde_json writes them as `null`, and a float stays a
+  `number`, as in schemars. Rejected: `null` in every float, which would make each one nullable for its readers.
+- **Std and third-party types** have one schema for both contracts, so one that reads more forms than it writes (a
+  `Decimal` as a number, a weekday's short name) is looser than what is written. `Decimal` is described for its
+  default string output, not for `rust_decimal`'s own number features.
+- **No macro argument.** A type is used in documents of both kinds, and one that chose for itself would mix contracts
+  in one document. What a single type needs is already serde's: `rename(serialize = ..)`, `into`.
 
 ### Enums
 

@@ -7,9 +7,7 @@
 
 use super::generate::{Graph, NodeId};
 use crate::json_schema::{JsonSchema, content_size, schema_count};
-use crate::reverse_code_gen::{
-    GeneratedSchemaResult, Reader, ReverseCodeGenSettings, SchemaGenerator,
-};
+use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The nesting the caller's stack is trusted with. A level takes up to about 17 KB in an
@@ -216,7 +214,7 @@ fn content_slot(
     schema: &JsonSchema,
     generator: &SchemaGenerator,
 ) -> usize {
-    let buffered: bool = generator.reader == Reader::Buffered;
+    let buffered: bool = generator.buffered();
     id * 8 + place as usize * 4 + usize::from(buffered) * 2 + usize::from(schema.ref_.is_some())
 }
 

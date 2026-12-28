@@ -4,11 +4,12 @@
 //! `json-schema-rs-reverse-core` reads the type and its attributes into a `TypeModel`; this
 //! module emits the impls from the model and reads no attribute itself.
 
+use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
     Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
-    ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Positional, ReadsAbsent,
-    Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantKeys,
-    VariantModel, VariantReads, VariantShape, WrittenOnly,
+    ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Omitted, Positional,
+    ReadsAbsent, Required, SchemaOf, StructTag, Tagging, TakenKeys, TypeModel, TypeRef,
+    VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
 };
 use json_schema_rs_reverse_core::reader::read_model;
 use proc_macro2::TokenStream as TokenStream2;
@@ -26,12 +27,18 @@ fn support() -> TokenStream2 {
 }
 
 /// The generics of the impls: `generics` with the container's `#[json_schema(bound = "...")]`
-/// predicates added, else the inferred ones (see [`inferred_bounds`]).
-fn bounded_generics(generics: &Generics, bound: &Bound) -> Generics {
-    let predicates: Vec<WherePredicate> = match bound {
-        Bound::Explicit(predicates) => predicates.clone(),
-        Bound::Inferred(types) => inferred_bounds(generics, types),
-    };
+/// predicates added, else the inferred ones (see [`inferred_bounds`]) of every model's `bounds`.
+fn bounded_generics(generics: &Generics, bounds: &[&Bound]) -> Generics {
+    let mut types: Vec<&TypeRef> = Vec::new();
+    let mut explicit: Option<&Vec<WherePredicate>> = None;
+    for bound in bounds {
+        match bound {
+            Bound::Explicit(predicates) => explicit = Some(predicates),
+            Bound::Inferred(inferred) => types.extend(inferred),
+        }
+    }
+    let predicates: Vec<WherePredicate> =
+        explicit.map_or_else(|| inferred_bounds(generics, &types), Clone::clone);
     let mut generics: Generics = generics.clone();
     if !predicates.is_empty() {
         generics.make_where_clause().predicates.extend(predicates);
@@ -43,7 +50,7 @@ fn bounded_generics(generics: &Generics, bound: &Bound) -> Generics {
 /// bounds `T: Deserialize` (and schemars `T: JsonSchema`): a parameter only inside a
 /// `PhantomData` is not bounded, and a path from a parameter (`T::Item`, `<T as Tr>::Item`) is
 /// bounded whole, since its parameter need not implement the trait itself.
-fn inferred_bounds(generics: &Generics, types: &[TypeRef]) -> Vec<WherePredicate> {
+fn inferred_bounds(generics: &Generics, types: &[&TypeRef]) -> Vec<WherePredicate> {
     /// The bounded types found so far, in order and without repeats.
     struct Uses<'a> {
         params: Vec<&'a Ident>,
@@ -136,104 +143,313 @@ pub fn expand_to_json_schema(input: &DeriveInput) -> SynResult<TokenStream2> {
     })
 }
 
+/// The impls of `model`'s type. When serde writes it in another shape than it reads
+/// ([`TypeModel::written`]), each method has both and picks by the generator's contract.
 fn expand_body(model: &TypeModel) -> TokenStream2 {
-    let generics: Generics = bounded_generics(model.generics, &model.bound);
     let name: &Ident = model.ident;
-    let target: (&Ident, &Generics) = (name, &generics);
-    let support: TokenStream2 = support();
-    let (container, schema_expr, flattened_keys): (&Container, TokenStream2, Option<TokenStream2>) =
-        match &model.body {
-            Body::Forwarded(ty) => return forwarding_impl(name, &generics, ty),
-            Body::Newtype(newtype) => return expand_newtype_to_json_schema(target, newtype),
-            Body::ValueEnum {
-                container,
-                values,
-                spec,
-                tagged_when_buffered,
-                keys,
-            } => {
-                let buffered: Option<&EnumModel> = tagged_when_buffered.then_some(spec);
-                return expand_value_enum(target, container, values, (spec, buffered), keys);
-            }
-            Body::Enum {
-                container,
-                spec,
-                keys,
-            } => return expand_enum_to_json_schema(target, container, spec, keys),
-            Body::Object {
-                container,
-                spec,
-                keys,
-            } => {
-                let spec: TokenStream2 = object_spec(spec);
-                let flattened_keys: TokenStream2 = keys.as_ref().map_or_else(
-                    || {
-                        quote! {
-                            #support::object_flattened_keys(
-                                visiting,
-                                <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                                const { &#spec },
-                            )
-                        }
-                    },
-                    flattened_keys_literal,
-                );
-                (
-                    container,
-                    quote! {
-                        #support::object_schema(generator, const { &#spec })
-                    },
-                    Some(flattened_keys),
-                )
-            }
-            Body::Tuple {
-                container,
-                items,
-                required,
-            } => (
-                container,
-                quote! {
-                    #support::tuple_schema(
-                        generator,
-                        const { &[#(#support::SchemaRef::Static(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with)),*] },
-                        #required,
-                    )
-                },
-                None,
-            ),
-            Body::Repr {
-                container,
-                variants,
-            } => return repr_impl(target, container, variants),
-            // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
-            // object or array).
-            Body::Unit { container } => (
-                container,
-                quote! {
-                    #support::unit_struct_schema(generator)
-                },
-                None,
-            ),
-        };
-    let body: TokenStream2 = with_container(container, &schema_expr, Use::Value);
-    let flattened_body: Option<TokenStream2> = (!container.extras.flattens_alike())
-        .then(|| with_container(container, &schema_expr, Use::Flattened));
-    named_type_impl(
-        target,
-        container,
-        &body,
-        flattened_body.as_ref(),
-        flattened_keys.as_ref(),
-        None,
-    )
+    let (written, invalid): (Option<&TypeModel>, Option<&syn::Error>) = match &model.written {
+        Some(Ok(written)) => (Some(written), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+    let generics: Generics = bounded_generics(
+        model.generics,
+        &[Some(&model.bound), written.map(|model| &model.bound)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<&Bound>>(),
+    );
+    let read: Shape = type_shape(name, &model.body);
+    if let Some(error) = invalid {
+        return type_impl(
+            name,
+            &generics,
+            invalid_written(name, &generics, read, error),
+        );
+    }
+    match (read, written.map(|model| type_shape(name, &model.body))) {
+        (Shape::Forwarded(ty), None) => {
+            type_impl(name, &generics, forwarded_methods(name, &generics, ty))
+        }
+        (Shape::Named(read), None) => {
+            type_impl(name, &generics, named_methods(name, &generics, read, false))
+        }
+        (Shape::Named(read), Some(Shape::Named(written))) => {
+            let shape: NamedShape = by_contract(read, &written);
+            type_impl(
+                name,
+                &generics,
+                named_methods(name, &generics, shape, false),
+            )
+        }
+        (read, Some(written)) => {
+            let reads_as_other: bool = matches!(read, Shape::Forwarded(_));
+            let methods = |shape: Shape| match shape {
+                Shape::Forwarded(ty) => forwarded_methods(name, &generics, ty),
+                Shape::Named(shape) => named_methods(name, &generics, shape, reads_as_other),
+            };
+            type_impl(
+                name,
+                &generics,
+                methods_by_contract(methods(read), methods(written)),
+            )
+        }
+    }
 }
 
-/// The impl of an enum with `#[json_schema(repr)]`.
-fn repr_impl(
-    target: (&Ident, &Generics),
-    container: &Container,
-    variants: &[&Variant],
-) -> TokenStream2 {
+/// How a type's schema is made.
+enum Shape<'a> {
+    /// It is another type's.
+    Forwarded(&'a Type),
+    /// It has its own.
+    Named(NamedShape<'a>),
+}
+
+/// The parts of a named type's impl that depend on its shape.
+struct NamedShape<'a> {
+    /// The container's annotations.
+    container: &'a Container<'a>,
+    /// Statements ending in the type's `JsonSchema`, which may use the generator `generator`.
+    body: TokenStream2,
+    /// The same under `#[serde(flatten)]`, when the type reads differently there (an externally
+    /// tagged enum's unit variants, a newtype's field).
+    flattened_body: Option<TokenStream2>,
+    /// The `json_schema_flattened_keys` expression (the trait's default takes none).
+    flattened_keys: Option<TokenStream2>,
+    /// The `READS_ABSENT` item (the trait's default is `false`).
+    reads_absent: Option<TokenStream2>,
+}
+
+/// The items of a type's `ToJsonSchema` impl.
+struct Methods {
+    /// The hidden inherent fns of a named type.
+    inherent: TokenStream2,
+    /// The `READS_ABSENT` item, if any.
+    reads_absent: Option<TokenStream2>,
+    /// The body of `json_schema`.
+    schema: TokenStream2,
+    /// The expression of `json_schema_root`.
+    root: TokenStream2,
+    /// The expression of `json_schema_with`.
+    with: TokenStream2,
+    /// The expression of `json_schema_flattened`.
+    flattened: TokenStream2,
+    /// The `json_schema_flattened_keys` method, if any.
+    keys: TokenStream2,
+    /// The expression of `schema_id`.
+    schema_id: TokenStream2,
+}
+
+/// `written` under the serialize contract, else `read`: one expression when they are the same.
+fn picked(read: TokenStream2, written: &TokenStream2, generator: &TokenStream2) -> TokenStream2 {
+    if read.to_string() == written.to_string() {
+        return read;
+    }
+    let support: TokenStream2 = support();
+    quote! {
+        if #support::writes(#generator) { #written } else { #read }
+    }
+}
+
+/// The methods of a type of the shape `read` whose attributes have `error` only as serde writes
+/// it: they report it under the serialize contract.
+fn invalid_written(name: &Ident, generics: &Generics, read: Shape, error: &syn::Error) -> Methods {
+    let support: TokenStream2 = support();
+    let errors: Vec<TokenStream2> = error
+        .clone()
+        .into_iter()
+        .map(|error: syn::Error| {
+            let text: String = error.to_string();
+            // Every error of the reader has a code.
+            let (code, message): (u16, &str) = codes::split(&text).unwrap_or((0, &text));
+            let code: String = format!("JSRS{code:05}");
+            quote! { (#code, #message) }
+        })
+        .collect();
+    let schema: TokenStream2 =
+        quote! { #support::invalid_written::<Self>(generator, &[#(#errors),*]) };
+    let generator: TokenStream2 = quote! { generator };
+    match read {
+        Shape::Named(read) => {
+            let shape: NamedShape = NamedShape {
+                body: picked(read.body, &schema, &generator),
+                flattened_body: read
+                    .flattened_body
+                    .map(|body: TokenStream2| picked(body, &schema, &generator)),
+                ..read
+            };
+            named_methods(name, generics, shape, false)
+        }
+        Shape::Forwarded(ty) => {
+            let read: Methods = forwarded_methods(name, generics, ty);
+            let root: TokenStream2 =
+                quote! { #support::invalid_written_root::<Self>(generator, &[#(#errors),*]) };
+            Methods {
+                root: picked(read.root, &root, &quote! { &generator }),
+                with: picked(read.with, &schema, &generator),
+                flattened: picked(read.flattened, &schema, &generator),
+                ..read
+            }
+        }
+    }
+}
+
+/// One shape for a type that has a named one in both contracts. serde's keys and absent values
+/// matter only when it reads.
+fn by_contract<'a>(read: NamedShape<'a>, written: &NamedShape<'a>) -> NamedShape<'a> {
+    let generator: TokenStream2 = quote! { generator };
+    let body: TokenStream2 = as_written(read.container, read.body.clone());
+    let flattened_body: Option<TokenStream2> =
+        (read.flattened_body.is_some() || written.flattened_body.is_some()).then(|| {
+            let flattened: &TokenStream2 = read.flattened_body.as_ref().unwrap_or(&read.body);
+            picked(
+                as_written(read.container, flattened.clone()),
+                written.flattened_body.as_ref().unwrap_or(&written.body),
+                &generator,
+            )
+        });
+    NamedShape {
+        // Its `written_as_other` is `false`: `body` has done its part.
+        container: written.container,
+        body: picked(body, &written.body, &generator),
+        flattened_body,
+        ..read
+    }
+}
+
+/// The methods of a type that is another one in at least one contract.
+fn methods_by_contract(read: Methods, written: Methods) -> Methods {
+    let generator: TokenStream2 = quote! { generator };
+    let (read_inherent, written_inherent) = (read.inherent, written.inherent);
+    Methods {
+        // At most one of them is a named type's.
+        inherent: quote! { #read_inherent #written_inherent },
+        root: picked(read.root, &written.root, &quote! { &generator }),
+        with: picked(read.with, &written.with, &generator),
+        flattened: picked(read.flattened, &written.flattened, &generator),
+        ..read
+    }
+}
+
+/// The shape of the type `name` with the model `body`.
+fn type_shape<'a>(name: &Ident, body: &'a Body<'a>) -> Shape<'a> {
+    Shape::Named(match body {
+        Body::Forwarded(ty) => return Shape::Forwarded(ty),
+        Body::Newtype(newtype) => newtype_shape(name, newtype),
+        Body::ValueEnum {
+            container,
+            values,
+            spec,
+            tagged_when_buffered,
+            keys,
+        } => {
+            let buffered: Option<&EnumModel> = tagged_when_buffered.then_some(spec);
+            value_enum_shape(container, values, (spec, buffered), keys)
+        }
+        Body::Enum {
+            container,
+            spec,
+            keys,
+        } => enum_shape(container, spec, keys),
+        Body::Repr {
+            container,
+            variants,
+        } => repr_shape(container, variants),
+        Body::Object {
+            container,
+            spec,
+            keys,
+        } => object_shape(container, spec, keys.as_ref()),
+        Body::Tuple {
+            container,
+            items,
+            required,
+            omitted,
+        } => tuple_shape(container, items, *required, omitted),
+        // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
+        // object or array).
+        Body::Unit { container } => {
+            let support: TokenStream2 = support();
+            let schema: TokenStream2 = quote! {
+                #support::unit_struct_schema(generator)
+            };
+            plain_shape(container, &schema, None)
+        }
+    })
+}
+
+/// The shape of a type whose schema `schema` is the same under `#[serde(flatten)]`, but for its
+/// annotations.
+fn plain_shape<'a>(
+    container: &'a Container<'a>,
+    schema: &TokenStream2,
+    flattened_keys: Option<TokenStream2>,
+) -> NamedShape<'a> {
+    NamedShape {
+        container,
+        body: with_container(container, schema, Use::Value),
+        flattened_body: (!container.extras.flattens_alike())
+            .then(|| with_container(container, schema, Use::Flattened)),
+        flattened_keys,
+        reads_absent: None,
+    }
+}
+
+/// The shape of a struct with named fields.
+fn object_shape<'a>(
+    container: &'a Container<'a>,
+    spec: &ObjectModel,
+    keys: Option<&TakenKeys>,
+) -> NamedShape<'a> {
+    let support: TokenStream2 = support();
+    let spec: TokenStream2 = object_spec(spec);
+    let flattened_keys: TokenStream2 = keys.map_or_else(
+        || {
+            quote! {
+                #support::object_flattened_keys(
+                    visiting,
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    const { &#spec },
+                )
+            }
+        },
+        flattened_keys_literal,
+    );
+    let schema: TokenStream2 = quote! {
+        #support::object_schema(generator, const { &#spec })
+    };
+    plain_shape(container, &schema, Some(flattened_keys))
+}
+
+/// The shape of a tuple struct.
+fn tuple_shape<'a>(
+    container: &'a Container<'a>,
+    items: &[&Type],
+    required: usize,
+    omitted: &[bool],
+) -> NamedShape<'a> {
+    let support: TokenStream2 = support();
+    let items: TokenStream2 = quote! {
+        const { &[#(#support::SchemaRef::Static(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with)),*] }
+    };
+    let schema: TokenStream2 = if omitted.is_empty() {
+        quote! {
+            #support::tuple_schema(
+                generator,
+                #items,
+                #required,
+            )
+        }
+    } else {
+        quote! {
+            #support::omitting_tuple_schema(generator, #items, &[#(#omitted),*])
+        }
+    };
+    plain_shape(container, &schema, None)
+}
+
+/// The shape of an enum with `#[json_schema(repr)]`.
+fn repr_shape<'a>(container: &'a Container<'a>, variants: &[&Variant]) -> NamedShape<'a> {
     let support: TokenStream2 = support();
     let spec: TokenStream2 =
         container_spec(container).unwrap_or_else(|| quote! { #support::ContainerSpec::NONE });
@@ -247,14 +463,13 @@ fn repr_impl(
     let body: TokenStream2 = with_transform(container, schema_expr.clone(), Use::Value);
     let flattened_body: Option<TokenStream2> = (!container.extras.flattens_alike())
         .then(|| with_transform(container, schema_expr, Use::Flattened));
-    named_type_impl(
-        target,
+    NamedShape {
         container,
-        &body,
-        flattened_body.as_ref(),
-        None,
-        None,
-    )
+        body,
+        flattened_body,
+        flattened_keys: None,
+        reads_absent: None,
+    }
 }
 
 /// The constant `ContainerSpec` expression of `container`'s annotations, or `None` when it has
@@ -428,10 +643,18 @@ fn object_spec(object: &ObjectModel) -> TokenStream2 {
             }
         }
     });
-    let field_specs: Vec<TokenStream2> = object
-        .fields
-        .iter()
-        .map(field_spec)
+    let tag = object.tag.iter().map(|tag: &StructTag| {
+        let (key, name): (&LitStr, &LitStr) = (&tag.key, &tag.name);
+        quote! {
+            #support::FieldSpec {
+                key: #key,
+                constant: ::core::option::Option::Some(#name),
+                ..#support::FieldSpec::BLANK
+            }
+        }
+    });
+    let field_specs: Vec<TokenStream2> = tag
+        .chain(object.fields.iter().map(field_spec))
         .chain(written)
         .collect();
     let flattens: Vec<TokenStream2> = object
@@ -439,10 +662,15 @@ fn object_spec(object: &ObjectModel) -> TokenStream2 {
         .iter()
         .map(|flatten| {
             let (field_name, ty): (&str, &Type) = (&flatten.field, &flatten.ty);
+            let schema: TokenStream2 = if flatten.omitted {
+                quote! { #support::omitted_flattened::<#ty> }
+            } else {
+                quote! { <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened }
+            };
             quote! {
                 #support::FlattenSpec {
                     field: #field_name,
-                    schema: #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
+                    schema: #support::SchemaRef::Static(#schema),
                     keys: #support::KeysRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys),
                 }
             }
@@ -456,6 +684,23 @@ fn object_spec(object: &ObjectModel) -> TokenStream2 {
             flattens: &[#(#flattens),*],
             denies: #denies,
         }
+    }
+}
+
+/// The `TransformFn` of a field's `#[json_schema(transform = expr)]`.
+fn transform_fn(expr: &syn::Expr) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    quote! {
+        (|
+            __json_schema_rs_generator: &mut __json_schema_rs::SchemaGenerator,
+            __json_schema_rs_schema: __json_schema_rs::JsonSchema,
+        | -> __json_schema_rs::JsonSchema {
+            #support::transformed(
+                __json_schema_rs_generator,
+                __json_schema_rs_schema,
+                &mut (#expr),
+            )
+        }) as #support::TransformFn
     }
 }
 
@@ -501,6 +746,18 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
             "aliases",
             (!aliases.is_empty()).then(|| quote! { &[#(#aliases),*] }),
         ),
+        (
+            "omitted",
+            match field.omitted {
+                Omitted::Never => None,
+                Omitted::Sometimes => Some(quote! { #support::Omitted::Sometimes }),
+                Omitted::WhenNone => Some(quote! { #support::Omitted::WhenNone }),
+            },
+        ),
+        (
+            "explicit_option",
+            field.explicit_option.then(|| quote! { true }),
+        ),
         ("doc", (!doc.is_empty()).then(|| quote! { &[#(#doc),*] })),
         ("minimum", some(field.minimum.map(number_literal_tokens))),
         ("maximum", some(field.maximum.map(number_literal_tokens))),
@@ -530,20 +787,7 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
         ("extras", some(extras(&field.extras, Use::Value))),
         (
             "transform",
-            field.transform.as_ref().map(|expr: &syn::Expr| {
-                quote! {
-                    Some((|
-                        __json_schema_rs_generator: &mut __json_schema_rs::SchemaGenerator,
-                        __json_schema_rs_schema: __json_schema_rs::JsonSchema,
-                    | -> __json_schema_rs::JsonSchema {
-                        #support::transformed(
-                            __json_schema_rs_generator,
-                            __json_schema_rs_schema,
-                            &mut (#expr),
-                        )
-                    }) as #support::TransformFn)
-                }
-            }),
+            some(field.transform.as_ref().map(transform_fn)),
         ),
     ]);
     quote! {
@@ -558,14 +802,11 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
     }
 }
 
-/// Expand `ToJsonSchema` for a newtype (`struct Name(T);`) or a `transparent` struct: `T`'s
+/// The shape of a newtype (`struct Name(T);`) or a `transparent` struct: `T`'s
 /// schema with the container's constraint keywords and annotations. The newtype is a named
 /// type, in `$defs` like a struct. serde reads an absent key as the field's type does only for
 /// a `transparent` struct: a newtype struct is an error there.
-fn expand_newtype_to_json_schema(
-    (name, generics): (&Ident, &Generics),
-    newtype: &NewtypeModel,
-) -> TokenStream2 {
+fn newtype_shape<'a>(name: &Ident, newtype: &'a NewtypeModel<'a>) -> NamedShape<'a> {
     let ty: &Type = newtype.ty;
     let support: TokenStream2 = support();
     let some = |value: Option<TokenStream2>| value.map(|value| quote! { Some(#value) });
@@ -630,14 +871,13 @@ fn expand_newtype_to_json_schema(
             #support::KeysRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys),
         )
     };
-    named_type_impl(
-        (name, generics),
-        &newtype.container,
-        &body,
-        Some(&flattened_body),
-        Some(&flattened_keys),
-        newtype.transparent.then(|| reads_absent_const(ty)).as_ref(),
-    )
+    NamedShape {
+        container: &newtype.container,
+        body,
+        flattened_body: Some(flattened_body),
+        flattened_keys: Some(flattened_keys),
+        reads_absent: newtype.transparent.then(|| reads_absent_const(ty)),
+    }
 }
 
 /// `schema_expr` (a `JsonSchema` expression) with the container's `$id`, `title`,
@@ -724,60 +964,27 @@ fn reads_absent_const(ty: &Type) -> TokenStream2 {
     }
 }
 
-/// The impl of a type serde reads as another type `ty`: every item is `ty`'s, so the type
+/// The methods of a type serde reads (or writes) as another type `ty`: every item is `ty`'s, so the type
 /// has exactly `ty`'s schema and shares its `$defs` entry. Only a type that holds itself with no
 /// named type on the way has an entry of its own (`derive_support::forwarded_schema`).
-fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2 {
+fn forwarded_methods(name: &Ident, generics: &Generics, ty: &Type) -> Methods {
     let support: TokenStream2 = support();
     let name_expr: TokenStream2 = preferred_name(name, generics, None);
-    let reads_absent: TokenStream2 = reads_absent_const(ty);
-    let declare: TokenStream2 = declare_site(name);
-    let root: TokenStream2 = checked_root(
-        name,
-        quote! {
-            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_root(generator)
-        },
-    );
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    quote! {
-        #[allow(deprecated)]
-        impl #impl_generics __json_schema_rs::ToJsonSchema for #name #ty_generics #where_clause {
-            #reads_absent
-
-            fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
-                #support::standalone_schema::<#ty>()
-            }
-
-            fn json_schema_root(
-                generator: __json_schema_rs::SchemaGenerator,
-            ) -> __json_schema_rs::GeneratedSchemaResult {
-                #root
-            }
-
-            fn json_schema_with(
-                generator: &mut __json_schema_rs::SchemaGenerator,
-            ) -> __json_schema_rs::JsonSchema {
-                #declare
-                #support::forwarded_schema::<Self, #ty>(generator, #name_expr)
-            }
-
-            fn json_schema_flattened(
-                generator: &mut __json_schema_rs::SchemaGenerator,
-            ) -> __json_schema_rs::JsonSchema {
-                #declare
-                #support::forwarded_flattened::<Self, #ty>(generator)
-            }
-
+    Methods {
+        inherent: TokenStream2::new(),
+        reads_absent: Some(reads_absent_const(ty)),
+        schema: quote! { #support::standalone_schema::<#ty>() },
+        root: quote! { <#ty as __json_schema_rs::ToJsonSchema>::json_schema_root(generator) },
+        with: quote! { #support::forwarded_schema::<Self, #ty>(generator, #name_expr) },
+        flattened: quote! { #support::forwarded_flattened::<Self, #ty>(generator) },
+        keys: quote! {
             fn json_schema_flattened_keys(
                 visiting: &mut #support::KeyWalk,
             ) -> #support::FlattenedKeys {
                 #support::forwarded_flattened_keys::<Self, #ty>(visiting)
             }
-
-            fn schema_id() -> &'static str {
-                <#ty as __json_schema_rs::ToJsonSchema>::schema_id()
-            }
-        }
+        },
+        schema_id: quote! { <#ty as __json_schema_rs::ToJsonSchema>::schema_id() },
     }
 }
 
@@ -902,9 +1109,9 @@ fn preferred_name(name: &Ident, generics: &Generics, rename: Option<&str>) -> To
 }
 
 /// `body`, whose schema stays open when serde writes the type as another one.
-fn as_written(container: &Container, body: &TokenStream2) -> TokenStream2 {
+fn as_written(container: &Container, body: TokenStream2) -> TokenStream2 {
     if !container.written_as_other {
-        return body.clone();
+        return body;
     }
     let support: TokenStream2 = support();
     quote! {
@@ -914,34 +1121,35 @@ fn as_written(container: &Container, body: &TokenStream2) -> TokenStream2 {
     }
 }
 
-/// Emits the `ToJsonSchema` impl for a named type (derived struct or enum) whose schema body
-/// is `body`, statements ending in a `JsonSchema` that may use the generator `generator`.
+/// The methods of a named type (derived struct or enum) of the shape `shape`.
 ///
 /// The body lives in a hidden inherent fn so it is written once: `json_schema_with` registers
 /// it in the generator's `$defs` and returns a `$ref`; `json_schema` builds it as the root
 /// through `json_schema_root` (the generator adds `$schema`); `json_schema_flattened` inlines it
-/// (without `$id`) for `#[serde(flatten)]`, or inlines `flattened_body` when the type reads differently
-/// there (an externally tagged enum's unit variants, a newtype's field). The type's identity in the generator is
-/// its full path (`module_path!()` expands where the type is defined), so same-name types from
-/// different modules get separate `$defs` entries. `flattened_keys`, when given, is the
-/// `json_schema_flattened_keys` expression (the trait's default takes none). `reads_absent`,
-/// when given, is the `READS_ABSENT` item (the trait's default is `false`).
+/// (without `$id`) for `#[serde(flatten)]`, or inlines the shape's flattened body. The type's
+/// identity in the generator is its full path (`module_path!()` expands where the type is
+/// defined), so same-name types from different modules get separate `$defs` entries.
 ///
 /// A type with `id` is its own schema resource, built through the generator's resource
 /// methods so it carries the `$defs` its refs need and refers to itself as `#`. One with
 /// `inline` is written where it is used, with no `$defs` entry.
-fn named_type_impl(
-    (name, generics): (&Ident, &Generics),
-    container: &Container,
-    body: &TokenStream2,
-    flattened_body: Option<&TokenStream2>,
-    flattened_keys: Option<&TokenStream2>,
-    reads_absent: Option<&TokenStream2>,
-) -> TokenStream2 {
+fn named_methods(
+    name: &Ident,
+    generics: &Generics,
+    shape: NamedShape,
+    reads_as_other: bool,
+) -> Methods {
     let support: TokenStream2 = support();
+    let NamedShape {
+        container,
+        body,
+        flattened_body,
+        flattened_keys,
+        reads_absent,
+    } = shape;
     let body: TokenStream2 = as_written(container, body);
     let flattened_body: Option<TokenStream2> =
-        flattened_body.map(|body: &TokenStream2| as_written(container, body));
+        flattened_body.map(|body: TokenStream2| as_written(container, body));
     let name_expr: TokenStream2 = preferred_name(name, generics, container.rename.as_deref());
     let resource_id: TokenStream2 = container.id.as_deref().map_or_else(
         || quote! { None },
@@ -964,33 +1172,21 @@ fn named_type_impl(
         ),
         None => (quote! {}, quote! { Self::__json_schema_rs_body }),
     };
-    let keys_fn: TokenStream2 = flattened_keys_fn(flattened_keys);
-    let declare: TokenStream2 = declare_site(name);
-    let root: TokenStream2 = checked_root(
-        name,
-        quote! {
-            #support::named_root(
-                generator,
-                <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                #name_expr,
-                #resource_id,
-                Self::__json_schema_rs_body,
-            )
-        },
-    );
-    let (schema, flattened): (TokenStream2, TokenStream2) =
-        use_calls(container.inline, &name_expr, &resource_id);
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let schema_id: TokenStream2 = if per_instantiation(generics) {
         quote! { ::core::any::type_name::<Self>() }
     } else {
         let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
         quote! { ::core::concat!(::core::module_path!(), "::", #name_lit) }
     };
-    quote! {
-        // A deprecated type is still described, as serde's derive reads and writes it.
-        #[allow(deprecated)]
-        impl #impl_generics #name #ty_generics #where_clause {
+    let id: TokenStream2 = if reads_as_other {
+        schema_id.clone()
+    } else {
+        quote! { <Self as __json_schema_rs::ToJsonSchema>::schema_id() }
+    };
+    let (with, flattened): (TokenStream2, TokenStream2) =
+        use_calls(container.inline, &id, &name_expr, &resource_id);
+    Methods {
+        inherent: quote! {
             #[doc(hidden)]
             fn __json_schema_rs_body(
                 generator: &mut __json_schema_rs::SchemaGenerator,
@@ -999,14 +1195,66 @@ fn named_type_impl(
             }
 
             #flattened_fn
+        },
+        reads_absent,
+        schema: quote! { #support::root_json_schema::<Self>() },
+        root: quote! {
+            #support::named_root(
+                generator,
+                #id,
+                #name_expr,
+                #resource_id,
+                Self::__json_schema_rs_body,
+            )
+        },
+        with,
+        flattened: quote! {
+            #flattened(
+                generator,
+                #id,
+                #name_expr,
+                #flattened_path,
+                <Self as __json_schema_rs::ToJsonSchema>::json_schema_with,
+            )
+        },
+        keys: flattened_keys_fn(flattened_keys.as_ref()),
+        schema_id,
+    }
+}
+
+/// The impls of the type `name` with the items `methods`.
+fn type_impl(name: &Ident, generics: &Generics, methods: Methods) -> TokenStream2 {
+    let Methods {
+        inherent,
+        reads_absent,
+        schema,
+        root,
+        with,
+        flattened,
+        keys,
+        schema_id,
+    } = methods;
+    let declare: TokenStream2 = declare_site(name);
+    let root: TokenStream2 = checked_root(name, root);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let inherent: Option<TokenStream2> = (!inherent.is_empty()).then(|| {
+        // A deprecated type is still described, as serde's derive reads and writes it.
+        quote! {
+            #[allow(deprecated)]
+            impl #impl_generics #name #ty_generics #where_clause {
+                #inherent
+            }
         }
+    });
+    quote! {
+        #inherent
 
         #[allow(deprecated)]
         impl #impl_generics __json_schema_rs::ToJsonSchema for #name #ty_generics #where_clause {
             #reads_absent
 
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
-                #support::root_json_schema::<Self>()
+                #schema
             }
 
             fn json_schema_root(
@@ -1019,23 +1267,17 @@ fn named_type_impl(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
                 #declare
-                #schema
+                #with
             }
 
             fn json_schema_flattened(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
                 #declare
-                #flattened(
-                    generator,
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    #flattened_path,
-                    <Self as __json_schema_rs::ToJsonSchema>::json_schema_with,
-                )
+                #flattened
             }
 
-            #keys_fn
+            #keys
 
             fn schema_id() -> &'static str {
                 #schema_id
@@ -1048,6 +1290,7 @@ fn named_type_impl(
 /// `json_schema_flattened` calls. Written in place when `inline`, else a `$defs` entry.
 fn use_calls(
     inline: bool,
+    id: &TokenStream2,
     name_expr: &TokenStream2,
     resource_id: &TokenStream2,
 ) -> (TokenStream2, TokenStream2) {
@@ -1057,7 +1300,7 @@ fn use_calls(
             quote! {
                 #support::inlined_schema(
                     generator,
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #id,
                     #name_expr,
                     Self::__json_schema_rs_body,
                 )
@@ -1069,7 +1312,7 @@ fn use_calls(
             quote! {
                 #support::named_schema(
                     generator,
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #id,
                     #name_expr,
                     #resource_id,
                     Self::__json_schema_rs_body,
@@ -1096,44 +1339,38 @@ fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
     })
 }
 
-/// Expand `ToJsonSchema` for an enum that is not a value enum: described variant by variant by
+/// The shape of an enum that is not a value enum: described variant by variant by
 /// the library's `enum_schema`, under serde's representation: external, internal (`tag`),
 /// adjacent (`tag` and `content`) or untagged, with `#[serde(untagged)]` variants after the
 /// tagged ones.
-fn expand_enum_to_json_schema(
-    target: (&Ident, &Generics),
-    container: &Container,
+fn enum_shape<'a>(
+    container: &'a Container<'a>,
     spec: &EnumModel,
     keys: &EnumKeys,
-) -> TokenStream2 {
+) -> NamedShape<'a> {
     let flattened_keys: TokenStream2 = enum_flattened_keys_expr(keys);
     let body: TokenStream2 = enum_spec_body(spec, false);
     // Under `#[serde(flatten)]` an externally tagged unit variant is its key with a `null`
     // value.
-    let flattened: Option<TokenStream2> = Some(with_container(
+    let flattened: TokenStream2 =
+        with_container(container, &enum_spec_body(spec, true), Use::Flattened);
+    NamedShape {
         container,
-        &enum_spec_body(spec, true),
-        Use::Flattened,
-    ));
-    named_type_impl(
-        target,
-        container,
-        &with_container(container, &body, Use::Value),
-        flattened.as_ref(),
-        Some(&flattened_keys),
-        None,
-    )
+        body: with_container(container, &body, Use::Value),
+        flattened_body: Some(flattened),
+        flattened_keys: Some(flattened_keys),
+        reads_absent: None,
+    }
 }
 
-/// Expand `ToJsonSchema` for a value enum (all unit, externally tagged): its values
+/// The shape of a value enum (all unit, externally tagged): its values
 /// (`value_enum_schema`), and read from a buffered copy the tagged form `buffered`, if any.
-fn expand_value_enum(
-    target: (&Ident, &Generics),
-    container: &Container,
+fn value_enum_shape<'a>(
+    container: &'a Container<'a>,
     values: &[EnumValue],
     (spec, buffered): (&EnumModel, Option<&EnumModel>),
     keys: &EnumKeys,
-) -> TokenStream2 {
+) -> NamedShape<'a> {
     let support: TokenStream2 = support();
     let flattened_keys: TokenStream2 = enum_flattened_keys_expr(keys);
     let container_expr: TokenStream2 = container_spec(container).map_or_else(
@@ -1170,14 +1407,13 @@ fn expand_value_enum(
     );
     // Under `#[serde(flatten)]` serde reads a unit variant as its key with a `null` value.
     let flattened: TokenStream2 = enum_spec_body(spec, true);
-    named_type_impl(
-        target,
+    NamedShape {
         container,
-        &body,
-        Some(&with_container(container, &flattened, Use::Flattened)),
-        Some(&flattened_keys),
-        None,
-    )
+        body,
+        flattened_body: Some(with_container(container, &flattened, Use::Flattened)),
+        flattened_keys: Some(flattened_keys),
+        reads_absent: None,
+    }
 }
 
 /// The `json_schema_flattened_keys` expression of an enum: the constant keys it takes, or,
@@ -1318,13 +1554,29 @@ fn variant_spec(variant: &VariantModel) -> TokenStream2 {
                 }
             }
         }
-        VariantShape::Tuple { items, required } => {
+        VariantShape::Tuple {
+            items,
+            required,
+            omitted,
+        } => {
             let items = items.iter().map(|ty: &TypeRef| -> &Type { ty });
-            quote! {
-            #support::VariantShape::Tuple {
-                items: &[#(#support::SchemaRef::Static(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with)),*],
-                required: #required,
-            }
+            let items: TokenStream2 = quote! {
+                &[#(#support::SchemaRef::Static(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with)),*]
+            };
+            if omitted.is_empty() {
+                quote! {
+                    #support::VariantShape::Tuple {
+                        items: #items,
+                        required: #required,
+                    }
+                }
+            } else {
+                quote! {
+                    #support::VariantShape::OmittingTuple {
+                        items: #items,
+                        omitted: &[#(#omitted),*],
+                    }
+                }
             }
         }
         VariantShape::Struct(object) => {
@@ -2442,7 +2694,7 @@ mod tests {
         let input: DeriveInput = syn::parse_str(source).expect("derive input");
         let model: json_schema_rs_reverse_core::model::TypeModel =
             json_schema_rs_reverse_core::reader::read_model(&input).expect("bounds");
-        let generics: syn::Generics = super::bounded_generics(model.generics, &model.bound);
+        let generics: syn::Generics = super::bounded_generics(model.generics, &[&model.bound]);
         generics
             .where_clause
             .map_or_else(String::new, |clause: syn::WhereClause| {

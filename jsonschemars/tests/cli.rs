@@ -10985,19 +10985,33 @@ fn cli_generate_json_schema_writes_output_file() {
 /// Every `--rcgs-*` setting reaches the generator: the output equals the library's with the
 /// same settings.
 #[test]
+#[expect(clippy::too_many_lines, reason = "one case per setting")]
 fn cli_generate_json_schema_settings_match_the_library() {
     use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
     use json_schema_rs::{
-        AdditionalProperties, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings,
-        RustSource, TargetDialect, rust_to_json_schema,
+        AdditionalProperties, Contract, FromRustOptions, MetaSchema, NumberFormats,
+        ReverseCodeGenSettings, RustSource, TargetDialect, rust_to_json_schema,
     };
     let root: PathBuf = repo_root();
     let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
         .expect("reads the example");
     let text: String = format!(
-        "{text}\n#[derive(ToJsonSchema)]\n#[serde(untagged)]\nenum Either {{ Number(u8), Text(String) }}\n"
+        "{text}\n#[derive(ToJsonSchema)]\n#[serde(untagged)]\nenum Either {{ Number(u8), Text(String) }}\n\
+         #[derive(ToJsonSchema)]\nstruct Event {{ #[serde(default)] id: u8 }}\n"
     );
-    let cases: [(&[&str], ReverseCodeGenSettings); 7] = [
+    let cases: [(&[&str], ReverseCodeGenSettings); 9] = [
+        (
+            &["--root", "Event", "--rcgs-contract", "serialize"],
+            ReverseCodeGenSettings::builder()
+                .contract(Contract::Serialize)
+                .build(),
+        ),
+        (
+            &["--root", "Event", "--rcgs-contract", "deserialize"],
+            ReverseCodeGenSettings::builder()
+                .contract(Contract::Deserialize)
+                .build(),
+        ),
         (
             &["--rcgs-additional-properties", "deny"],
             ReverseCodeGenSettings::builder()
@@ -11070,7 +11084,7 @@ fn cli_generate_json_schema_settings_match_the_library() {
     ];
     for (args, settings) in cases {
         let options: FromRustOptions<'_> = FromRustOptions {
-            root: args.contains(&"Either").then_some("Either"),
+            root: args.strip_prefix(&["--root"]).map(|rest: &[&str]| rest[0]),
             settings,
         };
         let generated = rust_to_json_schema(&RustSource::new(&text), &options)

@@ -291,6 +291,8 @@ It prints a 2020-12 schema that follows the serde attributes: `hostName` with it
 `description`, `port` with `minimum` 1 and `maximum` 65535, and only `hostName` and `port` required.
 It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them,
 and the setting [`additional_properties`](#reject-unknown-keys) does so for every type.
+It describes what serde reads; the setting [`contract`](#describe-what-serde-writes) switches to what serde
+writes.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft (draft 0 to 2020-12) or OpenAPI.
 Transforms post-process the output, as schemars' do: `settings.transforms.push(Box::new(RemoveRefSiblings))`
 rewrites the whole document, `#[json_schema(transform = add_x)]` one type or field. The built-ins are in
@@ -317,6 +319,35 @@ struct Length(u8);
 `ReverseCodeGenSettings::inline_subschemas` inlines every type, and `untagged_enum_variant_titles` gives each
 branch of an untagged enum its variant's name as `title`.
 
+#### Describe what serde writes
+
+`contract: Some(Contract::Serialize)` describes the JSON `Serialize` writes, for an API's responses for example.
+The default, `Contract::Deserialize`, describes what `Deserialize` reads. A type needs no change for either:
+
+```rust
+use json_schema_rs::{Contract, ReverseCodeGenSettings, SchemaGenerator};
+
+let settings = ReverseCodeGenSettings::builder()
+    .contract(Contract::Serialize)
+    .build();
+let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
+```
+
+| | `Deserialize` | `Serialize` |
+|---|---|---|
+| Names | `rename(deserialize = ..)` and every `alias` | `rename(serialize = ..)` |
+| Left out | `skip`, `skip_deserializing` | `skip`, `skip_serializing` |
+| Optional | An `Option`, or a field with a `default` | Only a field with `skip_serializing_if` |
+| Another type's JSON | `from`, `try_from` | `into` |
+
+- A field with `deserialize_with` or `serialize_with` has its type's schema in both. Say what the function reads or
+  writes with `#[json_schema(with = "Type")]`; `#[json_schema(...)]` applies in both contracts.
+- `skip_serializing_if = "Option::is_none"` also drops `null` from the field's schema, as it is never written.
+- An `f32` or `f64` is a `number`, but serde_json writes NaN and infinities as `null`.
+- A hand-written `ToJsonSchema` gives the same schema in both, unless it implements `json_schema_with` and passes
+  its generator on.
+- The derive needs `ToJsonSchema` on the `into` type, and on the type of a `skip_deserializing` field.
+
 #### Reject unknown keys
 
 `additional_properties: Some(AdditionalProperties::Deny)` closes the object of every derived struct and
@@ -332,13 +363,13 @@ let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
 ```
 
 - The schema accepts everything serde writes for the type. The exception is a type written in another shape
-  than it is read (`into`, `from` without `into`, `serialize_with`): the schema describes what serde reads,
+  than it is read (`into`, `from` without `into`, `serialize_with`): the default contract describes what serde reads,
   also where such a type is a variant of an untagged enum or a flattened `Option`. A key serde writes but does
   not read (a `skip_deserializing` field) is accepted with any value.
 - A struct with `#[serde(flatten)]` is closed once, over its own keys and those of its parts.
 - Maps stay open. So does an object that flattens a map, a type with a hand-written `ToJsonSchema`, or a type
   that does not say which keys it writes: `#[serde(into = "...")]`, or an enum with a variant serde writes but
-  does not read, or writes under another name.
+  does not read, or writes under another name. Under `Contract::Serialize` the last two are closed.
 - A unit variant of an internally tagged enum stays open, as with `deny_unknown_fields`.
 - The setting leaves a hand-written `ToJsonSchema` as it is. To keep one derived type open, write
   `#[json_schema(extend("additionalProperties" = true))]` on it. An `extend` that replaces the keys
@@ -420,7 +451,8 @@ jsonschemars lint schema.json --allow unknown-keyword --allow unreachable-defini
 compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
 parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
 `--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`,
-`--rcgs-untagged-enum-variant-titles`, `--rcgs-additional-properties`, `--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
+`--rcgs-untagged-enum-variant-titles`, `--rcgs-additional-properties`, `--rcgs-contract`,
+`--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
 way rustc shows one:
 
 ```text
