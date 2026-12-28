@@ -234,10 +234,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-That happens where a type validates what it reads: `TryFrom<serde_json::Value>`, `Validated<T>`, and the
-`Deserialize` of constrained newtypes and unions. A struct's plain `Deserialize` validates nothing, so it
-changes only its newtype and union fields; use `Validated<T>`. `validate(&self)` checks the value as it is
-([details](DESIGN.md#changing-what-a-generated-type-reads)).
+Read with `TryFrom<serde_json::Value>` or `Validated<T>` to get the changes. A plain `serde_json::from_str` or
+`from_value` never changes a value: it checks only what it checks without these settings. `validate(&self)`
+checks the value as it is. A root that is a type alias (`pub type Root = Option<RootInner>`) has no `TryFrom`, so
+no changes ([details](DESIGN.md#changing-what-a-generated-type-reads)).
 
 ### OpenAPI input
 

@@ -528,20 +528,20 @@ fn generate_args(command: Command) -> Command {
                 .long("cgs-coerce-types")
                 .value_name("MODE")
                 .value_parser(["scalars", "arrays"])
-                .help("Codegen Settings: a generated type that validates what it reads (TryFrom<serde_json::Value>, Validated, a constrained newtype or a union) first converts each value to a type its schema asks for, as `validate --coerce-types` does; needs --cgs-self-validating true (default: off)"),
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first convert each value to a type its schema asks for, as `validate --coerce-types` does (a plain from_str or from_value never changes a value); needs --cgs-self-validating true (default: off)"),
         )
         .arg(
             Arg::new("cgs-remove-additional")
                 .long("cgs-remove-additional")
                 .value_name("MODE")
                 .value_parser(["disallowed", "undeclared"])
-                .help("Codegen Settings: a generated type that validates what it reads first removes the members its schema forbids, as `validate --remove-additional` does; needs --cgs-self-validating true (default: off)"),
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first remove members, as `validate --remove-additional` does (a plain from_str or from_value never changes a value): disallowed = those its schema forbids; undeclared = also those no properties or patternProperties declares; needs --cgs-self-validating true (default: off)"),
         )
         .arg(
             Arg::new("cgs-apply-defaults")
                 .long("cgs-apply-defaults")
                 .action(clap::ArgAction::SetTrue)
-                .help("Codegen Settings: a generated type that validates what it reads first inserts the `default` of every missing property, as `validate --apply-defaults` does; needs --cgs-self-validating true (default: off)"),
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first insert the `default` of every missing property, as `validate --apply-defaults` does (a plain from_str or from_value never changes a value); needs --cgs-self-validating true (default: off)"),
         )
         .arg(
             Arg::new("cgs-derive")

@@ -4075,7 +4075,8 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 names; `--cgs-coerce-types`, `--cgs-remove-additional`, `--cgs-apply-defaults`) make generated types change
 a value before they validate it, by the rules of
 [`validate_mut`](#changing-the-instance-validate_mut). All are off by default, and then the output is what
-it is without them. On, the static ends in `.changing(..)` and newtypes come from `changing_newtypes!`:
+it is without them. On, the static ends in `.changing(..)`, and `newtypes_from_json!` gives the constrained
+newtypes the `TryFrom<serde_json::Value>` that every other validated type has:
 
 ```rust
 // coerce_types = Scalars
@@ -4083,35 +4084,45 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
 .changing(Some(json_schema_rs::CoerceTypes::Scalars), None, false);
 ```
 
-- **Same code, same result.** The static's compiled schema runs `validate_mut`'s own walk at the entry of
-  the type being read, then validates the changed value, then reads it. A root type gives `validate_mut`'s
-  verdict, value and errors. Checked by `code_gen/mutation_check_tests.rs` over the official test suite and
-  the benchmark fixtures, and on compiled types by `json_schema_rs_macro/tests/macro_changing_values.rs`.
-- **Where it happens: at every entry that validates what it reads.** `TryFrom<Value>`, `Validated<T>`, and
-  the `Deserialize` of newtypes and unions. A plain struct `Deserialize` validates nothing and so changes
-  nothing itself; its newtype and union fields, which validate alone, change alone.
-- **Once, at the outermost type.** The types inside read their values [trusted](#each-value-validated-once-per-entry-point),
-  which skips changing as it skips checking. Changing again per level would coerce and fill inserted
-  defaults, which `validate_mut` leaves whole.
+- **Only `TryFrom<serde_json::Value>` and `Validated<T>` change a value**, for structs, enums, unions and
+  newtypes. A plain `Deserialize` never does: it checks exactly what it checks without the settings. A type's
+  `Deserialize` runs wherever the type is a field, a `$defs` type or a variant, and does not know what holds it.
+  Changing there would break the rules of `validate_mut`: a newtype in a branch of an `anyOf` would coerce `"5"`,
+  where nothing inside a branch may change; `""` for an optional `["integer", "null"]` property would meet the
+  newtype, which cannot hold the `null` it becomes. It would also buffer every newtype as a `Value`, which loses
+  line and column in errors and needs a self-describing format.
+- **Once, by the whole schema of the type being read.** The types inside read their values
+  [trusted](#each-value-validated-once-per-entry-point) and as they are. Changing again per level would coerce
+  and fill inserted defaults, which `validate_mut` leaves whole.
+- **`validate_mut`'s own walk.** The static's compiled schema changes the value at the entry of the type, then
+  validates it, then reads it. A root type that validates as its own schema gives `validate_mut`'s verdict, value
+  and errors. A root that only wraps `allOf` or `$ref` validates as the schemas it names, with these settings off
+  too. So it can report one error twice, or with a keyword location that starts at the named schema; and with a
+  `$dynamicRef` below, the root's resource is not in the dynamic scope, so its verdict can differ. Checked by
+  `code_gen/mutation_check_tests.rs` over the official test suite and the benchmark fixtures, and on compiled
+  types by `json_schema_rs_macro/tests/macro_changing_values.rs`.
+- **An alias gets no changes.** A nullable root (`pub type Root = Option<RootInner>;`) and a root that is a plain
+  scalar or `Value` (`pub type Root = String;`) have no `TryFrom` of their own to change a value in. The inner type
+  of a nullable root has one.
 - **Unions change as a whole, before a variant is chosen**, by the schema holding the `anyOf` / `oneOf`.
   Nothing inside a branch changes a value, as in `validate_mut`. A one-entry `anyOf` / `oneOf` flattened
   into its type (`flatten_single_entry_combinators`) therefore keeps the schema around it as target.
 - **`validate(&self)`, builders and `TryFrom` a newtype's inner type only validate.** They have a value to
   judge, not one to read, and a Rust `u8` already has a type the schema takes.
-- **`schema_defaults` is separate.** `Default` is the schema's `default` as written (read trusted, through
-  `changing_schema_default!`); `<field>_or_default()` still covers a value read without `apply_defaults`.
+- **`schema_defaults` is separate.** `Default` is the schema's `default` as written; `<field>_or_default()` still
+  covers a value read without `apply_defaults`.
 - **Typed formats** change and validate as JSON strings, then parse. **`additionalProperties: false`**:
   removed members never reach serde's `deny_unknown_fields`. **`readOnly` / `writeOnly`** play no part.
 - **What the Rust type cannot hold is a read error** (`TypeValidationError::Json`), as for the same value
-  written without coercion: `"99999999999999999999"` becomes an integer past `i64`. A newtype read alone
-  also cannot hold the `null` that `""` becomes under `["integer", "null"]`: the `Option` is its field's.
-  The type holding the field, read with `TryFrom` or `Validated<T>`, can.
+  written without coercion: `"99999999999999999999"` becomes an integer past `i64`. So is the `null` that
+  `""` becomes under `["integer", "null"]` when the property's newtype is read alone: the `Option` is its
+  field's.
 - **Two types whose nested `default`s differ stay apart** under `apply_defaults`, and the embedded documents
   keep the `default`s of the positions validation reads; otherwise both ignore them.
 - **Without `self_validating` the settings are an error** (`JSRS03045`), also with constrained newtypes on:
   only the newtypes could act, and the rest would be silently unchanged.
 - Rejected: a second, changing validator beside the static (it would compile every schema twice), and
-  changing in every struct's `Deserialize` (it runs at each nesting level and buffers plain reads).
+  changing in `Deserialize`, of every type or of the newtypes and unions alone (above).
 
 #### Embedded runtime
 
