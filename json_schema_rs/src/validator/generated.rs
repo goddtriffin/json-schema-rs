@@ -50,11 +50,19 @@
 //! unions of one loop is on that loop too, so it is marked. An unmarked union outside the loop is
 //! never on the stack: the first marked union under it starts the stack, buffering the value
 //! when the unmarked union gave it no address.
+//!
+//! # Changing values
+//!
+//! With [`TypeValidators::changing`], a value read untrusted is changed by the rules of
+//! [`CompiledSchema::validate_mut`] before it is validated, at the entry of the type reading it.
+//! What that type holds is then read trusted, so nothing is changed twice. The newtypes and
+//! `Default` impls of such types are in [`generated_mutate`](crate::generated_mutate).
 
 #[cfg(feature = "codegen")]
 use super::compiled::LocatedEntries;
 use super::compiled::{CompiledEntries, Keyword, NodeId, Union};
 use super::eval::{UnionChoices, union_address};
+use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
 use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_any_union_value, take_union_value};
 use super::{CompileErrors, CompiledSchema, SchemaError, ValidationError};
 use crate::error_list::ErrorList;
@@ -161,7 +169,7 @@ fn trusted() -> bool {
 }
 
 /// Runs `read` inside a trusted scope: the deserialization of a value that passed validation.
-fn read_trusted<R>(read: impl FnOnce() -> R) -> R {
+pub(crate) fn read_trusted<R>(read: impl FnOnce() -> R) -> R {
     /// Leaves the scope when dropped, also when `read` panics.
     struct Scope;
 
@@ -314,7 +322,10 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
         {
             return T::read_variant(position, deserializer);
         }
-        let value: Value = Value::deserialize(deserializer)?;
+        let mut value: Value = Value::deserialize(deserializer)?;
+        self.validators
+            .change_union(self.union, &mut value)
+            .map_err(D::Error::custom)?;
         self.validators
             .read_union(
                 self.kind,
@@ -377,7 +388,10 @@ impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
                 return reading.enter(|| T::read_variant(position, deserializer));
             }
         }
-        let value: Value = Value::deserialize(deserializer)?;
+        let mut value: Value = Value::deserialize(deserializer)?;
+        this.validators
+            .change_union(this.union, &mut value)
+            .map_err(D::Error::custom)?;
         let read: usize = std::ptr::from_ref(&value).addr();
         let reading: Reading = Reading {
             union,
@@ -609,6 +623,7 @@ pub struct TypeValidators<'a> {
     settings: Option<DialectSettings>,
     documents: &'a [EmbeddedDocument<'a>],
     types: &'a [&'a [&'a str]],
+    mutations: Mutations,
     compiled: OnceLock<Compiled>,
 }
 
@@ -618,6 +633,7 @@ impl fmt::Debug for TypeValidators<'_> {
             .field("settings", &self.settings)
             .field("documents", &self.documents)
             .field("types", &self.types)
+            .field("mutations", &self.mutations)
             .field("compiled", &self.compiled.get().map(Result::is_ok))
             .finish()
     }
@@ -638,8 +654,65 @@ impl<'a> TypeValidators<'a> {
             settings,
             documents,
             types,
+            mutations: Mutations {
+                coerce_types: None,
+                remove_additional: None,
+                apply_defaults: false,
+            },
             compiled: OnceLock::new(),
         }
+    }
+
+    /// These validators, changing each value they read before they validate it, by the rules of
+    /// [`CompiledSchema::validate_mut`] with the same settings of
+    /// [`CompiledSchemaBuilder`](crate::CompiledSchemaBuilder).
+    ///
+    /// A value is changed where it is read untrusted, so once, as the outermost type
+    /// ([`deserialize`](Self::deserialize), [`deserialize_union`](Self::deserialize_union) with a
+    /// `union`, [`change_newtype`](Self::change_newtype)). What only looks at a value
+    /// ([`validate`](Self::validate), [`is_valid`](Self::is_valid)) validates it as it is.
+    ///
+    /// ```
+    /// use json_schema_rs::{CoerceTypes, EmbeddedDocument, EmbeddedDocumentKind, TypeValidators};
+    /// use serde_json::json;
+    ///
+    /// static VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+    ///     None,
+    ///     &[EmbeddedDocument {
+    ///         uri: "json-schema:///",
+    ///         json: r#"{"type":"integer","minimum":1}"#,
+    ///         kind: EmbeddedDocumentKind::Parsed(None),
+    ///     }],
+    ///     &[&["json-schema:///#"]],
+    /// )
+    /// .changing(Some(CoerceTypes::Scalars), None, false);
+    ///
+    /// assert_eq!(VALIDATORS.deserialize::<u8>(0, json!("7")).ok(), Some(7));
+    /// assert!(VALIDATORS.deserialize::<u8>(0, json!("0")).is_err());
+    /// assert!(!VALIDATORS.is_valid(0, &json!("7")));
+    /// ```
+    #[must_use]
+    pub const fn changing(
+        mut self,
+        coerce_types: Option<CoerceTypes>,
+        remove_additional: Option<RemoveAdditional>,
+        apply_defaults: bool,
+    ) -> Self {
+        self.mutations = Mutations {
+            coerce_types,
+            remove_additional,
+            apply_defaults,
+        };
+        self
+    }
+
+    /// Changes `instance` as type `index` (see [`changing`](Self::changing)).
+    fn change(&self, index: usize, instance: &mut Value) -> Result<(), Arc<EmbeddedSchemaError>> {
+        if self.mutations.any() {
+            let (schema, types) = self.compiled()?;
+            schema.mutate_at(&types[index], instance);
+        }
+        Ok(())
     }
 
     /// Parses and compiles the embedded schemas (otherwise the first validation does).
@@ -701,7 +774,8 @@ impl<'a> TypeValidators<'a> {
         self.validate(index, &instance)
     }
 
-    /// Validates `instance` as type `index`, then deserializes it trusted: the newtypes and
+    /// Changes `instance` when asked to ([`changing`](Self::changing)), validates it as type
+    /// `index`, then deserializes it trusted: the newtypes and
     /// unions it holds are not checked again (see the module docs, *Trusted deserialization*).
     ///
     /// # Errors
@@ -714,8 +788,9 @@ impl<'a> TypeValidators<'a> {
     pub fn deserialize<T: DeserializeOwned>(
         &self,
         index: usize,
-        instance: Value,
+        mut instance: Value,
     ) -> Result<T, TypeValidationError> {
+        self.change(index, &mut instance)?;
         let (schema, types) = self.compiled()?;
         if !schema.has_unions {
             self.validate(index, &instance)?;
@@ -809,6 +884,30 @@ impl<'a> TypeValidators<'a> {
             return Ok(value);
         }
         self.validate_newtype(index, value)
+    }
+
+    /// For the `Deserialize` of a generated constrained newtype whose validators
+    /// [change](Self::changing) values: `value` when the deserialization is trusted (see the
+    /// module docs, *Trusted deserialization*), else `value` changed, once it validates as type
+    /// `index`.
+    ///
+    /// # Errors
+    ///
+    /// See [`TypeValidators::validate`] (never when trusted).
+    ///
+    /// # Panics
+    ///
+    /// When `index` is not a type of these validators.
+    pub fn change_newtype(
+        &self,
+        index: usize,
+        mut value: Value,
+    ) -> Result<Value, TypeValidationError> {
+        if !trusted() {
+            self.change(index, &mut value)?;
+            self.validate(index, &value)?;
+        }
+        Ok(value)
     }
 
     /// The `Deserialize` of a generated `anyOf` / `oneOf` union: reads the variant the
@@ -984,6 +1083,21 @@ impl<'a> TypeValidators<'a> {
             || schema.is_valid_at(&types[variants[position]], value)
     }
 
+    /// Changes the buffered value of a union read untrusted, as type `union` (see
+    /// [`changing`](Self::changing)): its own schema's rules, before a variant is chosen.
+    fn change_union(
+        &self,
+        union: Option<usize>,
+        value: &mut Value,
+    ) -> Result<(), TypeValidationError> {
+        if let Some(union) = union
+            && !trusted()
+        {
+            self.change(union, value)?;
+        }
+        Ok(())
+    }
+
     /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: variants match
     /// but none reads.
     fn read_union<T>(
@@ -1096,7 +1210,10 @@ impl<'a> TypeValidators<'a> {
     /// Parses the documents, builds the registry with every type's URIs as entries, and
     /// compiles them.
     pub(crate) fn compile(&self) -> Result<CompiledEntries, EmbeddedSchemaError> {
-        self.compile_with(CompiledSchema::with_entries)
+        let (mut schema, types): CompiledEntries =
+            self.compile_with(CompiledSchema::with_entries)?;
+        schema.mutations = self.mutations;
+        Ok((schema, types))
     }
 
     /// [`TypeValidators::compile`], also returning where every compiled schema sits (see

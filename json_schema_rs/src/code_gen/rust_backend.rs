@@ -34,6 +34,7 @@ use crate::sanitizers::{
     RenameRule, enum_variant_name_from_value, is_rust_keyword, sanitize_field_name,
     sanitize_struct_name, to_pascal_case, unique_idents,
 };
+use crate::validator::Mutations;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -100,7 +101,11 @@ impl CodeGenBackend for RustBackend {
             let sets: &[EmbeddedSet] = if let Some(sets) = &sets {
                 sets
             } else {
-                read = rust_validators::embedded_sets(&registries, input.retrieval_settings())?;
+                read = rust_validators::embedded_sets(
+                    &registries,
+                    input.retrieval_settings(),
+                    settings.mutations(),
+                )?;
                 &read
             };
             plan.defaults = schema_defaults(&graph, sets, plan.items.keys().copied());
@@ -143,6 +148,7 @@ pub(crate) fn prepare_graph(
         Some(rust_validators::embedded_sets(
             registries,
             retrieval_settings,
+            settings.mutations(),
         )?)
     } else {
         None
@@ -361,6 +367,9 @@ struct Plan {
     /// Per item with an `impl Default` from its schema `default` (`schema_defaults`), the
     /// default as compact JSON.
     defaults: HashMap<TypeId, String>,
+    /// The macro that implements it: `schema_default`, or `changing_schema_default` when the
+    /// types change what they read.
+    default_macro: &'static str,
     /// The settings' derives and attributes for every item (`extra_derives`, `extra_attrs`).
     extra_derives: Vec<String>,
     extra_attrs: Vec<String>,
@@ -467,6 +476,11 @@ impl Plan {
                 .shared_path
                 .clone()
                 .unwrap_or_else(|| "super::shared".to_string()),
+            default_macro: if settings.mutations().any() {
+                "changing_schema_default"
+            } else {
+                "schema_default"
+            },
             header: settings.header.clone(),
             runtime,
             macros,
@@ -634,6 +648,19 @@ fn apply_patches<'s>(
     };
     check_derives(&settings.extra_derives, &mut problems);
     check_attrs(&settings.extra_attrs, &mut problems);
+    if !settings.self_validating {
+        let mutations: Mutations = settings.mutations();
+        problems.extend(
+            [
+                ("coerce_types", mutations.coerce_types.is_some()),
+                ("remove_additional", mutations.remove_additional.is_some()),
+                ("apply_defaults", mutations.apply_defaults),
+            ]
+            .into_iter()
+            .filter(|&(_, on)| on)
+            .map(|(setting, _)| CustomizationError::ChangeWithoutValidation { setting }),
+        );
+    }
     if let Some(ref name) = settings.root_name {
         if !is_rust_identifier(name) {
             problems.push(CustomizationError::InvalidRootName { name: name.clone() });
@@ -3803,13 +3830,15 @@ fn ordered_items(graph: &TypeGraph, plan: &Plan, home: Home) -> Vec<TypeId> {
 }
 
 /// The `impl Default` of item `id` from its schema `default`, when it has one: one
-/// [`json_schema_rs::schema_default!`](crate::schema_default!) line.
+/// [`json_schema_rs::schema_default!`](crate::schema_default!) line
+/// ([`changing_schema_default!`](crate::changing_schema_default!) when the types change what they
+/// read).
 fn push_schema_default(body: &mut String, plan: &Plan, id: TypeId, name: &str) {
     if let Some(json) = plan.defaults.get(&id) {
         let _ = writeln!(
             body,
-            "{}::schema_default!({name}, {json:?});\n",
-            plan.runtime
+            "{}::{}!({name}, {json:?});\n",
+            plan.runtime, plan.default_macro
         );
     }
 }
@@ -18301,6 +18330,129 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
 );
 
 "##;
+        assert_eq!(expected, actual);
+    }
+
+    /// Every change setting at its strongest.
+    fn changing_settings() -> CodeGenSettings {
+        CodeGenSettings::builder()
+            .coerce_types(crate::CoerceTypes::Arrays)
+            .remove_additional(crate::RemoveAdditional::Undeclared)
+            .apply_defaults(true)
+            .build()
+    }
+
+    /// With settings that change values, the static says so, embeds the defaults it inserts, and
+    /// the newtypes and `Default` go through the macros that change and that do not.
+    #[test]
+    fn changing_settings_golden() {
+        let settings: CodeGenSettings = CodeGenSettings {
+            schema_defaults: true,
+            ..changing_settings()
+        };
+        let schemas: Vec<Schema> = schemas_of(&[serde_json::json!({
+            "title": "Page",
+            "type": "object",
+            "properties": {"page": {"type": "integer", "minimum": 1, "maximum": 9, "default": 1}},
+            "additionalProperties": false
+        })]);
+        let actual: String = buffers(generate_rust(&schemas, &settings).expect("generate"))
+            .1
+            .remove(0);
+        let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+#[json_schema(minimum = 1, maximum = 9)]
+pub struct Page1(u8);
+
+json_schema_rs::changing_schema_default!(Page1, "1");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(title = "Page")]
+#[serde(deny_unknown_fields)]
+pub struct Page0 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[json_schema(default = 1)]
+    pub page: Option<Page1>,
+}
+
+impl Page0 {
+    /// The field's value, or its schema `default` when the key is absent.
+    #[must_use]
+    pub fn page_or_default(&self) -> u8 {
+        self.page.map_or(1, Page1::into_inner)
+    }
+}
+
+json_schema_rs::changing_schema_default!(Page0, "{\"page\":1}");
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Page0,
+});
+
+json_schema_rs::changing_newtypes!(TYPE_VALIDATORS {
+    0 => integer Page1(u8),
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r#"{"additionalProperties":false,"properties":{"page":{"default":1,"maximum":9,"minimum":1,"type":"integer"}},"type":"object"}"#,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#/properties/page"],
+        &["#"],
+    ],
+)
+.changing(Some(json_schema_rs::CoerceTypes::Arrays), Some(json_schema_rs::RemoveAdditional::Undeclared), true);
+
+"##;
+        assert_eq!(expected, actual);
+    }
+
+    /// Without them, the code neither changes values nor embeds a `default`.
+    #[test]
+    fn change_settings_left_off_write_nothing() {
+        let actual: Vec<bool> = [
+            r#"{"type":"object","properties":{"a":{"type":"string","minLength":1,"default":"x"}}}"#,
+            r#"{"title":"T","type":"integer","minimum":3}"#,
+        ]
+        .iter()
+        .map(|json| {
+            let code: String = generate_default(json);
+            code.contains("chang") || code.contains(r#""default""#)
+        })
+        .collect();
+        let expected: Vec<bool> = vec![false; 2];
+        assert_eq!(expected, actual);
+    }
+
+    /// Changing values needs validating types: each setting left without them is reported, also
+    /// when constrained newtypes validate.
+    #[test]
+    fn change_settings_without_self_validation_are_errors() {
+        let settings: CodeGenSettings = CodeGenSettings {
+            self_validating: false,
+            ..changing_settings()
+        };
+        let expected: Vec<crate::CustomizationError> =
+            ["coerce_types", "remove_additional", "apply_defaults"]
+                .into_iter()
+                .map(|setting| crate::CustomizationError::ChangeWithoutValidation { setting })
+                .collect();
+        let schemas: Vec<Schema> = schemas_of(&[serde_json::json!({"type": "object"})]);
+        let actual: Vec<crate::CustomizationError> = match generate_rust(&schemas, &settings) {
+            Err(CodeGenError::Customization(problems)) => problems.into_iter().collect(),
+            other => panic!("generated: {other:?}"),
+        };
         assert_eq!(expected, actual);
     }
 

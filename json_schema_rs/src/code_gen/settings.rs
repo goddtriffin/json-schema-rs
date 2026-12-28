@@ -1,5 +1,7 @@
 //! Code generation settings (model naming, dedupe mode, etc.).
 
+use crate::validator::Mutations;
+use crate::{CoerceTypes, RemoveAdditional};
 use std::collections::BTreeMap;
 
 /// How to choose the generated struct/type name when both `title` and property key are available.
@@ -392,6 +394,34 @@ pub struct CodeGenSettings {
     /// Whether a required `readOnly` / `writeOnly` property is a required field (default
     /// [`ReadWriteOnly::FollowRequired`]; see [`ReadWriteOnly`]).
     pub read_write_only: ReadWriteOnly,
+    /// Whether a value read into a generated type has its scalars converted to the types its
+    /// schema asks for before it is validated, by the rules of
+    /// [`CompiledSchemaBuilder::coerce_types`](crate::CompiledSchemaBuilder::coerce_types)
+    /// (default `None`: never).
+    ///
+    /// This setting, [`remove_additional`](CodeGenSettings::remove_additional) and
+    /// [`apply_defaults`](CodeGenSettings::apply_defaults) act where a generated type validates
+    /// what it reads: its `TryFrom<serde_json::Value>` or [`Validated`](crate::Validated), and the
+    /// `Deserialize` of a constrained newtype or a union. That type changes the value once, as a
+    /// whole, with the verdict, value and errors of
+    /// [`CompiledSchema::validate_mut`](crate::CompiledSchema::validate_mut); the types inside it
+    /// change nothing more. `validate(&self)` and the builders check the value they hold as it is.
+    /// The plain `Deserialize` of a struct validates nothing, so it changes nothing itself.
+    /// Generating fails unless [`self_validating`](CodeGenSettings::self_validating) is on.
+    pub coerce_types: Option<CoerceTypes>,
+    /// Which undeclared members are removed from a value read into a generated type before it is
+    /// validated, by the rules of
+    /// [`CompiledSchemaBuilder::remove_additional`](crate::CompiledSchemaBuilder::remove_additional)
+    /// (default `None`: none). Where it acts: see
+    /// [`coerce_types`](CodeGenSettings::coerce_types).
+    pub remove_additional: Option<RemoveAdditional>,
+    /// Whether the missing properties of a value read into a generated type take their schema's
+    /// `default` before it is validated, by the rules of
+    /// [`CompiledSchemaBuilder::apply_defaults`](crate::CompiledSchemaBuilder::apply_defaults)
+    /// (default `false`). Where it acts: see [`coerce_types`](CodeGenSettings::coerce_types).
+    /// Unrelated to [`schema_defaults`](CodeGenSettings::schema_defaults), which implements
+    /// `Default`.
+    pub apply_defaults: bool,
     /// Derive macros every generated struct, enum and union gets on top of its own, as paths
     /// (`schemars::JsonSchema`); default none. A derive the type already has (matched by its
     /// last path segment, so `serde::Deserialize` matches the generated `Deserialize`) is not
@@ -476,6 +506,15 @@ impl CodeGenSettings {
         self.self_validating || self.constrained_newtypes
     }
 
+    /// The changes generated types make to a value before they validate it.
+    pub(crate) const fn mutations(&self) -> Mutations {
+        Mutations {
+            coerce_types: self.coerce_types,
+            remove_additional: self.remove_additional,
+            apply_defaults: self.apply_defaults,
+        }
+    }
+
     /// Whether `x-rust-type` extensions can change the output: a crate is listed or unknown
     /// crates do not generate.
     pub(crate) fn honours_rust_types(&self) -> bool {
@@ -500,6 +539,9 @@ impl Default for CodeGenSettings {
             format_types: FormatTypes::Typed,
             discriminators: Discriminators::Ignored,
             read_write_only: ReadWriteOnly::FollowRequired,
+            coerce_types: None,
+            remove_additional: None,
+            apply_defaults: false,
             extra_derives: Vec::new(),
             extra_attrs: Vec::new(),
             patches: BTreeMap::new(),
@@ -534,6 +576,9 @@ pub struct CodeGenSettingsBuilder {
     format_types: Option<FormatTypes>,
     discriminators: Option<Discriminators>,
     read_write_only: Option<ReadWriteOnly>,
+    coerce_types: Option<CoerceTypes>,
+    remove_additional: Option<RemoveAdditional>,
+    apply_defaults: Option<bool>,
     extra_derives: Vec<String>,
     extra_attrs: Vec<String>,
     patches: BTreeMap<String, TypePatch>,
@@ -652,6 +697,30 @@ impl CodeGenSettingsBuilder {
     #[must_use]
     pub fn read_write_only(mut self, value: ReadWriteOnly) -> Self {
         self.read_write_only = Some(value);
+        self
+    }
+
+    /// Convert a value's scalars to the types its schema asks for before validating it (see
+    /// [`CodeGenSettings::coerce_types`]).
+    #[must_use]
+    pub fn coerce_types(mut self, value: CoerceTypes) -> Self {
+        self.coerce_types = Some(value);
+        self
+    }
+
+    /// Remove a value's undeclared members before validating it (see
+    /// [`CodeGenSettings::remove_additional`]).
+    #[must_use]
+    pub fn remove_additional(mut self, value: RemoveAdditional) -> Self {
+        self.remove_additional = Some(value);
+        self
+    }
+
+    /// Give a value's missing properties their `default` before validating it (see
+    /// [`CodeGenSettings::apply_defaults`]).
+    #[must_use]
+    pub fn apply_defaults(mut self, value: bool) -> Self {
+        self.apply_defaults = Some(value);
         self
     }
 
@@ -786,6 +855,9 @@ impl CodeGenSettingsBuilder {
             format_types: self.format_types.unwrap_or_default(),
             discriminators: self.discriminators.unwrap_or_default(),
             read_write_only: self.read_write_only.unwrap_or_default(),
+            coerce_types: self.coerce_types,
+            remove_additional: self.remove_additional,
+            apply_defaults: self.apply_defaults.unwrap_or_default(),
             extra_derives: self.extra_derives,
             extra_attrs: self.extra_attrs,
             patches: self.patches,

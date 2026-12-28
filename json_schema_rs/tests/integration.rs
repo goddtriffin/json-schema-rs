@@ -1773,6 +1773,7 @@ const SCENARIOS: &[&str] = &[
     "nullable_of_nullable_shapes",
     "openapi_discriminator_tagged",
     "read_write_only_optional",
+    "changed_before_validating",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -4367,6 +4368,50 @@ fn main() {
 }
 "#;
             (output.per_schema[0].clone(), vec![], main_rs)
+        }
+        "changed_before_validating" => {
+            // A query string's members, all strings: read into the types the schema asks for, with
+            // unknown members dropped and defaults filled in, by the struct as a whole and by a
+            // newtype read alone.
+            let code_gen: CodeGenSettings = CodeGenSettings::builder()
+                .coerce_types(json_schema_rs::CoerceTypes::Scalars)
+                .remove_additional(json_schema_rs::RemoveAdditional::Disallowed)
+                .apply_defaults(true)
+                .schema_defaults(true)
+                .build();
+            let code: Vec<u8> = generate_single(
+                r#"{"title":"Search","type":"object","required":["q"],"additionalProperties":false,"properties":{"q":{"type":"string","minLength":1,"default":"veg"},"page":{"type":"integer","minimum":1,"maximum":99,"default":1},"exact":{"type":"boolean"},"near":{"anyOf":[{"type":"integer","minimum":10},{"type":"string"}]}}}"#,
+                &code_gen,
+            );
+            let main_rs = r#"use compile_test::{Page, Search};
+use serde_json::json;
+
+fn main() {
+    let search: Search =
+        Search::try_from(json!({"q": "pea", "page": "3", "exact": "true", "near": "12", "utm": "x"})).unwrap();
+    let defaults: Search = Search::try_from(json!({})).unwrap();
+    let expected = (
+        json!({"q": "pea", "page": 3, "exact": true, "near": "12"}),
+        json!({"q": "veg", "page": 1}),
+        true,
+        json!(7),
+        (true, true, true),
+    );
+    let actual = (
+        serde_json::to_value(&search).unwrap(),
+        serde_json::to_value(&defaults).unwrap(),
+        defaults == Search::default(),
+        serde_json::to_value(serde_json::from_str::<Page>("\"7\"").unwrap()).unwrap(),
+        (
+            Search::try_from(json!({"q": "pea", "page": "0"})).is_err(),
+            serde_json::from_str::<Page>("\"x\"").is_err(),
+            Page::try_from(100).is_err(),
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+"#;
+            (code, vec![], main_rs)
         }
         "dedupe_nested_output" => {
             // The CLI layout for schemas in a subdirectory: `shared.rs` at the top, the

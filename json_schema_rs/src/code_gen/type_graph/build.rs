@@ -1284,8 +1284,13 @@ impl<'r> Builder<'_, 'r> {
                 }
                 c.skip |= skip::ALL_OF;
             }
+            let mut keeps_changes: bool = false;
             if self.settings.flatten_single_entry_combinators && !drop_self {
+                let skipped: u8 = c.skip;
                 never |= self.expand_single_entry_unions(&mut c, &mut children);
+                // The type validates (and changes values) as the schema holding the entry: nothing
+                // inside an `anyOf` / `oneOf` changes a value.
+                keeps_changes = c.skip != skipped && self.settings.mutations().any();
             }
             let keep: bool = !drop_self
                 && (contributes(s, c.skip, self.registry.dialect(c.scope))
@@ -1295,7 +1300,8 @@ impl<'r> Builder<'_, 'r> {
                         && has_annotations(s, id_annotation(&c, self.registry)))
                     || (self.settings.validates()
                         && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
-                    || (self.rust_types && s.extensions.contains_key(RUST_TYPE)));
+                    || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
+                    || keeps_changes);
             if keep {
                 if !c.skips(skip::ANNOTATIONS) {
                     annotated += 1;

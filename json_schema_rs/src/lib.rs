@@ -43,6 +43,8 @@ pub mod error_list;
 #[doc(hidden)]
 pub mod generated_impls;
 #[doc(hidden)]
+pub mod generated_mutate;
+#[doc(hidden)]
 pub mod generated_serde;
 pub mod integer;
 pub mod json_pointer;

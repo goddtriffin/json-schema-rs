@@ -47,6 +47,7 @@ pub use error::{
     ValidationErrorKind, ValidationResult,
 };
 pub use eval::ErrorIter;
+pub(crate) use generated::read_trusted;
 pub use generated::{
     EmbeddedDocument, EmbeddedDocumentError, EmbeddedDocumentKind, EmbeddedSchemaError,
     NewtypeValue, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,
@@ -58,6 +59,8 @@ pub use instance_text::{
     instance_value_from_str,
 };
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
+#[cfg(feature = "codegen")]
+pub(crate) use mutate::Mutations;
 pub use mutate::{CoerceTypes, RemoveAdditional};
 pub(crate) use name_index::name_slot;
 pub use output::{Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit};

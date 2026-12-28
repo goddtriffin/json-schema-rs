@@ -9,7 +9,8 @@
 //! no compiled schema reaches. Removing an object member never moves another position, so every
 //! JSON Pointer (and with it every error location) stays the same; an array element is replaced
 //! by `{}`, never removed. The pruned documents compile to the same validator as the documents
-//! read, by construction; the suite-wide tests in `embedding_check_tests` check it.
+//! read, by construction. Types that insert defaults (`CodeGenSettings::apply_defaults`) read
+//! `default` too, so it then stays at each compiled position. The suite-wide tests in `embedding_check_tests` check it.
 
 use crate::json_schema::{Dialect, SpecVersion};
 use serde_json::{Map, Value};
@@ -110,7 +111,13 @@ impl<'k> Trie<'k> {
 /// Prunes `document` to the compiled positions `kept` (JSON Pointer segments from its root), in
 /// one walk of the document guided by the positions' tree. `resources`: the positions where an
 /// id opens a resource ([`Registry::resource_roots`](crate::json_schema::Registry)).
-pub(crate) fn prune(document: &mut Value, kept: &[&[String]], resources: &[&[String]]) {
+/// `keep_defaults`: whether the validator inserts defaults, so reads `default`.
+pub(crate) fn prune(
+    document: &mut Value,
+    kept: &[&[String]],
+    resources: &[&[String]],
+    keep_defaults: bool,
+) {
     let dialects: Vec<Dialect> = DRAFTS.into_iter().map(Dialect::for_spec_version).collect();
     let may_assert = |key: &str| -> bool { may_assert(&dialects, key) };
     let trie: Trie<'_> = Trie::new(kept, resources);
@@ -121,7 +128,7 @@ pub(crate) fn prune(document: &mut Value, kept: &[&[String]], resources: &[&[Str
                 map.retain(|key, _| {
                     node.children.contains_key(key.as_str())
                         || if node.kept {
-                            may_assert(key)
+                            may_assert(key) || (keep_defaults && key == "default")
                         } else {
                             mode == Mode::Keep
                                 || DIALECT.contains(&key.as_str())
@@ -129,6 +136,9 @@ pub(crate) fn prune(document: &mut Value, kept: &[&[String]], resources: &[&[Str
                         }
                 });
                 for (key, child) in map.iter_mut() {
+                    if keep_defaults && node.kept && key == "default" {
+                        continue;
+                    }
                     let Some(next) = node.children.get(key.as_str()) else {
                         continue;
                     };
@@ -176,7 +186,7 @@ mod tests {
         let kept: Vec<&[String]> = kept.iter().map(Vec::as_slice).collect();
         let resources: Vec<Vec<String>> = pointers(resources);
         let resources: Vec<&[String]> = resources.iter().map(Vec::as_slice).collect();
-        prune(&mut document, &kept, &resources);
+        prune(&mut document, &kept, &resources, false);
         document
     }
 
@@ -205,6 +215,20 @@ mod tests {
             "required": ["a"],
             "properties": {"a": {"type": "string"}}
         });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inserted_defaults_stay_whole_at_compiled_positions_only() {
+        let mut actual: Value = json!({
+            "title": "Root",
+            "properties": {"a": {"title": "A", "default": {"title": "kept"}}},
+            "$defs": {"Unused": {"default": 1}}
+        });
+        let kept: Vec<Vec<String>> = pointers(&[&[], &["properties", "a"]]);
+        let kept: Vec<&[String]> = kept.iter().map(Vec::as_slice).collect();
+        prune(&mut actual, &kept, &[], true);
+        let expected: Value = json!({"properties": {"a": {"default": {"title": "kept"}}}});
         assert_eq!(expected, actual);
     }
 
