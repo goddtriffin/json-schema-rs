@@ -1669,6 +1669,8 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   | schema | the same field typed `BTreeMap<String, T>` |
   | `false` | `#[serde(deny_unknown_fields)]`, no field |
 
+  When `allOf` or `$ref` puts `false` beside a schema, `false` wins: no unnamed key is valid under both, so
+  the struct denies them and has no map.
   An object with no properties is the map itself. With `patternProperties`, the two type unnamed keys
   together (see [patternProperties](#patternproperties)).
 - **`UnknownProperties` setting overrides the schema:** `Capture` puts the map on every struct, `Drop`

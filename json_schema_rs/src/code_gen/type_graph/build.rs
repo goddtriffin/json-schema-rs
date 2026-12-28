@@ -2142,30 +2142,30 @@ impl<'r> Builder<'_, 'r> {
         let override_mode: Option<UnknownProperties> = self.settings.unknown_properties;
         let deny_unknown: bool =
             facts.deny_unknown && override_mode != Some(UnknownProperties::Capture);
-        let additional: Option<TypeId> = if override_mode == Some(UnknownProperties::Drop) {
-            None
-        } else if !facts.additional.is_empty() {
-            let pointer: String = facts.additional[0].pointer.clone();
-            let base: String = base_name(flat, context, self.settings.root_name.as_deref());
-            Some(self.request(
-                Request {
-                    conjuncts: facts.additional.clone(),
-                    mask: all_types(),
-                },
-                &Context {
-                    schema_index: self.schema_index,
-                    origin: pointer,
-                    key_name: Some(format!("{base}_Value")),
-                    parent: context.parent.clone(),
-                    is_root: false,
-                    definition: None,
-                },
-            )?)
-        } else if deny_unknown {
-            None
-        } else {
-            Some(self.any())
-        };
+        // A conjunct that denies them wins over the types others give them: no such key is valid.
+        let additional: Option<TypeId> =
+            if override_mode == Some(UnknownProperties::Drop) || deny_unknown {
+                None
+            } else if !facts.additional.is_empty() {
+                let pointer: String = facts.additional[0].pointer.clone();
+                let base: String = base_name(flat, context, self.settings.root_name.as_deref());
+                Some(self.request(
+                    Request {
+                        conjuncts: facts.additional.clone(),
+                        mask: all_types(),
+                    },
+                    &Context {
+                        schema_index: self.schema_index,
+                        origin: pointer,
+                        key_name: Some(format!("{base}_Value")),
+                        parent: context.parent.clone(),
+                        is_root: false,
+                        definition: None,
+                    },
+                )?)
+            } else {
+                Some(self.any())
+            };
         if fields.is_empty() && !deny_unknown {
             let values: TypeId = match additional {
                 Some(values) => values,
