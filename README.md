@@ -289,7 +289,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 It prints a 2020-12 schema that follows the serde attributes: `hostName` with its doc comment as
 `description`, `port` with `minimum` 1 and `maximum` 65535, and only `hostName` and `port` required.
-It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them.
+It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them,
+and the setting [`additional_properties`](#reject-unknown-keys) does so for every type.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft (draft 0 to 2020-12) or OpenAPI.
 Transforms post-process the output, as schemars' do: `settings.transforms.push(Box::new(RemoveRefSiblings))`
 rewrites the whole document, `#[json_schema(transform = add_x)]` one type or field. The built-ins are in
@@ -315,6 +316,30 @@ struct Length(u8);
 
 `ReverseCodeGenSettings::inline_subschemas` inlines every type, and `untagged_enum_variant_titles` gives each
 branch of an untagged enum its variant's name as `title`.
+
+#### Reject unknown keys
+
+`additional_properties: Some(AdditionalProperties::Deny)` closes the object of every derived struct and
+struct variant, as if each type had `#[serde(deny_unknown_fields)]`:
+
+```rust
+use json_schema_rs::{AdditionalProperties, ReverseCodeGenSettings, SchemaGenerator};
+
+let settings = ReverseCodeGenSettings::builder()
+    .additional_properties(AdditionalProperties::Deny)
+    .build();
+let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
+```
+
+- The schema accepts everything serde writes for the type. A key serde writes but does not read (a
+  `skip_deserializing` field) is accepted with any value.
+- A struct with `#[serde(flatten)]` is closed once, over its own keys and those of its parts.
+- Maps stay open. So does an object that flattens a map, a type with a hand-written `ToJsonSchema`, or a type
+  that does not say which keys it writes (`#[serde(into = "...")]`).
+- The setting leaves a hand-written `ToJsonSchema` as it is. To keep one derived type open, write
+  `#[json_schema(extend("additionalProperties" = true))]` on it.
+- OpenAPI 3.0 and drafts 0 to 3 cannot name the keys of one enum variant only. A struct that flattens an enum
+  accepts the keys of every variant there.
 
 ### Generate a schema from Rust source
 
@@ -386,7 +411,7 @@ jsonschemars lint schema.json --allow unknown-keyword --allow unreachable-defini
 compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
 parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
 `--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`,
-`--rcgs-untagged-enum-variant-titles`, `--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
+`--rcgs-untagged-enum-variant-titles`, `--rcgs-additional-properties`, `--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
 way rustc shows one:
 
 ```text

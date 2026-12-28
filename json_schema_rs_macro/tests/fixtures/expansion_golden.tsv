@@ -763,8 +763,8 @@ json_schema_rs_macro/tests/derive_serde_attributes.rs	Side	2525	d5c0154d75d2847b
 json_schema_rs_macro/tests/derive_serde_attributes.rs	Shape	5533	28aa91aa7bf7a407
 json_schema_rs_macro/tests/derive_serde_attributes.rs	Adjacent	6166	dbed0c3f05bae3db
 json_schema_rs_macro/tests/derive_serde_attributes.rs	External	6332	295c74cf8cd033a5
-json_schema_rs_macro/tests/derive_serde_attributes.rs	RenamedTwice	2614	a7358b323ff6b785
-json_schema_rs_macro/tests/derive_serde_attributes.rs	RepeatedFieldNames	3682	c882634aa7bc9cc1
+json_schema_rs_macro/tests/derive_serde_attributes.rs	RenamedTwice	2792	fdcc87b879597518
+json_schema_rs_macro/tests/derive_serde_attributes.rs	RepeatedFieldNames	3866	c8706c0589e27f66
 json_schema_rs_macro/tests/derive_serde_attributes.rs	FlattensRepeatedFieldNames	3518	35d381fdd4dce826
 json_schema_rs_macro/tests/derive_serde_attributes.rs	RepeatedVariantNames	6729	8e496e306aeba9c3
 json_schema_rs_macro/tests/derive_serde_attributes.rs	FlattensRepeatedVariantNames	2872	1b352c95d1c9ef2c
@@ -772,8 +772,8 @@ json_schema_rs_macro/tests/derive_serde_attributes.rs	RepeatedUnitNames	3111	d8d
 json_schema_rs_macro/tests/derive_serde_attributes.rs	ParenthesizedOption	2634	85b33e754b9969ca
 json_schema_rs_macro/tests/derive_serde_attributes.rs	WithOther	4112	905c62b272236d85
 json_schema_rs_macro/tests/derive_serde_attributes.rs	MixedUntagged	4807	946d6052c0ae9f6f
-json_schema_rs_macro/tests/derive_serde_attributes.rs	Defaults	2843	281eefe0973b3657
-json_schema_rs_macro/tests/derive_serde_attributes.rs	FieldDefaults	3215	9fc7050cce56251c
+json_schema_rs_macro/tests/derive_serde_attributes.rs	Defaults	3211	68242bafe941aeed
+json_schema_rs_macro/tests/derive_serde_attributes.rs	FieldDefaults	3400	2f0417e9d92d8c04
 json_schema_rs_macro/tests/derive_serde_attributes.rs	Extra	2528	828ef794193c978e
 json_schema_rs_macro/tests/derive_serde_attributes.rs	FlattenStructs	4076	39179e19f9887ccc
 json_schema_rs_macro/tests/derive_serde_attributes.rs	FlattenTagged	3428	b3caeab9cfe137e0
@@ -1153,6 +1153,14 @@ json_schema_rs_macro/tests/derive_unknown_keys.rs	FlattensHoldsEntries	3566	df9d
 json_schema_rs_macro/tests/macro_conversions.rs	Tag	2526	61d1cf0ccab28f70
 json_schema_rs_macro/tests/macro_rust_types.rs	Item	2775	a14e5bcfe127513e
 json_schema_rs/tests/from_rust.rs	Both	2929	d1e8bdf2e46ca264
+json_schema_rs/tests/from_rust_additional_properties.rs	Denied	3970	c57355f058001bd0
+json_schema_rs/tests/from_rust_additional_properties.rs	Part	2517	36b23d172a13c76b
+json_schema_rs/tests/from_rust_additional_properties.rs	Parts	4654	ed02eb4bbac5d036
+json_schema_rs/tests/from_rust_additional_properties.rs	UsesByHand	3426	a7653f2eca02bda2
+json_schema_rs/tests/from_rust_additional_properties.rs	UsesStandIn	4244	f2de05182dfe2632
+json_schema_rs/tests/from_rust_additional_properties.rs	TagsStandIn	3894	89f3188aa837e72e
+json_schema_rs/tests/from_rust_additional_properties.rs	Rewritten	2755	7954025a199f9798
+json_schema_rs/tests/from_rust_additional_properties.rs	FlattensRewritten	3474	a479ee47d06ea90a
 json_schema_rs_website/reverse/basic.rs	ServerConfig	4087	66e54674729c163c
 json_schema_rs_website/reverse/collections.rs	Order	4969	d8554589a9cc9e85
 json_schema_rs_website/reverse/enums.rs	Drawing	3968	a955deb15887143d

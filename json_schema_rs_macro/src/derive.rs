@@ -8,7 +8,7 @@ use json_schema_rs_reverse_core::model::{
     Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
     ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Positional, ReadsAbsent,
     Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantKeys,
-    VariantModel, VariantReads, VariantShape,
+    VariantModel, VariantReads, VariantShape, WrittenOnly,
 };
 use json_schema_rs_reverse_core::reader::read_model;
 use proc_macro2::TokenStream as TokenStream2;
@@ -412,7 +412,28 @@ fn default_literal(default: &DefaultValue) -> TokenStream2 {
 fn object_spec(object: &ObjectModel) -> TokenStream2 {
     let support: TokenStream2 = support();
     let label: &str = &object.label;
-    let field_specs: Vec<TokenStream2> = object.fields.iter().map(field_spec).collect();
+    let written = object.written.iter().map(|written: &WrittenOnly| {
+        let (key, kind): (LitStr, TokenStream2) = match written {
+            WrittenOnly::Key(key) => (key.clone(), quote! { Key }),
+            WrittenOnly::Unknown => (
+                LitStr::new("", proc_macro2::Span::call_site()),
+                quote! { Unknown },
+            ),
+        };
+        quote! {
+            #support::FieldSpec {
+                key: #key,
+                written_only: ::core::option::Option::Some(#support::WrittenOnly::#kind),
+                ..#support::FieldSpec::BLANK
+            }
+        }
+    });
+    let field_specs: Vec<TokenStream2> = object
+        .fields
+        .iter()
+        .map(field_spec)
+        .chain(written)
+        .collect();
     let flattens: Vec<TokenStream2> = object
         .flattens
         .iter()
@@ -880,6 +901,19 @@ fn preferred_name(name: &Ident, generics: &Generics, rename: Option<&str>) -> To
     }
 }
 
+/// `body`, whose schema stays open when serde writes the type as another one.
+fn as_written(container: &Container, body: &TokenStream2) -> TokenStream2 {
+    if !container.written_as_other {
+        return body.clone();
+    }
+    let support: TokenStream2 = support();
+    quote! {
+        #support::left_open(generator, |generator: &mut __json_schema_rs::SchemaGenerator| {
+            #body
+        })
+    }
+}
+
 /// Emits the `ToJsonSchema` impl for a named type (derived struct or enum) whose schema body
 /// is `body`, statements ending in a `JsonSchema` that may use the generator `generator`.
 ///
@@ -905,6 +939,9 @@ fn named_type_impl(
     reads_absent: Option<&TokenStream2>,
 ) -> TokenStream2 {
     let support: TokenStream2 = support();
+    let body: TokenStream2 = as_written(container, body);
+    let flattened_body: Option<TokenStream2> =
+        flattened_body.map(|body: &TokenStream2| as_written(container, body));
     let name_expr: TokenStream2 = preferred_name(name, generics, container.rename.as_deref());
     let resource_id: TokenStream2 = container.id.as_deref().map_or_else(
         || quote! { None },

@@ -4,13 +4,13 @@ use json_schema_rs::reverse_code_gen::from_rust::{
     FromRust, FromRustOptions, RustSource, rust_to_json_schema,
 };
 use json_schema_rs::{
-    GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
-    SchemaGenerator, TargetDialect, ToJsonSchema,
+    AdditionalProperties, GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError,
+    ReverseCodeGenSettings, SchemaGenerator, TargetDialect, ToJsonSchema,
 };
 use serde_json::{Value, json};
 
 /// Every dialect, each with and without `inline_subschemas`, the latter with
-/// `untagged_enum_variant_titles`.
+/// `untagged_enum_variant_titles`, and once more with `additional_properties`.
 pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
     let dialects: [TargetDialect; 7] = [
         TargetDialect::Draft202012,
@@ -24,12 +24,20 @@ pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
     dialects
         .into_iter()
         .flat_map(|dialect: TargetDialect| {
-            [false, true].map(|inline_subschemas: bool| ReverseCodeGenSettings {
-                dialect: Some(dialect),
-                inline_subschemas,
-                untagged_enum_variant_titles: !inline_subschemas,
-                ..Default::default()
-            })
+            [
+                (false, None),
+                (true, None),
+                (false, Some(AdditionalProperties::Deny)),
+            ]
+            .map(
+                |(inline_subschemas, additional_properties)| ReverseCodeGenSettings {
+                    dialect: Some(dialect),
+                    inline_subschemas,
+                    untagged_enum_variant_titles: !inline_subschemas,
+                    additional_properties,
+                    ..Default::default()
+                },
+            )
         })
         .collect()
 }

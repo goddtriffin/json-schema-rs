@@ -32,7 +32,8 @@ mod upgrade;
 pub use error::{ReverseCodeGenError, ReverseCodeGenResult};
 pub use generated::{GeneratedSchema, GeneratedSchemaResult};
 pub use settings::{
-    MetaSchema, NumberFormats, ReverseCodeGenSettings, ReverseCodeGenSettingsBuilder, TargetDialect,
+    AdditionalProperties, MetaSchema, NumberFormats, ReverseCodeGenSettings,
+    ReverseCodeGenSettingsBuilder, TargetDialect,
 };
 
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
@@ -334,6 +335,26 @@ impl InlinedSchemas {
     }
 }
 
+/// A named type's body, written where it is used.
+#[derive(Debug, Clone)]
+struct InlineBody {
+    schema: JsonSchema,
+    closure: Option<Closure>,
+}
+
+/// What [`AdditionalProperties::Deny`] knows of the schema of a derived type's object.
+#[derive(Debug, Clone)]
+pub(crate) enum Closure {
+    /// Left as it is, holding no other key than these: an object it is part of closes over them.
+    Outer(derive_support::ObjectKeys),
+    /// Closed over `keys` (`None` when a part of it says nothing of its keys). `open` is the
+    /// schema left open, which a type's own `extend("additionalProperties" = ..)` starts from.
+    Closed {
+        open: Box<JsonSchema>,
+        keys: Option<derive_support::ObjectKeys>,
+    },
+}
+
 /// The `$defs` of one schema resource: the document root, or a derived type with `$id` whose
 /// body is being built. A `#/$defs/...` `$ref` inside a resource resolves against that
 /// resource (2020-12 core §9.2.1), so each resource carries the definitions its refs name.
@@ -377,11 +398,14 @@ struct Scope {
     /// The body of each named type written where it is used
     /// ([`ReverseCodeGenSettings::inline_subschemas`]), by [`ToJsonSchema::schema_id`], per
     /// [`Reader::slot`].
-    inline_bodies: [BTreeMap<String, JsonSchema>; 2],
+    inline_bodies: [BTreeMap<String, InlineBody>; 2],
     /// The flattened body of each named type that is the same wherever it is used
     /// ([`SchemaGenerator::inline_named`]), by [`ToJsonSchema::schema_id`], per
     /// [`Reader::slot`].
-    flattened_bodies: [BTreeMap<String, JsonSchema>; 2],
+    ///
+    /// Under [`ReverseCodeGenSettings::additional_properties`] an untagged variant's payload is
+    /// also read here strictly (slot `2`).
+    flattened_bodies: [BTreeMap<String, InlineBody>; 3],
     /// The definition of each payload ([`SchemaGenerator::shared_payload`]), by the name of its
     /// type and its schema as JSON.
     payloads: BTreeMap<(String, String), usize>,
@@ -566,6 +590,17 @@ pub struct SchemaGenerator {
     built_within: Option<usize>,
     /// The name of the last type [`SchemaGenerator::inline_named`] returned a schema of.
     inlined_name: Option<String>,
+    /// Whether the object being built is part of another one (a flattened field, an internally
+    /// tagged payload), which closes over it. Only set under
+    /// [`ReverseCodeGenSettings::additional_properties`].
+    merged: bool,
+    /// The last schema a derived type gave and what is known of its keys (see
+    /// [`SchemaGenerator::take_closure`]). Only set under
+    /// [`ReverseCodeGenSettings::additional_properties`].
+    closure: Option<(JsonSchema, Closure)>,
+    /// The definition whose type the next [`SchemaGenerator::named_subschema`] writes in place,
+    /// merged, instead of referring to it (see [`SchemaGenerator::named_reading`]).
+    in_place: Option<usize>,
     /// The keys of each named type that the walks so far found the same wherever they met it
     /// ([`derive_support::KeyWalk`]), so each walk reads such a type once in the document.
     settled_keys: derive_support::SettledKeys,
@@ -615,6 +650,20 @@ fn transformed_document(
     Ok(GeneratedSchema::converted(generated.into_schema(), written))
 }
 
+/// `schema` with the annotations of `annotations`.
+fn annotated_as(schema: JsonSchema, annotations: &JsonSchema) -> JsonSchema {
+    JsonSchema {
+        id: annotations.id.clone(),
+        title: annotations.title.clone(),
+        description: annotations.description.clone(),
+        comment: annotations.comment.clone(),
+        deprecated: annotations.deprecated,
+        examples: annotations.examples.clone(),
+        default_value: annotations.default_value.clone(),
+        ..schema
+    }
+}
+
 impl SchemaGenerator {
     /// Creates a generator with no definitions that writes its document as `settings` say.
     /// `SchemaGenerator::default()` writes the spec-exact 2020-12 document.
@@ -659,10 +708,6 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::named_subschema`], writing the body where it is used only when
     /// `inline`.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
-    )]
     fn named_subschema_inlined(
         &mut self,
         schema_id: &str,
@@ -678,11 +723,20 @@ impl SchemaGenerator {
         let slot: usize = reader.slot();
         let scope: &mut Scope = self.current_scope();
         if inline && let Some(body) = scope.inline_bodies[slot].get(schema_id) {
-            return body.clone();
+            let body: InlineBody = body.clone();
+            self.set_closure(&body.schema, body.closure);
+            return body.schema;
         }
         let index: usize = if let Some(&index) = scope.type_definitions[slot].get(schema_id) {
             if scope.pending.contains(&index) {
                 scope.referenced_while_pending.insert(index);
+            }
+            if self.in_place == Some(index) {
+                self.in_place = None;
+                self.mark_flattened_copy(index);
+                return self.inline_named(schema_id, name, build, |_: &mut Self| {
+                    ref_schema(provisional_ref(index))
+                });
             }
             index
         } else {
@@ -697,7 +751,8 @@ impl SchemaGenerator {
             scope.pending.insert(index);
             let built_within: Option<usize> = self.built_within;
             let body: JsonSchema =
-                self.reading(reader, |generator: &mut Self| generator.build_named(build));
+                self.reading(reader, |generator: &mut Self| generator.build_value(build));
+            let closure: Option<Closure> = self.take_closure(&body);
             if !inline {
                 // The position holds a `$ref`, whatever the body is.
                 self.built_within = built_within;
@@ -707,7 +762,14 @@ impl SchemaGenerator {
             if inline && !scope.referenced_while_pending.contains(&index) {
                 // Nothing refers back to it: it is written where it is used, and the
                 // definition is dropped.
-                scope.inline_bodies[slot].insert(schema_id.to_string(), body.clone());
+                scope.inline_bodies[slot].insert(
+                    schema_id.to_string(),
+                    InlineBody {
+                        schema: body.clone(),
+                        closure: closure.clone(),
+                    },
+                );
+                self.set_closure(&body, closure);
                 return body;
             }
             scope.definitions[index].body = Some(body.into());
@@ -736,18 +798,20 @@ impl SchemaGenerator {
     ) -> JsonSchema {
         // serde hands a flattened field the parent's buffered entries, and an internally tagged
         // newtype's payload an owned copy of the map.
-        let reader: Reader = if self.reader == Reader::Buffered {
-            Reader::Buffered
-        } else {
-            Reader::FlatMap
+        let denies: bool = self.denies_unknown();
+        let (reader, slot): (Reader, usize) = match self.reader {
+            Reader::Buffered => (Reader::Buffered, 1),
+            // An untagged variant's payload.
+            Reader::Strict if denies => (Reader::Strict, 2),
+            Reader::Strict | Reader::FlatMap => (Reader::FlatMap, 0),
         };
-        let slot: usize = reader.slot();
         if let Some(body) = self.current_scope().flattened_bodies[slot]
             .get(schema_id)
             .cloned()
         {
             self.inlined_name = Some(name.definition_name().into_owned());
-            return body;
+            self.set_closure(&body.schema, body.closure);
+            return body.schema;
         }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
         let pending_definition: bool = scope.type_definitions.iter().any(|definitions| {
@@ -759,7 +823,9 @@ impl SchemaGenerator {
             .resource_indices
             .get(schema_id)
             .is_some_and(|&index| self.resources[index].built.is_none());
-        let reentered: Option<usize> = if pending_definition || pending_resource {
+        // A definition closed over its own keys cannot stand for the type in another object, so
+        // the body of a type that is still being built is built once more for this position.
+        let reentered: Option<usize> = if !denies && (pending_definition || pending_resource) {
             Some(0)
         } else {
             self.inlining
@@ -776,16 +842,76 @@ impl SchemaGenerator {
         let depth: usize = self.inlining.len();
         let outside: Option<usize> = self.built_within.take();
         self.inlining.push(schema_id.to_string());
-        let body: JsonSchema =
-            self.reading(reader, |generator: &mut Self| generator.build_named(inline));
+        let body: JsonSchema = self.as_part(|generator: &mut Self| {
+            generator.reading(reader, |generator: &mut Self| generator.build_named(inline))
+        });
         self.inlining.truncate(depth);
         self.built_within = self.built_within.filter(|&within| within <= depth);
-        self.current_scope().flattened_bodies[slot].insert(schema_id.to_string(), body.clone());
+        let closure: Option<Closure> = self.take_closure(&body);
+        self.current_scope().flattened_bodies[slot].insert(
+            schema_id.to_string(),
+            InlineBody {
+                schema: body.clone(),
+                closure: closure.clone(),
+            },
+        );
+        self.set_closure(&body, closure);
         if let Some(outside) = outside {
             self.depends_on(outside);
         }
         self.inlined_name = Some(name.definition_name().into_owned());
         body
+    }
+
+    /// Whether the objects of derived types are closed
+    /// ([`ReverseCodeGenSettings::additional_properties`]).
+    pub(super) fn denies_unknown(&self) -> bool {
+        matches!(
+            self.settings.additional_properties,
+            Some(AdditionalProperties::Deny)
+        )
+    }
+
+    /// Whether the object being built is part of another one, which closes over it.
+    pub(super) fn merged(&self) -> bool {
+        self.merged
+    }
+
+    /// What `build` returns for a value of its own, which is part of no other object.
+    pub(super) fn as_value<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
+        self.merging(false, build)
+    }
+
+    /// What `build` returns for an object the caller closes, if it is to be closed.
+    pub(super) fn as_part<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
+        self.merging(self.denies_unknown(), build)
+    }
+
+    /// What `build` returns with [`SchemaGenerator::merged`] as given.
+    fn merging<T>(&mut self, merged: bool, build: impl FnOnce(&mut Self) -> T) -> T {
+        let outer: bool = std::mem::replace(&mut self.merged, merged);
+        let result: T = build(self);
+        self.merged = outer;
+        result
+    }
+
+    /// Keeps `closure`, what is known of the keys of `schema`, for whoever reads that schema
+    /// next.
+    pub(super) fn set_closure(&mut self, schema: &JsonSchema, closure: Option<Closure>) {
+        self.closure = closure.map(|closure: Closure| (schema.clone(), closure));
+    }
+
+    /// What is known of the keys of `schema`: what the derived type that gave it said, if
+    /// nothing but its annotations changed since. A hand-written type and a map say nothing.
+    pub(super) fn take_closure(&mut self, schema: &JsonSchema) -> Option<Closure> {
+        let (of, mut closure): (JsonSchema, Closure) = self.closure.take()?;
+        if annotated_as(of, schema) != *schema {
+            return None;
+        }
+        if let Closure::Closed { open, .. } = &mut closure {
+            **open = annotated_as(std::mem::take(&mut **open), schema);
+        }
+        Some(closure)
     }
 
     /// Records that the schema being built depends on `within` (see
@@ -824,8 +950,34 @@ impl SchemaGenerator {
         reader: Reader,
         build: derive_support::SchemaRef<'_>,
     ) -> (JsonSchema, Option<String>) {
+        self.named_reading_of(reader, &|generator: &mut Self| build.call(generator))
+    }
+
+    /// [`SchemaGenerator::named_reading`] of a function.
+    pub(super) fn named_reading_of(
+        &mut self,
+        reader: Reader,
+        build: &dyn Fn(&mut Self) -> JsonSchema,
+    ) -> (JsonSchema, Option<String>) {
         self.inlined_name = None;
-        let schema: JsonSchema = self.reading(reader, |generator: &mut Self| build.call(generator));
+        self.closure = None;
+        let mut schema: JsonSchema = self.reading(reader, build);
+        if self.denies_unknown()
+            && let Some((index, "")) = schema.ref_.as_deref().and_then(parse_provisional_ref)
+        {
+            // A hand-written type that stands for a derived one refers to its definition, which
+            // is closed over the type's own keys: read the type once more, in place.
+            self.in_place = Some(index);
+            schema = self.reading(reader, build);
+            self.in_place = None;
+        }
+        if matches!(self.closure, Some((_, Closure::Closed { .. })))
+            && let Some(Closure::Closed { open, keys }) = self.take_closure(&schema)
+        {
+            // The same type written in place ([`ReverseCodeGenSettings::inline_subschemas`]).
+            schema = *open;
+            self.set_closure(&schema, keys.map(Closure::Outer));
+        }
         (schema, self.inlined_name.take())
     }
 
@@ -883,6 +1035,21 @@ impl SchemaGenerator {
         let outer: Forwarding = std::mem::take(&mut self.forwarding);
         let body: JsonSchema = build(self);
         self.forwarding = outer;
+        body
+    }
+
+    /// [`SchemaGenerator::build_named`] for a definition or a resource: a value of its own, which
+    /// may again merge the types being inlined around it.
+    fn build_value(&mut self, build: impl FnOnce(&mut Self) -> JsonSchema) -> JsonSchema {
+        let inlining: Vec<String> = if self.denies_unknown() {
+            std::mem::take(&mut self.inlining)
+        } else {
+            Vec::new()
+        };
+        let body: JsonSchema = self.as_value(|generator: &mut Self| generator.build_named(build));
+        if self.denies_unknown() {
+            self.inlining = inlining;
+        }
         body
     }
 
@@ -1043,7 +1210,7 @@ impl SchemaGenerator {
         let reported: usize = self.errors.len();
         let copy = |generator: &mut Self, reader: Reader| -> JsonSchema {
             let body: JsonSchema =
-                generator.reading(reader, |generator: &mut Self| generator.build_named(&build));
+                generator.reading(reader, |generator: &mut Self| generator.build_value(&build));
             JsonSchema { id: None, ..body }
         };
         let lenient: JsonSchema = copy(self, Reader::Buffered);
@@ -1090,7 +1257,7 @@ impl SchemaGenerator {
             ..Scope::default()
         });
         let built_within: Option<usize> = self.built_within;
-        let body: JsonSchema = self.build_named(build);
+        let body: JsonSchema = self.build_value(build);
         self.built_within = built_within;
         let Some(scope) = self.resource_scopes.pop() else {
             unreachable!("`build` returns with the scope stack it was given");
@@ -20861,6 +21028,7 @@ mod tests {
         schema: derive_support::SchemaFn,
     ) -> derive_support::FieldSpec<'static> {
         derive_support::FieldSpec {
+            written_only: None,
             key,
             aliases: &[],
             schema: derive_support::SchemaRef::Static(schema),

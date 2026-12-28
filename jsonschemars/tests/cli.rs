@@ -10988,8 +10988,8 @@ fn cli_generate_json_schema_writes_output_file() {
 fn cli_generate_json_schema_settings_match_the_library() {
     use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
     use json_schema_rs::{
-        FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings, RustSource,
-        TargetDialect, rust_to_json_schema,
+        AdditionalProperties, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings,
+        RustSource, TargetDialect, rust_to_json_schema,
     };
     let root: PathBuf = repo_root();
     let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
@@ -10997,7 +10997,13 @@ fn cli_generate_json_schema_settings_match_the_library() {
     let text: String = format!(
         "{text}\n#[derive(ToJsonSchema)]\n#[serde(untagged)]\nenum Either {{ Number(u8), Text(String) }}\n"
     );
-    let cases: [(&[&str], ReverseCodeGenSettings); 6] = [
+    let cases: [(&[&str], ReverseCodeGenSettings); 7] = [
+        (
+            &["--rcgs-additional-properties", "deny"],
+            ReverseCodeGenSettings::builder()
+                .additional_properties(AdditionalProperties::Deny)
+                .build(),
+        ),
         (
             &["--root", "Either", "--rcgs-untagged-enum-variant-titles"],
             ReverseCodeGenSettings::builder()

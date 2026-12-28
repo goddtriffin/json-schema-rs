@@ -19,14 +19,14 @@ use super::names::{
 use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
     self, AdjacentContent, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral, Positional,
-    Tagging,
+    Tagging, WrittenOnly,
 };
 use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
     Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
     ExtraKeywords as ModelExtras, FieldModel, NewtypeModel, NumericLiteral, ObjectModel,
     ReadsAbsent, Required, SchemaOf, Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef,
-    VariantClosure, VariantModel, VariantReads, VariantShape,
+    VariantClosure, VariantModel, VariantReads, VariantShape, WrittenOnly as ModelWrittenOnly,
 };
 use json_schema_rs_reverse_core::reader::{discriminant_value, read_source_model};
 use json_schema_rs_reverse_core::source::{
@@ -2259,6 +2259,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 })
             }),
             extras,
+            written_as_other: container.written_as_other,
         }
     }
 
@@ -2326,6 +2327,14 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 .map(|flatten| (flatten.field.clone(), self.lower_ref(&flatten.ty, at, env)))
                 .collect(),
             denies: object.denies,
+            written: object
+                .written
+                .iter()
+                .map(|written: &ModelWrittenOnly| match written {
+                    ModelWrittenOnly::Key(key) => (intern::str(&key.value()), WrittenOnly::Key),
+                    ModelWrittenOnly::Unknown => ("", WrittenOnly::Unknown),
+                })
+                .collect(),
         }
     }
 

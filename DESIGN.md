@@ -5110,6 +5110,9 @@ draft 7. The derive emits none of them.
 - **`untagged_enum_variant_titles`** gives each untagged branch the variant's serde name as `title`, for tools
   that name a union's members after it. The JSON does not hold the name, so it is off by default. A branch
   that has a title keeps it. A branch that is a `$ref` gets the title beside it.
+- **`additional_properties`** decides whether derived objects accept unknown keys. Serde accepts them, so the
+  default does. `Deny` closes every object: see
+  [Closing every object](#closing-every-object). It is an enum in an `Option`, so another policy can join it.
 
 #### Transforms
 
@@ -5583,6 +5586,35 @@ schema rejects what serde rejects:
 Why a check, not the parent's closure keyword: the merged properties name keys serde still rejects (`a`
 of a struct that flattens), and a part or a map check evaluates keys `unevaluatedProperties` would then let
 through. Rejected: stating the intended shape (accepts input serde rejects).
+
+#### Closing every object
+
+`AdditionalProperties::Deny` gives each derived object the schema `deny_unknown_fields` gives it. One rule
+decides the rest: **the schema never rejects what serde writes for the type**.
+
+- **An object is closed where it ends, not where it is declared.** A flattened struct and the payload of an
+  internally tagged variant share their object with other keys. They are built open and report their keys, and
+  the outermost object closes over all of them. The same type used as a value is closed on its own.
+- **`additionalProperties: false` when the object names every key itself, else `unevaluatedProperties: false`**
+  beside its `allOf`. Drafts 4 to 7 get the usual exact rewrite. OpenAPI 3.0 and drafts 0 to 3 have none, so
+  there the object lists the keys of every branch as `true` and closes with `additionalProperties: false`: looser
+  (a key of another variant passes), never stricter. Rejected: leaving it open there, which accepts any key.
+- **Not `deny_unknown_fields` itself on a flattening struct.** Serde does not support the two together: a closed
+  part rejects its parent's keys. `Deny` states the intended shape instead.
+- **A part that does not say its keys keeps the object open**: a map, a hand-written type, a type whose
+  transform changed its schema, a type that flattens itself. A hand-written type that returns a derived type's
+  schema says that type's keys.
+- **Keys serde writes but does not read are allowed with any value** (`true`): a `skip_deserializing` field, a
+  `rename(serialize = ..)`, the `tag` of a struct. The schema describes what serde reads, so it has nothing to say
+  of their values. When such keys have no names (a flattened `skip_deserializing` field, a flattened
+  `serialize_with`, `into`), the object stays open.
+- **A type's own choice wins.** `deny_unknown_fields` writes what it writes without the setting. An
+  `extend` of `additionalProperties` or `unevaluatedProperties` starts from the open schema. There is no
+  attribute of our own: those two close and open one type already.
+- **A unit variant of an internally tagged enum stays open**, as with `deny_unknown_fields`: serde ignores the
+  keys beside its tag.
+- **Not covered**: a value serde writes in another shape than it reads (`from` with a different `into`,
+  a field's `serialize_with`). The schema describes the reading side, with or without `Deny`.
 
 ### Enums
 

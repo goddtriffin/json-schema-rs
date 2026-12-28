@@ -159,6 +159,19 @@ pub enum NumberFormats {
     Schemars,
 }
 
+/// Whether the objects generated from structs and struct variants accept keys their type does not
+/// have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdditionalProperties {
+    /// They reject them, as if each type had `#[serde(deny_unknown_fields)]`.
+    ///
+    /// A struct with `#[serde(flatten)]` fields is closed once, over its own keys and the
+    /// flattened ones. Maps stay open, and so does an object a map or a hand-written
+    /// [`ToJsonSchema`](super::ToJsonSchema) type is flattened into. A type's own
+    /// `extend("additionalProperties" = ..)` wins.
+    Deny,
+}
+
 /// How a [`SchemaGenerator`](super::SchemaGenerator) writes its document.
 ///
 /// [`Default`] is the spec-exact output: JSON Schema 2020-12 with the definitions in `$defs`.
@@ -206,6 +219,10 @@ pub struct ReverseCodeGenSettings {
     /// Give each branch of an untagged enum, and of a `#[serde(untagged)]` variant, the variant's
     /// serde name as its `title`. A branch that has a title keeps it.
     pub untagged_enum_variant_titles: bool,
+
+    /// Whether objects accept unknown keys. `None` follows serde: they do, unless the type has
+    /// `#[serde(deny_unknown_fields)]`.
+    pub additional_properties: Option<AdditionalProperties>,
 
     /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
     /// document in the target dialect, once on the root (its definitions taken out) and once
@@ -286,6 +303,13 @@ impl ReverseCodeGenSettingsBuilder {
         self
     }
 
+    /// Sets [`ReverseCodeGenSettings::additional_properties`].
+    #[must_use]
+    pub fn additional_properties(mut self, value: AdditionalProperties) -> Self {
+        self.settings.additional_properties = Some(value);
+        self
+    }
+
     /// Appends `transform` to [`ReverseCodeGenSettings::transforms`].
     #[must_use]
     pub fn transform(mut self, transform: impl GenTransform) -> Self {
@@ -324,6 +348,7 @@ mod tests {
                 meta_schema: MetaSchema::Omit,
                 number_formats: Some(NumberFormats::OpenApi),
                 untagged_enum_variant_titles: true,
+                additional_properties: Some(AdditionalProperties::Deny),
                 transforms: vec![Box::new(RemoveRefSiblings)],
             }
         );
@@ -336,6 +361,7 @@ mod tests {
                 .meta_schema(MetaSchema::Omit)
                 .number_formats(NumberFormats::OpenApi)
                 .untagged_enum_variant_titles(true)
+                .additional_properties(AdditionalProperties::Deny)
                 .transform(RemoveRefSiblings)
                 .build()
         );

@@ -10,8 +10,8 @@ pub mod equivalence;
 
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, KeyNames, Reader, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator,
-    TargetDialect, ToJsonSchema, ToJsonSchemaKey, TwinKey, declares_identifier,
+    Closure, HiddenKeys, KeyNames, Reader, ReverseCodeGenError, ReverseCodeGenResult,
+    SchemaGenerator, TargetDialect, ToJsonSchema, ToJsonSchemaKey, TwinKey, declares_identifier,
     escape_pointer_token, parse_provisional_ref, pointer_to_fragment, provisional_ref,
     raw_declares_identifier, resource_uri,
 };
@@ -591,11 +591,181 @@ pub fn annotated(
     if extend.is_empty() {
         return schema;
     }
-    transformed(generator, schema, &mut |value: &mut serde_json::Value| {
+    let mut closure: Option<Closure> = generator.take_closure(&schema);
+    if extend
+        .iter()
+        .any(|(keyword, _): &(String, serde_json::Value)| {
+            matches!(
+                keyword.as_str(),
+                "additionalProperties" | "unevaluatedProperties"
+            )
+        })
+        && let Some(Closure::Closed { open, .. }) = closure.take()
+    {
+        // The type says itself which keys it accepts.
+        schema = *open;
+    }
+    let mut extend_with = |value: &mut serde_json::Value| {
         if let Some(object) = value.as_object_mut() {
             object.extend(extend.clone());
         }
-    })
+    };
+    let extended: JsonSchema = transformed(generator, schema, &mut extend_with);
+    closure = closure.filter(|_| {
+        extend
+            .iter()
+            .all(|(keyword, _): &(String, serde_json::Value)| leaves_keys(keyword))
+    });
+    if let Some(Closure::Closed { open, .. }) = &mut closure {
+        **open = transformed(generator, std::mem::take(&mut **open), &mut extend_with);
+    }
+    generator.set_closure(&extended, closure);
+    extended
+}
+
+/// `build`'s schema, not closed under
+/// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny): serde writes the type as
+/// another one, whose keys the schema does not know.
+pub fn left_open(
+    generator: &mut SchemaGenerator,
+    build: impl Fn(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    let reader: Reader = generator.reader;
+    let schema: JsonSchema = generator
+        .as_part(|generator: &mut SchemaGenerator| generator.named_reading_of(reader, &build).0);
+    generator.set_closure(&schema, None);
+    schema
+}
+
+/// Whether an `extend` of `keyword` leaves the keys an object's schema allows as they were.
+fn leaves_keys(keyword: &str) -> bool {
+    !matches!(
+        keyword,
+        "$ref"
+            | "$dynamicRef"
+            | "$recursiveRef"
+            | "type"
+            | "properties"
+            | "patternProperties"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "allOf"
+            | "anyOf"
+            | "oneOf"
+            | "if"
+            | "then"
+            | "else"
+            | "dependentSchemas"
+            | "dependencies"
+    )
+}
+
+/// Every key the object of a derived type may hold: what an object closed by
+/// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny) is closed over.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ObjectKeys {
+    /// All of them, those of flattened fields included.
+    names: BTreeSet<String>,
+    /// Those the object's schema may not name: a key that is only written, and the keys of an
+    /// `Option` whose part is left out of the schema.
+    unnamed: BTreeSet<String>,
+}
+
+impl ObjectKeys {
+    /// The keys `names`, which the schema names.
+    fn of<'k>(names: impl IntoIterator<Item = &'k str>) -> ObjectKeys {
+        ObjectKeys {
+            names: names.into_iter().map(str::to_string).collect(),
+            unnamed: BTreeSet::new(),
+        }
+    }
+
+    /// These keys and `other`'s.
+    fn and(mut self, other: ObjectKeys) -> ObjectKeys {
+        self.names.extend(other.names);
+        self.unnamed.extend(other.unnamed);
+        self
+    }
+}
+
+/// The keys the object of `schema`, which was just built, may hold; `None` when it may hold any
+/// (a map) or does not say (a hand-written type). A schema of no object holds none.
+fn object_keys(generator: &mut SchemaGenerator, schema: &JsonSchema) -> Option<ObjectKeys> {
+    match generator.take_closure(schema) {
+        Some(Closure::Outer(keys)) => Some(keys),
+        Some(Closure::Closed { keys, .. }) => keys,
+        None => (is_unit(schema)
+            || schema
+                .type_
+                .is_some_and(|types: TypeSet| !types.contains(JsonType::Object)))
+        .then(ObjectKeys::default),
+    }
+}
+
+/// `object`, which holds no other key than `keys` (`None`: unknown), closed over them under
+/// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny). An object that is part of
+/// another one stays open, as does one that serde reads with any key (`closes` is false).
+fn closed_object(
+    generator: &mut SchemaGenerator,
+    open: JsonSchema,
+    keys: Option<ObjectKeys>,
+    closes: bool,
+) -> JsonSchema {
+    let (Some(keys), true) = (keys, generator.denies_unknown()) else {
+        generator.set_closure(&open, None);
+        return open;
+    };
+    if generator.merged() || !closes {
+        generator.set_closure(&open, Some(Closure::Outer(keys)));
+        return open;
+    }
+    let mut object: JsonSchema = open.clone();
+    close_over(&mut object, &keys, generator.settings.written());
+    generator.set_closure(
+        &object,
+        Some(Closure::Closed {
+            open: Box::new(open),
+            keys: Some(keys),
+        }),
+    );
+    object
+}
+
+/// Closes `object` over `keys`: with `additionalProperties` when it names them all, else with
+/// `unevaluatedProperties`, which sees the keys its `allOf` parts name. `OpenAPI` 3.0 and drafts
+/// 00 to 03 cannot express that, so there the object names every key itself.
+fn close_over(object: &mut JsonSchema, keys: &ObjectKeys, target: TargetDialect) {
+    let names_all: bool = keys
+        .names
+        .iter()
+        .all(|key: &String| object.properties.contains_key(key) || keys.unnamed.contains(key));
+    let lists_keys: bool = matches!(
+        target,
+        TargetDialect::OpenApi30
+            | TargetDialect::Draft00
+            | TargetDialect::Draft01
+            | TargetDialect::Draft02
+            | TargetDialect::Draft03
+    );
+    let added: &BTreeSet<String> = if lists_keys {
+        &keys.names
+    } else {
+        &keys.unnamed
+    };
+    for key in added {
+        object
+            .properties
+            .entry(key.clone())
+            .or_insert(Schema::Bool(true));
+    }
+    if names_all || lists_keys {
+        object.additional_properties = Some(Schema::Bool(false));
+    } else {
+        object.extensions.insert(
+            "unevaluatedProperties".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
 }
 
 /// How serde reads a field as an element of a positional sequence, where it cannot be absent
@@ -662,6 +832,20 @@ pub struct FieldSpec<'a> {
     /// `#[json_schema(transform = expr)]`: runs `expr` on the field's schema (see
     /// [`transformed`]) after every other attribute.
     pub transform: Option<TransformFn>,
+    /// Set when this is no field serde reads but what else the type writes.
+    pub written_only: Option<WrittenOnly>,
+}
+
+/// What a derived type writes beside the fields serde reads, which an object closed by
+/// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny) accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrittenOnly {
+    /// The key [`FieldSpec::key`]: a `skip_deserializing` field, or the
+    /// `rename(serialize = ..)` name of one that is read.
+    Key,
+    /// Keys the type does not say (a flattened field with `skip_deserializing`): the object
+    /// stays open.
+    Unknown,
 }
 
 impl FieldSpec<'_> {
@@ -692,6 +876,7 @@ impl FieldSpec<'_> {
         default: None,
         extras: None,
         transform: None,
+        written_only: None,
     };
 }
 
@@ -712,6 +897,8 @@ pub fn transformed<T: super::transform::Transform + ?Sized>(
     schema: JsonSchema,
     transform: &mut T,
 ) -> JsonSchema {
+    let closure: Option<Closure> = generator.take_closure(&schema);
+    let before: Option<JsonSchema> = closure.is_some().then(|| schema.clone());
     let mut value: serde_json::Value = super::to_json(&schema);
     transform.transform(&mut value);
     let mut errors: Vec<ReverseCodeGenError> = Vec::new();
@@ -725,7 +912,20 @@ pub fn transformed<T: super::transform::Transform + ?Sized>(
         None
     };
     generator.report_errors(errors);
-    read.unwrap_or(schema)
+    let rewritten: JsonSchema = read.unwrap_or(schema);
+    if before.is_some_and(|before: JsonSchema| before == rewritten) {
+        generator.set_closure(&rewritten, closure);
+    }
+    rewritten
+}
+
+/// The specs of `fields` that serde reads.
+fn read_fields<'s, 'a>(
+    fields: &'s [FieldSpec<'a>],
+) -> impl DoubleEndedIterator<Item = &'s FieldSpec<'a>> + Clone {
+    fields
+        .iter()
+        .filter(|field: &&FieldSpec<'a>| field.written_only.is_none())
 }
 
 /// The `properties` and `required` of a derived struct, from its fields in declaration order.
@@ -740,7 +940,7 @@ pub fn object_properties(
 ) -> (BTreeMap<String, Schema>, Option<Vec<String>>) {
     let mut properties: BTreeMap<String, Schema> = BTreeMap::new();
     let mut required: Vec<String> = Vec::new();
-    for field in fields {
+    for field in read_fields(fields) {
         let mut schema: JsonSchema = field.schema.call(generator);
         schema.description = doc_description(field.doc).or(schema.description);
         schema.minimum = field
@@ -802,7 +1002,7 @@ fn alias_constraints(fields: &[FieldSpec<'_>]) -> Vec<Schema> {
         })
     };
     let mut constraints: Vec<Schema> = Vec::new();
-    for field in fields.iter().filter(|field| !field.aliases.is_empty()) {
+    for field in read_fields(fields).filter(|field| !field.aliases.is_empty()) {
         let names: Vec<&str> = std::iter::once(field.key)
             .chain(field.aliases.iter().copied())
             .collect();
@@ -1061,9 +1261,7 @@ pub fn object_flattened_keys(
 /// `Option`'s. What an `Option` that takes no key of its own names is unknown, so no key after it
 /// is strict.
 fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec<'_>) -> FlattenedKeys {
-    let mut taken: BTreeSet<&'static str> = spec
-        .fields
-        .iter()
+    let mut taken: BTreeSet<&'static str> = read_fields(spec.fields)
         .flat_map(|field: &FieldSpec<'_>| {
             std::iter::once(field.key).chain(field.aliases.iter().copied())
         })
@@ -1343,14 +1541,57 @@ fn taken_by_each(
         .collect()
 }
 
-/// The flattened view of `flatten`'s schema, and the name of the named type it describes, if any.
-fn flattened_read(
-    generator: &mut SchemaGenerator,
-    flatten: &FlattenSpec<'_>,
-) -> (JsonSchema, Option<String>) {
+/// A flattened field's schema as its parent reads it.
+struct FlattenedRead {
+    /// The flattened view of the schema.
+    schema: JsonSchema,
+    /// The name of the named type it describes, if any.
+    name: Option<String>,
+    /// The keys it may hold (see [`object_keys`]).
+    keys: Option<ObjectKeys>,
+}
+
+/// `flatten`'s schema as its parent reads it.
+fn flattened_read(generator: &mut SchemaGenerator, flatten: &FlattenSpec<'_>) -> FlattenedRead {
     let (inner, name): (JsonSchema, Option<String>) =
         generator.named_reading(Reader::FlatMap, flatten.schema);
-    (flattened_view(generator, inner), name)
+    let keys: Option<ObjectKeys> = object_keys(generator, &inner);
+    FlattenedRead {
+        schema: flattened_view(generator, inner),
+        name,
+        keys,
+    }
+}
+
+/// The keys the object `spec` may hold, whose own fields give it `properties` and whose flattened
+/// fields, each taking the keys of `takes`, are read as `flattens`: `None` when one of them may
+/// hold any key.
+fn keys_of_object(
+    spec: &ObjectSpec<'_>,
+    properties: &BTreeMap<String, Schema>,
+    flattens: &[FlattenedRead],
+    takes: &[FlattenedKeys],
+) -> Option<ObjectKeys> {
+    let mut keys: ObjectKeys = ObjectKeys::of(properties.keys().map(String::as_str));
+    for field in spec.fields {
+        match field.written_only {
+            None => {}
+            Some(WrittenOnly::Key) => {
+                keys.names.insert(field.key.to_string());
+                keys.unnamed.insert(field.key.to_string());
+            }
+            Some(WrittenOnly::Unknown) => return None,
+        }
+    }
+    for (flatten, takes) in flattens.iter().zip(takes) {
+        let mut inner: ObjectKeys = flatten.keys.clone()?;
+        if takes.optional && takes.keys.is_empty() {
+            // The part of such an `Option` is left out of the schema.
+            inner.unnamed.clone_from(&inner.names);
+        }
+        keys = keys.and(inner);
+    }
+    Some(keys)
 }
 
 /// The part `inner` of a flattened named type `name`, shared with the other places that hold it
@@ -1418,11 +1659,26 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
     // allows the key by name adds the check.
     let mut left: BTreeMap<String, Schema> = BTreeMap::new();
     let each_takes: Vec<FlattenedKeys> = taken_by_each(generator, spec.flattens);
-    for (flatten, taken_keys) in spec.flattens.iter().zip(&each_takes) {
-        let (mut inner, name): (JsonSchema, Option<String>) = flattened_read(generator, flatten);
+    let flattens: Vec<FlattenedRead> = spec
+        .flattens
+        .iter()
+        .map(|flatten: &FlattenSpec<'_>| flattened_read(generator, flatten))
+        .collect();
+    // Under `AdditionalProperties::Deny`, the keys the object is closed over, unless one of its
+    // flattened fields may hold any key.
+    let closes_over: Option<ObjectKeys> = generator
+        .denies_unknown()
+        .then(|| keys_of_object(spec, &properties, &flattens, &each_takes))
+        .flatten();
+    for ((flatten, taken_keys), read) in spec.flattens.iter().zip(&each_takes).zip(flattens) {
+        let (mut inner, name): (JsonSchema, Option<String>) = (read.schema, read.name);
         // A parent that ignores unknown keys ignores the variant keys after the first, too; a
         // `deny_unknown_fields` one rejects them, as the enum's one-key branches do.
-        if taken_keys.first_only && taken_keys.keys.len() > 1 && !spec.denies {
+        if taken_keys.first_only
+            && taken_keys.keys.len() > 1
+            && !spec.denies
+            && closes_over.is_none()
+        {
             inner = any_variant_key(inner);
         }
         let keys: &[&str] = taken_keys.keys;
@@ -1551,8 +1807,11 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
     if never {
         checks.push(never_schema().into());
     }
-    evaluate_rejected_takes(&mut parts, rejected, &unnamed);
-    object_of(properties, required, parts, checks, unnamed.into_schema())
+    let closes: bool = closes_over.is_some() && !spec.denies && !generator.merged();
+    let judged: &Unnamed = if closes { &Unnamed::Closed } else { &unnamed };
+    evaluate_rejected_takes(&mut parts, rejected, judged);
+    let object: JsonSchema = object_of(properties, required, parts, checks, unnamed.into_schema());
+    closed_object(generator, object, closes_over, closes)
 }
 
 /// The tags serde reads before the adjacently tagged `content` of a flattened enum: a string
@@ -3705,6 +3964,10 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec<'_>) -> Json
     let mut unit_names: Vec<serde_json::Value> = Vec::new();
     let mut tagged: Vec<Schema> = Vec::new();
     let mut untagged: Vec<Schema> = Vec::new();
+    // The keys of every branch, and the branches left open, when one is closed over its keys.
+    let mut keys: Option<ObjectKeys> = Some(ObjectKeys::default());
+    let mut open: [Vec<Schema>; 2] = [Vec::new(), Vec::new()];
+    let mut closes: bool = false;
     let other_names: Vec<serde_json::Value> = spec
         .variants
         .iter()
@@ -3732,16 +3995,68 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec<'_>) -> Json
         let Some(mut branch) = branch else {
             continue;
         };
-        branch.description = doc_description(variant.doc).or(branch.description);
-        if variant.untagged || matches!(spec.tagging, Tagging::Untagged { .. }) {
-            if generator.settings.untagged_enum_variant_titles && branch.title.is_none() {
-                branch.title = Some(variant.name.to_string());
-            }
+        let bare: bool = variant.untagged || matches!(spec.tagging, Tagging::Untagged { .. });
+        let title: Option<String> = (bare && generator.settings.untagged_enum_variant_titles)
+            .then(|| variant.name.to_string());
+        if generator.denies_unknown() {
+            let mut open_branch: JsonSchema = branch.clone();
+            let held: Option<ObjectKeys> = match generator.take_closure(&branch) {
+                Some(Closure::Closed { open, keys }) => {
+                    closes = true;
+                    open_branch = *open;
+                    keys
+                }
+                Some(Closure::Outer(keys)) => Some(keys),
+                None => object_keys(generator, &branch),
+            };
+            keys = keys
+                .zip(held)
+                .map(|(keys, held): (ObjectKeys, ObjectKeys)| keys.and(held));
+            annotate_branch(&mut open_branch, variant.doc, title.as_deref());
+            open[usize::from(bare)].push(Schema::from(open_branch));
+        }
+        annotate_branch(&mut branch, variant.doc, title.as_deref());
+        if bare {
             untagged.push(Schema::from(branch));
         } else {
             tagged.push(Schema::from(branch));
         }
     }
+    let open: Option<JsonSchema> = closes.then(|| {
+        let [tagged, untagged] = open;
+        joined_branches(generator, spec, unit_names.clone(), tagged, untagged)
+    });
+    let schema: JsonSchema = joined_branches(generator, spec, unit_names, tagged, untagged);
+    let closure: Option<Closure> = match open {
+        Some(open) => Some(Closure::Closed {
+            open: Box::new(open),
+            keys,
+        }),
+        None => keys
+            .filter(|_| generator.denies_unknown())
+            .map(Closure::Outer),
+    };
+    generator.set_closure(&schema, closure);
+    schema
+}
+
+/// `branch` with the doc lines `doc` as its `description`, and `title` unless it has one.
+fn annotate_branch(branch: &mut JsonSchema, doc: &[&str], title: Option<&str>) {
+    branch.description = doc_description(doc).or(branch.description.take());
+    if branch.title.is_none() {
+        branch.title = title.map(str::to_string);
+    }
+}
+
+/// The branches of the enum `spec` as one schema (see [`enum_schema`]): the externally tagged
+/// unit variants' `unit_names`, the other `tagged` ones, then the `untagged` ones.
+fn joined_branches(
+    generator: &SchemaGenerator,
+    spec: &EnumSpec<'_>,
+    unit_names: Vec<serde_json::Value>,
+    tagged: Vec<Schema>,
+    untagged: Vec<Schema>,
+) -> JsonSchema {
     let tagged: Option<Schema> = tagged_branches(tagged, unit_names);
     let mut branches: Vec<Schema> = tagged.into_iter().chain(untagged).collect();
     let (untagged_enum, one_of, flatten_single_entry): (bool, bool, bool) = match spec.tagging {
@@ -3839,8 +4154,23 @@ fn variant_branch(
             content,
             other_names,
         )),
-        Some(Tagging::Untagged { .. }) | None => Some(payload_schema(generator, variant.shape)),
+        Some(Tagging::Untagged { .. }) | None => Some(match variant.shape {
+            VariantShape::Newtype { flattened, .. } if generator.merged() => {
+                merged_payload(generator, flattened)
+            }
+            shape => payload_schema(generator, shape),
+        }),
     }
+}
+
+/// The payload `flattened` of an untagged newtype variant whose enum is part of another object:
+/// the type's own definition is closed over its keys, so the payload has a definition that is not.
+fn merged_payload(generator: &mut SchemaGenerator, flattened: SchemaRef<'_>) -> JsonSchema {
+    let (payload, name): (JsonSchema, Option<String>) =
+        generator.named_reading(Reader::Strict, flattened);
+    let keys: Option<ObjectKeys> = object_keys(generator, &payload);
+    let payload: JsonSchema = shared_part(generator, name, payload);
+    closed_object(generator, payload, keys, false)
 }
 
 /// `{"type": "string", "const": v}` for one value, `{"type": "string", "enum": [...]}` for
@@ -3931,23 +4261,28 @@ fn external_branch(
     let mut payload: JsonSchema = if unit {
         unit_schema(generator)
     } else {
-        payload_schema(generator, variant.shape)
+        generator
+            .as_value(|generator: &mut SchemaGenerator| payload_schema(generator, variant.shape))
     };
     if spec.flattened {
         payload = buffered_external_payload(payload, variant.shape, generator.settings.target());
     }
+    let keys: ObjectKeys =
+        ObjectKeys::of(std::iter::once(variant.name).chain(variant.aliases.iter().copied()));
     if variant.aliases.is_empty() {
-        return Some(single_key_object(variant.name, payload));
+        let object: JsonSchema = single_key_object(variant.name, payload);
+        return Some(closed_object(generator, object, Some(keys), false));
     }
     // One single-key object per name: the names are distinct keys, so exactly one matches.
     let branches: Vec<Schema> = std::iter::once(variant.name)
         .chain(variant.aliases.iter().copied())
         .map(|name| Schema::from(single_key_object(name, payload.clone())))
         .collect();
-    Some(JsonSchema {
+    let object: JsonSchema = JsonSchema {
         one_of: Some(branches),
         ..JsonSchema::default()
-    })
+    };
+    Some(closed_object(generator, object, Some(keys), false))
 }
 
 /// The payload `payload` of an externally tagged variant of shape `shape`, as serde reads it from
@@ -3984,9 +4319,7 @@ fn buffered_external_payload(
 /// absent). Trailing fields with `#[serde(default)]` may be left out; serde rejects extra
 /// elements. A struct with flattened fields reads only a map.
 fn positional_schema(object: &ObjectSpec, body: &JsonSchema) -> JsonSchema {
-    let elements: Vec<JsonSchema> = object
-        .fields
-        .iter()
+    let elements: Vec<JsonSchema> = read_fields(object.fields)
         .map(|field: &FieldSpec| {
             let element: JsonSchema = match body.properties.get(field.key) {
                 Some(Schema::Object(element)) => (**element).clone(),
@@ -4000,11 +4333,11 @@ fn positional_schema(object: &ObjectSpec, body: &JsonSchema) -> JsonSchema {
             }
         })
         .collect();
-    let min_items: usize = object
-        .fields
-        .iter()
-        .rposition(|field: &FieldSpec| !field.positional.serde_default)
-        .map_or(0, |last: usize| last + 1);
+    let min_items: usize = read_fields(object.fields)
+        .enumerate()
+        .filter(|(_, field): &(usize, &FieldSpec)| !field.positional.serde_default)
+        .last()
+        .map_or(0, |(last, _): (usize, &FieldSpec)| last + 1);
     sequence_schema(elements, min_items)
 }
 
@@ -4146,6 +4479,14 @@ fn internal_branch(
     by_index: bool,
 ) -> JsonSchema {
     let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names, by_index));
+    let mut keys: Option<ObjectKeys> = Some(ObjectKeys::default());
+    let closes: bool = match variant.shape {
+        VariantShape::Struct(object) => !object.denies,
+        VariantShape::Newtype { .. } => true,
+        VariantShape::Unit | VariantShape::SkippedNewtype { .. } | VariantShape::Tuple { .. } => {
+            false
+        }
+    };
     let mut object: JsonSchema = match variant.shape {
         // serde ignores every key but the tag, `deny_unknown_fields` or not.
         VariantShape::Unit | VariantShape::SkippedNewtype { .. } | VariantShape::Tuple { .. } => {
@@ -4155,13 +4496,16 @@ fn internal_branch(
             }
         }
         VariantShape::Struct(object) => {
-            let mut object: JsonSchema = object_schema(generator, &object);
+            let mut object: JsonSchema = generator
+                .as_part(|generator: &mut SchemaGenerator| object_schema(generator, &object));
+            keys = object_keys(generator, &object);
             // serde takes the tag out before it reads the fields, flattened ones included.
             allow_parent_keys(generator, &mut object, &HiddenKeys::tag(tag));
             object
         }
         VariantShape::Newtype { flattened, .. } => {
             let (payload, name): (JsonSchema, Option<String>) = generator.payload(flattened);
+            keys = object_keys(generator, &payload);
             let mut payload: JsonSchema = flattened_view(generator, payload);
             if is_unit(&payload) {
                 JsonSchema {
@@ -4214,7 +4558,8 @@ fn internal_branch(
             .filter(|key| key != tag),
     );
     object.required = Some(required);
-    object
+    let keys: Option<ObjectKeys> = keys.map(|keys: ObjectKeys| keys.and(ObjectKeys::of([tag])));
+    closed_object(generator, object, keys, closes)
 }
 
 /// Whether `schema` is the schema of a unit type ([`unit_schema`], [`unit_struct_schema`]) and
@@ -4584,7 +4929,8 @@ fn adjacent_branch(
         Schema::from(adjacent_variant_tag_schema(variant, other_names, buffered)),
     );
     let mut required: Vec<String> = vec![tag.to_string()];
-    let payload: JsonSchema = payload_schema(generator, variant.shape);
+    let payload: JsonSchema = generator
+        .as_value(|generator: &mut SchemaGenerator| payload_schema(generator, variant.shape));
     // serde reads an absent content as a unit, or as a newtype's field through serde's
     // missing-field deserializer, which only an `Option` (`deserialize_option`) reads.
     let reads_absent: bool = match variant.shape {
@@ -4597,13 +4943,15 @@ fn adjacent_branch(
         required.push(content.to_string());
     }
     properties.insert(content.to_string(), Schema::from(payload));
-    JsonSchema {
+    let object: JsonSchema = JsonSchema {
         type_: Some(JsonType::Object.into()),
         properties,
         required: Some(required),
         additional_properties: spec.denies.then_some(Schema::Bool(false)),
         ..JsonSchema::default()
-    }
+    };
+    let keys: ObjectKeys = ObjectKeys::of([tag, content]);
+    closed_object(generator, object, Some(keys), !spec.denies)
 }
 
 #[cfg(test)]
@@ -4768,6 +5116,7 @@ mod tests {
 
     /// A field with no attributes over [`base_schema`].
     const PLAIN: FieldSpec = FieldSpec {
+        written_only: None,
         key: "k",
         aliases: &[],
         schema: SchemaRef::Static(base_schema),
