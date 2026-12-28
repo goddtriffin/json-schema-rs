@@ -4103,7 +4103,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
   types by `json_schema_rs_macro/tests/macro_changing_values.rs`.
 - **An alias gets no changes.** A nullable root (`pub type Root = Option<RootInner>;`) and a root that is a plain
   scalar or `Value` (`pub type Root = String;`) have no `TryFrom` of their own to change a value in. The inner type
-  of a nullable root has one.
+  of a nullable root has one when it is a generated type, as `RootInner` is; `Option<Vec<i64>>` has none.
 - **Unions change as a whole, before a variant is chosen**, by the schema holding the `anyOf` / `oneOf`.
   Nothing inside a branch changes a value, as in `validate_mut`. A one-entry `anyOf` / `oneOf` flattened
   into its type (`flatten_single_entry_combinators`) therefore keeps the schema around it as target.

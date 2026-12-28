@@ -3,13 +3,13 @@
 //!
 //! For every input of the official JSON Schema Test Suite and every benchmark fixture, under
 //! several settings, the static of its generated types is built as generated code holds it. The
-//! root type's `deserialize` (what `TryFrom` calls) must give the verdict, the changed value and the errors
-//! `validate_mut` gives on the same schema, instance and settings; every other type must change
-//! each value as its schemas, compiled from the documents as read, do. A root that only holds
-//! `allOf` or `$ref` validates as the schemas it names, with or without these settings, so its
-//! errors have the same instance locations and problems but start their keyword locations there;
-//! any other root's errors must be equal whole. Such a root is compared only with those schemas
-//! when a dynamic reference is below them.
+//! root type's `deserialize` (what `TryFrom` calls) must give the verdict, the changed value and
+//! the errors `validate_mut` gives on the same schema, instance and settings; every other type
+//! must change each value as its schemas, compiled from the documents as read, do. A root that
+//! only holds `allOf` or `$ref` validates as the schemas it names, with or without these settings,
+//! so its errors have the same instance locations and problems but start their keyword locations
+//! there; any other root's errors must be equal whole. Such a root is compared only with those
+//! schemas when a dynamic reference is below them.
 
 use super::input::{CachingRetriever, CodeGenInput};
 use super::merge_check_tests::{

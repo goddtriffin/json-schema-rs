@@ -535,7 +535,7 @@ fn generate_args(command: Command) -> Command {
                 .long("cgs-remove-additional")
                 .value_name("MODE")
                 .value_parser(["disallowed", "undeclared"])
-                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first remove members, as `validate --remove-additional` does (a plain from_str or from_value never changes a value): disallowed = those its schema forbids; undeclared = also those no properties or patternProperties declares; needs --cgs-self-validating true (default: off)"),
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first remove members, as `validate --remove-additional` does (a plain from_str or from_value never changes a value): disallowed = those its schema forbids; undeclared = also those it does not declare, in an object where it declares some; needs --cgs-self-validating true (default: off)"),
         )
         .arg(
             Arg::new("cgs-apply-defaults")
@@ -696,7 +696,7 @@ fn validate_args(command: Command) -> Command {
                 .value_name("MODE")
                 .value_parser(["disallowed", "undeclared"])
                 .conflicts_with("output")
-                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those no properties or patternProperties declares), and print the payload as changed to stdout when it conforms"),
+                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those it does not declare, in an object where it declares some), and print the payload as changed to stdout when it conforms"),
         )
         .arg(
             Arg::new("apply-defaults")
