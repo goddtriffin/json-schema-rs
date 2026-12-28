@@ -353,6 +353,8 @@ pub(crate) enum Closure {
         open: Box<JsonSchema>,
         keys: Option<derive_support::ObjectKeys>,
     },
+    /// Left open, as serde may write any key (see [`derive_support::left_open`]).
+    Unknown,
 }
 
 /// The `$defs` of one schema resource: the document root, or a derived type with `$id` whose
@@ -383,6 +385,10 @@ struct Scope {
     /// The named types a flattened position copied, or referred to through a twin, in place of
     /// its ref (see [`SchemaGenerator::mark_flattened_copy`]).
     flattened_copies: BTreeSet<usize>,
+    /// The named types ([`ToJsonSchema::schema_id`]) whose body was built in place under
+    /// [`ReverseCodeGenSettings::additional_properties`], where a flattened position otherwise
+    /// copies the definition: theirs count as `flattened_copies`.
+    copied_types: BTreeSet<String>,
     /// The definitions added while building the buffered twin of a resource or anchor and the
     /// strict copy it is compared with (see [`SchemaGenerator::buffered_resource_twin`]),
     /// dropped when nothing else refers to them, even one that declares an identifier.
@@ -594,6 +600,9 @@ pub struct SchemaGenerator {
     /// tagged payload), which closes over it. Only set under
     /// [`ReverseCodeGenSettings::additional_properties`].
     merged: bool,
+    /// Whether the payloads of the type being built stay open with it (see
+    /// [`derive_support::left_open`]).
+    open_throughout: bool,
     /// The last schema a derived type gave and what is known of its keys (see
     /// [`SchemaGenerator::take_closure`]). Only set under
     /// [`ReverseCodeGenSettings::additional_properties`].
@@ -805,6 +814,17 @@ impl SchemaGenerator {
             Reader::Strict if denies => (Reader::Strict, 2),
             Reader::Strict | Reader::FlatMap => (Reader::FlatMap, 0),
         };
+        if denies {
+            let scope: &mut Scope = self.current_scope();
+            let pending: bool = scope.type_definitions.iter().any(|definitions| {
+                definitions
+                    .get(schema_id)
+                    .is_some_and(|index| scope.pending.contains(index))
+            });
+            if pending || reader == Reader::Strict {
+                scope.copied_types.insert(schema_id.to_string());
+            }
+        }
         if let Some(body) = self.current_scope().flattened_bodies[slot]
             .get(schema_id)
             .cloned()
@@ -842,9 +862,11 @@ impl SchemaGenerator {
         let depth: usize = self.inlining.len();
         let outside: Option<usize> = self.built_within.take();
         self.inlining.push(schema_id.to_string());
+        let open_throughout: bool = std::mem::take(&mut self.open_throughout);
         let body: JsonSchema = self.as_part(|generator: &mut Self| {
             generator.reading(reader, |generator: &mut Self| generator.build_named(inline))
         });
+        self.open_throughout = open_throughout;
         self.inlining.truncate(depth);
         self.built_within = self.built_within.filter(|&within| within <= depth);
         let closure: Option<Closure> = self.take_closure(&body);
@@ -872,14 +894,28 @@ impl SchemaGenerator {
         )
     }
 
+    /// Whether the schema being built is in a resource below the document's own.
+    pub(super) fn in_nested_resource(&self) -> bool {
+        !self.resource_scopes.is_empty()
+    }
+
     /// Whether the object being built is part of another one, which closes over it.
     pub(super) fn merged(&self) -> bool {
         self.merged
     }
 
-    /// What `build` returns for a value of its own, which is part of no other object.
+    /// What `build` returns for a value of its own, which is part of no other object. The payload
+    /// of a type that stays open throughout stays open too.
     pub(super) fn as_value<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
-        self.merging(false, build)
+        self.merging(self.open_throughout, build)
+    }
+
+    /// What `build` returns for a type that stays open, its own payloads included.
+    pub(super) fn open_throughout<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
+        let outer: bool = std::mem::replace(&mut self.open_throughout, true);
+        let result: T = self.as_part(build);
+        self.open_throughout = outer;
+        result
     }
 
     /// What `build` returns for an object the caller closes, if it is to be closed.
@@ -1046,7 +1082,9 @@ impl SchemaGenerator {
         } else {
             Vec::new()
         };
+        let open_throughout: bool = std::mem::take(&mut self.open_throughout);
         let body: JsonSchema = self.as_value(|generator: &mut Self| generator.build_named(build));
+        self.open_throughout = open_throughout;
         if self.denies_unknown() {
             self.inlining = inlining;
         }
@@ -2714,6 +2752,14 @@ impl Scope {
         target: Option<SpecVersion>,
     ) {
         self.merge_buffered_twins(body, target);
+        for definitions in &self.type_definitions {
+            self.flattened_copies.extend(
+                definitions
+                    .iter()
+                    .filter(|(schema_id, _)| self.copied_types.contains(*schema_id))
+                    .map(|(_, &index)| index),
+            );
+        }
         drop_unreferenced_definitions(
             &mut self.definitions,
             &self.flattened_copies,

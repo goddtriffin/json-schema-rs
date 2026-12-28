@@ -331,15 +331,22 @@ let settings = ReverseCodeGenSettings::builder()
 let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
 ```
 
-- The schema accepts everything serde writes for the type. A key serde writes but does not read (a
-  `skip_deserializing` field) is accepted with any value.
+- The schema accepts everything serde writes for the type. The exception is a type written in another shape
+  than it is read (`into`, `from` without `into`, `serialize_with`): the schema describes what serde reads,
+  also where such a type is a variant of an untagged enum or a flattened `Option`. A key serde writes but does
+  not read (a `skip_deserializing` field) is accepted with any value.
 - A struct with `#[serde(flatten)]` is closed once, over its own keys and those of its parts.
 - Maps stay open. So does an object that flattens a map, a type with a hand-written `ToJsonSchema`, or a type
-  that does not say which keys it writes (`#[serde(into = "...")]`).
+  that does not say which keys it writes: `#[serde(into = "...")]`, or an enum with a variant serde writes but
+  does not read, or writes under another name.
+- A unit variant of an internally tagged enum stays open, as with `deny_unknown_fields`.
 - The setting leaves a hand-written `ToJsonSchema` as it is. To keep one derived type open, write
-  `#[json_schema(extend("additionalProperties" = true))]` on it.
+  `#[json_schema(extend("additionalProperties" = true))]` on it. An `extend` that replaces the keys
+  (`properties`, `allOf`, `$ref`, ...) leaves the type open too.
+- A `#[json_schema(transform = ...)]` sees and edits the closed schema, as with `deny_unknown_fields`.
 - OpenAPI 3.0 and drafts 0 to 3 cannot name the keys of one enum variant only. A struct that flattens an enum
   accepts the keys of every variant there.
+- On drafts 4 to 7, a type with its own `id` that flattens an enum stays open where another type refers to it.
 
 ### Generate a schema from Rust source
 

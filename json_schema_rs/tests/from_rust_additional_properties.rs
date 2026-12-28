@@ -414,6 +414,256 @@ compiled_and_text! {
     }
 
     #[derive(ToJsonSchema, Serialize)]
+    #[json_schema(extend("properties" = {"a": {"type": "integer"}}))]
+    pub struct NamesItsKeys {
+        pub a: u8,
+        pub b: u8,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[json_schema(extend("allOf" = [{"required": ["id"]}]))]
+    pub struct NamesItsParts {
+        pub id: u8,
+        #[serde(flatten)]
+        pub untagged: UntaggedObjects,
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    #[serde(untagged)]
+    pub enum WritesUnreadUntagged {
+        A { a: u8 },
+        Point(Point),
+        #[serde(skip_deserializing)]
+        B { a: u8, b: u8 },
+        #[serde(skip_deserializing)]
+        C { x: u8, c: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesUnreadUntagged {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: WritesUnreadUntagged,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(untagged)]
+    #[json_schema(flatten_single_entry)]
+    pub enum ReadsNumber {
+        Number(u8),
+        #[serde(skip_deserializing)]
+        Object { b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensReadsNumber {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<ReadsNumber>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(tag = "kind")]
+    pub enum WritesUnreadInternal {
+        A { a: u8 },
+        #[serde(skip_deserializing)]
+        B { b: u8 },
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesUnreadInternal {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: WritesUnreadInternal,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum WritesUnreadExternal {
+        A { a: u8 },
+        C { c: u8 },
+        #[serde(skip_deserializing)]
+        B { b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesUnreadExternal {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<WritesUnreadExternal>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum WritesOtherName {
+        #[serde(rename(serialize = "Out", deserialize = "In"))]
+        A { a: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesOtherName {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<WritesOtherName>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(rename_all(serialize = "snake_case"))]
+    pub enum WritesOtherNames {
+        UnitOnly,
+        BothWords,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesOtherNames {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<WritesOtherNames>,
+    }
+
+    /// Writes each variant under the name it reads the other by.
+    #[derive(ToJsonSchema, Serialize)]
+    pub enum SwapsNames {
+        #[serde(rename(serialize = "B"))]
+        A { #[serde(default)] a: u8 },
+        #[serde(rename(serialize = "A"))]
+        B { #[serde(default)] b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(rename_all(serialize = "snake_case"))]
+    pub enum WritesAnAlias {
+        #[serde(alias = "both_words")]
+        BothWords { a: u8 },
+        #[serde(skip)]
+        Skipped,
+        #[serde(skip_serializing)]
+        ReadOnly,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesAnAlias {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: WritesAnAlias,
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    #[serde(into = "WrittenEnum")]
+    pub enum ConvertedEnum {
+        A { a: u8 },
+        #[serde(alias = "Z")]
+        B { b: u8 },
+        C(u8, u8),
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    #[serde(into = "WrittenAdjacent", tag = "t", content = "c")]
+    pub enum ConvertedAdjacent {
+        A { a: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    #[serde(into = "WrittenAs")]
+    pub struct ConvertedNumber(pub u8);
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensConvertedNumber {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<ConvertedNumber>,
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    pub enum Letters {
+        A { a: u8 },
+        B { b: u8 },
+        C,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensOptionalExternal {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: Option<Letters>,
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    #[serde(into = "WrittenLetters")]
+    pub struct ConvertedLetters {
+        #[serde(flatten)]
+        pub letters: Letters,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[json_schema(id = "https://example.com/resource")]
+    pub struct Resource {
+        pub id: u8,
+        #[serde(flatten)]
+        pub untagged: UntaggedObjects,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct HoldsResource {
+        pub resource: Resource,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[json_schema(id = "https://example.com/plain")]
+    pub struct PlainResource {
+        pub a: u8,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct HoldsPlainResource {
+        pub resource: PlainResource,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    #[serde(untagged)]
+    pub enum UntaggedHolder {
+        Holds(HoldsPlainResource),
+        B { b: u8 },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct OwnsAndFlattensHolder {
+        pub own: HoldsPlainResource,
+        #[serde(flatten)]
+        pub part: Option<UntaggedHolder>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct LeavesResourceOut {
+        #[serde(flatten)]
+        pub part: Option<OwnsAndFlattensHolder>,
+    }
+
+    #[derive(ToJsonSchema, Serialize, Clone)]
+    pub enum WritesOtherField {
+        A {
+            #[serde(rename(serialize = "out"))]
+            a: u8,
+        },
+        B {
+            b: u8,
+        },
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensWritesOtherField {
+        #[serde(flatten)]
+        pub part: Option<WritesOtherField>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct FlattensTwoDeep {
+        pub id: u8,
+        #[serde(flatten)]
+        pub part: FlattensWritesOtherField,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
     pub struct Page<T> {
         pub items: Vec<T>,
         #[serde(flatten)]
@@ -425,6 +675,56 @@ compiled_and_text! {
 pub struct WrittenAs {
     x: u8,
     more: u8,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct WrittenLetters {
+    a: BTreeMap<String, u8>,
+    b: BTreeMap<String, u8>,
+}
+
+impl From<ConvertedLetters> for WrittenLetters {
+    fn from(_: ConvertedLetters) -> WrittenLetters {
+        WrittenLetters {
+            a: BTreeMap::from([("a".to_string(), 1)]),
+            b: BTreeMap::from([("b".to_string(), 1)]),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub enum WrittenEnum {
+    A { a: u8, more: u8 },
+    Z { b: u8, more: u8 },
+}
+
+impl From<ConvertedEnum> for WrittenEnum {
+    fn from(from: ConvertedEnum) -> WrittenEnum {
+        match from {
+            ConvertedEnum::A { a } => WrittenEnum::A { a, more: 1 },
+            ConvertedEnum::B { b } | ConvertedEnum::C(b, _) => WrittenEnum::Z { b, more: 1 },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "t", content = "c")]
+pub enum WrittenAdjacent {
+    A { a: u8, more: u8 },
+}
+
+impl From<ConvertedAdjacent> for WrittenAdjacent {
+    fn from(from: ConvertedAdjacent) -> WrittenAdjacent {
+        let ConvertedAdjacent::A { a } = from;
+        WrittenAdjacent::A { a, more: 1 }
+    }
+}
+
+impl From<ConvertedNumber> for WrittenAs {
+    fn from(from: ConvertedNumber) -> WrittenAs {
+        WrittenAs { x: from.0, more: 1 }
+    }
 }
 
 impl From<Converted> for WrittenAs {
@@ -514,16 +814,12 @@ fn without_nullable(schema: &Value) -> Value {
     }
 }
 
-/// Whether the validator reads `dialect`.
+/// Whether the validator applies the rules of `dialect`: it reads drafts 00 to 02 as draft 03,
+/// which lacks their `optional` and `requires`.
 fn validates(dialect: Option<TargetDialect>) -> bool {
     !matches!(
         dialect,
-        Some(
-            TargetDialect::Draft00
-                | TargetDialect::Draft01
-                | TargetDialect::Draft02
-                | TargetDialect::Draft03
-        )
+        Some(TargetDialect::Draft00 | TargetDialect::Draft01 | TargetDialect::Draft02)
     )
 }
 
@@ -987,6 +1283,219 @@ fn a_type_that_writes_keys_its_attributes_do_not_name_stays_open() {
     );
     check("Converted", &[Converted { a: 1 }], &[]);
     check("ConvertedNewtype", &[ConvertedNewtype(point())], &[]);
+}
+
+#[test]
+fn a_type_that_names_its_keys_itself_is_left_open() {
+    check("NamesItsKeys", &[NamesItsKeys { a: 1, b: 1 }], &[]);
+    check(
+        "NamesItsParts",
+        &[NamesItsParts {
+            id: 1,
+            untagged: UntaggedObjects::Point(point()),
+        }],
+        &[],
+    );
+}
+
+#[test]
+fn an_untagged_enum_that_writes_a_variant_it_does_not_read_stays_open() {
+    let written = || {
+        [
+            WritesUnreadUntagged::A { a: 1 },
+            WritesUnreadUntagged::Point(point()),
+            WritesUnreadUntagged::B { a: 1, b: 1 },
+            WritesUnreadUntagged::C { x: 1, c: 1 },
+        ]
+    };
+    check("WritesUnreadUntagged", &written(), &[]);
+    check(
+        "FlattensWritesUnreadUntagged",
+        &written().map(|part: WritesUnreadUntagged| FlattensWritesUnreadUntagged { id: 1, part }),
+        &[],
+    );
+    check(
+        "FlattensReadsNumber",
+        &[FlattensReadsNumber {
+            id: 1,
+            part: Some(ReadsNumber::Object { b: 1 }),
+        }],
+        &[],
+    );
+}
+
+#[test]
+fn an_object_flattening_an_enum_that_writes_a_variant_it_does_not_read_stays_open() {
+    check(
+        "FlattensWritesUnreadInternal",
+        &[
+            WritesUnreadInternal::A { a: 1 },
+            WritesUnreadInternal::B { b: 1 },
+            WritesUnreadInternal::Other,
+        ]
+        .map(|part: WritesUnreadInternal| FlattensWritesUnreadInternal { id: 1, part }),
+        &[],
+    );
+    check(
+        "FlattensWritesUnreadExternal",
+        &[
+            WritesUnreadExternal::A { a: 1 },
+            WritesUnreadExternal::B { b: 1 },
+            WritesUnreadExternal::C { c: 1 },
+        ]
+        .map(|part: WritesUnreadExternal| FlattensWritesUnreadExternal {
+            id: 1,
+            part: Some(part),
+        }),
+        &[],
+    );
+}
+
+#[test]
+fn an_enum_that_writes_a_variant_under_another_name_stays_open() {
+    check(
+        "FlattensWritesOtherName",
+        &[FlattensWritesOtherName {
+            id: 1,
+            part: Some(WritesOtherName::A { a: 1 }),
+        }],
+        &[],
+    );
+    check(
+        "FlattensWritesOtherNames",
+        &[WritesOtherNames::UnitOnly, WritesOtherNames::BothWords].map(|part: WritesOtherNames| {
+            FlattensWritesOtherNames {
+                id: 1,
+                part: Some(part),
+            }
+        }),
+        &[],
+    );
+    check(
+        "SwapsNames",
+        &[SwapsNames::A { a: 1 }, SwapsNames::B { b: 1 }],
+        &[],
+    );
+}
+
+#[test]
+fn an_enum_that_writes_a_variant_under_an_alias_is_closed() {
+    check(
+        "FlattensWritesAnAlias",
+        &[FlattensWritesAnAlias {
+            id: 1,
+            part: WritesAnAlias::BothWords { a: 1 },
+        }],
+        &[
+            json!({"id": 1, "both_words": {"a": 1}, "z": 1}),
+            json!({"id": 1, "both_words": {"a": 1, "z": 1}}),
+        ],
+    );
+}
+
+#[test]
+fn the_payloads_of_a_type_written_as_another_stay_open() {
+    check(
+        "ConvertedEnum",
+        &[ConvertedEnum::A { a: 1 }, ConvertedEnum::B { b: 1 }],
+        &[],
+    );
+    check("ConvertedAdjacent", &[ConvertedAdjacent::A { a: 1 }], &[]);
+}
+
+#[test]
+fn an_object_flattening_a_number_written_as_an_object_stays_open() {
+    check(
+        "FlattensConvertedNumber",
+        &[FlattensConvertedNumber {
+            id: 1,
+            part: Some(ConvertedNumber(1)),
+        }],
+        &[],
+    );
+}
+
+#[test]
+fn a_flattened_optional_external_enum_is_closed_in_every_dialect() {
+    let flattens = |part: Option<Letters>| FlattensOptionalExternal { id: 1, part };
+    check(
+        "FlattensOptionalExternal",
+        &[
+            flattens(None),
+            flattens(Some(Letters::A { a: 1 })),
+            flattens(Some(Letters::B { b: 1 })),
+            flattens(Some(Letters::C)),
+        ],
+        &[
+            json!({"id": 1, "z": 1}),
+            json!({"id": 1, "A": {"a": 1}, "z": 1}),
+        ],
+    );
+}
+
+#[test]
+fn a_type_written_as_another_may_write_the_keys_of_several_variants() {
+    check(
+        "ConvertedLetters",
+        &[ConvertedLetters {
+            letters: Letters::A { a: 1 },
+        }],
+        &[],
+    );
+}
+
+#[test]
+fn a_resource_that_flattens_an_enum_generates_in_every_dialect() {
+    check(
+        "HoldsResource",
+        &[HoldsResource {
+            resource: Resource {
+                id: 1,
+                untagged: UntaggedObjects::Point(point()),
+            },
+        }],
+        &[],
+    );
+    check(
+        "HoldsPlainResource",
+        &[HoldsPlainResource {
+            resource: PlainResource { a: 1 },
+        }],
+        &[json!({"resource": {"a": 1, "z": 1}})],
+    );
+}
+
+#[test]
+fn a_definition_the_schema_leaves_unused_does_not_fail_the_closed_one() {
+    check(
+        "LeavesResourceOut",
+        &[
+            LeavesResourceOut { part: None },
+            LeavesResourceOut {
+                part: Some(OwnsAndFlattensHolder {
+                    own: HoldsPlainResource {
+                        resource: PlainResource { a: 1 },
+                    },
+                    part: Some(UntaggedHolder::B { b: 1 }),
+                }),
+            },
+        ],
+        &[json!({"z": 1})],
+    );
+}
+
+#[test]
+fn an_option_two_levels_down_keeps_the_key_of_a_payload_serde_rejects() {
+    check(
+        "FlattensTwoDeep",
+        &[WritesOtherField::A { a: 1 }, WritesOtherField::B { b: 1 }].map(
+            |part: WritesOtherField| FlattensTwoDeep {
+                id: 1,
+                part: FlattensWritesOtherField { part: Some(part) },
+            },
+        ),
+        &[json!({"id": 1, "A": {"out": 1}, "z": 1})],
+    );
 }
 
 #[test]

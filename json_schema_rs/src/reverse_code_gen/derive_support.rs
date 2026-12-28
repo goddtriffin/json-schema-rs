@@ -594,15 +594,10 @@ pub fn annotated(
     let mut closure: Option<Closure> = generator.take_closure(&schema);
     if extend
         .iter()
-        .any(|(keyword, _): &(String, serde_json::Value)| {
-            matches!(
-                keyword.as_str(),
-                "additionalProperties" | "unevaluatedProperties"
-            )
-        })
+        .any(|(keyword, _): &(String, serde_json::Value)| names_keys(keyword))
         && let Some(Closure::Closed { open, .. }) = closure.take()
     {
-        // The type says itself which keys it accepts.
+        // The type says itself which keys it accepts, or replaces those the schema names.
         schema = *open;
     }
     let mut extend_with = |value: &mut serde_json::Value| {
@@ -612,9 +607,9 @@ pub fn annotated(
     };
     let extended: JsonSchema = transformed(generator, schema, &mut extend_with);
     closure = closure.filter(|_| {
-        extend
+        !extend
             .iter()
-            .all(|(keyword, _): &(String, serde_json::Value)| leaves_keys(keyword))
+            .any(|(keyword, _): &(String, serde_json::Value)| names_keys(keyword))
     });
     if let Some(Closure::Closed { open, .. }) = &mut closure {
         **open = transformed(generator, std::mem::take(&mut **open), &mut extend_with);
@@ -624,27 +619,35 @@ pub fn annotated(
 }
 
 /// `build`'s schema, not closed under
-/// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny): serde writes the type as
-/// another one, whose keys the schema does not know.
+/// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny), nor its own payloads: serde
+/// may write the type in a shape the schema does not know (as another type, or as a variant it
+/// does not read).
 pub fn left_open(
     generator: &mut SchemaGenerator,
     build: impl Fn(&mut SchemaGenerator) -> JsonSchema,
 ) -> JsonSchema {
+    if !generator.denies_unknown() {
+        return build(generator);
+    }
     let reader: Reader = generator.reader;
     let schema: JsonSchema = generator
-        .as_part(|generator: &mut SchemaGenerator| generator.named_reading_of(reader, &build).0);
-    generator.set_closure(&schema, None);
+        .open_throughout(|generator: &mut SchemaGenerator| {
+            generator.named_reading_of(reader, &build)
+        })
+        .0;
+    generator.set_closure(&schema, Some(Closure::Unknown));
     schema
 }
 
-/// Whether an `extend` of `keyword` leaves the keys an object's schema allows as they were.
-fn leaves_keys(keyword: &str) -> bool {
-    !matches!(
+/// Whether `keyword` names the keys an object may hold, or refers to a schema that does: an
+/// `extend` of it replaces keys the schema names.
+fn names_keys(keyword: &str) -> bool {
+    matches!(
         keyword,
         "$ref"
             | "$dynamicRef"
             | "$recursiveRef"
-            | "type"
+            | "extends"
             | "properties"
             | "patternProperties"
             | "additionalProperties"
@@ -694,6 +697,7 @@ fn object_keys(generator: &mut SchemaGenerator, schema: &JsonSchema) -> Option<O
     match generator.take_closure(schema) {
         Some(Closure::Outer(keys)) => Some(keys),
         Some(Closure::Closed { keys, .. }) => keys,
+        Some(Closure::Unknown) => None,
         None => (is_unit(schema)
             || schema
                 .type_
@@ -704,7 +708,8 @@ fn object_keys(generator: &mut SchemaGenerator, schema: &JsonSchema) -> Option<O
 
 /// `object`, which holds no other key than `keys` (`None`: unknown), closed over them under
 /// [`AdditionalProperties::Deny`](super::AdditionalProperties::Deny). An object that is part of
-/// another one stays open, as does one that serde reads with any key (`closes` is false).
+/// another one stays open, as does one that serde reads with any key (`closes` is false) and one
+/// whose keys only its parts name where no keyword can close over those.
 fn closed_object(
     generator: &mut SchemaGenerator,
     open: JsonSchema,
@@ -715,12 +720,15 @@ fn closed_object(
         generator.set_closure(&open, None);
         return open;
     };
-    if generator.merged() || !closes {
+    if generator.merged()
+        || !closes
+        || !names_all(&open, &keys) && closing_over_parts(generator) == ClosingOverParts::Impossible
+    {
         generator.set_closure(&open, Some(Closure::Outer(keys)));
         return open;
     }
     let mut object: JsonSchema = open.clone();
-    close_over(&mut object, &keys, generator.settings.written());
+    close_over(&mut object, &keys, closing_over_parts(generator));
     generator.set_closure(
         &object,
         Some(Closure::Closed {
@@ -731,22 +739,49 @@ fn closed_object(
     object
 }
 
-/// Closes `object` over `keys`: with `additionalProperties` when it names them all, else with
-/// `unevaluatedProperties`, which sees the keys its `allOf` parts name. `OpenAPI` 3.0 and drafts
-/// 00 to 03 cannot express that, so there the object names every key itself.
-fn close_over(object: &mut JsonSchema, keys: &ObjectKeys, target: TargetDialect) {
-    let names_all: bool = keys
-        .names
-        .iter()
-        .all(|key: &String| object.properties.contains_key(key) || keys.unnamed.contains(key));
-    let lists_keys: bool = matches!(
-        target,
+/// How an object is closed over the keys its `allOf` parts name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosingOverParts {
+    /// With `unevaluatedProperties`, which sees those keys. Drafts 04 to 07 have it rewritten.
+    Unevaluated,
+    /// With `additionalProperties`, the object naming every key itself.
+    ListingKeys,
+    /// It is not: the rewrite does not enter a nested resource.
+    Impossible,
+}
+
+/// How the object being built is closed over the keys its parts name.
+fn closing_over_parts(generator: &SchemaGenerator) -> ClosingOverParts {
+    match generator.settings.written() {
         TargetDialect::OpenApi30
-            | TargetDialect::Draft00
-            | TargetDialect::Draft01
-            | TargetDialect::Draft02
-            | TargetDialect::Draft03
-    );
+        | TargetDialect::Draft00
+        | TargetDialect::Draft01
+        | TargetDialect::Draft02
+        | TargetDialect::Draft03 => ClosingOverParts::ListingKeys,
+        TargetDialect::Draft04
+        | TargetDialect::Draft05
+        | TargetDialect::Draft06
+        | TargetDialect::Draft07
+            if generator.in_nested_resource() =>
+        {
+            ClosingOverParts::Impossible
+        }
+        _ => ClosingOverParts::Unevaluated,
+    }
+}
+
+/// Whether `object` names each of `keys` itself, or can.
+fn names_all(object: &JsonSchema, keys: &ObjectKeys) -> bool {
+    keys.names
+        .iter()
+        .all(|key: &String| object.properties.contains_key(key) || keys.unnamed.contains(key))
+}
+
+/// Closes `object` over `keys`: with `additionalProperties` when it names them all, else as
+/// [`closing_over_parts`] says.
+fn close_over(object: &mut JsonSchema, keys: &ObjectKeys, over_parts: ClosingOverParts) {
+    let names_all: bool = names_all(object, keys);
+    let lists_keys: bool = over_parts == ClosingOverParts::ListingKeys;
     let added: &BTreeSet<String> = if lists_keys {
         &keys.names
     } else {
@@ -1670,15 +1705,18 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
         .denies_unknown()
         .then(|| keys_of_object(spec, &properties, &flattens, &each_takes))
         .flatten();
+    // Whether this object, or the one it is part of, may be closed over the keys its parts evaluate.
+    let evaluates_parts: bool = closes_over.is_some()
+        && !spec.denies
+        && !generator.open_throughout
+        && closing_over_parts(generator) == ClosingOverParts::Unevaluated;
     for ((flatten, taken_keys), read) in spec.flattens.iter().zip(&each_takes).zip(flattens) {
         let (mut inner, name): (JsonSchema, Option<String>) = (read.schema, read.name);
         // A parent that ignores unknown keys ignores the variant keys after the first, too; a
-        // `deny_unknown_fields` one rejects them, as the enum's one-key branches do.
-        if taken_keys.first_only
-            && taken_keys.keys.len() > 1
-            && !spec.denies
-            && closes_over.is_none()
-        {
+        // `deny_unknown_fields` one rejects them, as the enum's one-key branches do, and so does
+        // one closed under `AdditionalProperties::Deny` over the keys its parts evaluate. One that
+        // names every key itself does not: draft 03 cannot write each enum's one-key branches.
+        if taken_keys.first_only && taken_keys.keys.len() > 1 && !spec.denies && !evaluates_parts {
             inner = any_variant_key(inner);
         }
         let keys: &[&str] = taken_keys.keys;
@@ -1807,11 +1845,14 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
     if never {
         checks.push(never_schema().into());
     }
-    let closes: bool = closes_over.is_some() && !spec.denies && !generator.merged();
-    let judged: &Unnamed = if closes { &Unnamed::Closed } else { &unnamed };
+    let judged: &Unnamed = if evaluates_parts {
+        &Unnamed::Closed
+    } else {
+        &unnamed
+    };
     evaluate_rejected_takes(&mut parts, rejected, judged);
     let object: JsonSchema = object_of(properties, required, parts, checks, unnamed.into_schema());
-    closed_object(generator, object, closes_over, closes)
+    closed_object(generator, object, closes_over, !spec.denies)
 }
 
 /// The tags serde reads before the adjacently tagged `content` of a flattened enum: a string
@@ -4007,6 +4048,7 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec<'_>) -> Json
                     keys
                 }
                 Some(Closure::Outer(keys)) => Some(keys),
+                Some(Closure::Unknown) => None,
                 None => object_keys(generator, &branch),
             };
             keys = keys

@@ -1464,6 +1464,32 @@ fn written_as_other(attrs: &[Attribute]) -> SynResult<bool> {
     serde_has(attrs, "into")
 }
 
+/// Whether serde writes a variant of `data_enum` that it does not read (`skip_deserializing`), or
+/// writes one under a name it does not read it by. `rules` are the container's `rename_all` for
+/// reading and writing.
+#[inline]
+fn writes_unread_variant(data_enum: &syn::DataEnum, rules: RenameRules) -> SynResult<bool> {
+    for variant in &data_enum.variants {
+        let attrs: &[Attribute] = &variant.attrs;
+        if serde_has(attrs, "skip")? || serde_has(attrs, "skip_serializing")? {
+            continue;
+        }
+        if serde_skipped(attrs)? {
+            return Ok(true);
+        }
+        let read: String = variant_external_name(variant, rules.read)?;
+        let written: String = variant_name(variant, WRITTEN_NAME, rules.written)?;
+        if written != read
+            && !serde_aliases(attrs, &read, variant.ident.span())?
+                .iter()
+                .any(|alias: &LitStr| alias.value() == written)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `ty` is a path whose last segment is `Option` (`Option<T>`, `std::option::Option<T>`).
 #[inline]
 fn is_option_type(ty: &Type) -> bool {
@@ -1508,7 +1534,13 @@ fn last_segment_is(ty: &Type, name: &str) -> bool {
 /// container's `rename_all` rule.
 #[inline]
 fn variant_external_name(variant: &Variant, rule: Option<RenameRule>) -> SynResult<String> {
-    if let Some(renamed) = serde_str(&variant.attrs, "rename")? {
+    variant_name(variant, "rename", rule)
+}
+
+/// The name the serde argument `renamed` gives `variant`, else its identifier under `rule`.
+#[inline]
+fn variant_name(variant: &Variant, renamed: &str, rule: Option<RenameRule>) -> SynResult<String> {
+    if let Some(renamed) = serde_str(&variant.attrs, renamed)? {
         return Ok(renamed);
     }
     let name: String = variant.ident.unraw().to_string();
@@ -2298,11 +2330,16 @@ fn read_enum<'a>(
     attrs: &'a [Attribute],
     data_enum: &'a syn::DataEnum,
 ) -> SynResult<Body<'a>> {
-    let container: Container = read_container(attrs)?;
+    let mut container: Container = read_container(attrs)?;
     if json_schema_flag(attrs, "repr")? {
         return read_repr_enum(name, attrs, data_enum, container);
     }
     let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
+    let rules: RenameRules = RenameRules {
+        read: rule,
+        written: written_rename_rule_from_attrs(attrs, "rename_all")?,
+    };
+    container.written_as_other |= writes_unread_variant(data_enum, rules)?;
     let fields_rules: RenameRules = RenameRules {
         read: rename_rule_from_attrs(attrs, "rename_all_fields")?,
         written: written_rename_rule_from_attrs(attrs, "rename_all_fields")?,

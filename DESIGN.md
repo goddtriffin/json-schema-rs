@@ -5608,13 +5608,27 @@ decides the rest: **the schema never rejects what serde writes for the type**.
   `rename(serialize = ..)`, the `tag` of a struct. The schema describes what serde reads, so it has nothing to say
   of their values. When such keys have no names (a flattened `skip_deserializing` field, a flattened
   `serialize_with`, `into`), the object stays open.
+- **A type serde may write in a shape the schema does not know stays open, and so do the payloads written in
+  it**: a type with `into`, and an enum with a variant that is written but not read (`skip_deserializing`) or
+  is read by another name (`rename(serialize = ..)`, `rename_all(serialize = ..)`). The named types it refers
+  to are closed as everywhere else, since their definitions are shared.
 - **A type's own choice wins.** `deny_unknown_fields` writes what it writes without the setting. An
-  `extend` of `additionalProperties` or `unevaluatedProperties` starts from the open schema. There is no
-  attribute of our own: those two close and open one type already.
+  `extend` of `additionalProperties` or `unevaluatedProperties` starts from the open schema, and so does one of
+  any keyword that names keys (`properties`, `allOf`, `$ref`, ...), as the keys it replaces are unknown. There
+  is no attribute of our own: those two close and open one type already.
+- **A transform sees and edits the closed schema**, as it sees the one `deny_unknown_fields` gives.
 - **A unit variant of an internally tagged enum stays open**, as with `deny_unknown_fields`: serde ignores the
   keys beside its tag.
-- **Not covered**: a value serde writes in another shape than it reads (`from` with a different `into`,
+- **A flattened `Option` accepts unknown keys inside its payload**: serde then reads `None`.
+- **A second variant key passes where the parts are not evaluated** (OpenAPI 3.0 and drafts 0 to 3): the flattened
+  enum takes the form it has in an open object, since draft 3 cannot write its one-key branches exactly.
+- **On drafts 4 to 7 a type with its own `id` stays open when its parts name its keys**, unless it is the root:
+  the rewrite of `unevaluatedProperties` does not enter a nested resource. Rejected: an error, as the type
+  generates without the setting.
+- **Not covered**: a value serde writes in another shape than it reads (`from` without the same `into`,
   a field's `serialize_with`). The schema describes the reading side, with or without `Deny`.
+  Inside an untagged enum or a flattened `Option`, the open schema may accept such a value by chance; closed, it
+  does not. Rejected: leaving a type with `from` open, which opens every type that is only read.
 
 ### Enums
 

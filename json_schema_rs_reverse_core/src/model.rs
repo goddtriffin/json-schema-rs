@@ -110,8 +110,8 @@ pub struct Container<'a> {
     pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the finished schema.
     pub transform: Option<Expr>,
-    /// Whether serde writes the type as another (`#[serde(into = "...")]`), whose keys the
-    /// schema does not know.
+    /// Whether serde may write the type in a shape the schema does not know: as another type
+    /// (`#[serde(into = "...")]`), or as a variant it does not read, or reads by another name.
     pub written_as_other: bool,
 }
 
