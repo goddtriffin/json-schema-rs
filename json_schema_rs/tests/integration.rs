@@ -1867,11 +1867,13 @@ fn patched_to_deserialize(default_code_gen: &CodeGenSettings) -> CodeGenSettings
     settings
 }
 
-/// One module per kind of generated type (`structs`, `unions`, `string_enums`, `value_enums`,
-/// `strings`, `integers`, `addresses`), each with a type of every name in `NAMES`: the names of
-/// the traits, types and generics that the macros generated code expands use. Each type is also a
-/// union variant, and `lists` has a root newtype whose wrapped type names one.
-fn types_named_like_macro_internals(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+/// A schema whose `$defs` are `definition` under each name the macros that generated code expands
+/// use (traits, types and generics), each also a union variant of a property. `bound` is a keyword
+/// to give each a different value of: newtypes with the same bounds would share one type.
+fn schema_named_like_macro_internals(
+    definition: &serde_json::Value,
+    bound: Option<&str>,
+) -> String {
     const NAMES: [&str; 25] = [
         "A",
         "AsRef",
@@ -1899,7 +1901,34 @@ fn types_named_like_macro_internals(default_code_gen: &CodeGenSettings) -> Scena
         "V",
         "Value",
     ];
-    // The last item is a bound to add per name: newtypes of the same bounds would share one type.
+    let definitions: serde_json::Map<String, serde_json::Value> = NAMES
+        .iter()
+        .zip(100..)
+        .map(|(name, limit): (&&str, i32)| {
+            let mut definition: serde_json::Value = definition.clone();
+            definition["title"] = serde_json::json!(name);
+            if let Some(bound) = bound {
+                definition[bound] = serde_json::json!(limit);
+            }
+            ((*name).to_string(), definition)
+        })
+        .collect();
+    let properties: serde_json::Map<String, serde_json::Value> = NAMES
+            .iter()
+            .map(|name: &&str| {
+                let property: serde_json::Value = serde_json::json!({
+                    "oneOf": [{"$ref": format!("#/$defs/{name}")}, {"type": "array", "items": {"$ref": format!("#/$defs/{name}")}}],
+                });
+                (format!("{}_or_list", name.to_lowercase()), property)
+            })
+            .collect();
+    serde_json::json!({"title": "Names", "type": "object", "properties": properties, "$defs": definitions}).to_string()
+}
+
+/// One module per kind of generated type (`structs`, `unions`, `string_enums`, `value_enums`,
+/// `strings`, `integers`, `addresses`), each with the types of
+/// [`schema_named_like_macro_internals`], and `lists`, which has a root newtype whose wrapped type names one.
+fn types_named_like_macro_internals(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
     let kinds: Vec<(&str, serde_json::Value, Option<&str>)> = vec![
         (
             "structs",
@@ -1939,31 +1968,12 @@ fn types_named_like_macro_internals(default_code_gen: &CodeGenSettings) -> Scena
     let mut lib_rs: String = String::new();
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (module, definition, bound) in &kinds {
-        let definitions: serde_json::Map<String, serde_json::Value> = NAMES
-            .iter()
-            .zip(100..)
-            .map(|(name, limit): (&&str, i32)| {
-                let mut definition: serde_json::Value = definition.clone();
-                definition["title"] = serde_json::json!(name);
-                if let Some(bound) = bound {
-                    definition[*bound] = serde_json::json!(limit);
-                }
-                ((*name).to_string(), definition)
-            })
-            .collect();
-        let properties: serde_json::Map<String, serde_json::Value> = NAMES
-            .iter()
-            .map(|name: &&str| {
-                let property: serde_json::Value = serde_json::json!({
-                    "oneOf": [{"$ref": format!("#/$defs/{name}")}, {"type": "array", "items": {"$ref": format!("#/$defs/{name}")}}],
-                });
-                (format!("{}_or_list", name.to_lowercase()), property)
-            })
-            .collect();
-        let schema: serde_json::Value = serde_json::json!({"title": "Names", "type": "object", "properties": properties, "$defs": definitions});
         files.push((
             PathBuf::from(format!("{module}.rs")),
-            generate_single(&schema.to_string(), &settings),
+            generate_single(
+                &schema_named_like_macro_internals(definition, *bound),
+                &settings,
+            ),
         ));
         let _ = writeln!(lib_rs, "pub mod {module};");
     }
