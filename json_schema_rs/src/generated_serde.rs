@@ -59,9 +59,9 @@ macro_rules! deserialize_untagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
-                Err(::serde::de::Error::custom(concat!(
+                ::core::result::Result::Err(::serde::de::Error::custom(concat!(
                     "data did not match any variant of untagged enum ",
                     stringify!($name)
                 )))
@@ -72,14 +72,14 @@ macro_rules! deserialize_untagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
                 $(
-                    if let Ok(variant) = $crate::deserialize_untagged!(@read &value, $ty $(, $with)?) {
-                        return Ok(Self::$variant(variant));
+                    if let ::core::result::Result::Ok(variant) = $crate::deserialize_untagged!(@read &value, $ty $(, $with)?) {
+                        return ::core::result::Result::Ok(Self::$variant(variant));
                     }
                 )+
-                Err(::serde::de::Error::custom(concat!(
+                ::core::result::Result::Err(::serde::de::Error::custom(concat!(
                     "data did not match any variant of untagged enum ",
                     stringify!($name)
                 )))
@@ -90,7 +90,7 @@ macro_rules! deserialize_untagged {
         <$ty as ::serde::Deserialize>::deserialize($value)
     };
     (@read $value:expr, $ty:ty, $with:path) => {{
-        let read: Result<$ty, ::serde_json::Error> = $with($value);
+        let read: ::core::result::Result<$ty, ::serde_json::Error> = $with($value);
         read
     }};
 }
@@ -182,7 +182,7 @@ macro_rules! deserialize_tagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 const TAGS: &[&str] = &[$($($value),+),+];
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
                 $crate::generated_serde::__private::tagged_object(&value).map_err(::serde::de::Error::custom)?;
@@ -190,21 +190,21 @@ macro_rules! deserialize_tagged {
                 let present: bool = tag.is_some();
                 let tag: ::core::option::Option<::std::string::String> =
                     tag.and_then(::serde_json::Value::as_str).map(::std::borrow::ToOwned::to_owned);
-                let read: Result<Self, ::serde_json::Error> = match tag.as_deref() {
+                let read: ::core::result::Result<Self, ::serde_json::Error> = match tag.as_deref() {
                     $(
                         ::core::option::Option::Some($($value)|+) => {
                             <$ty as ::serde::Deserialize>::deserialize(value).map(Self::$variant)
                         }
                     )+
-                    ::core::option::Option::Some(other) => Err(
+                    ::core::option::Option::Some(other) => ::core::result::Result::Err(
                         $crate::generated_serde::__private::unknown_tag($tag, other, TAGS),
                     ),
-                    ::core::option::Option::None if present => Err(
+                    ::core::option::Option::None if present => ::core::result::Result::Err(
                         <::serde_json::Error as ::serde::de::Error>::custom(concat!(
                             "invalid type: the tag `", $tag, "` is not a string"
                         )),
                     ),
-                    ::core::option::Option::None => Err(
+                    ::core::option::Option::None => ::core::result::Result::Err(
                         <::serde_json::Error as ::serde::de::Error>::missing_field($tag),
                     ),
                 };
@@ -220,14 +220,14 @@ macro_rules! deserialize_tagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
                 $crate::generated_serde::__private::tagged_object(&value).map_err(::serde::de::Error::custom)?;
                 let tag: ::core::option::Option<::std::string::String> = value
                     .get($tag)
                     .and_then(::serde_json::Value::as_str)
                     .map(::std::borrow::ToOwned::to_owned);
-                let read: Result<Self, ::serde_json::Error> = match tag.as_deref() {
+                let read: ::core::result::Result<Self, ::serde_json::Error> = match tag.as_deref() {
                     $(
                         ::core::option::Option::Some($($value)|+) => {
                             <$ty as ::serde::Deserialize>::deserialize(value).map(Self::$variant)

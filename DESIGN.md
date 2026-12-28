@@ -3976,6 +3976,11 @@ from it.
   static it indexes, so a row's number and the entry it names are read together and the types above are
   only types; a macro line after each type repeated the macro's and the static's names. Its `try_from` names
   `TypeValidationError`, never `Self::Error`: an enum with a variant `Error` would make `Self::Error` ambiguous.
+- **Macros survive any type name.** A schema may name a type `TryFrom`, `From` or `D`, and `macro_rules!` paths
+  resolve where the macro is called, so the macros generated code calls write absolute paths
+  (`::core::result::Result`) and `__`-prefixed generics. The two row lists instead alias each type outside a block
+  that imports the names the impls use, since `self_validating!` and `constrained_newtype!` write them bare; rustdoc
+  shows the type, not the alias.
 - **Root maps and arrays are newtypes.** A nested map or array is checked by the struct or union holding it, but a
   root has no parent, so an alias would accept `maxItems`, `maxProperties` or `patternProperties` violations.
   Every root map or array is a `#[serde(transparent)]` newtype, not only those missing a constraint, so the root's

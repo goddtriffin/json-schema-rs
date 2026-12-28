@@ -7,6 +7,7 @@ use json_schema_rs::{
     UnknownProperties, ValidateError, Visibility, generate_rust, validate,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1710,6 +1711,7 @@ const SCENARIOS: &[&str] = &[
     "deprecated_types",
     "struct_patched_to_deserialize",
     "union_patched_to_deserialize",
+    "types_named_like_macro_internals",
     "self_reference_root",
     "self_reference_defs",
     "mutual_recursion_defs",
@@ -1863,6 +1865,134 @@ fn patched_to_deserialize(default_code_gen: &CodeGenSettings) -> CodeGenSettings
         },
     );
     settings
+}
+
+/// One module per kind of generated type (`structs`, `unions`, `string_enums`, `value_enums`,
+/// `strings`, `integers`, `addresses`), each with a type of every name in `NAMES`: the names of
+/// the traits, types and generics that the macros generated code expands use. Each type is also a
+/// union variant, and `lists` has a root newtype whose wrapped type names one.
+fn types_named_like_macro_internals(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    const NAMES: [&str; 25] = [
+        "A",
+        "AsRef",
+        "Clone",
+        "D",
+        "Default",
+        "Deref",
+        "Deserializer",
+        "Display",
+        "E",
+        "Error",
+        "From",
+        "FromStr",
+        "Into",
+        "Inner",
+        "Item",
+        "S",
+        "Serializer",
+        "T",
+        "ToOwned",
+        "ToString",
+        "TryFrom",
+        "TryInto",
+        "TypeValidators",
+        "V",
+        "Value",
+    ];
+    // The last item is a bound to add per name: newtypes of the same bounds would share one type.
+    let kinds: Vec<(&str, serde_json::Value, Option<&str>)> = vec![
+        (
+            "structs",
+            serde_json::json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "default": 1}}, "default": {"n": 2}}),
+            None,
+        ),
+        (
+            "unions",
+            serde_json::json!({"oneOf": [{"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}, {"type": "boolean"}]}),
+            None,
+        ),
+        (
+            "string_enums",
+            serde_json::json!({"enum": ["a", "b"]}),
+            None,
+        ),
+        ("value_enums", serde_json::json!({"enum": ["a", 1]}), None),
+        (
+            "strings",
+            serde_json::json!({"type": "string", "minLength": 2}),
+            Some("maxLength"),
+        ),
+        (
+            "integers",
+            serde_json::json!({"type": "integer", "minimum": 1}),
+            Some("maximum"),
+        ),
+        (
+            "addresses",
+            serde_json::json!({"type": "string", "format": "ipv4", "pattern": "^1"}),
+            Some("maxLength"),
+        ),
+    ];
+    let mut settings: CodeGenSettings = default_code_gen.clone();
+    settings.builders = true;
+    settings.schema_defaults = true;
+    let mut lib_rs: String = String::new();
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for (module, definition, bound) in &kinds {
+        let definitions: serde_json::Map<String, serde_json::Value> = NAMES
+            .iter()
+            .zip(100..)
+            .map(|(name, limit): (&&str, i32)| {
+                let mut definition: serde_json::Value = definition.clone();
+                definition["title"] = serde_json::json!(name);
+                if let Some(bound) = bound {
+                    definition[*bound] = serde_json::json!(limit);
+                }
+                ((*name).to_string(), definition)
+            })
+            .collect();
+        let properties: serde_json::Map<String, serde_json::Value> = NAMES
+            .iter()
+            .map(|name: &&str| {
+                let property: serde_json::Value = serde_json::json!({
+                    "oneOf": [{"$ref": format!("#/$defs/{name}")}, {"type": "array", "items": {"$ref": format!("#/$defs/{name}")}}],
+                });
+                (format!("{}_or_list", name.to_lowercase()), property)
+            })
+            .collect();
+        let schema: serde_json::Value = serde_json::json!({"title": "Names", "type": "object", "properties": properties, "$defs": definitions});
+        files.push((
+            PathBuf::from(format!("{module}.rs")),
+            generate_single(&schema.to_string(), &settings),
+        ));
+        let _ = writeln!(lib_rs, "pub mod {module};");
+    }
+    files.push((
+        PathBuf::from("lists.rs"),
+        generate_single(
+            r##"{"title":"Names","type":"array","minItems":1,"items":{"$ref":"#/$defs/From"},"$defs":{"From":{"title":"From","type":"object","properties":{"n":{"type":"integer"}}}}}"##,
+            &settings,
+        ),
+    ));
+    lib_rs.push_str("pub mod lists;\n");
+    let main_rs = r##"fn main() {
+    let rejected: String = compile_test::strings::TryFrom::try_from("a").unwrap_err().to_string();
+    let read: compile_test::unions::D = serde_json::from_str(r#"{"n":1}"#).unwrap();
+    let list: compile_test::lists::Names = serde_json::from_str(r#"[{"n":1}]"#).unwrap();
+    let expected: (&str, serde_json::Value, serde_json::Value) = (
+        "string has 1 code points, minLength is 2",
+        serde_json::json!({"n": 1}),
+        serde_json::json!([{"n": 1}]),
+    );
+    let actual: (&str, serde_json::Value, serde_json::Value) = (
+        rejected.as_str(),
+        serde_json::to_value(&read).unwrap(),
+        serde_json::to_value(&list).unwrap(),
+    );
+    assert_eq!(expected, actual);
+}
+"##;
+    (lib_rs.into_bytes(), files, main_rs)
 }
 
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
@@ -5311,6 +5441,7 @@ fn main() {
 "#;
             (output.per_schema[0].clone(), vec![], main_rs)
         }
+        "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };
 

@@ -283,6 +283,64 @@ fn constrained_newtypes_checks_each_form_against_its_own_entry() {
     assert_eq!(expected, actual);
 }
 
+/// Types with the names the macros' impls use, as a schema may name them.
+mod named_like_macro_internals {
+    use super::LISTED_VALIDATORS;
+    use serde::Serialize;
+
+    #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+    pub struct TryFrom {
+        pub a: i64,
+    }
+
+    #[derive(Debug, PartialEq, Serialize)]
+    #[serde(transparent)]
+    pub struct From(String);
+
+    #[derive(Debug, PartialEq, Serialize)]
+    #[serde(transparent)]
+    pub struct AsRef(i64);
+
+    #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+    pub struct D {
+        pub b: i64,
+    }
+
+    #[derive(Debug, PartialEq, Serialize)]
+    #[serde(untagged)]
+    pub enum Either {
+        TryFrom(TryFrom),
+        D(D),
+    }
+
+    json_schema_rs::self_validating_types!(LISTED_VALIDATORS {
+        0 => TryFrom,
+        1 => D,
+    });
+
+    json_schema_rs::constrained_newtypes!(LISTED_VALIDATORS {
+        2 => string From(String),
+        4 => integer AsRef(i64),
+    });
+
+    json_schema_rs::deserialize_untagged!(Either { TryFrom(TryFrom), D(D) });
+}
+
+#[test]
+fn types_named_like_the_traits_and_generics_the_macros_use_expand() {
+    use named_like_macro_internals::{AsRef, D, Either, From, TryFrom};
+    let expected: (bool, bool, bool, bool, Option<Either>) =
+        (true, false, true, false, Some(Either::D(D { b: 1 })));
+    let actual: (bool, bool, bool, bool, Option<Either>) = (
+        TryFrom::try_from(json!({"a": 1})).is_ok(),
+        TryFrom::try_from(json!({"b": 1})).is_ok(),
+        From::try_from("ab").is_ok(),
+        reads::<AsRef>("0"),
+        serde_json::from_str(r#"{"b":1}"#).ok(),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Cat {
     #[serde(rename = "petType")]
