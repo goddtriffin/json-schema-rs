@@ -764,7 +764,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -823,8 +825,6 @@ pub struct Name {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Name, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "https://example.com/root.json")]
 pub struct Root {
@@ -833,7 +833,10 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Name,
+    1 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,

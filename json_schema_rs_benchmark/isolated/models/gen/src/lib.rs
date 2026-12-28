@@ -460,30 +460,32 @@ fn write_model(
     Ok((module, try_from))
 }
 
+/// Whether the macro call `mac` implements `TryFrom<serde_json::Value>` for type `root`: its
+/// arguments name the type, in a row of `self_validating_types!(VALIDATORS { 0 => Root, })` or
+/// first in `self_validating!(Root, VALIDATORS, 0)`.
+fn validates(mac: &syn::Macro, root: &str) -> bool {
+    let is_validating: bool = mac.path.segments.last().is_some_and(|name| {
+        name.ident == "self_validating_types" || name.ident == "self_validating"
+    });
+    is_validating
+        && mac
+            .tokens
+            .to_string()
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word: &str| word == root)
+}
+
 /// Why root type `root` of `generated` has no `TryFrom<serde_json::Value>` (self-validating types
 /// give one to every struct, enum and union with a validation target, through
-/// `json_schema_rs::self_validating!` or, in older output, a written `impl`; a root type alias or
-/// a constrained newtype has none), or `None` when it has one.
+/// `json_schema_rs::self_validating_types!` or, in older output, `json_schema_rs::self_validating!`
+/// or a written `impl`; a root type alias or a constrained newtype has none), or `None` when it
+/// has one.
 fn root_try_from(generated: &str, root: &str) -> Result<Option<&'static str>, String> {
     let file: syn::File = syn::parse_file(generated)
         .map_err(|e| format!("no model: generated source is not Rust: {e}"))?;
     let has_try_from: bool = file.items.iter().any(|item: &syn::Item| {
         if let syn::Item::Macro(item) = item {
-            // `json_schema_rs::self_validating!(Root, VALIDATORS, 0);` implements it.
-            let first_argument: Option<String> = item
-                .mac
-                .tokens
-                .clone()
-                .into_iter()
-                .next()
-                .map(|token| token.to_string());
-            return item
-                .mac
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "self_validating")
-                && first_argument.as_deref() == Some(root);
+            return validates(&item.mac, root);
         }
         let syn::Item::Impl(item) = item else {
             return false;
@@ -934,7 +936,7 @@ fn one_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, generate, schemars_source};
+    use super::{Input, generate, root_try_from, schemars_source};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
@@ -1069,7 +1071,9 @@ mod tests {
                 #[serde(flatten)]
                 pub additional: BTreeMap<String, serde_json::Value>,
             }
-            json_schema_rs::self_validating!(Pet, TYPE_VALIDATORS, 0);
+            json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+                0 => Pet,
+            });
             static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
                 None,
                 &[
@@ -1083,5 +1087,21 @@ mod tests {
             );
         "##;
         assert_eq!(normalized(expected), normalized(&actual));
+    }
+
+    #[test]
+    fn root_try_from_reads_the_validation_macros_and_written_impls() {
+        let expected: Vec<bool> = vec![true, true, true, false, false];
+        let actual: Vec<bool> = [
+            "json_schema_rs::self_validating_types!(V {\n    0 => Pet,\n    1 => Root,\n});",
+            "json_schema_rs::self_validating!(Root, V, 0);",
+            "impl TryFrom<serde_json::Value> for Root {}",
+            "json_schema_rs::self_validating_types!(V {\n    0 => RootPet,\n});",
+            "json_schema_rs::constrained_newtypes!(V {\n    0 => string Root(String),\n});",
+        ]
+        .into_iter()
+        .map(|generated: &str| root_try_from(generated, "Root").unwrap().is_none())
+        .collect();
+        assert_eq!(expected, actual);
     }
 }

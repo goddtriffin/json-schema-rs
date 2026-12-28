@@ -147,7 +147,7 @@ fn self_validating_off_drops_the_validation() {
     .0;
     let expected: (bool, bool) = (false, false);
     let actual: (bool, bool) = (
-        generated.contains("self_validating!"),
+        generated.contains("self_validating_types!"),
         generated.contains("TYPE_VALIDATORS"),
     );
     assert_eq!(expected, actual);

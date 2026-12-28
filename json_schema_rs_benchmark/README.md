@@ -349,8 +349,8 @@ and with `--cgs-constrained-newtypes false`. The `code_size` binary then measure
     variants;
   - **serde impls**: `impl Serialize` / `impl Deserialize`, `deserialize_untagged!`,
     `deserialize_validated!` and serde helper functions;
-  - **validation impls**: `impl TryFrom<serde_json::Value>`, `self_validating!` and
-    `constrained_newtype!`;
+  - **validation impls**: `impl TryFrom<serde_json::Value>`, `self_validating_types!` and
+    `constrained_newtypes!`;
   - **inherent impls**: `impl Type { … }`, holding default accessors;
   - **embedded schema**: the `TYPE_VALIDATORS` static that self-validation reads;
   - **docs** and **attributes**: doc comments and `#[…]` lines, wherever they appear;

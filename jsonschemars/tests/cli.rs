@@ -1127,13 +1127,15 @@ use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 #[json_schema(max_length = 3)]
 pub struct Code(String);
 
-json_schema_rs::constrained_newtype!(string, Code, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub code: Code,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Code(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -1192,8 +1194,6 @@ use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 #[json_schema(description = "", min_length = 2)]
 pub struct Name(String);
 
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 0);
-
 /// A person
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Person")]
@@ -1202,7 +1202,13 @@ pub struct Person {
     pub name: Name,
 }
 
-json_schema_rs::self_validating!(Person, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Person,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -2518,8 +2524,6 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 1)]
 pub struct Street(String);
 
-json_schema_rs::constrained_newtype!(string, Street, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Address")]
 pub struct Address {
@@ -2529,7 +2533,13 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Address, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Address,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Street(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -2799,8 +2809,6 @@ pub struct PVariant0 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(PVariant0, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
@@ -2814,8 +2822,6 @@ json_schema_rs::deserialize_validated!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), 
     _ => String(String),
 });
 
-json_schema_rs::self_validating!(POneOf, TYPE_VALIDATORS, 1);
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
@@ -2824,7 +2830,11 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 3);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => PVariant0,
+    1 => POneOf,
+    3 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -3910,7 +3920,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -3957,6 +3969,10 @@ fn cli_generate_rust_root_array_with_validating_types_is_newtype() {
 use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
+
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
     &[
@@ -3974,8 +3990,6 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Root(pub Vec<String>);
-
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 "##
         .to_string(),
@@ -5900,7 +5914,9 @@ use json_schema_rs_macro::ToJsonSchema;
 #[serde(transparent)]
 pub struct Root(std::net::Ipv4Addr);
 
-json_schema_rs::constrained_newtype!(parsed, Root, std::net::Ipv4Addr, TYPE_VALIDATORS, 0);
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => parsed Root(std::net::Ipv4Addr),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -8343,7 +8359,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-crate::facade::jsr::self_validating!(Root, TYPE_VALIDATORS, 0);
+crate::facade::jsr::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: crate::facade::jsr::TypeValidators<'static> = crate::facade::jsr::TypeValidators::new(
     None,

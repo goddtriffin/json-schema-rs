@@ -645,11 +645,61 @@ fn compile<T>(
     compile(&TypeValidators::new(settings, &documents, &types)).map_err(Arc::new)
 }
 
-/// `validate` and `TryFrom<serde_json::Value>` for the item `name`: one
-/// `json_schema_rs::self_validating!` line.
-pub(crate) fn render_item_impls(rt: &str, name: &str, entry: &Entry) -> String {
-    let Entry { validators, index } = entry;
-    format!("{rt}::self_validating!({name}, {validators}, {index});\n\n")
+/// The items of a buffer that validate through its statics, collected as they are rendered and
+/// written as one list per static, just above the statics (see [`ValidatedItems::render`]).
+#[derive(Debug, Default)]
+pub(crate) struct ValidatedItems {
+    /// Static → the rows of its lists.
+    statics: BTreeMap<String, ValidatedRows>,
+}
+
+/// The rows of one static's lists.
+#[derive(Debug, Default)]
+struct ValidatedRows {
+    /// `0 => Address`
+    types: Vec<String>,
+    /// `1 => string Name(String)`
+    newtypes: Vec<String>,
+}
+
+impl ValidatedItems {
+    /// The item `name` gets `validate` and `TryFrom<serde_json::Value>`.
+    pub(crate) fn push_type(&mut self, name: &str, entry: &Entry) {
+        let Entry { validators, index } = entry;
+        let rows: &mut ValidatedRows = self.statics.entry(validators.clone()).or_default();
+        rows.types.push(format!("{index} => {name}"));
+    }
+
+    /// The constrained newtype `name` over `inner` gets its constructors and readers; `kind` is
+    /// the form of `json_schema_rs::constrained_newtype!` it takes.
+    pub(crate) fn push_newtype(&mut self, kind: &str, name: &str, inner: &str, entry: &Entry) {
+        let Entry { validators, index } = entry;
+        let rows: &mut ValidatedRows = self.statics.entry(validators.clone()).or_default();
+        rows.newtypes
+            .push(format!("{index} => {kind} {name}({inner})"));
+    }
+
+    /// One `json_schema_rs::self_validating_types!` and one
+    /// `json_schema_rs::constrained_newtypes!` per static, each left out when it has no rows.
+    pub(crate) fn render(&self, rt: &str) -> String {
+        let mut out: String = String::new();
+        for (validators, ValidatedRows { types, newtypes }) in &self.statics {
+            for (list, rows) in [
+                ("self_validating_types", types),
+                ("constrained_newtypes", newtypes),
+            ] {
+                if rows.is_empty() {
+                    continue;
+                }
+                let _ = writeln!(out, "{rt}::{list}!({validators} {{");
+                for row in rows {
+                    let _ = writeln!(out, "    {row},");
+                }
+                out.push_str("});\n\n");
+            }
+        }
+        out
+    }
 }
 
 /// One variant of a generated union.

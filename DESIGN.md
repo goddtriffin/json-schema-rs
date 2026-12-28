@@ -2639,7 +2639,7 @@ The validator emits no deprecation warnings. Codegen puts `#[deprecated]` (with 
 line as its note, when there is one) on the field, struct or newtype.
 
 **Deprecated types in generated code.** rustc reports every mention of a deprecated item as the
-consumer's use, and generated code names its own types everywhere (derives, `self_validating!`,
+consumer's use, and generated code names its own types everywhere (derives, `self_validating_types!`,
 builders, fields, union variants, aliases), so `-D warnings` builds would fail. Only the consumer's own
 uses should warn:
 
@@ -3969,9 +3969,11 @@ from it.
     large ones faster since there is less to emit. Comparison keys are written by hand into one flat buffer
     (`Debug` text and `Vec` keys in a hash map are much slower). Two string `enum` / `const` branches of a union
     are not combined into one variant, since the combination has no single location.
-- **One macro line per type.** Every struct, enum and union with a target gets `validate(&self)` (serialize, then
-  validate) and `TryFrom<serde_json::Value>` (validate, then deserialize) from one
-  `json_schema_rs::self_validating!` line, so all types share one implementation. Its `try_from` names
+- **One row per type.** Every struct, enum and union with a target gets `validate(&self)` (serialize, then
+  validate) and `TryFrom<serde_json::Value>` (validate, then deserialize) from its row in one
+  `json_schema_rs::self_validating_types!` list per file, so all types share one implementation. The list sits just
+  above the static it indexes, so a row's number and the entry it names are read together and the types above are
+  only types; a macro line after each type repeated the macro's and the static's names. Its `try_from` names
   `TypeValidationError`, never `Self::Error`: an enum with a variant `Error` would make `Self::Error` ambiguous.
 - **Root maps and arrays are newtypes.** A nested map or array is checked by the struct or union holding it, but a
   root has no parent, so an alias would accept `maxItems`, `maxProperties` or `patternProperties` violations.
@@ -4131,7 +4133,7 @@ field.
   over a typed format validates the string before parsing it.
 - **API: typify's shape, plus what it lacks.** Accessors, `TryFrom`, `FromStr`, `Deref`, `Display` and
   conversions out; strings, integers, booleans and UUIDs are `Eq` / `Hash` / `Ord` so they can be set items. No
-  unchecked constructor. The impls come from one `json_schema_rs::constrained_newtype!` line, so every newtype
+  unchecked constructor. The impls come from a row of the file's `json_schema_rs::constrained_newtypes!` list, so every newtype
   shares one implementation and output stays small on schemas with many constrained scalars. Its `Deserialize`
   reads the raw value, then checks it with its `Newtype::check` (not generic over the input format); a struct
   field reads the same way (see [Struct `Deserialize`](#struct-deserialize)).

@@ -258,6 +258,44 @@ macro_rules! string_enum {
     };
 }
 
+/// [`self_validating!`](crate::self_validating) for every type a static validates, one row per
+/// type: the type's entry in the static, then its name.
+///
+/// ```ignore
+/// json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+///     0 => Address,
+///     2 => Person,
+/// });
+/// ```
+#[macro_export]
+macro_rules! self_validating_types {
+    ($validators:ident { $($index:expr => $name:ident),+ $(,)? }) => {
+        $($crate::self_validating!($name, $validators, $index);)+
+    };
+}
+
+/// [`constrained_newtype!`](crate::constrained_newtype) for every newtype a static validates, one
+/// row per newtype: its entry in the static, the form it takes, its name and the type it wraps.
+///
+/// ```ignore
+/// json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+///     1 => string Name(String),
+///     3 => integer Age(u8),
+/// });
+/// ```
+#[macro_export]
+macro_rules! constrained_newtypes {
+    ($validators:ident { $($index:expr => $kind:ident $name:ident($inner:ty)),+ $(,)? }) => {
+        $($crate::constrained_newtypes!(@row $kind, $name, $inner, $validators, $index);)+
+    };
+    (@row string, $name:ident, $inner:ty, $validators:ident, $index:expr) => {
+        $crate::constrained_newtype!(string, $name, $validators, $index);
+    };
+    (@row $kind:ident, $name:ident, $inner:ty, $validators:ident, $index:expr) => {
+        $crate::constrained_newtype!($kind, $name, $inner, $validators, $index);
+    };
+}
+
 /// `impl Default` for a generated type from its schema's `default`, written as JSON. Codegen
 /// writes it only for a value that satisfies the type's schema (checked when generating), so the
 /// value always deserializes.
