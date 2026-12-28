@@ -32,6 +32,8 @@ pub(super) struct Inactive {
     pub(super) derives: bool,
     /// Whether it holds a `serde` or `json_schema` attribute.
     pub(super) describes: bool,
+    /// Whether it holds a `validate` or `garde` attribute.
+    pub(super) validates: bool,
 }
 
 /// The dropped `cfg_attr`s the derive would have read, by the index of the item they are on (or
@@ -213,10 +215,12 @@ fn cfg_attr_parts(meta: &Meta) -> Option<(TokenStream, Vec<Meta>)> {
 fn inactive(span: Span, predicate: &TokenStream, metas: Vec<Meta>) -> Option<Inactive> {
     let mut derives: bool = false;
     let mut describes: bool = false;
+    let mut validates: bool = false;
     let mut rest: Vec<Meta> = metas;
     while let Some(meta) = rest.pop() {
         let path: &Path = meta.path();
         describes |= path.is_ident("serde") || path.is_ident("json_schema");
+        validates |= path.is_ident("validate") || path.is_ident("garde");
         derives |= derive_lists_to_json_schema(&meta);
         if path.is_ident("cfg_attr")
             && let Some((_, metas)) = cfg_attr_parts(&meta)
@@ -224,7 +228,7 @@ fn inactive(span: Span, predicate: &TokenStream, metas: Vec<Meta>) -> Option<Ina
             rest.extend(metas);
         }
     }
-    (derives || describes).then(|| Inactive {
+    (derives || describes || validates).then(|| Inactive {
         span,
         condition: predicate
             .span()
@@ -232,6 +236,7 @@ fn inactive(span: Span, predicate: &TokenStream, metas: Vec<Meta>) -> Option<Ina
             .unwrap_or_else(|| predicate.to_string()),
         derives,
         describes,
+        validates,
     })
 }
 

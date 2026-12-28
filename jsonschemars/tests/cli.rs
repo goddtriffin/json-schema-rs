@@ -10990,16 +10990,23 @@ fn cli_generate_json_schema_settings_match_the_library() {
     use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
     use json_schema_rs::{
         AdditionalProperties, Contract, FromRustOptions, MetaSchema, NumberFormats,
-        ReverseCodeGenSettings, RustSource, TargetDialect, rust_to_json_schema,
+        ReverseCodeGenSettings, RustSource, TargetDialect, ValidationAttributes,
+        rust_to_json_schema,
     };
     let root: PathBuf = repo_root();
     let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
         .expect("reads the example");
     let text: String = format!(
         "{text}\n#[derive(ToJsonSchema)]\n#[serde(untagged)]\nenum Either {{ Number(u8), Text(String) }}\n\
-         #[derive(ToJsonSchema)]\nstruct Event {{ #[serde(default)] id: u8 }}\n"
+         #[derive(ToJsonSchema)]\nstruct Event {{ #[serde(default)] #[garde(range(min = 1))] id: u8 }}\n"
     );
-    let cases: [(&[&str], ReverseCodeGenSettings); 9] = [
+    let cases: [(&[&str], ReverseCodeGenSettings); 10] = [
+        (
+            &["--root", "Event", "--rcgs-validation-attributes", "read"],
+            ReverseCodeGenSettings::builder()
+                .validation_attributes(ValidationAttributes::Read)
+                .build(),
+        ),
         (
             &["--root", "Event", "--rcgs-contract", "serialize"],
             ReverseCodeGenSettings::builder()

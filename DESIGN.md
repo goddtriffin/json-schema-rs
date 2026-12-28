@@ -5115,6 +5115,8 @@ draft 7. The derive emits none of them.
   [Closing every object](#closing-every-object). It is an enum in an `Option`, so another policy can join it.
 - **`contract`** decides whether the schema describes what serde reads (the default) or what it writes: see
   [The serialize contract](#the-serialize-contract).
+- **`validation_attributes`** reads the rules of the `validator` and `garde` crates. Serde does not run them, so the
+  default leaves them out: see [Validation attributes](#validation-attributes).
 
 #### Transforms
 
@@ -5674,6 +5676,56 @@ serde_json writes for the type validates, and the schema is as tight as that all
   default string output, not for `rust_decimal`'s own number features.
 - **No macro argument.** A type is used in documents of both kinds, and one that chose for itself would mix contracts
   in one document. What a single type needs is already serde's: `rename(serialize = ..)`, `into`.
+
+#### Validation attributes
+
+`ValidationAttributes::Read` reads `#[validate(...)]` (`validator` 0.21) and `#[garde(...)]` (`garde` 0.23). One rule
+decides: **the schema never rejects a value the crate accepts**. A rule with no exact form gets the nearest looser one,
+or nothing. `email` and a field without `nested` are the two exceptions. The README has the table of rules.
+
+- **Rules become constraints in the shared reader** (`json_schema_rs_reverse_core/src/validation.rs`), so the derive and
+  `from_rust` cannot differ. They are static data in the field's spec, applied where `#[json_schema(...)]` constraints
+  are, which win. A field without rules expands to what it did before.
+- **The reader decides by the written name of the field's type** (`String`, integers, floats, std and `indexmap`
+  collections, through `Option`, references, `Box`, `Rc`, `Arc` and `Cow`), as a macro cannot resolve a type. An alias or
+  another type gets nothing: `length` on it may count something else. Rejected: deciding from the generated schema's
+  `type`, as schemars does; a type written as a string may have a length that is not its characters.
+- **Never an error.** The two crates own their attributes, so an unknown rule, a malformed one or a bound that is not a
+  literal is skipped and its siblings are read. `from_rust` resolves constants only for discriminants and array
+  lengths and a derive cannot evaluate them, so neither uses a constant bound.
+- **`length` counts characters**, as JSON Schema does, in `validator` and in garde's `chars`. garde's default counts the
+  bytes of a string: a character is 1 to 4 of them, so `min = 5` gives `minLength: 2` and `max = 9` gives
+  `maxLength: 9`. UTF-16 units are 1 or 2 per character. A grapheme has no longest form, so its `max` is left out.
+- **Fewer keys or members than JSON text.** Two JSON items may read as one member of a set, and two keys as one key of
+  a map. `maxItems` is written for a set only when equal members have one JSON form (strings, integers, `bool`,
+  `char`), and `maxProperties` only for `String` keys.
+- **`f32` bounds are rounded outwards** to the midpoint with the next `f32`: serde reads `0.09999999999` as the `f32`
+  nearest to 0.1, which passes `min = 0.1`.
+- **`email` is `format: "email"`, an exception to the rule.** Both crates follow HTML's grammar, which accepts dots
+  anywhere before the `@`, and international domains. A validator that asserts formats rejects those. It is what users
+  of schemars expect, and most validators only record it. Rejected: `idn-email`, which few tools know and drafts before 7
+  lack; and a pattern of HTML's grammar, which is long and still narrower than the international domains.
+- **`url` is left out.** Both crates parse the WHATWG way, which accepts `http://a/b c`; `uri` is RFC 3986.
+- **`does_not_contain`** is `^(?![\s\S]*text)`. Rejected: `not: {pattern}`, a second keyword to merge with the type's own.
+- **garde's literal `pattern` is translated only where Rust's `regex` and ECMA-262 agree.** `.` is written `[^\n]`, as it
+  also excludes `\r`, U+2028 and U+2029 in ECMA-262. Classes such as `\d` are Unicode in Rust, and flags, named groups,
+  nested classes and class operators differ or do not exist, so such a pattern is left out. A `regex` rule names a
+  static, which cannot be read.
+- **Several patterns:** the first is `pattern`, the others are branches of `allOf`.
+- **`required`** makes the key required, where it is the `Option` that made it optional: not with a serde `default`, as
+  serde then fills in the value. Under `Contract::Serialize` the key was required already, and loses its `null`.
+- **A field whose JSON is not its type's** (`with`, `deserialize_with`, `schema_with`) gets nothing: the rules check the
+  Rust value.
+- **`skip` drops the field's rules; `if`, `adapt` and `custom` give nothing**, as they depend on code.
+- **`nested` and `dive` change nothing, an exception to the rule.** A type's own rules are in its definition, which all
+  its uses share, so a field without `nested` refers to constraints the crate does not check there. Rejected: a second definition of the
+  type, and dropping every rule of a type that is once used without it.
+- **Written values:** with `Contract::Serialize` the constraints describe values that passed validation. `Serialize` does
+  not check, so a program that writes unvalidated values should leave the setting off.
+- **`validate` and `garde` are helper attributes of the derive**, as in schemars, so a type may carry them without either
+  crate's derive.
+- **No macro argument.** Whether the document describes validated values is a property of the document. A single type
+  that wants constraints always has `#[json_schema(...)]`.
 
 ### Enums
 

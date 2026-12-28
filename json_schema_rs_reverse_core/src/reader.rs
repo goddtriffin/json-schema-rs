@@ -14,9 +14,11 @@ use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
     EnumValue, ExtraKeywords, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel,
     Omitted, Positional, ReadsAbsent, Required, SchemaOf, StructTag, Tagging, TakenKeys, TypeModel,
-    TypeRef, VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
+    TypeRef, Validation, VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape,
+    WrittenOnly,
 };
 use crate::rename_rule::{RenameRule, rename_rule_from_attrs, written_rename_rule_from_attrs};
+use crate::validation::read_validation;
 use proc_macro2::TokenStream as TokenStream2;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -514,7 +516,7 @@ fn ungrouped(mut expr: &Expr) -> &Expr {
 
 /// [`ungrouped`] for a type (`$t:ty`), also without the parentheses around it (`(Option<u8>)`).
 #[inline]
-fn ungrouped_type(mut ty: &Type) -> &Type {
+pub(crate) fn ungrouped_type(mut ty: &Type) -> &Type {
     while let Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) =
         ty
     {
@@ -938,7 +940,7 @@ fn container_comment(attrs: &[Attribute]) -> SynResult<Option<String>> {
 
 /// Reads an integer or float literal, optionally negated (`-5`, `1.5`), as written.
 #[inline]
-fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
+pub(crate) fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
     let error = || {
         Error::new_spanned(
             expr,
@@ -1695,7 +1697,7 @@ fn writes_unread_variant(
 
 /// Whether `ty` is a path whose last segment is `Option` (`Option<T>`, `std::option::Option<T>`).
 #[inline]
-fn is_option_type(ty: &Type) -> bool {
+pub(crate) fn is_option_type(ty: &Type) -> bool {
     last_segment_is(ty, "Option")
 }
 
@@ -1765,7 +1767,7 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
 /// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of
 /// `Option<T>` or `Cow<'static, T>`.
 #[inline]
-fn optional_inner_type(ty: &Type) -> &Type {
+pub(crate) fn optional_inner_type(ty: &Type) -> &Type {
     let Type::Path(type_path) = ungrouped_type(ty) else {
         return ty;
     };
@@ -2327,6 +2329,7 @@ fn read_newtype<'a>(
     let min_length: Option<u64> = u64_attr(attrs, "min_length")?;
     let max_length: Option<u64> = u64_attr(attrs, "max_length")?;
     let pattern: Option<String> = str_attr(attrs, "pattern")?.map(|lit: LitStr| lit.value());
+    let validation: Option<Validation> = field_validation(field, pattern.is_some(), false)?;
     Ok(NewtypeModel {
         ty,
         transparent,
@@ -2339,7 +2342,31 @@ fn read_newtype<'a>(
         min_length,
         max_length,
         pattern,
+        validation,
     })
+}
+
+/// The constraints of the `validator` and `garde` rules of `field`; `takes_required` is whether the one
+/// that an `Option` is `Some` has a place. None when another type than the field's own describes it
+/// (`with`, `schema_with`, and serde's functions): the rules check the Rust value, whose JSON is then
+/// unknown.
+#[inline]
+fn field_validation(
+    field: &Field,
+    own_pattern: bool,
+    takes_required: bool,
+) -> SynResult<Option<Validation>> {
+    let Some(mut validation) = read_validation(field, own_pattern) else {
+        return Ok(None);
+    };
+    validation.required &= takes_required;
+    let described_elsewhere: bool = serde_has(&field.attrs, "with")?
+        || serde_has(&field.attrs, "deserialize_with")?
+        || serde_has(&field.attrs, "serialize_with")?
+        || field_str_attr(field, "with")?.is_some()
+        || field_str_attr(field, "schema_with")?.is_some();
+    let says_something: bool = validation.required || !validation.levels.is_empty();
+    Ok((says_something && !described_elsewhere).then_some(validation))
 }
 
 /// A container's `rename_all` rules.
@@ -2541,6 +2568,8 @@ fn read_field(
         && is_option_type(ty)
         && !serde_has(&field.attrs, "with")?
         && !serde_has(&field.attrs, "serialize_with")?;
+    // Where the `Option` stays, the key's value may be `null` for another reason.
+    let validation: Option<Validation> = field_validation(field, pattern.is_some(), strip_option)?;
     Ok(FieldModel {
         key: key_lit,
         aliases,
@@ -2565,6 +2594,7 @@ fn read_field(
         default,
         extras,
         transform,
+        validation,
     })
 }
 

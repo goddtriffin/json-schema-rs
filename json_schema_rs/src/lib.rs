@@ -97,7 +97,7 @@ pub use reverse_code_gen::from_rust::{
 pub use reverse_code_gen::{
     AdditionalProperties, Contract, GeneratedSchema, GeneratedSchemaResult, KeyNames, MetaSchema,
     NumberFormats, ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings,
-    SchemaGenerator, TargetDialect, ToJsonSchema, ToJsonSchemaKey, transform,
+    SchemaGenerator, TargetDialect, ToJsonSchema, ToJsonSchemaKey, ValidationAttributes, transform,
 };
 #[doc(hidden)]
 pub use shown::shown_key;

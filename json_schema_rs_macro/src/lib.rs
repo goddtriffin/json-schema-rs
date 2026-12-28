@@ -110,7 +110,9 @@
 //! definition of its own, named schemars-style, using Rust type names (`Page_for_User`). `rename`
 //! sets a type's name in `$defs` and `inline` writes it in place at each use; `example`, `extend` and
 //! `deprecated` (also Rust's `#[deprecated]`) add keywords to a type or a named field; `repr`
-//! describes an enum that `serde_repr` reads as its integers. A key the
+//! describes an enum that `serde_repr` reads as its integers. `#[validate(...)]` and `#[garde(...)]`
+//! rules become constraints with the setting `ReverseCodeGenSettings::validation_attributes`, and
+//! are never an error. A key the
 //! derive does not take where it is written (on the container, a field or a variant), a key given
 //! twice, or a value of the wrong type is a compile error at that key or value, which lists the
 //! keys that position takes and suggests the nearest.
@@ -155,7 +157,7 @@ use syn::{DeriveInput, Result as SynResult};
 struct TransparentTypeThatHoldsItself;
 
 /// Implements `json_schema_rs::ToJsonSchema` for a struct or enum: see the [crate docs](crate).
-#[proc_macro_derive(ToJsonSchema, attributes(json_schema))]
+#[proc_macro_derive(ToJsonSchema, attributes(json_schema, validate, garde))]
 pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
     let input: DeriveInput = match syn::parse(input) {
         Ok(input) => input,

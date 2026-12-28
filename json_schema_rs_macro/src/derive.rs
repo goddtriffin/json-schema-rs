@@ -6,10 +6,10 @@
 
 use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
-    Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
-    ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Omitted, Positional,
-    ReadsAbsent, Required, SchemaOf, StructTag, Tagging, TakenKeys, TypeModel, TypeRef,
-    VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
+    Body, Bound, Constraints, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
+    EnumValue, ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Omitted,
+    Positional, ReadsAbsent, Required, SchemaOf, StructTag, Tagging, TakenKeys, TypeModel, TypeRef,
+    Validation, VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
 };
 use json_schema_rs_reverse_core::reader::read_model;
 use proc_macro2::TokenStream as TokenStream2;
@@ -596,6 +596,46 @@ fn u64_tokens(value: u64) -> TokenStream2 {
     quote! { #lit }
 }
 
+/// The `Validation` of what `validator` and `garde` rules say of a field.
+fn validation_tokens(validation: &Validation) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    let some = |value: Option<TokenStream2>| value.map(|value| quote! { Some(#value) });
+    let levels = validation.levels.iter().map(|level: &Constraints| {
+        let (patterns, formats): (&[String], &[&str]) = (&level.patterns, level.formats);
+        let set: Vec<TokenStream2> = set_fields(vec![
+            ("minimum", some(level.minimum.map(number_literal_tokens))),
+            ("maximum", some(level.maximum.map(number_literal_tokens))),
+            (
+                "exclusive_minimum",
+                some(level.exclusive_minimum.map(number_literal_tokens)),
+            ),
+            (
+                "exclusive_maximum",
+                some(level.exclusive_maximum.map(number_literal_tokens)),
+            ),
+            ("min_length", some(level.min_length.map(u64_tokens))),
+            ("max_length", some(level.max_length.map(u64_tokens))),
+            ("min_items", some(level.min_items.map(u64_tokens))),
+            ("max_items", some(level.max_items.map(u64_tokens))),
+            ("min_properties", some(level.min_properties.map(u64_tokens))),
+            ("max_properties", some(level.max_properties.map(u64_tokens))),
+            (
+                "patterns",
+                (!patterns.is_empty()).then(|| quote! { &[#(#patterns),*] }),
+            ),
+            (
+                "formats",
+                (!formats.is_empty()).then(|| quote! { &[#(#formats),*] }),
+            ),
+        ]);
+        quote! { #support::Constraints { #(#set)* ..#support::Constraints::NONE } }
+    });
+    let required: bool = validation.required;
+    quote! {
+        #support::Validation { required: #required, levels: &[#(#levels),*] }
+    }
+}
+
 /// The `key: value,` field initializers of the `(key, value)` pairs that have a value, for a
 /// struct expression that takes the rest from a base.
 fn set_fields(fields: Vec<(&str, Option<TokenStream2>)>) -> Vec<TokenStream2> {
@@ -789,6 +829,10 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
             "transform",
             some(field.transform.as_ref().map(transform_fn)),
         ),
+        (
+            "validation",
+            some(field.validation.as_ref().map(validation_tokens)),
+        ),
     ]);
     quote! {
         #support::FieldSpec {
@@ -834,6 +878,10 @@ fn newtype_shape<'a>(name: &Ident, newtype: &'a NewtypeModel<'a>) -> NamedShape<
                 let lit = LitStr::new(p, name.span());
                 quote! { #lit }
             })),
+        ),
+        (
+            "validation",
+            some(newtype.validation.as_ref().map(validation_tokens)),
         ),
     ]);
     let spec: TokenStream2 = quote! {

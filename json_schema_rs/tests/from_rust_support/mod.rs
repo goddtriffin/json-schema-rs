@@ -5,13 +5,13 @@ use json_schema_rs::reverse_code_gen::from_rust::{
 };
 use json_schema_rs::{
     AdditionalProperties, Contract, GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError,
-    ReverseCodeGenSettings, SchemaGenerator, TargetDialect, ToJsonSchema,
+    ReverseCodeGenSettings, SchemaGenerator, TargetDialect, ToJsonSchema, ValidationAttributes,
 };
 use serde_json::{Value, json};
 
 /// Every dialect, each with and without `inline_subschemas`, the latter with
-/// `untagged_enum_variant_titles`, and once more with `additional_properties`; all of it in both
-/// contracts.
+/// `untagged_enum_variant_titles`, and once more with `additional_properties` and
+/// `validation_attributes`; all of it in both contracts.
 pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
     let dialects: [TargetDialect; 7] = [
         TargetDialect::Draft202012,
@@ -39,6 +39,8 @@ pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
                     inline_subschemas,
                     untagged_enum_variant_titles: !inline_subschemas,
                     additional_properties,
+                    validation_attributes: additional_properties
+                        .map(|_: AdditionalProperties| ValidationAttributes::Read),
                     ..Default::default()
                 },
             )

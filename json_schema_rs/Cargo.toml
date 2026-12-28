@@ -153,6 +153,10 @@ name = "from_rust_parity"
 required-features = ["from-rust"]
 
 [[test]]
+name = "from_rust_validation_attributes"
+required-features = ["from-rust"]
+
+[[test]]
 name = "harvest"
 harness = false
 required-features = ["codegen"]
