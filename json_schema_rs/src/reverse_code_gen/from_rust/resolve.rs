@@ -10,7 +10,7 @@ use super::RootCandidate;
 use super::cfg::{Dropped, Inactive};
 use super::generate::{
     Def, DefBody, Graph, Kind, LClosure, LContainer, LDefault, LEnum, LField, LKeys, LNewtype,
-    LObject, LReads, LReadsAbsent, LRequired, LShape, LValue, LVariant, Node, NodeId,
+    LObject, LReads, LReadsAbsent, LRequired, LShape, LValidation, LValue, LVariant, Node, NodeId,
 };
 use super::intern;
 use super::names::{
@@ -18,16 +18,17 @@ use super::names::{
 };
 use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
-    self, AdjacentContent, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral, Omitted,
-    Positional, Tagging, WrittenOnly,
+    self, AdjacentContent, Constraints, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral,
+    Omitted, Positional, Tagging, WrittenOnly,
 };
+use crate::reverse_code_gen::{Contract, ReverseCodeGenSettings, ValidationAttributes};
 use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
-    Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
-    ExtraKeywords as ModelExtras, FieldModel, FlattenModel, NewtypeModel, NumericLiteral,
-    ObjectModel, Omitted as ModelOmitted, ReadsAbsent, Required, SchemaOf, StructTag,
-    Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantModel,
-    VariantReads, VariantShape, WrittenOnly as ModelWrittenOnly,
+    Body, Constraints as ModelConstraints, Container, DefaultValue, Description, Doc, EnumKeys,
+    EnumModel, EnumValue, ExtraKeywords as ModelExtras, FieldModel, FlattenModel, NewtypeModel,
+    NumericLiteral, ObjectModel, Omitted as ModelOmitted, ReadsAbsent, Required, SchemaOf,
+    StructTag, Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, Validation, VariantClosure,
+    VariantModel, VariantReads, VariantShape, WrittenOnly as ModelWrittenOnly,
 };
 use json_schema_rs_reverse_core::reader::{discriminant_value, read_source_model};
 use json_schema_rs_reverse_core::source::{
@@ -214,6 +215,9 @@ type Unnamed = (*const Type, Vec<(String, String)>);
 pub(super) struct Lowerer<'f, 'm> {
     /// Whether the schemas describe what serde writes ([`Contract::Serialize`](crate::Contract)).
     writes: bool,
+    /// Whether `validator` and `garde` rules are constraints
+    /// ([`ValidationAttributes::Read`](crate::ValidationAttributes)).
+    reads_validation: bool,
     file: &'f SourceFile,
     module_path: &'f str,
     /// `module_path` without `r#`, as `type_name` prints it.
@@ -269,18 +273,19 @@ pub(super) struct Lowerer<'f, 'm> {
 }
 
 impl<'f, 'm> Lowerer<'f, 'm> {
-    /// A lowerer of `file`, whose root is the module `module_path`, for the schemas of what serde
-    /// writes when `writes`, else of what it reads.
+    /// A lowerer of `file`, whose root is the module `module_path`, for the schemas `settings`
+    /// ask for.
     pub(super) fn new(
         file: &'f SourceFile,
         module_path: &'f str,
         models: &'m Models<'f>,
         dropped: &'m Dropped,
         roots: &'m [RootCandidate],
-        writes: bool,
+        settings: &ReverseCodeGenSettings,
     ) -> Self {
         Self {
-            writes,
+            writes: settings.contract == Some(Contract::Serialize),
+            reads_validation: settings.validation_attributes == Some(ValidationAttributes::Read),
             file,
             module_path,
             type_path: module_path.replace("r#", ""),
@@ -1954,7 +1959,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     fn warn_inactive(&mut self, item: usize) {
         let dropped: &'m Dropped = self.dropped;
         for inactive in dropped.get(&item).into_iter().flatten() {
-            if inactive.describes {
+            if inactive.describes || self.reads_validation && inactive.validates {
                 self.warnings.push(self.file.diagnostic(
                     DiagnosticKind::InactiveCfgAttr,
                     inactive.span,
@@ -2189,6 +2194,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             min_length: newtype.min_length,
             max_length: newtype.max_length,
             pattern: newtype.pattern.clone(),
+            validation: self.validation(newtype.validation.as_ref()),
         };
         let ty: NodeId = self.lower_type(newtype.ty, env, 0);
         let body: DefBody = DefBody::Newtype {
@@ -2366,6 +2372,40 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
     }
 
+    /// The `validator` and `garde` rules of a field, if the schemas follow them.
+    fn validation(&self, validation: Option<&Validation>) -> Option<LValidation> {
+        let validation: &Validation = validation.filter(|_: &&Validation| self.reads_validation)?;
+        let levels = validation.levels.iter().map(|level: &ModelConstraints| {
+            let patterns: Vec<&'static str> = level
+                .patterns
+                .iter()
+                .map(|pattern: &String| intern::str(pattern))
+                .collect();
+            Constraints {
+                minimum: level.minimum.as_ref().map(number),
+                maximum: level.maximum.as_ref().map(number),
+                exclusive_minimum: level.exclusive_minimum.as_ref().map(number),
+                exclusive_maximum: level.exclusive_maximum.as_ref().map(number),
+                min_length: level.min_length,
+                max_length: level.max_length,
+                min_items: level.min_items,
+                max_items: level.max_items,
+                min_properties: level.min_properties,
+                max_properties: level.max_properties,
+                patterns: intern::slice(&patterns),
+                excluded: level
+                    .excluded
+                    .as_ref()
+                    .map(|pattern: &String| intern::str(pattern)),
+                formats: level.formats,
+            }
+        });
+        Some(LValidation {
+            required: validation.required,
+            levels: levels.collect(),
+        })
+    }
+
     /// A named field.
     fn field(&mut self, field: &FieldModel<'_>, env: &Env) -> LField {
         let at: Span = field.key.span();
@@ -2442,6 +2482,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ModelOmitted::WhenNone => Omitted::WhenNone,
             },
             explicit_option: field.explicit_option,
+            validation: self.validation(field.validation.as_ref()),
         }
     }
 

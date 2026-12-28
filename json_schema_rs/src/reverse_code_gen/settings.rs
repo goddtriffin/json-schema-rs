@@ -215,6 +215,51 @@ pub enum Contract {
     Serialize,
 }
 
+/// Whether the rules that the `validator` and `garde` crates check are part of the schema.
+///
+/// # Example
+///
+/// ```
+/// use json_schema_rs::{
+///     GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator, ValidationAttributes,
+/// };
+/// use json_schema_rs_macro::ToJsonSchema;
+///
+/// // `validator::Validate` would be derived too.
+/// #[derive(ToJsonSchema)]
+/// struct Signup {
+///     #[validate(length(min = 1), email)]
+///     email: String,
+/// }
+///
+/// let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+///     validation_attributes: Some(ValidationAttributes::Read),
+///     ..Default::default()
+/// };
+/// let schema: GeneratedSchemaResult = SchemaGenerator::new(settings).into_root_schema_for::<Signup>();
+/// let expected: serde_json::Value = serde_json::json!({
+///     "$schema": "https://json-schema.org/draft/2020-12/schema",
+///     "type": "object",
+///     "properties": {
+///         "email": {"type": "string", "minLength": 1, "format": "email"}
+///     },
+///     "required": ["email"]
+/// });
+/// let actual: serde_json::Value = serde_json::to_value(&schema.unwrap()).unwrap();
+/// assert_eq!(expected, actual);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValidationAttributes {
+    /// The `#[validate(...)]` and `#[garde(...)]` rules on the fields of derived types become the
+    /// constraints that say the same, or the nearest looser ones.
+    ///
+    /// A value those crates accept is not rejected, with two exceptions: `format: "email"` is narrower
+    /// than their rule where a JSON Schema validator asserts it, and a type's own rules also apply
+    /// in a field without `nested` or `dive`. A rule without a constraint is left out, and a
+    /// `#[json_schema(...)]` key replaces the rules' value of the same keyword.
+    Read,
+}
+
 /// How a [`SchemaGenerator`](super::SchemaGenerator) writes its document.
 ///
 /// [`Default`] is the spec-exact output: JSON Schema 2020-12 with the definitions in `$defs`.
@@ -270,6 +315,10 @@ pub struct ReverseCodeGenSettings {
     /// Whether the schemas describe what serde reads or what it writes. `None` is
     /// [`Contract::Deserialize`].
     pub contract: Option<Contract>,
+
+    /// Whether `#[validate(...)]` and `#[garde(...)]` rules constrain the schema. `None` leaves them
+    /// out: serde does not run them, so it reads and writes values that break them.
+    pub validation_attributes: Option<ValidationAttributes>,
 
     /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
     /// document in the target dialect, once on the root (its definitions taken out) and once
@@ -364,6 +413,13 @@ impl ReverseCodeGenSettingsBuilder {
         self
     }
 
+    /// Sets [`ReverseCodeGenSettings::validation_attributes`].
+    #[must_use]
+    pub fn validation_attributes(mut self, value: ValidationAttributes) -> Self {
+        self.settings.validation_attributes = Some(value);
+        self
+    }
+
     /// Appends `transform` to [`ReverseCodeGenSettings::transforms`].
     #[must_use]
     pub fn transform(mut self, transform: impl GenTransform) -> Self {
@@ -404,6 +460,7 @@ mod tests {
                 untagged_enum_variant_titles: true,
                 additional_properties: Some(AdditionalProperties::Deny),
                 contract: Some(Contract::Serialize),
+                validation_attributes: Some(ValidationAttributes::Read),
                 transforms: vec![Box::new(RemoveRefSiblings)],
             }
         );
@@ -418,6 +475,7 @@ mod tests {
                 .untagged_enum_variant_titles(true)
                 .additional_properties(AdditionalProperties::Deny)
                 .contract(Contract::Serialize)
+                .validation_attributes(ValidationAttributes::Read)
                 .transform(RemoveRefSiblings)
                 .build()
         );

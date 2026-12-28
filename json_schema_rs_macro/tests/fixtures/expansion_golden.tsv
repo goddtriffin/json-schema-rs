@@ -1150,6 +1150,8 @@ json_schema_rs_macro/tests/derive_unknown_keys.rs	AnyKeysOrQ	5223	8842f2122fd3ff
 json_schema_rs_macro/tests/derive_unknown_keys.rs	FlattensAnyKeys	2716	df619e0084a7cb96
 json_schema_rs_macro/tests/derive_unknown_keys.rs	HoldsEntries	2637	f401ef0a68607af2
 json_schema_rs_macro/tests/derive_unknown_keys.rs	FlattensHoldsEntries	3566	df9d7585ee8a0988
+json_schema_rs_macro/tests/derive_validation_attributes.rs	Plain	2922	4e89945977f289ed
+json_schema_rs_macro/tests/derive_validation_attributes.rs	Validated	3382	9b0a35a73ed28d68
 json_schema_rs_macro/tests/macro_conversions.rs	Tag	2526	61d1cf0ccab28f70
 json_schema_rs_macro/tests/macro_rust_types.rs	Item	2775	a14e5bcfe127513e
 json_schema_rs/tests/from_rust.rs	Both	2929	d1e8bdf2e46ca264

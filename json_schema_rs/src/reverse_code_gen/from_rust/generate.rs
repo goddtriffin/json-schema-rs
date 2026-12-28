@@ -5,15 +5,15 @@
 use super::guard::{Guard, Place};
 use crate::json_schema::JsonSchema;
 use crate::reverse_code_gen::derive_support::{
-    ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, ExtraKeywords, Extras, FieldSpec,
-    FlattenSpec, FlattenedKeys, KeyWalk, KeysRef, LeafVTable, NewtypeSpec, NumberLiteral,
-    ObjectSpec, Omitted, Positional, SchemaRef, Tagging, VariantClosure, VariantKeys, VariantReads,
-    VariantShape, VariantSpec, WrittenOnly, annotated, enum_flattened_keys, enum_schema,
-    forwarded_flattened_by_id, forwarded_flattened_keys_by_id, forwarded_schema_by_id,
-    inlined_flattened, inlined_schema, left_open, named_flattened, named_root, named_schema,
-    newtype_flattened, newtype_flattened_keys, newtype_schema, object_flattened_keys,
-    object_schema, omitting_tuple_schema, repr_enum_schema, tuple_schema, unit_struct_schema,
-    value_enum_schema,
+    Constraints, ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, ExtraKeywords,
+    Extras, FieldSpec, FlattenSpec, FlattenedKeys, KeyWalk, KeysRef, LeafVTable, NewtypeSpec,
+    NumberLiteral, ObjectSpec, Omitted, Positional, SchemaRef, Tagging, Validation, VariantClosure,
+    VariantKeys, VariantReads, VariantShape, VariantSpec, WrittenOnly, annotated,
+    enum_flattened_keys, enum_schema, forwarded_flattened_by_id, forwarded_flattened_keys_by_id,
+    forwarded_schema_by_id, inlined_flattened, inlined_schema, left_open, named_flattened,
+    named_root, named_schema, newtype_flattened, newtype_flattened_keys, newtype_schema,
+    object_flattened_keys, object_schema, omitting_tuple_schema, repr_enum_schema, tuple_schema,
+    unit_struct_schema, value_enum_schema,
 };
 use crate::reverse_code_gen::{
     GeneratedSchemaResult, KeyNames, ReverseCodeGenError, SchemaGenerator, kernels,
@@ -220,6 +220,24 @@ pub(super) struct LNewtype {
     pub(super) min_length: Option<u64>,
     pub(super) max_length: Option<u64>,
     pub(super) pattern: Option<String>,
+    pub(super) validation: Option<LValidation>,
+}
+
+/// What `validator` and `garde` rules say of a field ([`Validation`], owned).
+#[derive(Debug)]
+pub(super) struct LValidation {
+    pub(super) required: bool,
+    pub(super) levels: Vec<Constraints>,
+}
+
+impl LValidation {
+    /// As the specs hold it.
+    fn spec(&self) -> Validation<'_> {
+        Validation {
+            required: self.required,
+            levels: &self.levels,
+        }
+    }
 }
 
 /// Whether a field is required ([`FieldSpec::required`]).
@@ -264,6 +282,7 @@ pub(super) struct LField {
     pub(super) extras: Option<ExtraKeywords>,
     pub(super) omitted: Omitted,
     pub(super) explicit_option: bool,
+    pub(super) validation: Option<LValidation>,
 }
 
 /// The named fields of a struct or struct variant ([`ObjectSpec`], owned).
@@ -1217,6 +1236,7 @@ fn field_spec<'a>(
         omitted: field.omitted,
         explicit_option: field.explicit_option,
         constant: None,
+        validation: field.validation.as_ref().map(LValidation::spec),
     }
 }
 
@@ -1261,6 +1281,7 @@ fn with_newtype<R>(spec: &LNewtype, f: impl FnOnce(&NewtypeSpec<'_>) -> R) -> R 
             min_length: spec.min_length,
             max_length: spec.max_length,
             pattern: spec.pattern.as_deref(),
+            validation: spec.validation.as_ref().map(LValidation::spec),
         })
     })
 }

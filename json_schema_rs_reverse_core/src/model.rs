@@ -189,7 +189,7 @@ pub enum Doc<'a> {
 }
 
 /// A numeric attribute value, kept exactly as written: integers stay integers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumericLiteral {
     /// A non-negative integer.
     Unsigned(u64),
@@ -197,6 +197,46 @@ pub enum NumericLiteral {
     Signed(i64),
     /// A float.
     Float(f64),
+}
+
+/// What the `#[validate(...)]` and `#[garde(...)]` rules of a field say of its JSON.
+#[derive(Debug)]
+pub struct Validation {
+    /// The field is written `Option` and must be `Some`.
+    pub required: bool,
+    /// The constraints on the value, then on its items, then on theirs, as deep as there are any.
+    pub levels: Vec<Constraints>,
+}
+
+/// The constraints `validator` and `garde` rules put on one value.
+#[derive(Debug, Default, PartialEq)]
+pub struct Constraints {
+    /// `minimum`.
+    pub minimum: Option<NumericLiteral>,
+    /// `maximum`.
+    pub maximum: Option<NumericLiteral>,
+    /// `exclusiveMinimum`.
+    pub exclusive_minimum: Option<NumericLiteral>,
+    /// `exclusiveMaximum`.
+    pub exclusive_maximum: Option<NumericLiteral>,
+    /// `minLength`.
+    pub min_length: Option<u64>,
+    /// `maxLength`.
+    pub max_length: Option<u64>,
+    /// `minItems`.
+    pub min_items: Option<u64>,
+    /// `maxItems`.
+    pub max_items: Option<u64>,
+    /// `minProperties`.
+    pub min_properties: Option<u64>,
+    /// `maxProperties`.
+    pub max_properties: Option<u64>,
+    /// The patterns the string matches, all of them.
+    pub patterns: Vec<String>,
+    /// The pattern no string matches.
+    pub excluded: Option<String>,
+    /// The formats the string has one of: its `format`, when there is one.
+    pub formats: &'static [&'static str],
 }
 
 /// A field's `#[json_schema(default = <literal>)]`.
@@ -233,6 +273,8 @@ pub struct NewtypeModel<'a> {
     pub max_length: Option<u64>,
     /// `pattern`.
     pub pattern: Option<String>,
+    /// The rules of `validator` and `garde` on its field.
+    pub validation: Option<Validation>,
 }
 
 /// The named fields of a struct or struct variant.
@@ -336,6 +378,8 @@ pub struct FieldModel<'a> {
     pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the field's finished schema.
     pub transform: Option<Expr>,
+    /// The rules of `validator` and `garde`.
+    pub validation: Option<Validation>,
 }
 
 /// Where a field's schema comes from.

@@ -195,6 +195,23 @@ fn syntax_diagnostic_is_at_the_error() {
 // `rust_to_json_schema` takes text, which is UTF-8 already.
 
 #[test]
+fn a_number_no_f64_holds_is_at_the_value() {
+    let text: &str = "#[derive(ToJsonSchema)]\nstruct A {\n    #[json_schema(maximum = 1e400)]\n    a: f64,\n}\n";
+    let expected: Vec<(String, Option<usize>)> = vec![(
+        "json_schema(maximum = ...) is out of an f64's range".to_string(),
+        Some(3),
+    )];
+    let actual: Vec<(String, Option<usize>)> = diagnostics_of(text, None)
+        .into_iter()
+        .map(|diagnostic: SourceDiagnostic| {
+            let line: Option<usize> = diagnostic.span.map(|span| span.start.line);
+            (diagnostic.message, line)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn unknown_type_is_at_its_path() {
     let text: &str = "#[derive(ToJsonSchema)]\nstruct A {\n    price: other_crate::Money,\n}\n";
     assert_eq!(

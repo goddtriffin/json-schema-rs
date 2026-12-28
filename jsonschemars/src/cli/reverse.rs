@@ -11,7 +11,7 @@ use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceCo
 use json_schema_rs::{
     AdditionalProperties, Contract, FromRust, FromRustError, FromRustOptions, MetaSchema,
     NumberFormats, ReverseCodeGenSettings, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
-    rust_to_json_schema,
+    ValidationAttributes, rust_to_json_schema,
 };
 use std::fmt::Write as _;
 use std::io::Read;
@@ -47,7 +47,7 @@ pub(crate) fn is_reverse_arg(id: &str) -> bool {
 }
 
 /// `--root` and the Reverse Codegen Settings (`rcgs-`) arguments of `generate json-schema`.
-pub(crate) fn reverse_args() -> [Arg; 10] {
+pub(crate) fn reverse_args() -> [Arg; 11] {
     [
         Arg::new("root")
             .long("root")
@@ -89,6 +89,11 @@ pub(crate) fn reverse_args() -> [Arg; 10] {
             .value_name("CONTRACT")
             .value_parser(["deserialize", "serialize"])
             .help("Reverse Codegen Settings: which side of serde the schema describes: deserialize (the values each type reads) or serialize (the values it writes) (default: deserialize)"),
+        Arg::new("rcgs-validation-attributes")
+            .long("rcgs-validation-attributes")
+            .value_name("USE")
+            .value_parser(["read"])
+            .help("Reverse Codegen Settings: what the #[validate(...)] and #[garde(...)] rules of the validator and garde crates do: read (each becomes the constraint that says the same, or a looser one) (default: they are ignored)"),
         Arg::new("rcgs-transform")
             .long("rcgs-transform")
             .value_name("TRANSFORM")
@@ -127,6 +132,9 @@ fn reverse_settings(matches: &ArgMatches) -> ReverseCodeGenSettings {
     }
     builder =
         builder.untagged_enum_variant_titles(matches.get_flag("rcgs-untagged-enum-variant-titles"));
+    if matches.contains_id("rcgs-validation-attributes") {
+        builder = builder.validation_attributes(ValidationAttributes::Read);
+    }
     if matches.contains_id("rcgs-additional-properties") {
         builder = builder.additional_properties(AdditionalProperties::Deny);
     }

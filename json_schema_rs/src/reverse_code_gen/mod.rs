@@ -33,7 +33,7 @@ pub use error::{ReverseCodeGenError, ReverseCodeGenResult};
 pub use generated::{GeneratedSchema, GeneratedSchemaResult};
 pub use settings::{
     AdditionalProperties, Contract, MetaSchema, NumberFormats, ReverseCodeGenSettings,
-    ReverseCodeGenSettingsBuilder, TargetDialect,
+    ReverseCodeGenSettingsBuilder, TargetDialect, ValidationAttributes,
 };
 
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
@@ -896,6 +896,15 @@ impl SchemaGenerator {
     /// Whether the schemas describe what serde writes ([`ReverseCodeGenSettings::contract`]).
     pub(super) fn writes(&self) -> bool {
         matches!(self.settings.contract, Some(Contract::Serialize))
+    }
+
+    /// Whether the rules of the `validator` and `garde` crates are constraints
+    /// ([`ReverseCodeGenSettings::validation_attributes`]).
+    pub(super) fn reads_validation(&self) -> bool {
+        matches!(
+            self.settings.validation_attributes,
+            Some(ValidationAttributes::Read)
+        )
     }
 
     /// Whether the keys of each object are kept for the objects it becomes part of: every closed

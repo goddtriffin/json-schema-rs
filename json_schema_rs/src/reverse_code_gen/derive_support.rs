@@ -899,6 +899,182 @@ pub struct FieldSpec<'a> {
     /// The one string the property holds instead of a value of `schema`: the name a struct with
     /// `#[serde(tag = "...")]` writes under its tag.
     pub constant: Option<&'a str>,
+    /// The rules of the `validator` and `garde` crates on the field.
+    pub validation: Option<Validation<'a>>,
+}
+
+/// What the `#[validate(...)]` and `#[garde(...)]` rules of a field say of its JSON, which
+/// [`ReverseCodeGenSettings::validation_attributes`](super::ReverseCodeGenSettings::validation_attributes)
+/// asks for.
+#[derive(Debug, Clone, Copy)]
+pub struct Validation<'a> {
+    /// The field's `Option` must be `Some`.
+    pub required: bool,
+    /// The constraints on the value, then on its items, then on theirs, as deep as there are any.
+    pub levels: &'a [Constraints],
+}
+
+/// The constraints `validator` and `garde` rules put on one value.
+#[derive(Debug, Clone, Copy)]
+pub struct Constraints {
+    /// `minimum`.
+    pub minimum: Option<NumberLiteral>,
+    /// `maximum`.
+    pub maximum: Option<NumberLiteral>,
+    /// `exclusiveMinimum`.
+    pub exclusive_minimum: Option<NumberLiteral>,
+    /// `exclusiveMaximum`.
+    pub exclusive_maximum: Option<NumberLiteral>,
+    /// `minLength`.
+    pub min_length: Option<u64>,
+    /// `maxLength`.
+    pub max_length: Option<u64>,
+    /// `minItems`.
+    pub min_items: Option<u64>,
+    /// `maxItems`.
+    pub max_items: Option<u64>,
+    /// `minProperties`.
+    pub min_properties: Option<u64>,
+    /// `maxProperties`.
+    pub max_properties: Option<u64>,
+    /// The patterns the string matches, all of them.
+    pub patterns: &'static [&'static str],
+    /// The pattern no string matches.
+    pub excluded: Option<&'static str>,
+    /// The formats the string has one of.
+    pub formats: &'static [&'static str],
+}
+
+impl Constraints {
+    /// No constraint: the base one takes what it does not set from.
+    pub const NONE: Constraints = Constraints {
+        minimum: None,
+        maximum: None,
+        exclusive_minimum: None,
+        exclusive_maximum: None,
+        min_length: None,
+        max_length: None,
+        min_items: None,
+        max_items: None,
+        min_properties: None,
+        max_properties: None,
+        patterns: &[],
+        excluded: None,
+        formats: &[],
+    };
+
+    /// Puts the constraints that `dialect` can say on `schema`.
+    fn apply(&self, schema: &mut JsonSchema, dialect: TargetDialect) {
+        // Drafts 0 to 3 have no keyword for the number of keys, and no other way to say it. The
+        // `disallow` of drafts 0 to 2 names only types.
+        let (counts_keys, excludes): (bool, bool) = match dialect {
+            TargetDialect::Draft00 | TargetDialect::Draft01 | TargetDialect::Draft02 => {
+                (false, false)
+            }
+            TargetDialect::Draft03 => (false, true),
+            _ => (true, true),
+        };
+        let number = |literal: Option<NumberLiteral>| literal.and_then(NumberLiteral::to_number);
+        set(&mut schema.minimum, number(self.minimum));
+        set(&mut schema.maximum, number(self.maximum));
+        set(
+            &mut schema.exclusive_minimum,
+            number(self.exclusive_minimum),
+        );
+        set(
+            &mut schema.exclusive_maximum,
+            number(self.exclusive_maximum),
+        );
+        set(&mut schema.min_length, self.min_length);
+        set(&mut schema.max_length, self.max_length);
+        set(&mut schema.min_items, self.min_items);
+        set(&mut schema.max_items, self.max_items);
+        if counts_keys {
+            for (keyword, count) in [
+                ("minProperties", self.min_properties),
+                ("maxProperties", self.max_properties),
+            ] {
+                if let Some(count) = count {
+                    schema.extensions.insert(keyword.to_string(), count.into());
+                }
+            }
+        }
+        if let Some((first, rest)) = self.patterns.split_first() {
+            schema.pattern = Some((*first).to_string());
+            if !rest.is_empty() {
+                let rest = rest.iter().map(|pattern: &&str| JsonSchema {
+                    pattern: Some((*pattern).to_string()),
+                    ..JsonSchema::default()
+                });
+                schema.all_of = Some(rest.map(Schema::from).collect());
+            }
+        }
+        if let Some(pattern) = self.excluded.filter(|_: &&str| excludes) {
+            // Without the type, `null` and every other value but a string would match too.
+            schema.extensions.insert(
+                "not".to_string(),
+                serde_json::json!({"type": "string", "pattern": pattern}),
+            );
+        }
+        match self.formats {
+            [] => {}
+            [format] => schema.format = Some((*format).to_string()),
+            formats => {
+                let formats = formats.iter().map(|format: &&str| JsonSchema {
+                    format: Some((*format).to_string()),
+                    ..JsonSchema::default()
+                });
+                schema.any_of = Some(formats.map(Schema::from).collect());
+            }
+        }
+    }
+}
+
+/// Sets `keyword` to `value`, if there is one.
+fn set<T>(keyword: &mut Option<T>, value: Option<T>) {
+    if value.is_some() {
+        *keyword = value;
+    }
+}
+
+/// `schema`, a field's type's, with the constraints of the field's `validation` that the generator's
+/// settings ask for.
+fn validated(
+    generator: &SchemaGenerator,
+    mut schema: JsonSchema,
+    validation: Option<Validation<'_>>,
+) -> JsonSchema {
+    let Some(validation) = validation.filter(|_: &Validation<'_>| generator.reads_validation())
+    else {
+        return schema;
+    };
+    let dialect: TargetDialect = generator.settings.written();
+    let mut value: Option<&mut JsonSchema> = Some(&mut schema);
+    for constraints in validation.levels {
+        let Some(constrained) = value else {
+            break;
+        };
+        constraints.apply(constrained, dialect);
+        value = match &mut constrained.items {
+            Some(Schema::Object(items)) => Some(items),
+            Some(Schema::Bool(_)) | None => None,
+        };
+    }
+    schema
+}
+
+/// Whether the rules of `field` that the generator's settings ask for make its `Option` be `Some`.
+fn must_be_some(generator: &SchemaGenerator, field: &FieldSpec<'_>) -> bool {
+    generator.reads_validation()
+        && field
+            .validation
+            .is_some_and(|validation: Validation<'_>| validation.required)
+}
+
+/// Whether an object serde reads must have `field`.
+fn reads_required(generator: &SchemaGenerator, field: &FieldSpec<'_>) -> bool {
+    // A default is a value, so the rule passes without the key.
+    field.required || !field.positional.serde_default && must_be_some(generator, field)
 }
 
 /// When serde writes an object without one of its fields.
@@ -957,6 +1133,7 @@ impl FieldSpec<'_> {
         omitted: Omitted::Never,
         explicit_option: false,
         constant: None,
+        validation: None,
     };
 }
 
@@ -1056,11 +1233,13 @@ pub fn object_properties(
     let mut required: Vec<String> = Vec::new();
     let writes: bool = generator.writes();
     for field in read_fields(fields) {
-        let mut schema: JsonSchema = if writes {
+        let must_be_some: bool = must_be_some(generator, field);
+        let schema: JsonSchema = if writes && !must_be_some {
             written_value(generator, field)
         } else {
             field.schema.call(generator)
         };
+        let mut schema: JsonSchema = validated(generator, schema, field.validation);
         schema.description = doc_description(field.doc).or(schema.description);
         schema.minimum = field
             .minimum
@@ -1099,9 +1278,9 @@ pub fn object_properties(
             schema = transform(generator, schema);
         }
         let always_there: bool = if writes {
-            field.omitted == Omitted::Never
+            field.omitted == Omitted::Never || must_be_some && field.omitted == Omitted::WhenNone
         } else {
-            field.required && field.aliases.is_empty()
+            reads_required(generator, field) && field.aliases.is_empty()
         };
         if always_there {
             required.push(field.key.to_string());
@@ -1120,7 +1299,7 @@ pub fn object_properties(
 /// What an aliased field's names require of the object: serde reads the field from any one of
 /// them and rejects a second as a duplicate, so a required field's names are a `oneOf` of
 /// single-key `required` sets, and an optional field's are `not` any two together.
-fn alias_constraints(fields: &[FieldSpec<'_>]) -> Vec<Schema> {
+fn alias_constraints(generator: &SchemaGenerator, fields: &[FieldSpec<'_>]) -> Vec<Schema> {
     let required_one = |key: &str| -> Schema {
         Schema::from(JsonSchema {
             required: Some(vec![key.to_string()]),
@@ -1132,7 +1311,7 @@ fn alias_constraints(fields: &[FieldSpec<'_>]) -> Vec<Schema> {
         let names: Vec<&str> = std::iter::once(field.key)
             .chain(field.aliases.iter().copied())
             .collect();
-        if field.required {
+        if reads_required(generator, field) {
             constraints.push(Schema::from(JsonSchema {
                 one_of: Some(names.iter().map(|name| required_one(name)).collect()),
                 ..JsonSchema::default()
@@ -1968,7 +2147,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
     let (mut properties, required) = object_properties(generator, spec.fields);
     let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
     let mut required: Vec<String> = required.unwrap_or_default();
-    let exactly_one: Vec<BTreeSet<String>> = required_alias_groups(spec.fields);
+    let exactly_one: Vec<BTreeSet<String>> = required_alias_groups(generator, spec.fields);
     let mut never: bool = false;
     let mut unnamed: Unnamed = if spec.denies {
         Unnamed::Closed
@@ -1976,7 +2155,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) ->
         Unnamed::Open
     };
     let mut parts: Vec<Schema> = Vec::new();
-    let aliases: Vec<Schema> = alias_constraints(spec.fields);
+    let aliases: Vec<Schema> = alias_constraints(generator, spec.fields);
     // What each flattened field may read, and the keys each one taking only the first of its
     // keys may take (see `report_key_order`).
     let mut reads: Vec<Reads> = Vec::new();
@@ -3102,10 +3281,13 @@ fn report_key_order(
 
 /// The name and aliases of each required aliased field in `fields`: an object serde reads holds
 /// exactly one name of each.
-fn required_alias_groups(fields: &[FieldSpec]) -> Vec<BTreeSet<String>> {
+fn required_alias_groups(
+    generator: &SchemaGenerator,
+    fields: &[FieldSpec<'_>],
+) -> Vec<BTreeSet<String>> {
     fields
         .iter()
-        .filter(|field: &&FieldSpec| field.required && !field.aliases.is_empty())
+        .filter(|field: &&FieldSpec| !field.aliases.is_empty() && reads_required(generator, field))
         .map(|field: &FieldSpec| {
             std::iter::once(field.key)
                 .chain(field.aliases.iter().copied())
@@ -5272,6 +5454,8 @@ pub struct NewtypeSpec<'a> {
     pub max_length: Option<u64>,
     /// `#[json_schema(pattern = "...")]`.
     pub pattern: Option<&'a str>,
+    /// The rules of the `validator` and `garde` crates on its field.
+    pub validation: Option<Validation<'a>>,
 }
 
 impl NewtypeSpec<'_> {
@@ -5286,6 +5470,7 @@ impl NewtypeSpec<'_> {
         min_length: None,
         max_length: None,
         pattern: None,
+        validation: None,
     };
 }
 
@@ -5296,7 +5481,9 @@ pub fn newtype_schema(
     spec: &NewtypeSpec<'_>,
     field: SchemaRef<'_>,
 ) -> JsonSchema {
-    let schema: JsonSchema = spec.container.apply(field.call(generator));
+    let schema: JsonSchema = field.call(generator);
+    let schema: JsonSchema = validated(generator, schema, spec.validation);
+    let schema: JsonSchema = spec.container.apply(schema);
     let number = |literal: Option<NumberLiteral>| literal.and_then(NumberLiteral::to_number);
     JsonSchema {
         minimum: number(spec.minimum).or(schema.minimum),

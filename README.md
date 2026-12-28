@@ -292,7 +292,8 @@ It prints a 2020-12 schema that follows the serde attributes: `hostName` with it
 It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them,
 and the setting [`additional_properties`](#reject-unknown-keys) does so for every type.
 It describes what serde reads; the setting [`contract`](#describe-what-serde-writes) switches to what serde
-writes.
+writes, and [`validation_attributes`](#read-validator-and-garde-attributes) adds the rules of the `validator` and
+`garde` crates.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft (draft 0 to 2020-12) or OpenAPI.
 Transforms post-process the output, as schemars' do: `settings.transforms.push(Box::new(RemoveRefSiblings))`
 rewrites the whole document, `#[json_schema(transform = add_x)]` one type or field. The built-ins are in
@@ -347,6 +348,56 @@ let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
 - A hand-written `ToJsonSchema` gives the same schema in both, unless it implements `json_schema_with` and passes
   its generator on.
 - The derive needs `ToJsonSchema` on the `into` type, and on the type of a `skip_deserializing` field.
+
+#### Read `validator` and `garde` attributes
+
+`validation_attributes: Some(ValidationAttributes::Read)` turns `#[validate(...)]` and `#[garde(...)]` rules into
+constraints. It is off by default: serde does not run those rules, so it reads values they reject.
+
+```rust
+use json_schema_rs::{ReverseCodeGenSettings, SchemaGenerator, ValidationAttributes};
+
+#[derive(ToJsonSchema)]
+struct Signup {
+    #[validate(length(min = 1), email)]
+    email: String, // {"type": "string", "minLength": 1, "format": "email"}
+}
+
+let settings = ReverseCodeGenSettings::builder()
+    .validation_attributes(ValidationAttributes::Read)
+    .build();
+let schema = SchemaGenerator::new(settings).into_root_schema_for::<Signup>();
+```
+
+| `validator` | `garde` | Schema |
+|---|---|---|
+| `length` | `length(chars)` | `minLength`, `maxLength` |
+| | `length`, `length(bytes)`, `length(utf16)` | The same, looser: a character is up to 4 bytes or 2 UTF-16 units, so `min` is divided by that |
+| | `length(graphemes)` | `minLength` only |
+| `length` on a list or set | `length` | `minItems`, `maxItems` |
+| `length` on a map | `length` | `minProperties`, `maxProperties` |
+| `range` | `range` | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
+| `email` | `email` | `format: "email"` |
+| `ip`, `ip(v4)`, `ip(v6)` | `ip`, `ipv4`, `ipv6` | `format: "ipv4"`, `"ipv6"`, or `anyOf` the two |
+| `contains` | `contains`, `prefix`, `suffix` | `pattern` |
+| `does_not_contain` | | `not` with a `pattern` (nothing in drafts 0 to 2, whose `disallow` names only types) |
+| `non_control_character` | `ascii` | `pattern` |
+| | `pattern("literal")` | `pattern`, when it means the same in ECMA-262 (no `\d`, `\w`, `\s`, `\b`, `\p`, flags) |
+| `required` | `required` | The `Option` is required |
+| | `inner(...)` | The same rules on the items |
+
+- Nothing is written for any other rule (`url`, `credit_card`, `custom`, `regex`, `if`, `schema`, ...), for a bound or
+  pattern that is not a literal, or for a field type the derive does not know by name, a type alias included.
+- The schema accepts every value the crate accepts, but not the reverse. There are two exceptions. Where a validator
+  checks `format`, `email` rejects addresses both crates accept, such as `a..b@example.com` or `a@é.com`. And a struct's
+  rules apply wherever it is used, also in a field without `nested` or `dive`, which the crates do not look into.
+- An `Option` without `required` is described as without the setting: optional, and not `null`.
+- `#[json_schema(...)]` wins over a rule for the same keyword, `required = false` included. Rules of both crates on
+  one field all apply.
+- The derive owns the attribute names `validate` and `garde`, as schemars' does: your own attribute macro of either name
+  is ambiguous on a type that derives `ToJsonSchema`, a compile error, unless written by its path
+  (`#[my_macros::validate]`).
+- A flattened field, the fields of a tuple struct with several and those of a tuple variant get no constraints.
 
 #### Reject unknown keys
 
@@ -452,7 +503,7 @@ compiling it: `--root` (default: `type Root = ...;`, else the first derived type
 parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
 `--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`,
 `--rcgs-untagged-enum-variant-titles`, `--rcgs-additional-properties`, `--rcgs-contract`,
-`--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
+`--rcgs-validation-attributes`, `--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
 way rustc shows one:
 
 ```text
