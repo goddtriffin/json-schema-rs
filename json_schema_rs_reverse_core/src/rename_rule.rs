@@ -166,6 +166,27 @@ fn lower_first(name: &mut str) {
 ///
 /// An unknown rule, at its literal, or a serde attribute that does not parse.
 pub fn rename_rule_from_attrs(attrs: &[Attribute], key: &str) -> SynResult<Option<RenameRule>> {
+    rename_rule_of(attrs, key, "deserialize")
+}
+
+/// [`rename_rule_from_attrs`] for the names serde writes: the `serialize` rule of the list form.
+///
+/// # Errors
+///
+/// Those of [`rename_rule_from_attrs`].
+pub fn written_rename_rule_from_attrs(
+    attrs: &[Attribute],
+    key: &str,
+) -> SynResult<Option<RenameRule>> {
+    rename_rule_of(attrs, key, "serialize")
+}
+
+/// The rule of `key` in `attrs` for `direction` (`serialize` or `deserialize`).
+fn rename_rule_of(
+    attrs: &[Attribute],
+    key: &str,
+    direction: &str,
+) -> SynResult<Option<RenameRule>> {
     let mut rule: Option<RenameRule> = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
         attr.parse_nested_meta(|meta| {
@@ -174,10 +195,10 @@ pub fn rename_rule_from_attrs(attrs: &[Attribute], key: &str) -> SynResult<Optio
                 rule = Some(rename_rule_from_lit(&lit)?);
             } else if meta.path.is_ident(key) && meta.input.peek(syn::token::Paren) {
                 // `rename_all(serialize = "...", deserialize = "...")`: the deserialize rule
-                // names what serde reads.
+                // names what serde reads, the serialize rule what it writes.
                 meta.parse_nested_meta(|inner| {
                     let lit: LitStr = string_literal(&inner)?;
-                    if inner.path.is_ident("deserialize") {
+                    if inner.path.is_ident(direction) {
                         rule = Some(rename_rule_from_lit(&lit)?);
                     }
                     Ok(())
@@ -219,7 +240,7 @@ pub fn rename_rule_from_lit(lit: &LitStr) -> SynResult<RenameRule> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RenameRule, rename_rule_from_attrs};
+    use super::{RenameRule, rename_rule_from_attrs, written_rename_rule_from_attrs};
     use proc_macro2::TokenStream;
     use std::str::FromStr;
     use syn::DeriveInput;
@@ -256,6 +277,22 @@ mod tests {
         let expected: Option<RenameRule> = None;
         let actual: Option<RenameRule> =
             rule_of("#[serde(rename_all(serialize = \"camelCase\"))] struct S;").expect("parses");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_written_rule_is_the_serialize_one_or_the_only_one() {
+        let expected: [Option<RenameRule>; 3] =
+            [Some(RenameRule::Camel), Some(RenameRule::Kebab), None];
+        let actual: [Option<RenameRule>; 3] = [
+            "#[serde(rename_all(serialize = \"camelCase\", deserialize = \"kebab-case\"))] struct S;",
+            "#[serde(rename_all = \"kebab-case\")] struct S;",
+            "#[serde(rename_all(deserialize = \"kebab-case\"))] struct S;",
+        ]
+        .map(|source: &str| {
+            let input: syn::DeriveInput = syn::parse_str(source).expect("parses");
+            written_rename_rule_from_attrs(&input.attrs, "rename_all").expect("a known rule")
+        });
         assert_eq!(expected, actual);
     }
 

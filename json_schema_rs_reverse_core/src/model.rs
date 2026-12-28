@@ -110,6 +110,9 @@ pub struct Container<'a> {
     pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the finished schema.
     pub transform: Option<Expr>,
+    /// Whether serde may write the type in a shape the schema does not know: as another type
+    /// (`#[serde(into = "...")]`), or as a variant it does not read, or reads by another name.
+    pub written_as_other: bool,
 }
 
 impl Body<'_> {
@@ -232,6 +235,16 @@ pub struct ObjectModel<'a> {
     pub flattens: Vec<FlattenModel<'a>>,
     /// `#[serde(deny_unknown_fields)]`.
     pub denies: bool,
+    /// What serde writes beside the keys of the fields it reads.
+    pub written: Vec<WrittenOnly>,
+}
+
+/// What serde writes in an object and does not read back.
+pub enum WrittenOnly {
+    /// A key: a `skip_deserializing` field's, a `rename(serialize = "...")`, or a struct's `tag`.
+    Key(LitStr),
+    /// Keys the attributes do not name (a flattened `skip_deserializing` field's).
+    Unknown,
 }
 
 /// A `#[serde(flatten)]` field.

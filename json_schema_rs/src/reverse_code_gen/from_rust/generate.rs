@@ -8,9 +8,9 @@ use crate::reverse_code_gen::derive_support::{
     ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, ExtraKeywords, Extras, FieldSpec,
     FlattenSpec, FlattenedKeys, KeyWalk, KeysRef, LeafVTable, NewtypeSpec, NumberLiteral,
     ObjectSpec, Positional, SchemaRef, Tagging, VariantClosure, VariantKeys, VariantReads,
-    VariantShape, VariantSpec, annotated, enum_flattened_keys, enum_schema,
+    VariantShape, VariantSpec, WrittenOnly, annotated, enum_flattened_keys, enum_schema,
     forwarded_flattened_by_id, forwarded_flattened_keys_by_id, forwarded_schema_by_id,
-    inlined_flattened, inlined_schema, named_flattened, named_root, named_schema,
+    inlined_flattened, inlined_schema, left_open, named_flattened, named_root, named_schema,
     newtype_flattened, newtype_flattened_keys, newtype_schema, object_flattened_keys,
     object_schema, repr_enum_schema, tuple_schema, unit_struct_schema, value_enum_schema,
 };
@@ -201,6 +201,8 @@ pub(super) struct LContainer {
     pub(super) extras: Option<ExtraKeywords>,
     /// The same for the type under `#[serde(flatten)]`.
     pub(super) flattened_extras: Option<ExtraKeywords>,
+    /// Whether serde writes the type as another.
+    pub(super) written_as_other: bool,
 }
 
 /// A newtype's constraints ([`NewtypeSpec`], owned).
@@ -266,6 +268,8 @@ pub(super) struct LObject {
     pub(super) fields: Vec<LField>,
     pub(super) flattens: Vec<(String, NodeId)>,
     pub(super) denies: bool,
+    /// What serde writes and does not read, by key.
+    pub(super) written: Vec<(&'static str, WrittenOnly)>,
 }
 
 /// A variant's shape ([`VariantShape`], owned).
@@ -767,6 +771,13 @@ impl Graph {
 
     /// The body a derived type's definition holds (`__json_schema_rs_body`).
     fn body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
+        written_body(def, generator, |generator: &mut SchemaGenerator| {
+            self.read_body(def, generator)
+        })
+    }
+
+    /// [`Graph::body`] of the type as serde reads it.
+    fn read_body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
         let schema: JsonSchema = self.bare_body(def, generator);
         let extras: Option<&ExtraKeywords> = def
             .body
@@ -849,12 +860,14 @@ impl Graph {
 
     /// The body a derived type has under `#[serde(flatten)]` (`__json_schema_rs_flattened_body`).
     fn flattened_body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
-        let schema: JsonSchema = self.bare_flattened_body(def, generator);
-        let extras: Option<&ExtraKeywords> = def
-            .body
-            .container()
-            .and_then(|container: &LContainer| container.flattened_extras.as_ref());
-        with_extras(generator, schema, extras)
+        written_body(def, generator, |generator: &mut SchemaGenerator| {
+            let schema: JsonSchema = self.bare_flattened_body(def, generator);
+            let extras: Option<&ExtraKeywords> = def
+                .body
+                .container()
+                .and_then(|container: &LContainer| container.flattened_extras.as_ref());
+            with_extras(generator, schema, extras)
+        })
     }
 
     /// [`Graph::flattened_body`] without `extend`.
@@ -910,6 +923,16 @@ impl Graph {
                 .iter()
                 .zip(tys.fields.iter().zip(&tys.docs))
                 .map(|(field, (ty, doc))| field_spec(self, field, ty, doc))
+                .chain(
+                    object
+                        .written
+                        .iter()
+                        .map(|(key, written): &(&'static str, WrittenOnly)| FieldSpec {
+                            key,
+                            written_only: Some(*written),
+                            ..FieldSpec::BLANK
+                        }),
+                )
                 .collect(),
             flattens: object
                 .flattens
@@ -1081,6 +1104,23 @@ impl Graph {
     }
 }
 
+/// `build`, the body of `def`, left open when serde writes the type as another.
+fn written_body(
+    def: &Def,
+    generator: &mut SchemaGenerator,
+    build: impl Fn(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    if def
+        .body
+        .container()
+        .is_some_and(|container: &LContainer| container.written_as_other)
+    {
+        left_open(generator, build)
+    } else {
+        build(generator)
+    }
+}
+
 /// An object's `ObjectSpec` from its specs.
 fn object_spec<'a>(object: &'a LObject, refs: &'a ObjectRefs<'a>) -> ObjectSpec<'a> {
     ObjectSpec {
@@ -1132,6 +1172,7 @@ fn field_spec<'a>(
         extras: field.extras.as_ref().map(Extras::Held),
         // The run-time path reports a `transform` instead of running it.
         transform: None,
+        written_only: None,
     }
 }
 

@@ -95,9 +95,9 @@ pub use reverse_code_gen::from_rust::{
     RustSource, SourceDiagnostic, SourceSpan, rust_to_json_schema,
 };
 pub use reverse_code_gen::{
-    GeneratedSchema, GeneratedSchemaResult, KeyNames, MetaSchema, NumberFormats,
-    ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings, SchemaGenerator,
-    TargetDialect, ToJsonSchema, ToJsonSchemaKey, transform,
+    AdditionalProperties, GeneratedSchema, GeneratedSchemaResult, KeyNames, MetaSchema,
+    NumberFormats, ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings,
+    SchemaGenerator, TargetDialect, ToJsonSchema, ToJsonSchemaKey, transform,
 };
 #[doc(hidden)]
 pub use shown::shown_key;

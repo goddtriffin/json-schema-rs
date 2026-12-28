@@ -14,9 +14,9 @@ use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
     EnumValue, ExtraKeywords, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel,
     Positional, ReadsAbsent, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef,
-    VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape,
+    VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape, WrittenOnly,
 };
-use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
+use crate::rename_rule::{RenameRule, rename_rule_from_attrs, written_rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ use std::rc::Rc;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::{
     Attribute, DeriveInput, Error, Expr, Field, Fields, Ident, Lit, LitStr, Meta,
     Result as SynResult, Token, Type, Variant, WherePredicate,
@@ -1223,6 +1224,10 @@ fn parse_text<T: Parse>(text: &str) -> Result<T, (Code, Error)> {
     read_text(text, syn::parse_str)
 }
 
+/// The [`SerdeArg::name`] of the name `rename` gives what serde writes: that of the plain form, or
+/// its `serialize = "..."`.
+const WRITTEN_NAME: &str = "rename(serialize)";
+
 /// The arguments of every `#[serde(...)]` attribute in `attrs`, parsed (see [`serde_args`]).
 #[inline]
 fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
@@ -1240,17 +1245,35 @@ fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
                 "rename" if meta.input.peek(syn::token::Paren) => {
                     return meta.parse_nested_meta(|inner| {
                         let written: String = serde_string(&inner, "rename")?;
-                        if inner.path.is_ident("deserialize") {
-                            args.push(SerdeArg {
-                                name: name.clone(),
-                                value: Some(written),
-                            });
-                        }
+                        let name: &str = if inner.path.is_ident("deserialize") {
+                            "rename"
+                        } else {
+                            WRITTEN_NAME
+                        };
+                        args.push(SerdeArg {
+                            name: name.to_string(),
+                            value: Some(written),
+                        });
                         Ok(())
                     });
                 }
                 "rename" | "alias" | "tag" | "content" | "from" | "try_from" => {
                     value = Some(serde_string(&meta, &name)?);
+                    if name == "rename" {
+                        args.push(SerdeArg {
+                            name: WRITTEN_NAME.to_string(),
+                            value: value.clone(),
+                        });
+                    }
+                }
+                "into" if meta.input.peek(Token![=]) => {
+                    if let Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(lit),
+                        ..
+                    }) = meta.value()?.parse()?
+                    {
+                        value = Some(lit.value());
+                    }
                 }
                 // Flags take no value: one left unread is an error.
                 "flatten"
@@ -1394,6 +1417,87 @@ fn field_property_key(field: &Field, rule: Option<RenameRule>) -> SynResult<Stri
     Ok(rule.map_or(name.clone(), |rule: RenameRule| rule.apply_to_field(&name)))
 }
 
+/// The name serde writes `field` by, under the container's `rename_all` rule for writing.
+#[inline]
+fn written_property_key(field: &Field, rule: Option<RenameRule>) -> SynResult<String> {
+    if let Some(renamed) = serde_str(&field.attrs, WRITTEN_NAME)? {
+        return Ok(renamed);
+    }
+    let name: String = field
+        .ident
+        .as_ref()
+        .map_or_else(String::new, |ident: &Ident| ident.unraw().to_string());
+    Ok(rule.map_or(name.clone(), |rule: RenameRule| rule.apply_to_field(&name)))
+}
+
+/// What serde writes for `field` beside a key it reads, if anything. `rules` are the container's
+/// `rename_all` for reading and writing.
+#[inline]
+fn field_written_only(field: &Field, rules: RenameRules) -> SynResult<Option<WrittenOnly>> {
+    if serde_has(&field.attrs, "skip")? || serde_has(&field.attrs, "skip_serializing")? {
+        return Ok(None);
+    }
+    let read: bool = !serde_skipped(&field.attrs)?;
+    if serde_has(&field.attrs, "flatten")? {
+        let as_its_type: bool = field_str_attr(field, "with")?.is_some()
+            || !(serde_has(&field.attrs, "serialize_with")? || serde_has(&field.attrs, "with")?);
+        return Ok((!(read && as_its_type)).then_some(WrittenOnly::Unknown));
+    }
+    let written: String = written_property_key(field, rules.written)?;
+    if read {
+        let key: String = field_property_key(field, rules.read)?;
+        let span: proc_macro2::Span = field.span();
+        if written == key
+            || serde_aliases(&field.attrs, &key, span)?
+                .iter()
+                .any(|alias: &LitStr| alias.value() == written)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(WrittenOnly::Key(LitStr::new(&written, field.span()))))
+}
+
+/// Whether serde writes the type as another one than it reads (`#[serde(into = "...")]`).
+#[inline]
+fn written_as_other(attrs: &[Attribute]) -> SynResult<bool> {
+    serde_has(attrs, "into")
+}
+
+/// Whether serde writes a variant of `data_enum` that it does not read (`skip_deserializing`), or
+/// writes one under a name it does not read it by. `rules` are the container's `rename_all` for
+/// reading and writing, and `untagged` says whether it is untagged.
+#[inline]
+fn writes_unread_variant(
+    data_enum: &syn::DataEnum,
+    rules: RenameRules,
+    untagged: bool,
+) -> SynResult<bool> {
+    for variant in &data_enum.variants {
+        let attrs: &[Attribute] = &variant.attrs;
+        if serde_has(attrs, "skip")? || serde_has(attrs, "skip_serializing")? {
+            continue;
+        }
+        if serde_skipped(attrs)? {
+            return Ok(true);
+        }
+        if untagged || serde_has(attrs, "untagged")? {
+            // Its name is not written.
+            continue;
+        }
+        let read: String = variant_external_name(variant, rules.read)?;
+        let written: String = variant_name(variant, WRITTEN_NAME, rules.written)?;
+        if written != read
+            && !serde_aliases(attrs, &read, variant.ident.span())?
+                .iter()
+                .any(|alias: &LitStr| alias.value() == written)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `ty` is a path whose last segment is `Option` (`Option<T>`, `std::option::Option<T>`).
 #[inline]
 fn is_option_type(ty: &Type) -> bool {
@@ -1438,7 +1542,13 @@ fn last_segment_is(ty: &Type, name: &str) -> bool {
 /// container's `rename_all` rule.
 #[inline]
 fn variant_external_name(variant: &Variant, rule: Option<RenameRule>) -> SynResult<String> {
-    if let Some(renamed) = serde_str(&variant.attrs, "rename")? {
+    variant_name(variant, "rename", rule)
+}
+
+/// The name the serde argument `renamed` gives `variant`, else its identifier under `rule`.
+#[inline]
+fn variant_name(variant: &Variant, renamed: &str, rule: Option<RenameRule>) -> SynResult<String> {
+    if let Some(renamed) = serde_str(&variant.attrs, renamed)? {
         return Ok(renamed);
     }
     let name: String = variant.ident.unraw().to_string();
@@ -1859,13 +1969,22 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
     Ok(match &data_struct.fields {
         Fields::Named(named) => {
             let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
-            let spec: ObjectModel = read_object(
+            let rules: RenameRules = RenameRules {
+                read: rule,
+                written: written_rename_rule_from_attrs(attrs, "rename_all")?,
+            };
+            let mut spec: ObjectModel = read_object(
                 &name.to_string(),
                 named.named.iter(),
-                rule,
+                rules,
                 serde_has(attrs, "default")?,
                 denies,
             )?;
+            // serde writes a struct's tag and ignores it when it reads.
+            if let Some(tag) = serde_str(attrs, "tag")? {
+                spec.written
+                    .push(WrittenOnly::Key(LitStr::new(&tag, name.span())));
+            }
             let keys: Option<TakenKeys> = struct_taken_keys(named.named.iter(), rule)?.map(
                 |(keys, alias_groups): StructKeys| TakenKeys {
                     keys,
@@ -1914,6 +2033,7 @@ fn read_container(attrs: &[Attribute]) -> SynResult<Container<'_>> {
         inline: container_inline(attrs)?,
         extras: read_extras(attrs, is_deprecated(attrs)?)?,
         transform: transform_attr(attrs)?,
+        written_as_other: written_as_other(attrs)?,
     })
 }
 
@@ -1990,7 +2110,16 @@ fn read_newtype<'a>(
     })
 }
 
-/// The named fields `fields` of the struct or struct variant `label`, keys named by `rule`;
+/// A container's `rename_all` rules.
+#[derive(Clone, Copy)]
+struct RenameRules {
+    /// The rule of the keys serde reads.
+    read: Option<RenameRule>,
+    /// The rule of the keys serde writes.
+    written: Option<RenameRule>,
+}
+
+/// The named fields `fields` of the struct or struct variant `label`, keys named by `rules`;
 /// `container_default` is the container's `#[serde(default)]`, which makes every field optional.
 ///
 /// Fields serde never reads (`skip`, `skip_deserializing`) are left out; `#[serde(flatten)]`
@@ -1999,13 +2128,15 @@ fn read_newtype<'a>(
 fn read_object<'a>(
     label: &str,
     fields: impl Iterator<Item = &'a Field>,
-    rule: Option<RenameRule>,
+    rules: RenameRules,
     container_default: bool,
     denies: bool,
 ) -> SynResult<ObjectModel<'a>> {
     let mut field_models: Vec<FieldModel<'a>> = Vec::new();
     let mut flattens: Vec<FlattenModel<'a>> = Vec::new();
+    let mut written: Vec<WrittenOnly> = Vec::new();
     for field in fields {
+        written.extend(field_written_only(field, rules)?);
         if serde_skipped(&field.attrs)? {
             continue;
         }
@@ -2051,13 +2182,14 @@ fn read_object<'a>(
             });
             continue;
         }
-        field_models.push(read_field(field, rule, container_default)?);
+        field_models.push(read_field(field, rules.read, container_default)?);
     }
     Ok(ObjectModel {
         label: label.to_string(),
         fields: field_models,
         flattens,
         denies,
+        written,
     })
 }
 
@@ -2206,15 +2338,23 @@ fn read_enum<'a>(
     attrs: &'a [Attribute],
     data_enum: &'a syn::DataEnum,
 ) -> SynResult<Body<'a>> {
-    let container: Container = read_container(attrs)?;
+    let mut container: Container = read_container(attrs)?;
     if json_schema_flag(attrs, "repr")? {
         return read_repr_enum(name, attrs, data_enum, container);
     }
     let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
-    let fields_rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all_fields")?;
+    let rules: RenameRules = RenameRules {
+        read: rule,
+        written: written_rename_rule_from_attrs(attrs, "rename_all")?,
+    };
+    let fields_rules: RenameRules = RenameRules {
+        read: rename_rule_from_attrs(attrs, "rename_all_fields")?,
+        written: written_rename_rule_from_attrs(attrs, "rename_all_fields")?,
+    };
     let tag: Option<String> = serde_str(attrs, "tag")?;
     let content: Option<String> = serde_str(attrs, "content")?;
     let untagged: bool = serde_has(attrs, "untagged")?;
+    container.written_as_other |= writes_unread_variant(data_enum, rules, untagged)?;
     let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     let one_of: bool = json_schema_flag(attrs, "one_of")?;
     let flatten_single_entry: bool = json_schema_flag(attrs, "flatten_single_entry")?;
@@ -2236,7 +2376,7 @@ fn read_enum<'a>(
         name,
         data_enum,
         &variants,
-        (rule, fields_rule, denies),
+        (rule, fields_rules, denies),
         (tag.as_deref(), content.as_deref()),
         untagged,
     )?;
@@ -2257,7 +2397,7 @@ fn read_enum<'a>(
             &variants,
             Tagging::External,
             rule,
-            (fields_rule, denies),
+            (fields_rules, denies),
         )?;
         return Ok(Body::ValueEnum {
             container,
@@ -2284,7 +2424,7 @@ fn read_enum<'a>(
             ));
         }
     }
-    let spec: EnumModel = read_enum_spec(name, &variants, tagging, rule, (fields_rule, denies))?;
+    let spec: EnumModel = read_enum_spec(name, &variants, tagging, rule, (fields_rules, denies))?;
     Ok(Body::Enum {
         container,
         spec,
@@ -2446,7 +2586,7 @@ fn read_enum_keys<'a>(
     name: &Ident,
     data_enum: &syn::DataEnum,
     variants: &[&'a Variant],
-    (rule, fields_rule, denies): (Option<RenameRule>, Option<RenameRule>, bool),
+    (rule, fields_rules, denies): (Option<RenameRule>, RenameRules, bool),
     (tag, content): (Option<&str>, Option<&str>),
     untagged: bool,
 ) -> SynResult<EnumKeys<'a>> {
@@ -2487,7 +2627,7 @@ fn read_enum_keys<'a>(
             variants,
             internal_tag,
             untagged,
-            fields_rule,
+            fields_rules,
             denies,
         )?,
         closures: variant_closures(variants, internal_tag, untagged, denies)?,
@@ -2517,7 +2657,7 @@ fn buffered_variant_tag(
 
 /// Each variant of the enum `name` that serde reads from a buffered copy of the map under
 /// `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a struct variant
-/// with a flattened field (named by `fields_rule`, `deny_unknown_fields` when `denies`), or a
+/// with a flattened field (named by `fields_rules`, `deny_unknown_fields` when `denies`), or a
 /// newtype variant (its payload, `Option`s stripped, may flatten one). The struct variant of an
 /// enum with no other is there too, for the keys it always reads. An internally tagged variant
 /// reads the copy without the tag, an untagged one reads it whole, and an externally or
@@ -2528,7 +2668,7 @@ fn buffered_variant_keys<'a>(
     variants: &[&'a Variant],
     internal_tag: Option<&str>,
     untagged: bool,
-    fields_rule: Option<RenameRule>,
+    fields_rules: RenameRules,
     denies: bool,
 ) -> SynResult<Vec<VariantKeys<'a>>> {
     let mut found: Vec<VariantKeys<'a>> = Vec::new();
@@ -2550,7 +2690,7 @@ fn buffered_variant_keys<'a>(
                     name,
                     variant,
                     named,
-                    (fields_rule, denies),
+                    (fields_rules, denies),
                 )?)
             }
             Fields::Unnamed(unnamed)
@@ -2596,20 +2736,23 @@ fn variant_closures<'a>(
 }
 
 /// The struct variant `variant` (fields `named`) of the enum `name`, its fields named by its own
-/// `rename_all`, else the enum's `rename_all_fields` rule `fields_rule`.
+/// `rename_all`, else the enum's `rename_all_fields` rules `fields_rules`.
 #[inline]
 fn read_variant_object<'a>(
     name: &Ident,
     variant: &Variant,
     named: &'a syn::FieldsNamed,
-    (fields_rule, denies): (Option<RenameRule>, bool),
+    (fields_rules, denies): (RenameRules, bool),
 ) -> SynResult<ObjectModel<'a>> {
-    let variant_rule: Option<RenameRule> =
-        rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rule);
+    let variant_rules: RenameRules = RenameRules {
+        read: rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rules.read),
+        written: written_rename_rule_from_attrs(&variant.attrs, "rename_all")?
+            .or(fields_rules.written),
+    };
     read_object(
         &format!("{name}::{}", variant.ident),
         named.named.iter(),
-        variant_rule,
+        variant_rules,
         serde_has(&variant.attrs, "default")?,
         denies,
     )
@@ -2646,7 +2789,7 @@ fn read_enum_spec<'a>(
     variants: &[&'a Variant],
     tagging: Tagging,
     rule: Option<RenameRule>,
-    (fields_rule, denies): (Option<RenameRule>, bool),
+    (fields_rules, denies): (RenameRules, bool),
 ) -> SynResult<EnumModel<'a>> {
     let mut models: Vec<VariantModel<'a>> = Vec::new();
     for variant in variants {
@@ -2680,7 +2823,7 @@ fn read_enum_spec<'a>(
                 name,
                 variant,
                 named,
-                (fields_rule, denies),
+                (fields_rules, denies),
             )?),
         };
         let untagged: bool = serde_has(&variant.attrs, "untagged")?;
