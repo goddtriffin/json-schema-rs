@@ -341,7 +341,7 @@ pub struct ConstItem {
     pub scope: ScopeId,
     /// Its name.
     pub ident: Ident,
-    /// The value, when it is an integer literal (`3`, `3usize`, `0x10`).
+    /// The value, when it is an integer or byte literal (`3`, `3usize`, `0x10`, `b'a'`).
     pub value: Option<u128>,
     /// Its `cfg` and `cfg_attr` attributes.
     pub cfgs: Vec<Attribute>,
@@ -1368,6 +1368,7 @@ impl Scanner<'_> {
             {
                 match Lit::new(literal.clone()) {
                     Lit::Int(int) => int.base10_parse::<u128>().ok(),
+                    Lit::Byte(byte) => Some(u128::from(byte.value())),
                     _ => None,
                 }
             }

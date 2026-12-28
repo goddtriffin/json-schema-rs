@@ -13,7 +13,7 @@ use crate::depth;
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
     EnumValue, ExtraKeywords, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel,
-    Positional, ReadsAbsent, ReprValue, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef,
+    Positional, ReadsAbsent, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef,
     VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape,
 };
 use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
@@ -649,7 +649,8 @@ fn json_tokens_value(meta: &Meta, key: &str) -> SynResult<TokenStream2> {
 }
 
 /// The keywords of `extend("name" = <JSON literal>, ...)`, in order: at least one, each a string
-/// literal given once in the list.
+/// literal given once in the list, and none `$id`, which moves the base of every `$ref` in the
+/// schema.
 #[inline]
 fn extend_entries(meta: &Meta) -> SynResult<Vec<(LitStr, TokenStream2)>> {
     let usage = || "json_schema(extend(...)) takes keywords as `\"name\" = <JSON literal>`, separated by commas";
@@ -665,6 +666,15 @@ fn extend_entries(meta: &Meta) -> SynResult<Vec<(LitStr, TokenStream2)>> {
             let name: LitStr = input.parse().map_err(invalid)?;
             input.parse::<Token![=]>().map_err(invalid)?;
             let tokens: TokenStream2 = json_tokens(input)?;
+            if name.value() == "$id" {
+                return Err(Error::new_spanned(
+                    &name,
+                    codes::MISPLACED_ATTRIBUTE_KEY.label(
+                        "json_schema(extend(...)) does not take `$id`: the type's `$ref`s would no \
+                         longer resolve; use `#[json_schema(id = \"...\")]` on the type",
+                    ),
+                ));
+            }
             if tokens.is_empty() {
                 return Err(Error::new_spanned(
                     &name,
@@ -2330,9 +2340,6 @@ fn read_repr_enum<'a>(
             codes::INVALID_REPR.label(no_serde),
         ));
     }
-    let mut values: Vec<ReprValue<'a>> = Vec::new();
-    // The value of the next variant without a discriminant, while it is known.
-    let mut next: Option<i128> = Some(0);
     for variant in &data_enum.variants {
         if !matches!(variant.fields, Fields::Unit) {
             return Err(Error::new_spanned(
@@ -2365,14 +2372,11 @@ fn read_repr_enum<'a>(
                 ),
             ));
         }
-        let value: Option<i128> = match &variant.discriminant {
-            None => next,
-            Some((_, expr)) => integer_literal(expr),
-        };
-        next = value.and_then(|value: i128| value.checked_add(1));
-        values.push(ReprValue { variant, value });
     }
-    Ok(Body::Repr { container, values })
+    Ok(Body::Repr {
+        container,
+        variants: data_enum.variants.iter().collect(),
+    })
 }
 
 /// Whether a `#[repr(...)]` in `attrs` names one of [`REPR_INTEGERS`].
@@ -2394,10 +2398,13 @@ fn has_integer_repr(attrs: &[Attribute]) -> SynResult<bool> {
     Ok(found)
 }
 
-/// The value of an integer literal, optionally negated, in any number of parentheses; `None` for
-/// any other expression.
+/// The value of a discriminant that is an integer or byte literal, or a constant `constant` knows,
+/// optionally negated, in any number of parentheses; `None` for any other expression.
 #[inline]
-fn integer_literal(expr: &Expr) -> Option<i128> {
+pub fn discriminant_value(
+    expr: &Expr,
+    constant: impl FnOnce(&Ident) -> Option<i128>,
+) -> Option<i128> {
     let mut expr: &Expr = expr;
     let mut negative: bool = false;
     loop {
@@ -2412,15 +2419,21 @@ fn integer_literal(expr: &Expr) -> Option<i128> {
                 negative = !negative;
                 expr = inner;
             }
-            Expr::Lit(syn::ExprLit {
-                lit: Lit::Int(lit), ..
-            }) => {
-                let value: i128 = lit.base10_parse().ok()?;
-                return Some(if negative { -value } else { value });
-            }
-            _ => return None,
+            _ => break,
         }
     }
+    let value: i128 = match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: Lit::Int(lit), ..
+        }) => lit.base10_parse().ok()?,
+        Expr::Lit(syn::ExprLit {
+            lit: Lit::Byte(lit),
+            ..
+        }) => i128::from(lit.value()),
+        Expr::Path(path) if path.qself.is_none() => constant(path.path.get_ident()?)?,
+        _ => return None,
+    };
+    Some(if negative { -value } else { value })
 }
 
 /// The keys of the enum `name` (`data_enum`, of which serde reads `variants`) under

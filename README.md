@@ -300,7 +300,7 @@ rewrites the whole document, `#[json_schema(transform = add_x)]` one type or fie
 | Attribute | On | Effect |
 |---|---|---|
 | `example = 3` | type, field | An entry of `examples`; repeat it for more |
-| `extend("x-unit" = "cm")` | type, field | Writes the keyword, replacing one the schema has. Not checked |
+| `extend("x-unit" = "cm", "x-min" = 0)` | type, field | Writes the keywords, replacing ones the schema has. Put all in one list: a second `extend` is an error. Not checked. `$id` is an error: use `id = "..."` |
 | `deprecated` | type, field | `deprecated: true`. Rust's `#[deprecated]` does the same; `deprecated = false` leaves it out |
 | `rename = "T"` | type | The type's name in `$defs` |
 | `inline` | type | Written in place at each use, with no definition |
@@ -356,7 +356,7 @@ is an error at its line and column, if the root type reaches it:
 | A type from another file or crate | Put the type in the file |
 | A type a macro writes, `include_str!` and `env!` in attributes | Write it out |
 | `value`, `example` or `extend` in `#[json_schema(...)]` holding a Rust expression | A JSON literal |
-| A computed discriminant of a `#[json_schema(repr)]` enum (`A = BASE + 1`) | An integer literal |
+| A computed discriminant of a `#[json_schema(repr)]` enum (`A = BASE + 1`) | A literal (`7`, `-7`, `b'a'`), or a `const` set to one that is not negative |
 | Associated types (`T::Item`), `dyn`, `impl Trait`, function pointers | Name the concrete type |
 | A computed array length or const argument (`[u8; N * 2]`) | A literal, or a `const` set to a literal |
 | A generic root without arguments (`Page<T>`) | `type Root = Page<User>;`, or pass the root as `Page<User>` |

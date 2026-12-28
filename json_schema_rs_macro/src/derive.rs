@@ -7,15 +7,17 @@
 use json_schema_rs_reverse_core::model::{
     Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
     ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Positional, ReadsAbsent,
-    ReprValue, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure,
-    VariantKeys, VariantModel, VariantReads, VariantShape,
+    Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantKeys,
+    VariantModel, VariantReads, VariantShape,
 };
 use json_schema_rs_reverse_core::reader::read_model;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::ext::IdentExt;
 use syn::visit::Visit;
-use syn::{DeriveInput, Generics, Ident, LitStr, Result as SynResult, Type, WherePredicate};
+use syn::{
+    DeriveInput, Generics, Ident, LitStr, Result as SynResult, Type, Variant, WherePredicate,
+};
 
 /// Path of the library's run-time support for this derive (`FieldSpec`, the builders): an
 /// import of `derive_support` at the top of the expansion, so each use is short.
@@ -199,22 +201,10 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
                 },
                 None,
             ),
-            Body::Repr { container, values } => {
-                let spec: TokenStream2 = container_spec(container)
-                    .unwrap_or_else(|| quote! { #support::ContainerSpec::NONE });
-                let variants = values.iter().map(|value: &ReprValue| &value.variant.ident);
-                let body: TokenStream2 = with_transform(
-                    container,
-                    quote! {
-                        #support::repr_enum_schema(
-                            const { &#spec },
-                            const { &[#(Self::#variants as i128),*] },
-                        )
-                    },
-                    Use::Value,
-                );
-                return named_type_impl(target, container, &body, None, None, None);
-            }
+            Body::Repr {
+                container,
+                variants,
+            } => return repr_impl(target, container, variants),
             // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
             // object or array).
             Body::Unit { container } => (
@@ -234,6 +224,35 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
         &body,
         flattened_body.as_ref(),
         flattened_keys.as_ref(),
+        None,
+    )
+}
+
+/// The impl of an enum with `#[json_schema(repr)]`.
+fn repr_impl(
+    target: (&Ident, &Generics),
+    container: &Container,
+    variants: &[&Variant],
+) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    let spec: TokenStream2 =
+        container_spec(container).unwrap_or_else(|| quote! { #support::ContainerSpec::NONE });
+    let names = variants.iter().map(|variant: &&Variant| &variant.ident);
+    let schema_expr: TokenStream2 = quote! {
+        #support::repr_enum_schema(
+            const { &#spec },
+            const { &[#(Self::#names as i128),*] },
+        )
+    };
+    let body: TokenStream2 = with_transform(container, schema_expr.clone(), Use::Value);
+    let flattened_body: Option<TokenStream2> = (!container.extras.flattens_alike())
+        .then(|| with_transform(container, schema_expr, Use::Flattened));
+    named_type_impl(
+        target,
+        container,
+        &body,
+        flattened_body.as_ref(),
+        None,
         None,
     )
 }
@@ -1879,6 +1898,21 @@ mod tests {
             .iter()
             .map(|&(source, _, _)| expansion_errors(source))
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_in_extend_is_an_error_naming_the_id_key() {
+        let sources: [&str; 2] = [
+            r#"#[json_schema(extend("x" = 1, "$id" = "https://a.b/c"))] struct S;"#,
+            r#"struct S { #[json_schema(extend("$id" = "https://a.b/c"))] a: u8 }"#,
+        ];
+        let message: &str = "[JSRS05032] misplaced-attribute-key: json_schema(extend(...)) does \
+            not take `$id`: the type's `$ref`s would no longer resolve; use \
+            `#[json_schema(id = \"...\")]` on the type";
+        let expected: [Vec<Located>; 2] =
+            sources.map(|source: &str| vec![(message.to_owned(), column(source, "\"$id\""))]);
+        let actual: [Vec<Located>; 2] = sources.map(expansion_errors);
         assert_eq!(expected, actual);
     }
 

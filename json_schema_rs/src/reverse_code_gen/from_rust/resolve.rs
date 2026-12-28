@@ -25,12 +25,12 @@ use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
     Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
     ExtraKeywords as ModelExtras, FieldModel, NewtypeModel, NumericLiteral, ObjectModel,
-    ReadsAbsent, ReprValue, Required, SchemaOf, Tagging as ModelTagging, TakenKeys, TypeModel,
-    TypeRef, VariantClosure, VariantModel, VariantReads, VariantShape,
+    ReadsAbsent, Required, SchemaOf, Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef,
+    VariantClosure, VariantModel, VariantReads, VariantShape,
 };
-use json_schema_rs_reverse_core::reader::read_source_model;
+use json_schema_rs_reverse_core::reader::{discriminant_value, read_source_model};
 use json_schema_rs_reverse_core::source::{
-    DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
+    ConstItem, DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
 };
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -41,7 +41,9 @@ use std::hash::RandomState;
 use std::ops::Range;
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{Expr, GenericArgument, GenericParam, Lit, PathArguments, Type, TypePath};
+use syn::{
+    Expr, GenericArgument, GenericParam, Ident, Lit, PathArguments, Type, TypePath, Variant,
+};
 
 /// How many generic types deep instantiation may go, as rustc's default `recursion_limit`.
 const INSTANTIATION_LIMIT: usize = 128;
@@ -2101,13 +2103,13 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 let id: Option<String> = container.id.clone();
                 (DefBody::Unit { container }, id)
             }
-            Body::Repr { container, values } => {
+            Body::Repr {
+                container,
+                variants,
+            } => {
                 let container: LContainer = self.container(container);
                 let id: Option<String> = container.id.clone();
-                let values: Vec<i128> = values
-                    .iter()
-                    .filter_map(|value: &ReprValue<'_>| self.discriminant(value))
-                    .collect();
+                let values: Vec<i128> = self.discriminants(variants, env);
                 (DefBody::Repr { container, values }, id)
             }
             Body::ValueEnum {
@@ -2277,25 +2279,36 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         })
     }
 
-    /// A variant's discriminant, or a report that its expression is no integer literal.
-    fn discriminant(&mut self, value: &ReprValue<'_>) -> Option<i128> {
-        if value.value.is_none() {
-            let variant: &syn::Variant = value.variant;
+    /// The variants' discriminants: a literal, a literal `const` of the file, or one more than the
+    /// variant before. Any other expression is reported, with the variants that follow from it.
+    fn discriminants(&mut self, variants: &[&Variant], env: &Env) -> Vec<i128> {
+        let mut found: Vec<i128> = Vec::new();
+        let mut next: Option<i128> = Some(0);
+        for variant in variants {
+            let written: Option<&Expr> = variant.discriminant.as_ref().map(|(_, expr)| expr);
+            let known: Option<i128> = written.map_or(next, |expr: &Expr| {
+                discriminant_value(expr, |name: &Ident| {
+                    let item: &ConstItem = self.names.const_item(env.scope, &unraw(name))?;
+                    i128::try_from(item.value?).ok()
+                })
+            });
+            next = known.and_then(|known: i128| known.checked_add(1));
+            if let Some(known) = known {
+                found.push(known);
+                continue;
+            }
             self.report(
                 DiagnosticKind::Macro,
-                variant.discriminant.as_ref().map_or_else(
-                    || variant.ident.span(),
-                    |(_, expr): &(syn::Token![=], Expr)| expr.span(),
-                ),
+                written.map_or_else(|| variant.ident.span(), Spanned::span),
                 format!(
                     "the discriminant of `{}` follows from a Rust expression, which only compiled \
                      code can evaluate",
                     variant.ident
                 ),
-                Some("write the discriminant as an integer literal"),
+                Some("write the discriminant as a literal, or a `const` of this file set to one"),
             );
         }
-        value.value
+        found
     }
 
     /// A struct's or struct variant's fields.

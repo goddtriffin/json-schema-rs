@@ -731,7 +731,7 @@ json_schema_rs_macro/tests/derive_schema_attributes.rs	Unit	2523	aeb7bf4dd8e1ec8
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Tuple	3005	e6748aa7a621de1d
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Old	4294	5fac88b2e58541c1
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Kept	2520	d2cc2ec091f9e8c9
-json_schema_rs_macro/tests/derive_schema_attributes.rs	OldLevel	1967	9d80cb63b4517253
+json_schema_rs_macro/tests/derive_schema_attributes.rs	OldLevel	2275	c2d1b5b651c6d478
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Old	2808	13fd009ceedcd12f
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Part	3993	00aa24f01ec45bb7
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Whole	3364	9cc7a6eb34928da8
@@ -753,7 +753,9 @@ json_schema_rs_macro/tests/derive_schema_attributes.rs	Untagged	7100	2f308a6033b
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Titled	2319	b0ac3e7911faac62
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Level	1678	82de29cfa3d27ad0
 json_schema_rs_macro/tests/derive_schema_attributes.rs	One	1620	13d0f3ece251e1c1
-json_schema_rs_macro/tests/derive_schema_attributes.rs	Two	2118	b4f98c90e015d2d5
+json_schema_rs_macro/tests/derive_schema_attributes.rs	Two	2874	3c1c014df6ebc6e0
+json_schema_rs_macro/tests/derive_schema_attributes.rs	L	2693	95b6923fa969f53c
+json_schema_rs_macro/tests/derive_schema_attributes.rs	Root	3727	3f11866cd6c950d3
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Computed	1668	50e9f0026336599e
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Plain	3976	7dd3329e55fec3aa
 json_schema_rs_macro/tests/derive_schema_attributes.rs	Holder	2750	bf0899f8cb7ba5c6

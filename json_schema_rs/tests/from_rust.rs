@@ -1191,7 +1191,7 @@ mod compiled {
             #[derive(ToJsonSchema)]
             #[json_schema(rename = "Life")]
             pub struct Borrowed<'a> { text: &'a str }
-            #[derive(ToJsonSchema)]
+            #[derive(ToJsonSchema, serde::Deserialize)]
             #[json_schema(repr, title = "Level", example = 7, extend("x-names" = ["Low"]))]
             #[repr(i64)]
             pub enum Level { Low = -9_223_372_036_854_775_808, Next, High = (0x10) }
@@ -1232,6 +1232,21 @@ mod compiled {
                 one: One,
                 flat: Flat,
             }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(repr, extend("x-old" = 1))]
+            #[deprecated]
+            #[repr(u8)]
+            pub enum Old { A = 1, B }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[serde(tag = "t")]
+            pub enum TaggedRepr { Level(Level), Old(Old) }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            pub struct FlatRepr {
+                #[serde(flatten)]
+                level: Level,
+                #[serde(flatten)]
+                old: Old,
+            }
         }
 
         #[test]
@@ -1242,6 +1257,32 @@ mod compiled {
         #[test]
         fn attributes_of_flattened_types_give_the_derive_s_schema() {
             assert_parity::<Flat>(SOURCE, module_path!(), Some("Flat"));
+            assert_parity::<TaggedRepr>(SOURCE, module_path!(), Some("TaggedRepr"));
+            assert_parity::<FlatRepr>(SOURCE, module_path!(), Some("FlatRepr"));
+        }
+    }
+
+    mod repr_discriminants {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            pub const BASE: i16 = 300;
+            pub const LETTER: u8 = b'x';
+            #[derive(ToJsonSchema)]
+            #[json_schema(repr)]
+            #[repr(i16)]
+            pub enum Named { Base = BASE, Next, Negative = -(BASE), After }
+            #[derive(ToJsonSchema)]
+            #[json_schema(repr)]
+            #[repr(u8)]
+            pub enum Letters { A = b'a', B, X = LETTER, Y }
+        }
+
+        #[test]
+        fn byte_and_constant_discriminants_give_the_derive_s_schema() {
+            assert_parity::<Named>(SOURCE, module_path!(), Some("Named"));
+            assert_parity::<Letters>(SOURCE, module_path!(), Some("Letters"));
         }
     }
 
@@ -2216,6 +2257,21 @@ enum E { A = BASE + 1, B, C = 9, D }";
         (DiagnosticKind::Macro, "BASE + 1".to_owned(), 4, 14),
         (DiagnosticKind::Macro, "B".to_owned(), 4, 24),
     ];
+    let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_id_in_extend_is_reported_at_the_keyword() {
+    let text: &str = r#"#[derive(ToJsonSchema)]
+#[json_schema(extend("x" = 1, "$id" = "https://a.b/c"))]
+struct S { a: u8 }"#;
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> = vec![(
+        DiagnosticKind::Attribute { code: 5032 },
+        "\"$id\"".to_owned(),
+        2,
+        31,
+    )];
     let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
     assert_eq!(expected, actual);
 }

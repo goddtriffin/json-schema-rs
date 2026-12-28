@@ -63,7 +63,7 @@ pub enum Body<'a> {
         /// The container's annotations.
         container: Container<'a>,
         /// The variants, in order.
-        values: Vec<ReprValue<'a>>,
+        variants: Vec<&'a Variant>,
     },
     /// An externally tagged enum whose variants serde reads are all unit variants.
     ValueEnum {
@@ -397,14 +397,6 @@ pub enum VariantShape<'a> {
     },
     /// A struct variant.
     Struct(ObjectModel<'a>),
-}
-
-/// One variant of an enum with `#[json_schema(repr)]`.
-pub struct ReprValue<'a> {
-    /// The variant.
-    pub variant: &'a Variant,
-    /// Its discriminant, or `None` when it follows from an expression that is no integer literal.
-    pub value: Option<i128>,
 }
 
 /// A value of an enum of unit variants.

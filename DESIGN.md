@@ -5605,7 +5605,8 @@ Serde's representations, variants in declaration order.
 - **`#[json_schema(repr)]`** describes an enum read and written by the `serde_repr` crate: the integers of
   its variants, `{"type": "integer", "enum": [1, 2]}`. It is a key and not the default, because serde's own
   derive writes the names of a `#[repr(u8)]` enum, and a derive cannot see which other derives the type has.
-  The integers are the discriminants, counted as Rust counts them, so `value` does not apply. What
+  The integers are the discriminants, counted as Rust counts them, so `value` does not apply. `from_rust`
+  evaluates literals and a `const` of the file set to one, as it does for array lengths. What
   `serde_repr` does not read is an error (`invalid-repr`): no `#[repr(<integer>)]`, a variant with fields, no
   variants. So is a `#[serde(...)]` attribute, which `serde_repr` ignores, and its one exception,
   `#[serde(other)]`, which makes every integer valid. A 128-bit `repr` is an error too: the model holds
@@ -5754,7 +5755,10 @@ Serde's representations, variants in declaration order.
   has is replaced whole: `extend("minimum" = 1)` on a `u8` replaces its `minimum`, and `extend("properties" =
   {})` drops every property. Rejected: merging (each keyword would need its own rule), and an error (changing
   a keyword is a common reason to use `extend`). Nothing checks the result, as with `transform`, so `extend`
-  can make a schema that serde does not follow. A name given twice is an error.
+  can make a schema that serde does not follow. A name given twice is an error, and so is a second `extend`.
+  `$id` is an error too: it makes the schema a resource of its own, so `#/$defs/..` refs in it would point
+  nowhere. `#[json_schema(id = "...")]` moves the definitions along. Draft 3 and 4's `id` is not checked: the
+  attribute reader does not know the draft, and in later drafts `id` is an unknown keyword.
 - **Rust's `#[deprecated]` gives `deprecated: true`**, as `#[json_schema(deprecated)]` does: forward codegen
   writes the attribute for the keyword, so reading it gives the schema back.
   `#[json_schema(deprecated = false)]` leaves it out. A variant's `#[deprecated]` is not read: a unit variant
@@ -5914,6 +5918,8 @@ dialect and setting.
   a bigger stack than the default. A type written in place at every use (`inline_subschemas`, `flatten`) can
   double at each step, and a closed type below several flattened ones has a copy for each set of keys they
   hide, so the schemas of copies are counted too, as written: a body that became a `$ref` counts as one.
+  A copy counts with what it holds (`enum`, `examples`, `default`, `extend` and texts), since a few types can
+  hold a lot; that size is taken once per type, not per copy.
   Their bound is memory (512 MiB of schemas, `COPIES_MIB`), not a count picked by hand, so a moderate
   schema whose shared types are each written in place many times still generates. A chain too deep
   names the innermost type of the file at the level that crosses the limit, not a std wrapper.

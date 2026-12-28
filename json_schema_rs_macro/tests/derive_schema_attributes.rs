@@ -585,6 +585,28 @@ fn repr_of_one_variant_is_a_const_and_reaches_the_64_bit_limits() {
     assert_eq!(expected, actual);
 }
 
+/// `examples` and `deprecated` are about the integer, not the object it is merged into.
+#[test]
+fn a_merged_repr_enum_keeps_extend_and_drops_examples_and_deprecated() {
+    #[derive(ToJsonSchema, Deserialize_repr)]
+    #[json_schema(repr, example = 1, deprecated, extend("x-a" = 1))]
+    #[repr(u8)]
+    enum L {
+        A = 1,
+        B,
+    }
+    #[derive(ToJsonSchema, Deserialize)]
+    #[serde(tag = "t")]
+    #[expect(dead_code, reason = "only the schema is read")]
+    enum Root {
+        A(L),
+    }
+
+    let expected: Value = json!([{"enum": [1, 2], "type": "integer", "x-a": 1}]);
+    let actual: Value = schema::<Root>()["allOf"].take();
+    assert_eq!(expected, actual);
+}
+
 const BASE: u8 = 4;
 
 #[derive(ToJsonSchema)]

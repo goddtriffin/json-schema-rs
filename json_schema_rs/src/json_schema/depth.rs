@@ -477,6 +477,66 @@ pub(crate) fn schema_count(schema: &JsonSchema) -> usize {
     count
 }
 
+/// The memory, in bytes, of what the schemas in `schema` hold beside themselves: their values
+/// (`enum`, `examples`, `default`, unknown keywords), names and texts. Iterative.
+#[cfg(feature = "from-rust")]
+pub(crate) fn content_size(schema: &JsonSchema) -> usize {
+    /// What `value` holds, without the arrays and objects in it.
+    fn held(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(values) => list(values),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, value)| key.len() + size_of::<(String, Value)>() + scalar(value))
+                .sum(),
+            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        }
+    }
+    fn scalar(value: &Value) -> usize {
+        value.as_str().map_or(0, str::len)
+    }
+    fn list(values: &[Value]) -> usize {
+        size_of_val(values) + values.iter().map(scalar).sum::<usize>()
+    }
+    let texts = |schema: &JsonSchema| -> usize {
+        let texts: usize = [
+            &schema.title,
+            &schema.description,
+            &schema.comment,
+            &schema.pattern,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum();
+        let values: usize = [&schema.default_value, &schema.const_value]
+            .into_iter()
+            .flatten()
+            .map(scalar)
+            .sum();
+        let extensions: usize = schema
+            .extensions
+            .iter()
+            .map(|(key, value)| key.len() + size_of::<(String, Value)>() + scalar(value))
+            .sum();
+        texts + values + extensions
+    };
+    let mut size: usize = 0;
+    let mut open: Vec<(Step<'_>, Node<'_>)> = vec![(Step::Root, Node::Schema(schema))];
+    while let Some((_, node)) = open.pop() {
+        size += match node {
+            Node::Schema(schema) => texts(schema),
+            Node::Schemas(map) => map.keys().map(String::len).sum(),
+            Node::Values(values) => list(values),
+            Node::Value(value) => held(value),
+            Node::List(_) | Node::Strings => 0,
+        };
+        node.children(&mut open);
+    }
+    size
+}
+
 /// Whether the containers of the schema object `schema`, at `depth`, all nest within the limit,
 /// counted as [`schema_children`] counts them. Recurses, at most [`SCHEMA_NESTING_LIMIT`] + 1
 /// levels deep: it allocates nothing, so it is the fast path of [`check_model_nesting`].
