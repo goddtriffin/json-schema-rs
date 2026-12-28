@@ -371,7 +371,8 @@ fn limit_diagnostic(graph: &Graph, root: &str, exceeded: Exceeded) -> SourceDiag
                 guard::COPIES_MIB,
                 graph.nodes[id].type_name
             ),
-            "turn `inline_subschemas` off, or use a field in place of a `#[serde(flatten)]`",
+            "turn `inline_subschemas` off, remove `#[json_schema(inline)]`, or use a field in \
+             place of a `#[serde(flatten)]`",
         ),
     };
     SourceDiagnostic {

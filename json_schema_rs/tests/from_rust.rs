@@ -1144,6 +1144,148 @@ mod compiled {
         }
     }
 
+    #[expect(
+        deprecated,
+        reason = "the items name deprecated types to describe them"
+    )]
+    mod schema_attributes {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            #[json_schema(example = 3, example = 4, extend("x-unit" = "cm", "title" = "Length"))]
+            pub struct Length(u8);
+            #[deprecated(note = "old")]
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(example = { "a": null }, extend("x-part" = [1, -2.5]))]
+            pub struct Part { a: Option<bool> }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(deprecated, example = null, extend("x-marker" = true))]
+            pub struct Marker;
+            #[derive(ToJsonSchema)]
+            #[json_schema(example = [true, false], extend("x-pair" = 1))]
+            pub struct Pair(bool, bool);
+            #[derive(ToJsonSchema)]
+            #[json_schema(example = "A", extend("x-values" = 1))]
+            pub enum Values { A, B }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(deprecated, example = { "t": "Marker" }, extend("x-tagged" = 1))]
+            #[serde(tag = "t")]
+            pub enum Tagged { Marker(Marker), Part(Part), Inline(Inline), Again(Inline) }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[serde(untagged)]
+            pub enum Untagged { Number(u8), Inline(Inline), Unit }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(inline, deprecated, extend("x-inline" = 1))]
+            pub struct Inline { b: bool }
+            #[derive(ToJsonSchema)]
+            #[json_schema(inline)]
+            pub struct Node { next: Vec<Node> }
+            #[derive(ToJsonSchema)]
+            #[json_schema(rename = "a/b c~")]
+            pub struct Renamed { c: bool }
+            #[derive(ToJsonSchema)]
+            #[json_schema(rename = "Paged")]
+            pub struct Page<T> { items: Vec<T> }
+            #[derive(ToJsonSchema)]
+            #[json_schema(rename = "Life")]
+            pub struct Borrowed<'a> { text: &'a str }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(repr, title = "Level", example = 7, extend("x-names" = ["Low"]))]
+            #[repr(i64)]
+            pub enum Level { Low = -9_223_372_036_854_775_808, Next, High = (0x10) }
+            #[derive(ToJsonSchema)]
+            #[json_schema(repr, deprecated = false)]
+            #[deprecated]
+            #[repr(u64)]
+            pub enum One { Max = 18_446_744_073_709_551_615 }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            pub struct Flat {
+                #[serde(flatten)]
+                part: Part,
+                #[serde(flatten)]
+                tagged: Tagged,
+                #[serde(flatten)]
+                inline: Option<Inline>,
+            }
+            #[derive(ToJsonSchema)]
+            pub struct Holder {
+                #[json_schema(example = 1, extend("x-field" = {"k": []}, "deprecated" = false))]
+                #[deprecated]
+                length: Length,
+                #[deprecated]
+                #[json_schema(deprecated = false)]
+                part: Part,
+                marker: Marker,
+                pair: Pair,
+                values: Values,
+                tagged: Tagged,
+                untagged: Untagged,
+                inline: Inline,
+                node: Node,
+                renamed: Renamed,
+                page: Page<Renamed>,
+                pages: Page<Page<Length>>,
+                borrowed: Borrowed<'static>,
+                level: Level,
+                one: One,
+                flat: Flat,
+            }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[json_schema(repr, extend("x-old" = 1))]
+            #[deprecated]
+            #[repr(u8)]
+            pub enum Old { A = 1, B }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            #[serde(tag = "t")]
+            pub enum TaggedRepr { Level(Level), Old(Old) }
+            #[derive(ToJsonSchema, serde::Deserialize)]
+            pub struct FlatRepr {
+                #[serde(flatten)]
+                level: Level,
+                #[serde(flatten)]
+                old: Old,
+            }
+        }
+
+        #[test]
+        fn attributes_give_the_derive_s_schema() {
+            assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
+        }
+
+        #[test]
+        fn attributes_of_flattened_types_give_the_derive_s_schema() {
+            assert_parity::<Flat>(SOURCE, module_path!(), Some("Flat"));
+            assert_parity::<TaggedRepr>(SOURCE, module_path!(), Some("TaggedRepr"));
+            assert_parity::<FlatRepr>(SOURCE, module_path!(), Some("FlatRepr"));
+        }
+    }
+
+    mod repr_discriminants {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            pub const BASE: i16 = 300;
+            pub const LETTER: u8 = b'x';
+            #[derive(ToJsonSchema)]
+            #[json_schema(repr)]
+            #[repr(i16)]
+            pub enum Named { Base = BASE, Next, Negative = -(BASE), After }
+            #[derive(ToJsonSchema)]
+            #[json_schema(repr)]
+            #[repr(u8)]
+            pub enum Letters { A = b'a', B, X = LETTER, Y }
+        }
+
+        #[test]
+        fn byte_and_constant_discriminants_give_the_derive_s_schema() {
+            assert_parity::<Named>(SOURCE, module_path!(), Some("Named"));
+            assert_parity::<Letters>(SOURCE, module_path!(), Some("Letters"));
+        }
+    }
+
     mod float_values {
         use super::{ToJsonSchema, assert_parity};
 
@@ -2085,5 +2227,51 @@ fn a_generator_kind_reads_its_code_and_falls_back_for_a_number_that_names_none()
         .into_iter()
         .map(|code: u16| DiagnosticKind::Generator { code }.diagnostic().code)
         .collect();
+    assert_eq!(expected, actual);
+}
+
+// --- schema attributes only compiled code can evaluate ---
+
+#[test]
+fn an_attribute_value_that_is_a_rust_expression_is_reported_where_it_is() {
+    let text: &str = "#[derive(ToJsonSchema)]
+#[json_schema(example = first(), extend(\"x\" = SECOND))]
+struct S { #[json_schema(example = third())] a: u8 }";
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> = vec![
+        (DiagnosticKind::Macro, "first".to_owned(), 2, 25),
+        (DiagnosticKind::Macro, "SECOND".to_owned(), 2, 47),
+        (DiagnosticKind::Macro, "third".to_owned(), 3, 36),
+    ];
+    let mut actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
+    actual.sort_by_key(|&(_, _, line, column)| (line, column));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_repr_discriminant_that_is_a_rust_expression_is_reported_with_those_that_follow_it() {
+    let text: &str = "#[derive(ToJsonSchema)]
+#[json_schema(repr)]
+#[repr(u8)]
+enum E { A = BASE + 1, B, C = 9, D }";
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> = vec![
+        (DiagnosticKind::Macro, "BASE + 1".to_owned(), 4, 14),
+        (DiagnosticKind::Macro, "B".to_owned(), 4, 24),
+    ];
+    let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_id_in_extend_is_reported_at_the_keyword() {
+    let text: &str = r#"#[derive(ToJsonSchema)]
+#[json_schema(extend("x" = 1, "$id" = "https://a.b/c"))]
+struct S { a: u8 }"#;
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> = vec![(
+        DiagnosticKind::Attribute { code: 5032 },
+        "\"$id\"".to_owned(),
+        2,
+        31,
+    )];
+    let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(text, None);
     assert_eq!(expected, actual);
 }

@@ -540,6 +540,18 @@
     "type": "WithImpostor"
   },
   {
+    "file": "json_schema_rs_macro/tests/derive_schema_attributes.rs",
+    "kind": "Macro",
+    "reason": "the discriminant of `A` follows from a Rust expression, which only compiled code can evaluate",
+    "type": "Computed"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_schema_attributes.rs",
+    "kind": "Transform",
+    "reason": "`transform = rename_unit` runs Rust code on the schema, which only compiled code can run",
+    "type": "a_transform_sees_the_extended_schema::Transformed"
+  },
+  {
     "file": "json_schema_rs_macro/tests/derive_serde_attributes.rs",
     "kind": "SchemaFunction",
     "reason": "`schema_with = \"described\"` calls a Rust function, which only compiled code can run",

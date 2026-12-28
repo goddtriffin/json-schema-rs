@@ -9,7 +9,8 @@ use json_schema_rs::{
 };
 use serde_json::{Value, json};
 
-/// Every dialect, each with and without `inline_subschemas`.
+/// Every dialect, each with and without `inline_subschemas`, the latter with
+/// `untagged_enum_variant_titles`.
 pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
     let dialects: [TargetDialect; 7] = [
         TargetDialect::Draft202012,
@@ -26,6 +27,7 @@ pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
             [false, true].map(|inline_subschemas: bool| ReverseCodeGenSettings {
                 dialect: Some(dialect),
                 inline_subschemas,
+                untagged_enum_variant_titles: !inline_subschemas,
                 ..Default::default()
             })
         })

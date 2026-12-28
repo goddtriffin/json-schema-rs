@@ -4,7 +4,7 @@
 
 use proc_macro2::TokenStream;
 use std::ops::Deref;
-use syn::{Expr, ExprPath, Generics, Ident, LitBool, LitStr, Path, Type, WherePredicate};
+use syn::{Expr, ExprPath, Generics, Ident, LitBool, LitStr, Path, Type, Variant, WherePredicate};
 
 /// A derived type: its name, generics, library path, bounds and schema body.
 pub struct TypeModel<'a> {
@@ -58,6 +58,13 @@ pub enum Body<'a> {
         /// The container's annotations.
         container: Container<'a>,
     },
+    /// An enum with `#[json_schema(repr)]`: its values are its discriminants.
+    Repr {
+        /// The container's annotations.
+        container: Container<'a>,
+        /// The variants, in order.
+        variants: Vec<&'a Variant>,
+    },
     /// An externally tagged enum whose variants serde reads are all unit variants.
     ValueEnum {
         /// The container's annotations.
@@ -95,8 +102,60 @@ pub struct Container<'a> {
     pub comment: Option<String>,
     /// `id`.
     pub id: Option<String>,
+    /// `rename`: the type's name in `$defs`, in place of its Rust name.
+    pub rename: Option<String>,
+    /// `inline`: the type's schema is written in place where it is used.
+    pub inline: bool,
+    /// `deprecated` (or Rust's `#[deprecated]`), `example` and `extend`.
+    pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the finished schema.
     pub transform: Option<Expr>,
+}
+
+impl Body<'_> {
+    /// The container's annotations; `None` for a type serde reads as another.
+    #[inline]
+    #[must_use]
+    pub fn container(&self) -> Option<&Container<'_>> {
+        match self {
+            Body::Forwarded(_) => None,
+            Body::Newtype(newtype) => Some(&newtype.container),
+            Body::Object { container, .. }
+            | Body::Tuple { container, .. }
+            | Body::Unit { container }
+            | Body::Repr { container, .. }
+            | Body::ValueEnum { container, .. }
+            | Body::Enum { container, .. } => Some(container),
+        }
+    }
+}
+
+/// The keywords attributes add as JSON, on a container or a field: set after every other
+/// attribute, before `transform`.
+pub struct ExtraKeywords {
+    /// The container is deprecated (a field's is [`FieldModel::deprecated`]).
+    pub deprecated: bool,
+    /// Each `example`'s JSON literal, in order.
+    pub examples: Vec<TokenStream>,
+    /// The keywords of `extend(...)` with their JSON literals, in order.
+    pub extend: Vec<(LitStr, TokenStream)>,
+}
+
+impl ExtraKeywords {
+    /// Whether no attribute adds a keyword.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.deprecated && self.examples.is_empty() && self.extend.is_empty()
+    }
+
+    /// Whether a type with these has the same keywords under `#[serde(flatten)]`: `deprecated`
+    /// and `example` describe the type as a value of its own, so a flattened one leaves them out.
+    #[inline]
+    #[must_use]
+    pub fn flattens_alike(&self) -> bool {
+        !self.deprecated && self.examples.is_empty()
+    }
 }
 
 /// A container's description.
@@ -219,10 +278,12 @@ pub struct FieldModel<'a> {
     pub max_length: Option<u64>,
     /// `pattern`.
     pub pattern: Option<LitStr>,
-    /// `deprecated`.
+    /// `deprecated`, else Rust's `#[deprecated]`.
     pub deprecated: bool,
     /// `default`.
     pub default: Option<DefaultValue>,
+    /// `example` and `extend`.
+    pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the field's finished schema.
     pub transform: Option<Expr>,
 }

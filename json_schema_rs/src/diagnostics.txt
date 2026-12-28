@@ -170,6 +170,7 @@ JSRS05037 underivable-type active
 JSRS05038 invalid-transparent active
 JSRS05039 internally-tagged-tuple active
 JSRS05040 macro-version-mismatch active
+JSRS05041 invalid-repr active
 JSRS06001 retrieval-disabled active
 JSRS06002 document-not-found active
 JSRS06003 unsupported-uri-scheme active

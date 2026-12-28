@@ -295,6 +295,27 @@ Transforms post-process the output, as schemars' do: `settings.transforms.push(B
 rewrites the whole document, `#[json_schema(transform = add_x)]` one type or field. The built-ins are in
 `json_schema_rs::transform`.
 
+`#[json_schema(...)]` adds what serde does not know:
+
+| Attribute | On | Effect |
+|---|---|---|
+| `example = 3` | type, field | An entry of `examples`; repeat it for more |
+| `extend("x-unit" = "cm", "x-min" = 0)` | type, field | Writes the keywords, replacing ones the schema has. Put all in one list: a second `extend` is an error. Not checked. `$id` is an error: use `id = "..."` |
+| `deprecated` | type, field | `deprecated: true`. Rust's `#[deprecated]` does the same; `deprecated = false` leaves it out |
+| `rename = "T"` | type | The type's name in `$defs` |
+| `inline` | type | Written in place at each use, with no definition |
+| `repr` | enum | The integers of a `#[repr(u8)]` enum that derives `serde_repr`'s traits |
+| `crate = "path"` | type | The path of this library |
+
+```rust
+#[derive(ToJsonSchema)]
+#[json_schema(example = 3, extend("x-unit" = "cm"))]
+struct Length(u8);
+```
+
+`ReverseCodeGenSettings::inline_subschemas` inlines every type, and `untagged_enum_variant_titles` gives each
+branch of an untagged enum its variant's name as `title`.
+
 ### Generate a schema from Rust source
 
 The same schema, from the text of a Rust file, with nothing compiled. Three ways:
@@ -334,7 +355,8 @@ is an error at its line and column, if the root type reaches it:
 | A hand-written `impl ToJsonSchema` | Derive it |
 | A type from another file or crate | Put the type in the file |
 | A type a macro writes, `include_str!` and `env!` in attributes | Write it out |
-| A variant's `#[json_schema(value = ...)]` holding a Rust expression | A JSON literal |
+| `value`, `example` or `extend` in `#[json_schema(...)]` holding a Rust expression | A JSON literal |
+| A computed discriminant of a `#[json_schema(repr)]` enum (`A = BASE + 1`) | A literal (`7`, `-7`, `b'a'`), or a `const` set to one that is not negative |
 | Associated types (`T::Item`), `dyn`, `impl Trait`, function pointers | Name the concrete type |
 | A computed array length or const argument (`[u8; N * 2]`) | A literal, or a `const` set to a literal |
 | A generic root without arguments (`Page<T>`) | `type Root = Page<User>;`, or pass the root as `Page<User>` |
@@ -363,8 +385,8 @@ jsonschemars lint schema.json --allow unknown-keyword --allow unreachable-defini
 `generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
 compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
 parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
-`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`, `--rcgs-transform`). What
-[only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
+`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`,
+`--rcgs-untagged-enum-variant-titles`, `--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
 way rustc shows one:
 
 ```text

@@ -46,7 +46,7 @@ pub(crate) fn is_reverse_arg(id: &str) -> bool {
 }
 
 /// `--root` and the Reverse Codegen Settings (`rcgs-`) arguments of `generate json-schema`.
-pub(crate) fn reverse_args() -> [Arg; 7] {
+pub(crate) fn reverse_args() -> [Arg; 8] {
     [
         Arg::new("root")
             .long("root")
@@ -74,6 +74,10 @@ pub(crate) fn reverse_args() -> [Arg; 7] {
             .value_name("FORMATS")
             .value_parser(["openapi", "schemars"])
             .help("Reverse Codegen Settings: the `format` number types carry: openapi (int32, int64, float, double) or schemars (int8 .. uint64, float, double) (default: none)"),
+        Arg::new("rcgs-untagged-enum-variant-titles")
+            .long("rcgs-untagged-enum-variant-titles")
+            .action(clap::ArgAction::SetTrue)
+            .help("Reverse Codegen Settings: give each branch of an untagged enum its variant's serde name as title; a branch that has a title keeps it (default: off)"),
         Arg::new("rcgs-transform")
             .long("rcgs-transform")
             .value_name("TRANSFORM")
@@ -110,6 +114,8 @@ fn reverse_settings(matches: &ArgMatches) -> ReverseCodeGenSettings {
         Some("schemars") => builder = builder.number_formats(NumberFormats::Schemars),
         _ => {}
     }
+    builder =
+        builder.untagged_enum_variant_titles(matches.get_flag("rcgs-untagged-enum-variant-titles"));
     for name in matches
         .get_many::<String>("rcgs-transform")
         .into_iter()

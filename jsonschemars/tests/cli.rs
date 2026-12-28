@@ -10994,7 +10994,16 @@ fn cli_generate_json_schema_settings_match_the_library() {
     let root: PathBuf = repo_root();
     let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
         .expect("reads the example");
-    let cases: [(&[&str], ReverseCodeGenSettings); 5] = [
+    let text: String = format!(
+        "{text}\n#[derive(ToJsonSchema)]\n#[serde(untagged)]\nenum Either {{ Number(u8), Text(String) }}\n"
+    );
+    let cases: [(&[&str], ReverseCodeGenSettings); 6] = [
+        (
+            &["--root", "Either", "--rcgs-untagged-enum-variant-titles"],
+            ReverseCodeGenSettings::builder()
+                .untagged_enum_variant_titles(true)
+                .build(),
+        ),
         (
             &["--rcgs-inline-subschemas"],
             ReverseCodeGenSettings::builder()
@@ -11055,7 +11064,7 @@ fn cli_generate_json_schema_settings_match_the_library() {
     ];
     for (args, settings) in cases {
         let options: FromRustOptions<'_> = FromRustOptions {
-            root: None,
+            root: args.contains(&"Either").then_some("Either"),
             settings,
         };
         let generated = rust_to_json_schema(&RustSource::new(&text), &options)

@@ -6,16 +6,18 @@
 
 use json_schema_rs_reverse_core::model::{
     Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue,
-    FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Positional, ReadsAbsent, Required,
-    SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantKeys, VariantModel,
-    VariantReads, VariantShape,
+    ExtraKeywords, FieldModel, NewtypeModel, NumericLiteral, ObjectModel, Positional, ReadsAbsent,
+    Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantKeys,
+    VariantModel, VariantReads, VariantShape,
 };
 use json_schema_rs_reverse_core::reader::read_model;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::ext::IdentExt;
 use syn::visit::Visit;
-use syn::{DeriveInput, Generics, Ident, LitStr, Result as SynResult, Type, WherePredicate};
+use syn::{
+    DeriveInput, Generics, Ident, LitStr, Result as SynResult, Type, Variant, WherePredicate,
+};
 
 /// Path of the library's run-time support for this derive (`FieldSpec`, the builders): an
 /// import of `derive_support` at the top of the expansion, so each use is short.
@@ -199,6 +201,10 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
                 },
                 None,
             ),
+            Body::Repr {
+                container,
+                variants,
+            } => return repr_impl(target, container, variants),
             // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
             // object or array).
             Body::Unit { container } => (
@@ -209,13 +215,44 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
                 None,
             ),
         };
-    let body: TokenStream2 = with_container(container, &schema_expr);
+    let body: TokenStream2 = with_container(container, &schema_expr, Use::Value);
+    let flattened_body: Option<TokenStream2> = (!container.extras.flattens_alike())
+        .then(|| with_container(container, &schema_expr, Use::Flattened));
     named_type_impl(
         target,
-        container.id.as_deref(),
+        container,
         &body,
-        None,
+        flattened_body.as_ref(),
         flattened_keys.as_ref(),
+        None,
+    )
+}
+
+/// The impl of an enum with `#[json_schema(repr)]`.
+fn repr_impl(
+    target: (&Ident, &Generics),
+    container: &Container,
+    variants: &[&Variant],
+) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    let spec: TokenStream2 =
+        container_spec(container).unwrap_or_else(|| quote! { #support::ContainerSpec::NONE });
+    let names = variants.iter().map(|variant: &&Variant| &variant.ident);
+    let schema_expr: TokenStream2 = quote! {
+        #support::repr_enum_schema(
+            const { &#spec },
+            const { &[#(Self::#names as i128),*] },
+        )
+    };
+    let body: TokenStream2 = with_transform(container, schema_expr.clone(), Use::Value);
+    let flattened_body: Option<TokenStream2> = (!container.extras.flattens_alike())
+        .then(|| with_transform(container, schema_expr, Use::Flattened));
+    named_type_impl(
+        target,
+        container,
+        &body,
+        flattened_body.as_ref(),
+        None,
         None,
     )
 }
@@ -469,6 +506,7 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
         ),
         ("deprecated", field.deprecated.then(|| quote! { true })),
         ("default", some(field.default.as_ref().map(default_literal))),
+        ("extras", some(extras(&field.extras, Use::Value))),
         (
             "transform",
             field.transform.as_ref().map(|expr: &syn::Expr| {
@@ -548,6 +586,7 @@ fn expand_newtype_to_json_schema(
                 #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_with),
             )
         },
+        Use::Value,
     );
     // serde reads a newtype (or a transparent struct) under `#[serde(flatten)]` as its field, so
     // it has the field's flattened schema, with the annotations only.
@@ -560,6 +599,7 @@ fn expand_newtype_to_json_schema(
                 #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
             )
         },
+        Use::Flattened,
     );
     // A newtype that holds itself ends the walk there.
     let flattened_keys: TokenStream2 = quote! {
@@ -571,7 +611,7 @@ fn expand_newtype_to_json_schema(
     };
     named_type_impl(
         (name, generics),
-        newtype.container.id.as_deref(),
+        &newtype.container,
         &body,
         Some(&flattened_body),
         Some(&flattened_keys),
@@ -581,8 +621,8 @@ fn expand_newtype_to_json_schema(
 
 /// `schema_expr` (a `JsonSchema` expression) with the container's `$id`, `title`,
 /// `description` (or doc comments) and `comment` on top: each one set replaces what the schema
-/// has. The container's `transform`, if any, then rewrites the result.
-fn with_container(container: &Container, schema_expr: &TokenStream2) -> TokenStream2 {
+/// has. The rest of its attributes follow (see [`with_transform`]).
+fn with_container(container: &Container, schema_expr: &TokenStream2, used: Use) -> TokenStream2 {
     let annotated: TokenStream2 = match container_spec(container) {
         None => schema_expr.clone(),
         Some(spec) => {
@@ -592,12 +632,56 @@ fn with_container(container: &Container, schema_expr: &TokenStream2) -> TokenStr
             }
         }
     };
-    with_transform(container, annotated)
+    with_transform(container, annotated, used)
 }
 
-/// `schema_expr` (a `JsonSchema` expression, `generator` in scope) rewritten by the
-/// container's `#[json_schema(transform = expr)]`, or unchanged without one.
-fn with_transform(container: &Container, schema_expr: TokenStream2) -> TokenStream2 {
+/// Where a type's schema is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// As a value of its own.
+    Value,
+    /// Under `#[serde(flatten)]`, or as the payload of an internally tagged variant: a part of
+    /// an object, which the type's `deprecated` and `examples` do not describe.
+    Flattened,
+}
+
+/// The `Extras` expression of `extras` for the use `used`, or `None` when they set nothing there.
+fn extras(extras: &ExtraKeywords, used: Use) -> Option<TokenStream2> {
+    let whole: bool = used == Use::Value;
+    let deprecated: bool = extras.deprecated && whole;
+    let examples: &[TokenStream2] = if whole { &extras.examples } else { &[] };
+    if !deprecated && examples.is_empty() && extras.extend.is_empty() {
+        return None;
+    }
+    let support: TokenStream2 = support();
+    let extend = extras.extend.iter().map(|(key, value)| {
+        quote! { (::std::string::String::from(#key), ::serde_json::json!(#value)) }
+    });
+    Some(quote! {
+        #support::Extras::Built(|| #support::ExtraKeywords {
+            deprecated: #deprecated,
+            examples: ::std::vec![#(::serde_json::json!(#examples)),*],
+            extend: ::std::vec![#(#extend),*],
+        })
+    })
+}
+
+/// `schema_expr` (a `JsonSchema` expression, `generator` in scope) with the container's
+/// `deprecated`, `example` and `extend` on top, then rewritten by its
+/// `#[json_schema(transform = expr)]`; unchanged without them.
+fn with_transform(container: &Container, schema_expr: TokenStream2, used: Use) -> TokenStream2 {
+    let schema_expr: TokenStream2 = match extras(&container.extras, used) {
+        None => schema_expr,
+        Some(extras) => {
+            let support: TokenStream2 = support();
+            quote! {
+                {
+                    let __json_schema_rs_schema: __json_schema_rs::JsonSchema = #schema_expr;
+                    #support::annotated(generator, __json_schema_rs_schema, #extras)
+                }
+            }
+        }
+    };
     match &container.transform {
         None => schema_expr,
         Some(expr) => {
@@ -624,7 +708,7 @@ fn reads_absent_const(ty: &Type) -> TokenStream2 {
 /// named type on the way has an entry of its own (`derive_support::forwarded_schema`).
 fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2 {
     let support: TokenStream2 = support();
-    let name_expr: TokenStream2 = preferred_name(name, generics);
+    let name_expr: TokenStream2 = preferred_name(name, generics, None);
     let reads_absent: TokenStream2 = reads_absent_const(ty);
     let declare: TokenStream2 = declare_site(name);
     let root: TokenStream2 = checked_root(
@@ -775,15 +859,23 @@ fn per_instantiation(generics: &Generics) -> bool {
 /// The preferred `$defs` key of the type `name` with `generics`, as a `DefinitionName`
 /// expression: its name without `r#`, or for each instantiation of a generic one its name with
 /// its arguments (`derive_support::generic_name`), so `Page<u8>` and `Page<String>` get keys of
-/// their own. The generic name is built only when a definition is first added.
-fn preferred_name(name: &Ident, generics: &Generics) -> TokenStream2 {
+/// their own. The generic name is built only when a definition is first added. `rename` (the
+/// container's `#[json_schema(rename = "...")]`) replaces the type's own name.
+fn preferred_name(name: &Ident, generics: &Generics, rename: Option<&str>) -> TokenStream2 {
     if per_instantiation(generics) {
         let support: TokenStream2 = support();
-        quote! {
-            #support::LazyName(|| #support::generic_name(::core::any::type_name::<Self>()))
-        }
+        let generic_name: TokenStream2 = rename.map_or_else(
+            || quote! { #support::generic_name(::core::any::type_name::<Self>()) },
+            |rename: &str| {
+                quote! {
+                    #support::renamed_generic_name(#rename, ::core::any::type_name::<Self>())
+                }
+            },
+        );
+        quote! { #support::LazyName(|| #generic_name) }
     } else {
-        let name_lit: LitStr = LitStr::new(&name.unraw().to_string(), name.span());
+        let own: String = name.unraw().to_string();
+        let name_lit: LitStr = LitStr::new(rename.unwrap_or(&own), name.span());
         quote! { #name_lit }
     }
 }
@@ -802,18 +894,19 @@ fn preferred_name(name: &Ident, generics: &Generics) -> TokenStream2 {
 /// when given, is the `READS_ABSENT` item (the trait's default is `false`).
 ///
 /// A type with `id` is its own schema resource, built through the generator's resource
-/// methods so it carries the `$defs` its refs need and refers to itself as `#`.
+/// methods so it carries the `$defs` its refs need and refers to itself as `#`. One with
+/// `inline` is written where it is used, with no `$defs` entry.
 fn named_type_impl(
     (name, generics): (&Ident, &Generics),
-    id: Option<&str>,
+    container: &Container,
     body: &TokenStream2,
     flattened_body: Option<&TokenStream2>,
     flattened_keys: Option<&TokenStream2>,
     reads_absent: Option<&TokenStream2>,
 ) -> TokenStream2 {
     let support: TokenStream2 = support();
-    let name_expr: TokenStream2 = preferred_name(name, generics);
-    let resource_id: TokenStream2 = id.map_or_else(
+    let name_expr: TokenStream2 = preferred_name(name, generics, container.rename.as_deref());
+    let resource_id: TokenStream2 = container.id.as_deref().map_or_else(
         || quote! { None },
         |id: &str| {
             let id_lit: LitStr = LitStr::new(id, name.span());
@@ -848,6 +941,8 @@ fn named_type_impl(
             )
         },
     );
+    let (schema, flattened): (TokenStream2, TokenStream2) =
+        use_calls(container.inline, &name_expr, &resource_id);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let schema_id: TokenStream2 = if per_instantiation(generics) {
         quote! { ::core::any::type_name::<Self>() }
@@ -887,20 +982,14 @@ fn named_type_impl(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
                 #declare
-                #support::named_schema(
-                    generator,
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    #resource_id,
-                    Self::__json_schema_rs_body,
-                )
+                #schema
             }
 
             fn json_schema_flattened(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
                 #declare
-                #support::named_flattened(
+                #flattened(
                     generator,
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
                     #name_expr,
@@ -915,6 +1004,42 @@ fn named_type_impl(
                 #schema_id
             }
         }
+    }
+}
+
+/// How a use of a named type gets its schema: the `json_schema_with` expression, and the function
+/// `json_schema_flattened` calls. Written in place when `inline`, else a `$defs` entry.
+fn use_calls(
+    inline: bool,
+    name_expr: &TokenStream2,
+    resource_id: &TokenStream2,
+) -> (TokenStream2, TokenStream2) {
+    let support: TokenStream2 = support();
+    if inline {
+        (
+            quote! {
+                #support::inlined_schema(
+                    generator,
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_expr,
+                    Self::__json_schema_rs_body,
+                )
+            },
+            quote! { #support::inlined_flattened },
+        )
+    } else {
+        (
+            quote! {
+                #support::named_schema(
+                    generator,
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_expr,
+                    #resource_id,
+                    Self::__json_schema_rs_body,
+                )
+            },
+            quote! { #support::named_flattened },
+        )
     }
 }
 
@@ -948,12 +1073,15 @@ fn expand_enum_to_json_schema(
     let body: TokenStream2 = enum_spec_body(spec, false);
     // Under `#[serde(flatten)]` an externally tagged unit variant is its key with a `null`
     // value.
-    let flattened: Option<TokenStream2> =
-        Some(with_container(container, &enum_spec_body(spec, true)));
+    let flattened: Option<TokenStream2> = Some(with_container(
+        container,
+        &enum_spec_body(spec, true),
+        Use::Flattened,
+    ));
     named_type_impl(
         target,
-        container.id.as_deref(),
-        &with_container(container, &body),
+        container,
+        &with_container(container, &body, Use::Value),
         flattened.as_ref(),
         Some(&flattened_keys),
         None,
@@ -1001,14 +1129,15 @@ fn expand_value_enum(
                 #buffered,
             )
         },
+        Use::Value,
     );
     // Under `#[serde(flatten)]` serde reads a unit variant as its key with a `null` value.
     let flattened: TokenStream2 = enum_spec_body(spec, true);
     named_type_impl(
         target,
-        container.id.as_deref(),
+        container,
         &body,
-        Some(&with_container(container, &flattened)),
+        Some(&with_container(container, &flattened, Use::Flattened)),
         Some(&flattened_keys),
         None,
     )
@@ -1212,12 +1341,14 @@ mod tests {
         source.find(needle).expect("needle in source")
     }
 
-    const STRUCT_KEYS: &str =
-        "`crate`, `bound`, `id`, `title`, `description`, `comment` or `transform`";
+    const STRUCT_KEYS: &str = "`crate`, `bound`, `id`, `title`, `description`, `comment`, `rename`, `inline`, \
+        `deprecated`, `example`, `extend` or `transform`";
+    const ENUM_KEYS: &str = "`crate`, `bound`, `id`, `title`, `description`, `comment`, `rename`, `inline`, \
+        `deprecated`, `example`, `extend`, `repr` or `transform`";
     const FIELD_KEYS: &str = "`required`, `with`, `schema_with`, `description`, `default`, \
         `deprecated`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, \
         `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`, `max_items`, \
-        `unique_items` or `transform`";
+        `unique_items`, `example`, `extend` or `transform`";
 
     /// The error message `expand_to_json_schema` gives for `source`, or `None` when it expands.
     fn expansion_error(source: &str) -> Option<String> {
@@ -1600,7 +1731,8 @@ mod tests {
         let expected: Vec<Located> = vec![(
             "[JSRS05031] unknown-attribute-key: unknown json_schema key `min_lenght` on a newtype struct (did you mean \
              `min_length`?); expected `crate`, `bound`, `id`, `title`, `description`, \
-             `comment`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
+             `comment`, `rename`, `inline`, `deprecated`, `example`, `extend`, \
+             `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
              `min_length`, `max_length`, `pattern` or `transform`"
                 .to_string(),
             column(source, "min_lenght"),
@@ -1669,6 +1801,162 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Every wrong use of a schema attribute, with the text its error points at and the message.
+    #[test]
+    fn wrong_schema_attributes_are_errors_at_the_attribute() {
+        const EXTEND: &str = "[JSRS05034] invalid-attribute-value: json_schema(extend(...)) takes \
+            keywords as `\"name\" = <JSON literal>`, separated by commas";
+        const NO_SERDE: &str = "[JSRS05041] invalid-repr: json_schema(repr) takes no \
+            `#[serde(...)]` attribute: `serde_repr` ignores it, and serde's own derive reads \
+            names, not integers";
+        const NO_REPR: &str = "[JSRS05041] invalid-repr: json_schema(repr) requires \
+            `#[repr(...)]` with an integer type of at most 64 bits: `u8`, `u16`, `u32`, `u64`, \
+            `usize`, `i8`, `i16`, `i32`, `i64` or `isize`";
+        let cases: [(&str, &str, &str); 18] = [
+            (
+                "#[json_schema(example = )] struct S;",
+                "example",
+                "[JSRS05034] invalid-attribute-value: json_schema(example = ...) requires a JSON literal",
+            ),
+            (
+                "#[json_schema(example)] struct S;",
+                "example",
+                "[JSRS05034] invalid-attribute-value: json_schema(example = ...) requires a JSON literal",
+            ),
+            ("#[json_schema(extend)] struct S;", "extend", EXTEND),
+            ("#[json_schema(extend())] struct S;", "extend", EXTEND),
+            ("#[json_schema(extend(x = 1))] struct S;", "x = 1", EXTEND),
+            ("#[json_schema(extend(\"x\"))] struct S;", "))]", EXTEND),
+            (
+                "#[json_schema(extend(\"x\" = ))] struct S;",
+                "\"x\"",
+                EXTEND,
+            ),
+            (
+                "#[json_schema(extend(\"x\" = 1, \"x\" = 2))] struct S;",
+                "\"x\" = 2",
+                "[JSRS05033] duplicate-attribute-key: json_schema(extend(...)) sets `x` twice",
+            ),
+            (
+                "#[json_schema(rename = \"\")] struct S;",
+                "\"\"",
+                "[JSRS05034] invalid-attribute-value: json_schema(rename = \"...\") requires a name \
+              that is not empty",
+            ),
+            (
+                "#[json_schema(inline, id = \"https://a.b/c\")] struct S;",
+                "inline",
+                "[JSRS05032] misplaced-attribute-key: json_schema key `inline` does not apply to a \
+              type with an `id`: its schema is a resource of its own, always referred to; remove \
+              one of the two",
+            ),
+            ("#[json_schema(repr)] enum Level { A }", "Level", NO_REPR),
+            (
+                "#[json_schema(repr)] #[repr(u128)] enum Level { A }",
+                "Level",
+                NO_REPR,
+            ),
+            (
+                "#[json_schema(repr)] #[repr(u8)] enum Level {}",
+                "Level",
+                "[JSRS05041] invalid-repr: json_schema(repr) requires at least one variant",
+            ),
+            (
+                "#[json_schema(repr)] #[repr(u8)] enum E { A, B(u8) }",
+                "B(u8)",
+                "[JSRS05041] invalid-repr: json_schema(repr) applies to an enum of unit variants only",
+            ),
+            (
+                "#[json_schema(repr)] #[serde(tag = \"t\")] #[repr(u8)] enum E { A }",
+                "#[serde",
+                NO_SERDE,
+            ),
+            (
+                "#[json_schema(repr)] #[repr(u8)] enum E { #[serde(rename = \"a\")] A }",
+                "#[serde",
+                NO_SERDE,
+            ),
+            (
+                "#[json_schema(repr)] #[repr(u8)] enum E { A, #[serde(other)] B }",
+                "#[serde",
+                "[JSRS05041] invalid-repr: json_schema(repr) does not support `#[serde(other)]`, \
+              which makes every integer valid; use `schema_with` where the enum is used, or \
+              implement `ToJsonSchema`",
+            ),
+            (
+                "#[json_schema(repr)] #[repr(u8)] enum E { #[json_schema(value = 1)] A }",
+                "value",
+                "[JSRS05041] invalid-repr: json_schema(repr) takes each value from the variant's \
+              discriminant, so `value` does not apply",
+            ),
+        ];
+        let expected: Vec<Vec<Located>> = cases
+            .iter()
+            .map(|&(source, at, message)| vec![(message.to_owned(), column(source, at))])
+            .collect();
+        let actual: Vec<Vec<Located>> = cases
+            .iter()
+            .map(|&(source, _, _)| expansion_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_in_extend_is_an_error_naming_the_id_key() {
+        let sources: [&str; 2] = [
+            r#"#[json_schema(extend("x" = 1, "$id" = "https://a.b/c"))] struct S;"#,
+            r#"struct S { #[json_schema(extend("$id" = "https://a.b/c"))] a: u8 }"#,
+        ];
+        let message: &str = "[JSRS05032] misplaced-attribute-key: json_schema(extend(...)) does \
+            not take `$id`: the type's `$ref`s would no longer resolve; use \
+            `#[json_schema(id = \"...\")]` on the type";
+        let expected: [Vec<Located>; 2] =
+            sources.map(|source: &str| vec![(message.to_owned(), column(source, "\"$id\""))]);
+        let actual: [Vec<Located>; 2] = sources.map(expansion_errors);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn example_and_extend_on_a_flattened_field_are_errors_naming_where_they_go() {
+        let message = |key: &str, place: &str| -> String {
+            format!(
+                "[JSRS05032] misplaced-attribute-key: json_schema key `{key}` does not apply to a \
+                 `#[serde(flatten)]` field: its keys merge into the enclosing object, which has no \
+                 schema of the field's own; put `{key}` on {place}"
+            )
+        };
+        let expected: Vec<Vec<Located>> = vec![
+            vec![(message("example", "this struct"), 43)],
+            vec![(
+                message("extend", "the flattened type or on this struct"),
+                43,
+            )],
+        ];
+        let actual: Vec<Vec<Located>> = [
+            "struct S { #[serde(flatten)] #[json_schema(example = 1)] a: A }",
+            r#"struct S { #[serde(flatten)] #[json_schema(extend("x" = 1))] a: A }"#,
+        ]
+        .into_iter()
+        .map(expansion_errors)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// An attribute that sets nothing new leaves the expansion as it is without it.
+    #[test]
+    fn schema_attributes_set_to_false_expand_to_nothing() {
+        let expand = |source: &str| -> String {
+            let input: DeriveInput = syn::parse_str(source).expect("derive input");
+            expand_to_json_schema(&input).expect("expands").to_string()
+        };
+        let expected: String = expand("struct S { a: u8 }");
+        let actual: String = expand(
+            "#[json_schema(inline = false, deprecated = false)] #[deprecated] \
+             struct S { #[json_schema(deprecated = false)] a: u8 }",
+        );
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn bare_transform_is_an_error() {
         let source: &str = "struct S { #[json_schema(transform)] a: i32 }";
@@ -1723,7 +2011,8 @@ mod tests {
         let source: &str = "#[serde(untagged)] #[json_schema(oneof)] enum E { A(i32), B(String) }";
         let expected: Vec<Located> = vec![(
             "[JSRS05031] unknown-attribute-key: unknown json_schema key `oneof` on an untagged enum (did you mean `one_of`?); expected \
-             `crate`, `bound`, `id`, `title`, `description`, `comment`, `one_of`, \
+             `crate`, `bound`, `id`, `title`, `description`, `comment`, `rename`, `inline`, \
+             `deprecated`, `example`, `extend`, `one_of`, \
              `flatten_single_entry` or `transform`"
                 .to_string(),
             column(source, "oneof"),
@@ -2030,7 +2319,7 @@ mod tests {
                 vec![(
                     format!(
                         "[JSRS05032] misplaced-attribute-key: json_schema key `{key}` does not apply to a tagged enum; it applies to \
-                         untagged enums; expected {STRUCT_KEYS}"
+                         untagged enums; expected {ENUM_KEYS}"
                     ),
                     column(source, key),
                 )]
