@@ -1,4 +1,4 @@
-//! The `deserialize_union!`, `deserialize_tagged!` and `constrained_newtype!` macros expanded
+//! The `deserialize_union!`, `deserialize_validated!`, `deserialize_tagged!` and `constrained_newtype!` macros expanded
 //! outside this crate, as generated code expands them. They live here because clippy's
 //! `allow_attributes` (forbidden in this crate) fires on an in-crate expansion's
 //! `#[allow(deprecated)]` but skips external macros; that `#[allow]` is covered by the
@@ -63,6 +63,83 @@ fn plain_deserialization_of_a_union_takes_the_buffered_path() {
     let expected: Result<Shape, String> = Ok(Shape::Circle(Circle { r: 1.0 }));
     let actual: Result<Shape, String> = serde_json::from_str::<Shape>(r#"{"r": 1}"#)
         .map_err(|error: serde_json::Error| error.to_string());
+    assert_eq!(expected, actual);
+}
+
+/// An `anyOf` of a nullable list (type 1), an integer (type 2) and two strings (types 3 and 4).
+const MIXED: &str = r#"{"anyOf":[{"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"null"}]},{"type":"integer"},{"type":"string"},{"type":"string","minLength":3}]}"#;
+
+static MIXED_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+    None,
+    &[EmbeddedDocument {
+        uri: "json-schema:///",
+        json: MIXED,
+        kind: EmbeddedDocumentKind::Parsed(None),
+    }],
+    &[
+        &["json-schema:///#"],
+        &["json-schema:///#/anyOf/0"],
+        &["json-schema:///#/anyOf/1"],
+        &["json-schema:///#/anyOf/2"],
+        &["json-schema:///#/anyOf/3"],
+    ],
+);
+
+#[derive(Debug, PartialEq)]
+enum Mixed {
+    List(Option<Vec<i64>>),
+    Integer(i64),
+    String(String),
+}
+
+json_schema_rs::deserialize_validated!(Mixed, MIXED_VALIDATORS, AnyOf, Some(0), [1, 2, 3, 4], nullable [0], {
+    0 => List(Option<Vec<i64>> = with(json_schema_rs::integer::deserialize)),
+    1 => Integer(i64 = with(json_schema_rs::integer::deserialize)),
+    _ => String(String),
+});
+
+/// [`Mixed`] read as a union on an in-place loop, without its nullable branch listed.
+#[derive(Debug, PartialEq)]
+enum InPlace {
+    List(Option<Vec<i64>>),
+    Integer(i64),
+    String(String),
+}
+
+json_schema_rs::deserialize_validated!(InPlace, MIXED_VALIDATORS, AnyOf, Some(0), [1, 2, 3, 4], {
+    0 => List(Option<Vec<i64>> = with(json_schema_rs::integer::deserialize)),
+    1 => Integer(i64 = with(json_schema_rs::integer::deserialize)),
+    2 | 3 => String(String),
+    _ => String(String),
+}, in_place_loop);
+
+#[test]
+fn deserialize_validated_reads_each_arm() {
+    let expected: Vec<Mixed> = vec![
+        Mixed::List(Some(vec![1, 2])),
+        Mixed::List(None),
+        Mixed::Integer(7),
+        Mixed::String("abcd".to_string()),
+    ];
+    let actual: Vec<Mixed> = ["[1.0, 2]", "null", "7.0", r#""abcd""#]
+        .into_iter()
+        .map(|json: &str| serde_json::from_str(json).unwrap())
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn deserialize_validated_reads_each_arm_of_an_in_place_loop() {
+    let expected: Vec<InPlace> = vec![
+        InPlace::List(Some(vec![1, 2])),
+        InPlace::List(None),
+        InPlace::Integer(7),
+        InPlace::String("abcd".to_string()),
+    ];
+    let actual: Vec<InPlace> = ["[1.0, 2]", "null", "7.0", r#""abcd""#]
+        .into_iter()
+        .map(|json: &str| serde_json::from_str(json).unwrap())
+        .collect();
     assert_eq!(expected, actual);
 }
 

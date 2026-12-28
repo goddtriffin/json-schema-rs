@@ -2805,9 +2805,9 @@ pub enum POneOf {
     String(String),
 }
 
-json_schema_rs::deserialize_union!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], |value| {
-    0 => <Option<PVariant0> as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+json_schema_rs::deserialize_validated!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], {
+    0 => Variant0(Option<PVariant0>),
+    _ => String(String),
 });
 
 json_schema_rs::self_validating!(POneOf, TYPE_VALIDATORS, 1);

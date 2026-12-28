@@ -661,11 +661,11 @@ pub(crate) struct UnionVariant {
     pub(crate) integers: bool,
 }
 
-/// The `Deserialize` of an `anyOf` / `oneOf` union: one `json_schema_rs::deserialize_union!`,
-/// whose runtime reads the variant validation recorded for the value, else buffers the value and
-/// takes the first variant whose branch it satisfies (for `oneOf`, the one) and that
-/// deserializes. Each arm reads the variant of the branches at its positions. A union on an
-/// in-place loop (`in_place_loop`, see
+/// The `Deserialize` of an `anyOf` / `oneOf` union: one
+/// `json_schema_rs::deserialize_validated!`, whose runtime reads the variant validation recorded
+/// for the value, else buffers the value and takes the first variant whose branch it satisfies
+/// (for `oneOf`, the one) and that deserializes. Each arm reads the variant of the branches at
+/// its positions. A union on an in-place loop (`in_place_loop`, see
 /// [`in_place_loops`](super::type_graph::passes::in_place_loops)) gets a trailing
 /// `in_place_loop`, so its runtime fails a read of a value it is already reading. The branches
 /// of plain nullable unions are listed after `nullable` (see
@@ -703,7 +703,7 @@ pub(crate) fn render_union_deserialize(
     let mut out: String = String::new();
     let _ = writeln!(
         out,
-        "{rt}::deserialize_union!({name}, {}, {mode}, {union}, [{}],{nullable} |value| {{",
+        "{rt}::deserialize_validated!({name}, {}, {mode}, {union}, [{}],{nullable} {{",
         entries.validators,
         indexes.join(", ")
     );
@@ -722,21 +722,17 @@ pub(crate) fn render_union_deserialize(
         } else {
             variant_arms[i].join(" | ")
         };
-        let read: String = if *integers {
-            format!("{rt}::integer::deserialize::<_, {ty}>(value).map(Self::{variant})")
+        let with: String = if *integers {
+            format!(" = with({rt}::integer::deserialize)")
         } else {
-            format!("<{ty} as Deserialize>::deserialize(value).map(Self::{variant})")
+            String::new()
         };
-        let _ = writeln!(out, "    {arm} => {read},");
+        let _ = writeln!(out, "    {arm} => {variant}({ty}{with}),");
     }
     out.push_str(if in_place_loop {
-        "}, in_place_loop);
-
-"
+        "}, in_place_loop);\n\n"
     } else {
-        "});
-
-"
+        "});\n\n"
     });
     out
 }

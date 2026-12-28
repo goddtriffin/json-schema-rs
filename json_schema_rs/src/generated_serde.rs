@@ -21,6 +21,9 @@
 //! `discriminator` tags: it buffers a [`serde_json::Value`] too and reads the variant its tag
 //! names.
 //!
+//! [`deserialize_validated!`](crate::deserialize_validated) is the `Deserialize` of an `anyOf` /
+//! `oneOf` union whose type validates itself, through the type's validators.
+//!
 //! None of these paths buffers through `Content`, where no typed number deserializes with
 //! `serde_json/arbitrary_precision` on (DESIGN.md, *Arbitrary precision*). The first two accept and reject
 //! what serde's derive does, with its error messages, except that a struct reads only from a JSON
@@ -90,6 +93,43 @@ macro_rules! deserialize_untagged {
         let read: Result<$ty, ::serde_json::Error> = $with($value);
         read
     }};
+}
+
+/// The `Deserialize` of a generated `anyOf` / `oneOf` union whose type validates itself: one arm
+/// per variant, in the form [`deserialize_untagged!`](crate::deserialize_untagged) writes them,
+/// expanded to [`deserialize_union!`](crate::deserialize_union) (whose arguments the others
+/// are). `position => Variant(Type)` reads the branches at `position` as `Type`, and
+/// `Variant(Type = with(path))` reads them through `path` instead of `Type`'s `Deserialize`:
+///
+/// ```ignore
+/// json_schema_rs::deserialize_validated!(Shape, TYPE_VALIDATORS, OneOf, Some(4), [1, 3, 5], {
+///     0 => Circle(Circle),
+///     1 => Side(i64 = with(json_schema_rs::integer::deserialize)),
+///     _ => Square(Square),
+/// });
+/// ```
+#[macro_export]
+macro_rules! deserialize_validated {
+    (
+        $name:ident, $validators:expr, $kind:ident, $union:expr, [$($index:expr),* $(,)?],
+        $(nullable [$($nullable:expr),* $(,)?],)?
+        { $( $position:pat => $variant:ident ( $ty:ty $( = with ( $with:path ) )? ) ),+ $(,)? }
+        $(, $in_place_loop:ident)?
+    ) => {
+        $crate::deserialize_union!(
+            $name, $validators, $kind, $union, [$($index),*], $(nullable [$($nullable),*],)?
+            |value| {
+                $($position => $crate::deserialize_validated!(@read value, $variant, $ty $(, $with)?)),+
+            }
+            $(, $in_place_loop)?
+        );
+    };
+    (@read $value:expr, $variant:ident, $ty:ty) => {
+        <$ty as ::serde::Deserialize>::deserialize($value).map(Self::$variant)
+    };
+    (@read $value:expr, $variant:ident, $ty:ty, $with:path) => {
+        $with($value).map(|read: $ty| Self::$variant(read))
+    };
 }
 
 /// The `Deserialize` of a generated union read by its `discriminator` (codegen's

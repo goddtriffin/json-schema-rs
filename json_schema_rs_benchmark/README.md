@@ -347,8 +347,8 @@ and with `--cgs-constrained-newtypes false`. The `code_size` binary then measure
 - lines and bytes by category:
   - **type definitions**: `pub struct`, `pub enum` and `pub type` items, with their fields and
     variants;
-  - **serde impls**: `impl Serialize` / `impl Deserialize`, `deserialize_untagged!` and serde
-    helper functions;
+  - **serde impls**: `impl Serialize` / `impl Deserialize`, `deserialize_untagged!`,
+    `deserialize_validated!` and serde helper functions;
   - **validation impls**: `impl TryFrom<serde_json::Value>`, `self_validating!` and
     `constrained_newtype!`;
   - **inherent impls**: `impl Type { … }`, holding default accessors;

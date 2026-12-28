@@ -4000,7 +4000,7 @@ from it.
   tries its next variant: `1` reads as the `integer` variant. The unions being read are a thread-local stack;
   a union's value is its address (through `ValueRef`, which a buffered union's variants read its buffer with too,
   the buffer standing for the value it was given), and only the unions reading the same value are checked.
-  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_union!` ends in `in_place_loop` and
+  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_validated!` ends in `in_place_loop` and
   reads through `deserialize_union_in_place`; every other union reads as before, with no stack. That is enough,
   since a union reached in place between two members of a loop is itself a member, and an unmarked union outside
   the loop is never on the stack: the first marked union under it starts the stack, buffering the value when it
