@@ -5706,7 +5706,11 @@ or nothing. `email` and a field without `nested` are the two exceptions. The REA
   of schemars expect, and most validators only record it. Rejected: `idn-email`, which few tools know and drafts before 7
   lack; and a pattern of HTML's grammar, which is long and still narrower than the international domains.
 - **`url` is left out.** Both crates parse the WHATWG way, which accepts `http://a/b c`; `uri` is RFC 3986.
-- **`does_not_contain`** is `^(?![\s\S]*text)`. Rejected: `not: {pattern}`, a second keyword to merge with the type's own.
+- **`does_not_contain`** is `not: {"type": "string", "pattern": "text"}`, one pattern of alternatives for several rules.
+  Without the `type` it would reject `null`, which matches any `pattern`. It is another keyword than `pattern`, so
+  `#[json_schema(pattern = ...)]` leaves it. Drafts 0 to 2 get nothing: their `disallow` names only types. Rejected:
+  `^(?![\s\S]*text)`, as `RegexEngine::Linear` and every RE2-like engine refuse a lookahead, and with it the whole
+  schema.
 - **garde's literal `pattern` is translated only where Rust's `regex` and ECMA-262 agree.** `.` is written `[^\n]`, as it
   also excludes `\r`, U+2028 and U+2029 in ECMA-262. Classes such as `\d` are Unicode in Rust, and flags, named groups,
   nested classes and class operators differ or do not exist, so such a pattern is left out. A `regex` rule names a
@@ -5714,6 +5718,7 @@ or nothing. `email` and a field without `nested` are the two exceptions. The REA
 - **Several patterns:** the first is `pattern`, the others are branches of `allOf`.
 - **`required`** makes the key required, where it is the `Option` that made it optional: not with a serde `default`, as
   serde then fills in the value. Under `Contract::Serialize` the key was required already, and loses its `null`.
+  `#[json_schema(required = false)]` drops the rule, so the field is as without it: its written value may be `null`.
 - **A field whose JSON is not its type's** (`with`, `deserialize_with`, `schema_with`) gets nothing: the rules check the
   Rust value.
 - **`skip` drops the field's rules; `if`, `adapt` and `custom` give nothing**, as they depend on code.

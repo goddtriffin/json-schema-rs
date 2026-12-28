@@ -33,11 +33,16 @@ enum RuleValue {
 }
 
 impl Rule {
-    /// Whether it is written as `= false`, which turns a flag off.
+    /// Whether it is written as `= false` or `= "false"`, which turns a flag of `validator` off.
     #[inline]
     fn is_off(&self) -> bool {
-        matches!(&self.value, RuleValue::Is(tokens)
-            if matches!(tokens.as_slice(), [TokenTree::Ident(word)] if word == "false"))
+        let RuleValue::Is(tokens) = &self.value else {
+            return false;
+        };
+        match tokens.as_slice() {
+            [TokenTree::Ident(word)] => word == "false",
+            tokens => text(tokens).is_some_and(|word: String| word == "false"),
+        }
     }
 
     /// The rules in its parentheses.
@@ -443,6 +448,18 @@ impl Constraints {
         }
     }
 
+    /// Excludes the strings with `part` in them.
+    #[inline]
+    fn exclude(&mut self, part: &str) {
+        match &mut self.excluded {
+            Some(excluded) => {
+                excluded.push('|');
+                excluded.push_str(&escaped(part));
+            }
+            None => self.excluded = Some(escaped(part)),
+        }
+    }
+
     /// Adds one of `validator`'s rules, on a value of `kind`.
     #[inline]
     fn add_validator_rule(&mut self, kind: Kind, rule: &Rule) {
@@ -470,11 +487,9 @@ impl Constraints {
                 self.add_pattern(value_of(&list, "pattern").and_then(text).map(containing));
             }
             ("does_not_contain", Kind::Text) => {
-                self.add_pattern(
-                    value_of(&list, "pattern")
-                        .and_then(text)
-                        .map(|part: String| format!(r"^(?![\s\S]*{})", escaped(&part))),
-                );
+                if let Some(part) = value_of(&list, "pattern").and_then(text) {
+                    self.exclude(&part);
+                }
             }
             ("non_control_character", Kind::Text) => {
                 self.add_pattern(Some(r"^[^\x00-\x1F\x7F-\x9F]*$".to_owned()));

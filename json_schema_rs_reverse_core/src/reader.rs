@@ -992,6 +992,13 @@ pub(crate) fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLitera
             let value: f64 = lit_float
                 .base10_parse()
                 .map_err(|error: Error| codes::coded(error, codes::INVALID_ATTRIBUTE_VALUE))?;
+            if !value.is_finite() {
+                return Err(Error::new_spanned(
+                    expr,
+                    codes::INVALID_ATTRIBUTE_VALUE
+                        .label(format!("json_schema({key} = ...) is out of an f64's range")),
+                ));
+            }
             Ok(NumericLiteral::Float(if negative { -value } else { value }))
         }
         _ => Err(error()),
@@ -2568,8 +2575,12 @@ fn read_field(
         && is_option_type(ty)
         && !serde_has(&field.attrs, "with")?
         && !serde_has(&field.attrs, "serialize_with")?;
-    // Where the `Option` stays, the key's value may be `null` for another reason.
-    let validation: Option<Validation> = field_validation(field, pattern.is_some(), strip_option)?;
+    // `#[json_schema(required = false)]` wins over the rule. Where the `Option` stays, the key's value
+    // may be `null` for another reason.
+    let takes_required: bool =
+        strip_option && (is_required || json_schema_arg(&field.attrs, "required")?.is_none());
+    let validation: Option<Validation> =
+        field_validation(field, pattern.is_some(), takes_required)?;
     Ok(FieldModel {
         key: key_lit,
         aliases,

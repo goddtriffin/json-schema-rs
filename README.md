@@ -379,7 +379,8 @@ let schema = SchemaGenerator::new(settings).into_root_schema_for::<Signup>();
 | `range` | `range` | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
 | `email` | `email` | `format: "email"` |
 | `ip`, `ip(v4)`, `ip(v6)` | `ip`, `ipv4`, `ipv6` | `format: "ipv4"`, `"ipv6"`, or `anyOf` the two |
-| `contains`, `does_not_contain` | `contains`, `prefix`, `suffix` | `pattern` |
+| `contains` | `contains`, `prefix`, `suffix` | `pattern` |
+| `does_not_contain` | | `not` with a `pattern` (nothing in drafts 0 to 2, whose `disallow` names only types) |
 | `non_control_character` | `ascii` | `pattern` |
 | | `pattern("literal")` | `pattern`, when it means the same in ECMA-262 (no `\d`, `\w`, `\s`, `\b`, `\p`, flags) |
 | `required` | `required` | The `Option` is required |
@@ -391,7 +392,11 @@ let schema = SchemaGenerator::new(settings).into_root_schema_for::<Signup>();
   checks `format`, `email` rejects addresses both crates accept, such as `a..b@example.com` or `a@é.com`. And a struct's
   rules apply wherever it is used, also in a field without `nested` or `dive`, which the crates do not look into.
 - An `Option` without `required` is described as without the setting: optional, and not `null`.
-- `#[json_schema(...)]` wins over a rule for the same keyword. Rules of both crates on one field all apply.
+- `#[json_schema(...)]` wins over a rule for the same keyword, `required = false` included. Rules of both crates on
+  one field all apply.
+- The derive owns the attribute names `validate` and `garde`, as schemars' does: your own attribute macro of either name
+  is ambiguous on a type that derives `ToJsonSchema`, a compile error, unless written by its path
+  (`#[my_macros::validate]`).
 - A flattened field, the fields of a tuple struct with several and those of a tuple variant get no constraints.
 
 #### Reject unknown keys

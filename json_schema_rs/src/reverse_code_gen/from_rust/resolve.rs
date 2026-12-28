@@ -2393,6 +2393,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 min_properties: level.min_properties,
                 max_properties: level.max_properties,
                 patterns: intern::slice(&patterns),
+                excluded: level
+                    .excluded
+                    .as_ref()
+                    .map(|pattern: &String| intern::str(pattern)),
                 formats: level.formats,
             }
         });

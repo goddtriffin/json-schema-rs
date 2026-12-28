@@ -9,6 +9,10 @@ mod support;
 use json_schema_rs::reverse_code_gen::from_rust::{
     FromRust, FromRustOptions, RustSource, rust_to_json_schema,
 };
+#[cfg(feature = "linear-regex")]
+use json_schema_rs::{
+    CompiledSchema, InputFormat, JsonSchemaSettings, RegexEngine, Registry, Schema,
+};
 use json_schema_rs::{
     Contract, ReverseCodeGenSettings, SchemaGenerator, TargetDialect, ToJsonSchema,
     ValidationAttributes,
@@ -45,6 +49,8 @@ compiled_and_text! {
         pub v4: String,
         #[validate(ip(v4 = false, v6 = true))]
         pub v6: String,
+        #[validate(ip(v4 = "false", v6 = "true"))]
+        pub quoted: String,
         #[validate(contains(pattern = "a.b"))]
         pub contains: String,
         #[validate(does_not_contain(pattern = "$", message = "no"))]
@@ -55,6 +61,20 @@ compiled_and_text! {
         #[garde(contains("a"))]
         #[validate(does_not_contain(pattern = "c"))]
         pub several: String,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct Excluding {
+        #[validate(does_not_contain(pattern = "a.b"))]
+        pub one: Option<String>,
+        #[validate(does_not_contain(pattern = "|"), does_not_contain(pattern = "b"))]
+        pub two: String,
+        #[validate(does_not_contain(pattern = "a"))]
+        #[json_schema(pattern = "^c")]
+        pub own_pattern: String,
+        #[validate(does_not_contain(pattern = "a"))]
+        #[json_schema(extend("not" = {"enum": ["b"]}))]
+        pub own_not: String,
     }
 
     #[derive(ToJsonSchema)]
@@ -112,6 +132,10 @@ compiled_and_text! {
         pub both: u32,
         #[validate(range(min = 0, max = 18446744073709551615))]
         pub largest: u128,
+        #[validate(range(min = -1e400, max = 1e400, exclusive_min = 0.5))]
+        pub infinite: f64,
+        #[garde(range(min = 0.5, max = 1e400))]
+        pub infinite_single: f32,
     }
 
     #[derive(ToJsonSchema)]
@@ -155,6 +179,20 @@ compiled_and_text! {
         pub inner_items: Option<Vec<u8>>,
         #[validate(range(max = 9))]
         pub boxed: Box<Option<u8>>,
+    }
+
+    #[derive(ToJsonSchema, Serialize)]
+    pub struct NotRequired {
+        #[validate(required, range(min = 1))]
+        #[json_schema(required = false)]
+        pub validator: Option<u8>,
+        #[garde(required)]
+        #[json_schema(required = false)]
+        #[serde(alias = "other")]
+        pub garde: Option<u8>,
+        #[validate(required)]
+        #[json_schema(required = true)]
+        pub nullable: Option<u8>,
     }
 
     #[derive(ToJsonSchema, Serialize)]
@@ -274,6 +312,8 @@ fn both_front_ends_agree_in_every_setting() {
     assert_parity::<Options>(TYPES, module, Some("Options"));
     assert_parity::<NumberMap>(TYPES, module, Some("NumberMap"));
     assert_parity::<Aliased>(TYPES, module, Some("Aliased"));
+    assert_parity::<Excluding>(TYPES, module, Some("Excluding"));
+    assert_parity::<NotRequired>(TYPES, module, Some("NotRequired"));
     assert_parity::<LeftOut>(TYPES, module, Some("LeftOut"));
     assert_parity::<Overridden>(TYPES, module, Some("Overridden"));
     assert_parity::<Named>(TYPES, module, Some("Named"));
@@ -312,13 +352,15 @@ fn validator_rules_on_strings() {
         "ip": {"type": "string", "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]},
         "v4": {"type": "string", "format": "ipv4"},
         "v6": {"type": "string", "format": "ipv6"},
+        "quoted": {"type": "string", "format": "ipv6"},
         "contains": {"type": "string", "pattern": r"a\.b"},
-        "lacks": {"type": "string", "pattern": r"^(?![\s\S]*\$)"},
+        "lacks": {"type": "string", "not": {"type": "string", "pattern": r"\$"}},
         "printable": {"type": "string", "pattern": r"^[^\x00-\x1F\x7F-\x9F]*$"},
         "several": {
             "type": "string",
             "pattern": "a",
-            "allOf": [{"pattern": "b"}, {"pattern": r"^(?![\s\S]*c)"}]
+            "allOf": [{"pattern": "b"}],
+            "not": {"type": "string", "pattern": "c"}
         }
     });
     let actual: Value = properties_of::<ValidatorStrings>("ValidatorStrings");
@@ -376,7 +418,18 @@ fn ranges() {
         "garde": {"type": "integer", "minimum": -5, "maximum": 5},
         "equal": {"type": "integer", "minimum": 3, "maximum": 3},
         "both": {"type": "integer", "minimum": 5, "maximum": 100},
-        "largest": {"type": "integer", "minimum": 0, "maximum": u64::MAX}
+        "largest": {"type": "integer", "minimum": 0, "maximum": u64::MAX},
+        "infinite": {
+            "type": "number",
+            "minimum": f64::MIN,
+            "maximum": f64::MAX,
+            "exclusiveMinimum": 0.5
+        },
+        "infinite_single": {
+            "type": "number",
+            "minimum": 0.499_999_985_098_838_8,
+            "maximum": f64::from(f32::MAX)
+        }
     });
     let actual: Value = properties_of::<Numbers>("Numbers");
     assert_eq!(expected, actual);
@@ -455,6 +508,181 @@ fn rules_on_an_option_apply_to_its_value() {
         "required": ["required", "garde_required"]
     });
     let actual: Value = schema_of::<Options>("Options", &reading(TargetDialect::Draft202012));
+    assert_eq!(expected, actual);
+}
+
+/// Every dialect.
+const DIALECTS: [TargetDialect; 12] = [
+    TargetDialect::Draft00,
+    TargetDialect::Draft01,
+    TargetDialect::Draft02,
+    TargetDialect::Draft03,
+    TargetDialect::Draft04,
+    TargetDialect::Draft05,
+    TargetDialect::Draft06,
+    TargetDialect::Draft07,
+    TargetDialect::Draft201909,
+    TargetDialect::Draft202012,
+    TargetDialect::OpenApi30,
+    TargetDialect::OpenApi31,
+];
+
+#[test]
+fn excluded_text_is_a_not_that_a_value_of_another_type_passes() {
+    let read: Value = json!({
+        "one": {"type": "string", "not": {"type": "string", "pattern": r"a\.b"}},
+        "two": {"type": "string", "not": {"type": "string", "pattern": r"\||b"}},
+        "own_pattern": {
+            "type": "string",
+            "pattern": "^c",
+            "not": {"type": "string", "pattern": "a"}
+        },
+        "own_not": {"type": "string", "not": {"enum": ["b"]}}
+    });
+    let mut written: Value = read.clone();
+    written["one"]["type"] = json!(["null", "string"]);
+    let writing: ReverseCodeGenSettings = ReverseCodeGenSettings {
+        contract: Some(Contract::Serialize),
+        ..reading(TargetDialect::Draft202012)
+    };
+    let expected: (Value, Value) = (read, written);
+    let actual: (Value, Value) = (
+        properties_of::<Excluding>("Excluding"),
+        schema_of::<Excluding>("Excluding", &writing)["properties"].clone(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn excluded_text_in_each_dialect() {
+    let actual: Vec<Value> = DIALECTS
+        .into_iter()
+        .map(|dialect: TargetDialect| {
+            schema_of::<ValidatorStrings>("ValidatorStrings", &reading(dialect))["properties"]
+                ["lacks"]
+                .clone()
+        })
+        .collect();
+    let nothing: Value = json!({"type": "string"});
+    let disallow: Value = json!({
+        "type": "string",
+        "disallow": [{"type": "string", "pattern": r"\$"}],
+        "required": true
+    });
+    let not: Value = json!({"type": "string", "not": {"type": "string", "pattern": r"\$"}});
+    let mut expected: Vec<Value> = vec![nothing; 3];
+    expected.push(disallow);
+    expected.resize(DIALECTS.len(), not);
+    assert_eq!(expected, actual);
+}
+
+/// `schema`, written in `dialect`, compiled with the linear engine.
+#[cfg(feature = "linear-regex")]
+fn compiled_linear(schema: &Value, dialect: TargetDialect) -> CompiledSchema {
+    let schema: Schema = if dialect == TargetDialect::OpenApi30 {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Root")
+            .build();
+        let document: Value = json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {"Root": schema}}
+        });
+        Schema::new_from_str(&document.to_string(), &settings).expect("a schema")
+    } else {
+        serde_json::from_value(schema.clone()).expect("a schema")
+    };
+    let registry: Registry<'_> = Registry::new(&schema).expect("a registry");
+    CompiledSchema::builder()
+        .regex_engine(RegexEngine::Linear)
+        .build(&registry)
+        .unwrap_or_else(|errors| panic!("{dialect:?}: {errors:?}"))
+}
+
+#[cfg(feature = "linear-regex")]
+#[test]
+fn the_linear_engine_compiles_every_schema() {
+    for contract in [None, Some(Contract::Serialize)] {
+        // The validator does not know drafts 0 to 2, whose patterns are draft 3's.
+        for dialect in &DIALECTS[3..] {
+            let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+                contract,
+                ..reading(*dialect)
+            };
+            for schema in [
+                schema_of::<ValidatorStrings>("ValidatorStrings", &settings),
+                schema_of::<Excluding>("Excluding", &settings),
+                schema_of::<GardeStrings>("GardeStrings", &settings),
+                schema_of::<Numbers>("Numbers", &settings),
+                schema_of::<Collections>("Collections", &settings),
+                schema_of::<Options>("Options", &settings),
+                schema_of::<LeftOut>("LeftOut", &settings),
+                schema_of::<Overridden>("Overridden", &settings),
+            ] {
+                compiled_linear(&schema, *dialect);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "linear-regex")]
+#[test]
+fn only_a_string_with_the_excluded_text_fails() {
+    for dialect in DIALECTS[3..].iter().copied() {
+        let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+            contract: Some(Contract::Serialize),
+            ..reading(dialect)
+        };
+        let schema: CompiledSchema =
+            compiled_linear(&schema_of::<Excluding>("Excluding", &settings), dialect);
+        let expected: [bool; 6] = [true, true, true, false, false, false];
+        let actual: [bool; 6] = [
+            (None, "a"),
+            (Some("axb"), "a\nc"),
+            (Some(""), ""),
+            (Some("\na.b"), "a"),
+            (None, "|"),
+            (None, "\nab"),
+        ]
+        .map(|(one, two): (Option<&str>, &str)| {
+            schema.is_valid(&json!({"one": one, "two": two, "own_pattern": "c", "own_not": "a"}))
+        });
+        assert_eq!(expected, actual, "{dialect:?}");
+    }
+}
+
+#[test]
+fn required_false_wins_over_the_rule() {
+    let byte: Value = json!({"type": "integer", "minimum": 0, "maximum": 255});
+    let nullable: Value = json!({"type": ["integer", "null"], "minimum": 0, "maximum": 255});
+    let writing: ReverseCodeGenSettings = ReverseCodeGenSettings {
+        contract: Some(Contract::Serialize),
+        ..reading(TargetDialect::Draft202012)
+    };
+    let read: Value = schema_of::<NotRequired>("NotRequired", &reading(TargetDialect::Draft202012));
+    let written: Value = schema_of::<NotRequired>("NotRequired", &writing);
+    let expected: Value = json!([
+        {
+            "validator": {"type": "integer", "minimum": 1, "maximum": 255},
+            "garde": byte,
+            "other": byte,
+            "nullable": nullable
+        },
+        ["nullable"],
+        // As without the rule: `None` is written as `null`.
+        {
+            "validator": {"type": ["integer", "null"], "minimum": 1, "maximum": 255},
+            "garde": nullable,
+            "nullable": nullable
+        },
+        ["validator", "garde", "nullable"]
+    ]);
+    let actual: Value = json!([
+        read["properties"],
+        read["required"],
+        written["properties"],
+        written["required"]
+    ]);
     assert_eq!(expected, actual);
 }
 
@@ -680,20 +908,7 @@ fn errors_of<T: ToJsonSchema>(root: &str, settings: &ReverseCodeGenSettings) -> 
 
 #[test]
 fn a_rule_is_never_an_error_in_a_dialect_that_cannot_say_it() {
-    for dialect in [
-        TargetDialect::Draft00,
-        TargetDialect::Draft01,
-        TargetDialect::Draft02,
-        TargetDialect::Draft03,
-        TargetDialect::Draft04,
-        TargetDialect::Draft05,
-        TargetDialect::Draft06,
-        TargetDialect::Draft07,
-        TargetDialect::Draft201909,
-        TargetDialect::Draft202012,
-        TargetDialect::OpenApi30,
-        TargetDialect::OpenApi31,
-    ] {
+    for dialect in DIALECTS {
         let of_every_type = |settings: &ReverseCodeGenSettings| -> Vec<Value> {
             vec![
                 errors_of::<ValidatorStrings>("ValidatorStrings", settings),
@@ -702,6 +917,7 @@ fn a_rule_is_never_an_error_in_a_dialect_that_cannot_say_it() {
                 errors_of::<Collections>("Collections", settings),
                 errors_of::<NumberMap>("NumberMap", settings),
                 errors_of::<Options>("Options", settings),
+                errors_of::<NotRequired>("NotRequired", settings),
             ]
         };
         let without_rules: ReverseCodeGenSettings =

@@ -233,6 +233,8 @@ pub struct Constraints {
     pub max_properties: Option<u64>,
     /// The patterns the string matches, all of them.
     pub patterns: Vec<String>,
+    /// The pattern no string matches.
+    pub excluded: Option<String>,
     /// The formats the string has one of: its `format`, when there is one.
     pub formats: &'static [&'static str],
 }

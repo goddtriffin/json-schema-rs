@@ -939,6 +939,8 @@ pub struct Constraints {
     pub max_properties: Option<u64>,
     /// The patterns the string matches, all of them.
     pub patterns: &'static [&'static str],
+    /// The pattern no string matches.
+    pub excluded: Option<&'static str>,
     /// The formats the string has one of.
     pub formats: &'static [&'static str],
 }
@@ -957,11 +959,21 @@ impl Constraints {
         min_properties: None,
         max_properties: None,
         patterns: &[],
+        excluded: None,
         formats: &[],
     };
 
-    /// Puts the constraints on `schema`, those on the number of keys only if `counts_keys`.
-    fn apply(&self, schema: &mut JsonSchema, counts_keys: bool) {
+    /// Puts the constraints that `dialect` can say on `schema`.
+    fn apply(&self, schema: &mut JsonSchema, dialect: TargetDialect) {
+        // Drafts 0 to 3 have no keyword for the number of keys, and no other way to say it. The
+        // `disallow` of drafts 0 to 2 names only types.
+        let (counts_keys, excludes): (bool, bool) = match dialect {
+            TargetDialect::Draft00 | TargetDialect::Draft01 | TargetDialect::Draft02 => {
+                (false, false)
+            }
+            TargetDialect::Draft03 => (false, true),
+            _ => (true, true),
+        };
         let number = |literal: Option<NumberLiteral>| literal.and_then(NumberLiteral::to_number);
         set(&mut schema.minimum, number(self.minimum));
         set(&mut schema.maximum, number(self.maximum));
@@ -997,6 +1009,13 @@ impl Constraints {
                 schema.all_of = Some(rest.map(Schema::from).collect());
             }
         }
+        if let Some(pattern) = self.excluded.filter(|_: &&str| excludes) {
+            // Without the type, `null` and every other value but a string would match too.
+            schema.extensions.insert(
+                "not".to_string(),
+                serde_json::json!({"type": "string", "pattern": pattern}),
+            );
+        }
         match self.formats {
             [] => {}
             [format] => schema.format = Some((*format).to_string()),
@@ -1029,20 +1048,13 @@ fn validated(
     else {
         return schema;
     };
-    // Drafts 0 to 3 have no keyword for the number of keys, and no other way to say it.
-    let counts_keys: bool = !matches!(
-        generator.settings.written(),
-        TargetDialect::Draft00
-            | TargetDialect::Draft01
-            | TargetDialect::Draft02
-            | TargetDialect::Draft03
-    );
+    let dialect: TargetDialect = generator.settings.written();
     let mut value: Option<&mut JsonSchema> = Some(&mut schema);
     for constraints in validation.levels {
         let Some(constrained) = value else {
             break;
         };
-        constraints.apply(constrained, counts_keys);
+        constraints.apply(constrained, dialect);
         value = match &mut constrained.items {
             Some(Schema::Object(items)) => Some(items),
             Some(Schema::Bool(_)) | None => None,

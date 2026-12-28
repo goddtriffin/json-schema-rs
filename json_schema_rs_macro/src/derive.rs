@@ -624,6 +624,10 @@ fn validation_tokens(validation: &Validation) -> TokenStream2 {
                 (!patterns.is_empty()).then(|| quote! { &[#(#patterns),*] }),
             ),
             (
+                "excluded",
+                some(level.excluded.as_ref().map(|pattern| quote! { #pattern })),
+            ),
+            (
                 "formats",
                 (!formats.is_empty()).then(|| quote! { &[#(#formats),*] }),
             ),
@@ -2094,6 +2098,23 @@ mod tests {
             (
                 "[JSRS05034] invalid-attribute-value: json_schema(minimum = ...) requires an integer or float literal".to_string(),
                 column(source, r#""0""#),
+            ),
+        ];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_number_no_f64_holds_is_an_error_at_the_value() {
+        let source: &str = "struct S { #[json_schema(maximum = 1e400, default = 1e999)] a: f64 }";
+        let expected: Vec<Located> = vec![
+            (
+                "[JSRS05034] invalid-attribute-value: json_schema(maximum = ...) is out of an f64's range".to_string(),
+                column(source, "1e400"),
+            ),
+            (
+                "[JSRS05034] invalid-attribute-value: json_schema(default = ...) requires a string, integer, float, or bool literal".to_string(),
+                column(source, "1e999"),
             ),
         ];
         let actual: Vec<Located> = expansion_errors(source);
