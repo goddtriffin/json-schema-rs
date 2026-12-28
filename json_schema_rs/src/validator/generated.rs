@@ -1239,10 +1239,10 @@ macro_rules! deserialize_union {
         impl $crate::UnionVariants for $name {
             const NULLABLE: &'static [usize] = &[$($nullable),*];
 
-            fn read_variant<'de, D: ::serde::Deserializer<'de>>(
+            fn read_variant<'de, __D: ::serde::Deserializer<'de>>(
                 position: usize,
-                $value: D,
-            ) -> ::core::result::Result<Self, D::Error> {
+                $value: __D,
+            ) -> ::core::result::Result<Self, __D::Error> {
                 match position {
                     $($position => $read,)+
                 }

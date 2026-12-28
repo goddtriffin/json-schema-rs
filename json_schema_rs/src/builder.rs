@@ -247,10 +247,10 @@ macro_rules! builder {
             $(
                 #[doc = concat!("Sets `", stringify!($field), "` to `value`, converted into its type.")]
                 #[must_use]
-                pub fn $field<T>(mut self, value: T) -> Self
+                pub fn $field<__T>(mut self, value: __T) -> Self
                 where
-                    T: ::core::convert::TryInto<$ty>,
-                    T::Error: ::core::fmt::Display,
+                    __T: ::core::convert::TryInto<$ty>,
+                    __T::Error: ::core::fmt::Display,
                 {
                     self.$field = $crate::BuilderField::convert(value);
                     self
@@ -289,7 +289,7 @@ macro_rules! builder {
             fn try_from(_: $name) -> ::core::result::Result<Self, $crate::BuilderError> {
                 let built: Self = Self {};
                 $crate::builder!(@check [$($validated)?] built);
-                Ok(built)
+                ::core::result::Result::Ok(built)
             }
         }
     };
@@ -300,12 +300,12 @@ macro_rules! builder {
 
             fn try_from(builder: $name) -> ::core::result::Result<Self, $crate::BuilderError> {
                 match ($(builder.$field.$kind(stringify!($field)),)+) {
-                    ($(Ok($field),)+) => {
+                    ($(::core::result::Result::Ok($field),)+) => {
                         let built: Self = Self { $($field,)+ };
                         $crate::builder!(@check [$($validated)?] built);
-                        Ok(built)
+                        ::core::result::Result::Ok(built)
                     }
-                    ($($field,)+) => Err($crate::BuilderError::fields([$($field.err(),)+])),
+                    ($($field,)+) => ::core::result::Result::Err($crate::BuilderError::fields([$($field.err(),)+])),
                 }
             }
         }

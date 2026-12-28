@@ -443,11 +443,19 @@ impl BufferValidators {
         })
     }
 
-    /// The statics, after compiling each one as the generated code will (an error here is a
-    /// schema the validator cannot use, reported at generation time).
-    pub(crate) fn render(&self, rt: &str, sets: &[EmbeddedSet]) -> CodeGenResult<String> {
+    /// The statics, each under its lists of `items`, after compiling each one as the generated
+    /// code will (an error here is a schema the validator cannot use, reported at generation
+    /// time).
+    pub(crate) fn render(
+        &self,
+        rt: &str,
+        sets: &[EmbeddedSet],
+        items: &ValidatedItems,
+    ) -> CodeGenResult<String> {
         let mut out: String = String::new();
         for (&schema, entries) in &self.sets {
+            let name: String = self.static_name(schema);
+            items.render_lists(&mut out, rt, &name);
             let (documents, entries): (Vec<OwnedDocument>, Vec<Vec<String>>) =
                 embedding(&sets[schema], entries).map_err(|e| CodeGenError::Batch {
                     index: schema,
@@ -456,8 +464,7 @@ impl BufferValidators {
             let set: &EmbeddedSet = &sets[schema];
             let _ = writeln!(
                 out,
-                "static {}: {rt}::TypeValidators<'static> = {rt}::TypeValidators::new(",
-                self.static_name(schema)
+                "static {name}: {rt}::TypeValidators<'static> = {rt}::TypeValidators::new("
             );
             let _ = writeln!(out, "    {},", dialect_settings_tokens(rt, set.settings));
             out.push_str("    &[\n");
@@ -645,11 +652,60 @@ fn compile<T>(
     compile(&TypeValidators::new(settings, &documents, &types)).map_err(Arc::new)
 }
 
-/// `validate` and `TryFrom<serde_json::Value>` for the item `name`: one
-/// `json_schema_rs::self_validating!` line.
-pub(crate) fn render_item_impls(rt: &str, name: &str, entry: &Entry) -> String {
-    let Entry { validators, index } = entry;
-    format!("{rt}::self_validating!({name}, {validators}, {index});\n\n")
+/// The items of a buffer that validate through its statics, collected as they are rendered and
+/// written as lists just above the static they index (see [`BufferValidators::render`]).
+#[derive(Debug, Default)]
+pub(crate) struct ValidatedItems {
+    /// Static → the rows of its lists.
+    statics: BTreeMap<String, ValidatedRows>,
+}
+
+/// The rows of one static's lists.
+#[derive(Debug, Default)]
+struct ValidatedRows {
+    /// `0 => Address`
+    types: Vec<String>,
+    /// `1 => string Name(String)`
+    newtypes: Vec<String>,
+}
+
+impl ValidatedItems {
+    /// The item `name` gets `validate` and `TryFrom<serde_json::Value>`.
+    pub(crate) fn push_type(&mut self, name: &str, entry: &Entry) {
+        let Entry { validators, index } = entry;
+        let rows: &mut ValidatedRows = self.statics.entry(validators.clone()).or_default();
+        rows.types.push(format!("{index} => {name}"));
+    }
+
+    /// The constrained newtype `name` over `inner` gets its constructors and readers; `kind` is
+    /// the form of `json_schema_rs::constrained_newtype!` it takes.
+    pub(crate) fn push_newtype(&mut self, kind: &str, name: &str, inner: &str, entry: &Entry) {
+        let Entry { validators, index } = entry;
+        let rows: &mut ValidatedRows = self.statics.entry(validators.clone()).or_default();
+        rows.newtypes
+            .push(format!("{index} => {kind} {name}({inner})"));
+    }
+
+    /// Appends the lists of the static `validators`: one `json_schema_rs::self_validating_types!`
+    /// and one `json_schema_rs::constrained_newtypes!`, each left out when it has no rows.
+    fn render_lists(&self, out: &mut String, rt: &str, validators: &str) {
+        let Some(ValidatedRows { types, newtypes }) = self.statics.get(validators) else {
+            return;
+        };
+        for (list, rows) in [
+            ("self_validating_types", types),
+            ("constrained_newtypes", newtypes),
+        ] {
+            if rows.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "{rt}::{list}!({validators} {{");
+            for row in rows {
+                let _ = writeln!(out, "    {row},");
+            }
+            out.push_str("});\n\n");
+        }
+    }
 }
 
 /// One variant of a generated union.
@@ -661,11 +717,11 @@ pub(crate) struct UnionVariant {
     pub(crate) integers: bool,
 }
 
-/// The `Deserialize` of an `anyOf` / `oneOf` union: one `json_schema_rs::deserialize_union!`,
-/// whose runtime reads the variant validation recorded for the value, else buffers the value and
-/// takes the first variant whose branch it satisfies (for `oneOf`, the one) and that
-/// deserializes. Each arm reads the variant of the branches at its positions. A union on an
-/// in-place loop (`in_place_loop`, see
+/// The `Deserialize` of an `anyOf` / `oneOf` union: one
+/// `json_schema_rs::deserialize_validated!`, whose runtime reads the variant validation recorded
+/// for the value, else buffers the value and takes the first variant whose branch it satisfies
+/// (for `oneOf`, the one) and that deserializes. Each arm reads the variant of the branches at
+/// its positions. A union on an in-place loop (`in_place_loop`, see
 /// [`in_place_loops`](super::type_graph::passes::in_place_loops)) gets a trailing
 /// `in_place_loop`, so its runtime fails a read of a value it is already reading. The branches
 /// of plain nullable unions are listed after `nullable` (see
@@ -703,7 +759,7 @@ pub(crate) fn render_union_deserialize(
     let mut out: String = String::new();
     let _ = writeln!(
         out,
-        "{rt}::deserialize_union!({name}, {}, {mode}, {union}, [{}],{nullable} |value| {{",
+        "{rt}::deserialize_validated!({name}, {}, {mode}, {union}, [{}],{nullable} {{",
         entries.validators,
         indexes.join(", ")
     );
@@ -722,21 +778,17 @@ pub(crate) fn render_union_deserialize(
         } else {
             variant_arms[i].join(" | ")
         };
-        let read: String = if *integers {
-            format!("{rt}::integer::deserialize::<_, {ty}>(value).map(Self::{variant})")
+        let with: String = if *integers {
+            format!(" = with({rt}::integer::deserialize)")
         } else {
-            format!("<{ty} as Deserialize>::deserialize(value).map(Self::{variant})")
+            String::new()
         };
-        let _ = writeln!(out, "    {arm} => {read},");
+        let _ = writeln!(out, "    {arm} => {variant}({ty}{with}),");
     }
     out.push_str(if in_place_loop {
-        "}, in_place_loop);
-
-"
+        "}, in_place_loop);\n\n"
     } else {
-        "});
-
-"
+        "});\n\n"
     });
     out
 }

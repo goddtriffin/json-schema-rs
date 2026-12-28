@@ -2639,7 +2639,7 @@ The validator emits no deprecation warnings. Codegen puts `#[deprecated]` (with 
 line as its note, when there is one) on the field, struct or newtype.
 
 **Deprecated types in generated code.** rustc reports every mention of a deprecated item as the
-consumer's use, and generated code names its own types everywhere (derives, `self_validating!`,
+consumer's use, and generated code names its own types everywhere (derives, `self_validating_types!`,
 builders, fields, union variants, aliases), so `-D warnings` builds would fail. Only the consumer's own
 uses should warn:
 
@@ -3969,10 +3969,19 @@ from it.
     large ones faster since there is less to emit. Comparison keys are written by hand into one flat buffer
     (`Debug` text and `Vec` keys in a hash map are much slower). Two string `enum` / `const` branches of a union
     are not combined into one variant, since the combination has no single location.
-- **One macro line per type.** Every struct, enum and union with a target gets `validate(&self)` (serialize, then
-  validate) and `TryFrom<serde_json::Value>` (validate, then deserialize) from one
-  `json_schema_rs::self_validating!` line, so all types share one implementation. Its `try_from` names
+- **One row per type.** Every struct, enum and union with a target gets `validate(&self)` (serialize, then
+  validate) and `TryFrom<serde_json::Value>` (validate, then deserialize) from its row in one
+  `json_schema_rs::self_validating_types!` list per static, so all types share one implementation. A file has one
+  static per input schema its types validate through (`shared.rs` may have several). Each list sits just above the
+  static it indexes, so a row's number and the entry it names are read together and the types above are
+  only types; a macro line after each type repeated the macro's and the static's names. Its `try_from` names
   `TypeValidationError`, never `Self::Error`: an enum with a variant `Error` would make `Self::Error` ambiguous.
+- **Macros compile for every name codegen gives a type.** A schema may name a type `TryFrom`, `From` or `D`, and
+  `macro_rules!` paths resolve where the macro is called, so the macros generated code calls write absolute paths
+  (`::core::result::Result`), and `__`-prefixed generics where a type's name is in scope. The two row lists instead alias each type outside a block
+  that imports the names the impls use, since `self_validating!` and `constrained_newtype!` write them bare; rustdoc
+  shows the type, not the alias. The files themselves write `Option`, `Vec`, `String` and the other
+  `RESERVED_NAMES` bare, so a patch that renames a type to one of those may not compile.
 - **Root maps and arrays are newtypes.** A nested map or array is checked by the struct or union holding it, but a
   root has no parent, so an alias would accept `maxItems`, `maxProperties` or `patternProperties` violations.
   Every root map or array is a `#[serde(transparent)]` newtype, not only those missing a constraint, so the root's
@@ -4000,7 +4009,7 @@ from it.
   tries its next variant: `1` reads as the `integer` variant. The unions being read are a thread-local stack;
   a union's value is its address (through `ValueRef`, which a buffered union's variants read its buffer with too,
   the buffer standing for the value it was given), and only the unions reading the same value are checked.
-  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_union!` ends in `in_place_loop` and
+  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_validated!` ends in `in_place_loop` and
   reads through `deserialize_union_in_place`; every other union reads as before, with no stack. That is enough,
   since a union reached in place between two members of a loop is itself a member, and an unmarked union outside
   the loop is never on the stack: the first marked union under it starts the stack, buffering the value when it
@@ -4131,10 +4140,10 @@ field.
   over a typed format validates the string before parsing it.
 - **API: typify's shape, plus what it lacks.** Accessors, `TryFrom`, `FromStr`, `Deref`, `Display` and
   conversions out; strings, integers, booleans and UUIDs are `Eq` / `Hash` / `Ord` so they can be set items. No
-  unchecked constructor. The impls come from one `json_schema_rs::constrained_newtype!` line, so every newtype
-  shares one implementation and output stays small on schemas with many constrained scalars. Its `Deserialize`
-  reads the raw value, then checks it with its `Newtype::check` (not generic over the input format); a struct
-  field reads the same way (see [Struct `Deserialize`](#struct-deserialize)).
+  unchecked constructor. The impls come from a row of a `json_schema_rs::constrained_newtypes!` list, so
+  every newtype shares one implementation and output stays small on schemas with many constrained scalars. Its
+  `Deserialize` reads the raw value, then checks it with its `Newtype::check` (not generic over the input format); a
+  struct field reads the same way (see [Struct `Deserialize`](#struct-deserialize)).
 - **Named and merged like structs.** A newtype is a named item (a `$defs` key, a property key or title, a root's
   title or `Root`; no alias). Newtypes need validation targets, so the graph records them when either setting is
   on; with self-validating types off, only newtype nodes keep theirs, so struct and union identity and output are
@@ -4175,20 +4184,30 @@ these lints includes it as is. The generated-code workspace test enforces it for
   (`option_option`, `wrong_self_convention`, ...) are checked too.
 - **One lint is allowed: `struct_field_names`** (`street_address` in `Address`). Field names are the schema's
   property keys; renaming them to please a naming lint would hide the key a field reads.
-- **Emitter rules this forces**, for example: `serde::Deserialize` is imported only where generated code names it
-  (a struct derives `json_schema_rs_macro::Deserialize` by path, whose expansion brings the trait into scope), and
-  `validate()` documents its errors under `# Errors`.
-- **The `ToJsonSchema` derive is imported once per file** (`use json_schema_rs_macro::ToJsonSchema;`, through the
-  set macro crate path) and named bare in every derive, which shortens every derive line. A buffer that
-  defines an item named `ToJsonSchema` keeps the full path, since the import would clash with it; renaming the
-  item instead would change a public type's name for a size gain. `Deserialize` stays by path: serde's
-  `Deserialize` is imported for the trait, and the derive of the same name would clash with it.
-- **What else was weighed for size and left as is.** `skip_serializing_if = "Option::is_none"` on every optional
-  field: serde has no container-level form, and a shorter one (`serde_with`, or a derive of our own) is a new
-  dependency or a second serializer to keep in step with serde. `#[json_schema(...)]` descriptions are the
-  schema's docs, which reverse codegen reads back. The embedded schema is per file because each file's
-  validators compile on their own; sharing it is a redesign of the runtime's documents. Structurally identical
-  types and derives a type may not need are public API: merging or dropping them changes the generated types.
+- **Emitter rules this forces**, for example: an import is written only where the file uses it, and `validate()`
+  documents its errors under `# Errors`.
+- **The macro crate's derives are imported once per file** (`use json_schema_rs_macro::{Deserialize, ToJsonSchema};`,
+  through the set macro crate path) and named bare in every derive, which shortens every derive line. The
+  bare `Deserialize` always means that derive: code that needs serde's trait or derive (a value enum's hand-written
+  impl, a root newtype) writes `serde::Deserialize`. Codegen names no item `Deserialize` itself
+  (`RESERVED_NAMES`), but a patch may rename one to it; that compiles, since the import brings in only a macro and
+  a type may share a macro's name. A buffer that defines an item named `ToJsonSchema` keeps that derive's full path,
+  since the import would clash with it; renaming the item instead would change a public type's name for a size gain.
+- **What else was weighed for size and left as is.** Shares are of each benchmark schema's generated bytes.
+  - **`skip_serializing_if = "Option::is_none"`** on every optional field (2 to 10% on nine of thirteen schemas,
+    most on `wide-object`): serde has no container-level form, and a shorter one (`serde_with`, or a derive of our
+    own) is a new dependency or a second serializer to keep in step with serde.
+  - **Descriptions written twice**, as `///` docs and in `#[json_schema(description = "...")]` where the docs do not
+    hold the exact text (22.6% on `k8s-deployment`, 11.2% on `package-json`, under 1% elsewhere): the attribute is
+    what reverse codegen reads back, so dropping it changes the derived schema. A shorter form needs a new
+    public derive attribute.
+  - **Sharing the embedded schema between files:** each file's validators compile on their own; sharing is a
+    redesign of the runtime's documents. Within a file it is already pruned to what the types reach.
+  - **Entry URIs** repeat no base URI: they are written as fragments of the first document.
+  - **Structurally identical types** are already merged where the settings allow it (`DedupeMode`);
+    derives a type may not need are public API. Merging or dropping more changes the generated types.
+  - **`deserialize_with` paths of integers** (at most 1.7%, `prettierrc`) and the **static's fixed text** (about 400
+    bytes a file, whatever the schema): too little to add a name the reader must look up.
 
 #### Enum variant names
 
