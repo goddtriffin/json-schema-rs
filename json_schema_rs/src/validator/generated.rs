@@ -53,10 +53,10 @@
 //!
 //! # Changing values
 //!
-//! With [`TypeValidators::changing`], a value read untrusted is changed by the rules of
-//! [`CompiledSchema::validate_mut`] before it is validated, at the entry of the type reading it.
-//! What that type holds is then read trusted, so nothing is changed twice. The newtypes and
-//! `Default` impls of such types are in [`generated_mutate`](crate::generated_mutate).
+//! With [`TypeValidators::changing`], [`TypeValidators::deserialize`] changes the value by the
+//! rules of [`CompiledSchema::validate_mut`] before it validates it, once, at the entry of the type
+//! being read. Nothing else changes a value: the `Deserialize` of a union or a constrained newtype
+//! only validates.
 
 #[cfg(feature = "codegen")]
 use super::compiled::LocatedEntries;
@@ -169,7 +169,7 @@ fn trusted() -> bool {
 }
 
 /// Runs `read` inside a trusted scope: the deserialization of a value that passed validation.
-pub(crate) fn read_trusted<R>(read: impl FnOnce() -> R) -> R {
+fn read_trusted<R>(read: impl FnOnce() -> R) -> R {
     /// Leaves the scope when dropped, also when `read` panics.
     struct Scope;
 
@@ -322,10 +322,7 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
         {
             return T::read_variant(position, deserializer);
         }
-        let mut value: Value = Value::deserialize(deserializer)?;
-        self.validators
-            .change_union(self.union, &mut value)
-            .map_err(D::Error::custom)?;
+        let value: Value = Value::deserialize(deserializer)?;
         self.validators
             .read_union(
                 self.kind,
@@ -388,10 +385,7 @@ impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
                 return reading.enter(|| T::read_variant(position, deserializer));
             }
         }
-        let mut value: Value = Value::deserialize(deserializer)?;
-        this.validators
-            .change_union(this.union, &mut value)
-            .map_err(D::Error::custom)?;
+        let value: Value = Value::deserialize(deserializer)?;
         let read: usize = std::ptr::from_ref(&value).addr();
         let reading: Reading = Reading {
             union,
@@ -663,14 +657,13 @@ impl<'a> TypeValidators<'a> {
         }
     }
 
-    /// These validators, changing each value they read before they validate it, by the rules of
-    /// [`CompiledSchema::validate_mut`] with the same settings of
+    /// These validators, whose [`deserialize`](Self::deserialize) changes a value before it
+    /// validates it, by the rules of [`CompiledSchema::validate_mut`] with the same settings of
     /// [`CompiledSchemaBuilder`](crate::CompiledSchemaBuilder).
     ///
-    /// A value is changed where it is read untrusted, so once, as the outermost type
-    /// ([`deserialize`](Self::deserialize), [`deserialize_union`](Self::deserialize_union) with a
-    /// `union`, [`change_newtype`](Self::change_newtype)). What only looks at a value
-    /// ([`validate`](Self::validate), [`is_valid`](Self::is_valid)) validates it as it is.
+    /// So a generated type changes a value in its `TryFrom<serde_json::Value>` and in
+    /// [`Validated`](crate::Validated), once, by the whole schema of that type. Every other
+    /// method takes the value as it is, and so does every generated `Deserialize`.
     ///
     /// ```
     /// use json_schema_rs::{CoerceTypes, EmbeddedDocument, EmbeddedDocumentKind, TypeValidators};
@@ -704,15 +697,6 @@ impl<'a> TypeValidators<'a> {
             apply_defaults,
         };
         self
-    }
-
-    /// Changes `instance` as type `index` (see [`changing`](Self::changing)).
-    fn change(&self, index: usize, instance: &mut Value) -> Result<(), Arc<EmbeddedSchemaError>> {
-        if self.mutations.any() {
-            let (schema, types) = self.compiled()?;
-            schema.mutate_at(&types[index], instance);
-        }
-        Ok(())
     }
 
     /// Parses and compiles the embedded schemas (otherwise the first validation does).
@@ -774,9 +758,9 @@ impl<'a> TypeValidators<'a> {
         self.validate(index, &instance)
     }
 
-    /// Changes `instance` when asked to ([`changing`](Self::changing)), validates it as type
-    /// `index`, then deserializes it trusted: the newtypes and
-    /// unions it holds are not checked again (see the module docs, *Trusted deserialization*).
+    /// Changes `instance` when these validators are [`changing`](Self::changing) values, validates
+    /// it as type `index`, then deserializes it trusted: the newtypes and unions it holds are not
+    /// checked again (see the module docs, *Trusted deserialization*).
     ///
     /// # Errors
     ///
@@ -790,8 +774,10 @@ impl<'a> TypeValidators<'a> {
         index: usize,
         mut instance: Value,
     ) -> Result<T, TypeValidationError> {
-        self.change(index, &mut instance)?;
         let (schema, types) = self.compiled()?;
+        if self.mutations.any() {
+            schema.mutate_at(&types[index], &mut instance);
+        }
         if !schema.has_unions {
             self.validate(index, &instance)?;
             return Ok(read_trusted(|| serde_json::from_value(instance))?);
@@ -884,30 +870,6 @@ impl<'a> TypeValidators<'a> {
             return Ok(value);
         }
         self.validate_newtype(index, value)
-    }
-
-    /// For the `Deserialize` of a generated constrained newtype whose validators
-    /// [change](Self::changing) values: `value` when the deserialization is trusted (see the
-    /// module docs, *Trusted deserialization*), else `value` changed, once it validates as type
-    /// `index`.
-    ///
-    /// # Errors
-    ///
-    /// See [`TypeValidators::validate`] (never when trusted).
-    ///
-    /// # Panics
-    ///
-    /// When `index` is not a type of these validators.
-    pub fn change_newtype(
-        &self,
-        index: usize,
-        mut value: Value,
-    ) -> Result<Value, TypeValidationError> {
-        if !trusted() {
-            self.change(index, &mut value)?;
-            self.validate(index, &value)?;
-        }
-        Ok(value)
     }
 
     /// The `Deserialize` of a generated `anyOf` / `oneOf` union: reads the variant the
@@ -1081,21 +1043,6 @@ impl<'a> TypeValidators<'a> {
     ) -> bool {
         (value.is_null() && nullable.contains(&position))
             || schema.is_valid_at(&types[variants[position]], value)
-    }
-
-    /// Changes the buffered value of a union read untrusted, as type `union` (see
-    /// [`changing`](Self::changing)): its own schema's rules, before a variant is chosen.
-    fn change_union(
-        &self,
-        union: Option<usize>,
-        value: &mut Value,
-    ) -> Result<(), TypeValidationError> {
-        if let Some(union) = union
-            && !trusted()
-        {
-            self.change(union, value)?;
-        }
-        Ok(())
     }
 
     /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: variants match
@@ -1435,6 +1382,9 @@ macro_rules! self_validating {
             }
         }
 
+        $crate::self_validating!(@try_from $name, $validators, $index);
+    };
+    (@try_from $name:ident, $validators:ident, $index:expr) => {
         #[allow(deprecated)]
         impl TryFrom<::serde_json::Value> for $name {
             type Error = $crate::TypeValidationError;

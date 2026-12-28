@@ -400,14 +400,15 @@ pub struct CodeGenSettings {
     /// (default `None`: never).
     ///
     /// This setting, [`remove_additional`](CodeGenSettings::remove_additional) and
-    /// [`apply_defaults`](CodeGenSettings::apply_defaults) act where a generated type validates
-    /// what it reads: its `TryFrom<serde_json::Value>` or [`Validated`](crate::Validated), and the
-    /// `Deserialize` of a constrained newtype or a union. That type changes the value once, as a
-    /// whole, with the verdict, value and errors of
-    /// [`CompiledSchema::validate_mut`](crate::CompiledSchema::validate_mut); the types inside it
-    /// change nothing more. `validate(&self)` and the builders check the value they hold as it is.
-    /// The plain `Deserialize` of a struct validates nothing, so it changes nothing itself.
-    /// Generating fails unless [`self_validating`](CodeGenSettings::self_validating) is on.
+    /// [`apply_defaults`](CodeGenSettings::apply_defaults) act only in a generated type's
+    /// `TryFrom<serde_json::Value>` and in [`Validated`](crate::Validated), which reads through it:
+    /// the value is changed once, by the whole schema of the type being read, as
+    /// [`CompiledSchema::validate_mut`](crate::CompiledSchema::validate_mut) changes it. A plain
+    /// `Deserialize` (`serde_json::from_str`, `from_value`) never changes a value: it checks what
+    /// it checks without these settings. `validate(&self)` and the builders check the value they
+    /// hold as it is. Constrained newtypes get a `TryFrom<serde_json::Value>` with these settings;
+    /// a type alias (`pub type Root = Option<RootInner>`) has none, so reading one never changes a
+    /// value. Generating fails unless [`self_validating`](CodeGenSettings::self_validating) is on.
     pub coerce_types: Option<CoerceTypes>,
     /// Which undeclared members are removed from a value read into a generated type before it is
     /// validated, by the rules of

@@ -711,6 +711,8 @@ struct ValidatedRows {
     types: Vec<String>,
     /// `1 => string Name(String)`
     newtypes: Vec<String>,
+    /// The newtypes again, as `1 => Name`.
+    newtype_names: Vec<String>,
 }
 
 impl ValidatedItems {
@@ -728,22 +730,28 @@ impl ValidatedItems {
         let rows: &mut ValidatedRows = self.statics.entry(validators.clone()).or_default();
         rows.newtypes
             .push(format!("{index} => {kind} {name}({inner})"));
+        rows.newtype_names.push(format!("{index} => {name}"));
     }
 
     /// Appends the lists of the static `validators`: one `json_schema_rs::self_validating_types!`
-    /// and one `json_schema_rs::constrained_newtypes!` (`changing_newtypes!` when the types make
-    /// `mutations`), each left out when it has no rows.
+    /// and one `json_schema_rs::constrained_newtypes!`, then one
+    /// `json_schema_rs::newtypes_from_json!` when the types make `mutations` (only a
+    /// `TryFrom<serde_json::Value>` changes a value). A list without rows is left out.
     fn render_lists(&self, out: &mut String, rt: &str, validators: &str, mutations: Mutations) {
-        let Some(ValidatedRows { types, newtypes }) = self.statics.get(validators) else {
+        let Some(ValidatedRows {
+            types,
+            newtypes,
+            newtype_names,
+        }) = self.statics.get(validators)
+        else {
             return;
         };
-        let newtype_list: &str = if mutations.any() {
-            "changing_newtypes"
-        } else {
-            "constrained_newtypes"
-        };
-        for (list, rows) in [("self_validating_types", types), (newtype_list, newtypes)] {
-            if rows.is_empty() {
+        for (list, rows, written) in [
+            ("self_validating_types", types, true),
+            ("constrained_newtypes", newtypes, true),
+            ("newtypes_from_json", newtype_names, mutations.any()),
+        ] {
+            if rows.is_empty() || !written {
                 continue;
             }
             let _ = writeln!(out, "{rt}::{list}!({validators} {{");

@@ -367,9 +367,6 @@ struct Plan {
     /// Per item with an `impl Default` from its schema `default` (`schema_defaults`), the
     /// default as compact JSON.
     defaults: HashMap<TypeId, String>,
-    /// The macro that implements it: `schema_default`, or `changing_schema_default` when the
-    /// types change what they read.
-    default_macro: &'static str,
     /// The settings' derives and attributes for every item (`extra_derives`, `extra_attrs`).
     extra_derives: Vec<String>,
     extra_attrs: Vec<String>,
@@ -476,11 +473,6 @@ impl Plan {
                 .shared_path
                 .clone()
                 .unwrap_or_else(|| "super::shared".to_string()),
-            default_macro: if settings.mutations().any() {
-                "changing_schema_default"
-            } else {
-                "schema_default"
-            },
             header: settings.header.clone(),
             runtime,
             macros,
@@ -3830,15 +3822,13 @@ fn ordered_items(graph: &TypeGraph, plan: &Plan, home: Home) -> Vec<TypeId> {
 }
 
 /// The `impl Default` of item `id` from its schema `default`, when it has one: one
-/// [`json_schema_rs::schema_default!`](crate::schema_default!) line
-/// ([`changing_schema_default!`](crate::changing_schema_default!) when the types change what they
-/// read).
+/// [`json_schema_rs::schema_default!`](crate::schema_default!) line.
 fn push_schema_default(body: &mut String, plan: &Plan, id: TypeId, name: &str) {
     if let Some(json) = plan.defaults.get(&id) {
         let _ = writeln!(
             body,
-            "{}::{}!({name}, {json:?});\n",
-            plan.runtime, plan.default_macro
+            "{}::schema_default!({name}, {json:?});\n",
+            plan.runtime
         );
     }
 }
@@ -18343,7 +18333,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     }
 
     /// With settings that change values, the static says so, embeds the defaults it inserts, and
-    /// the newtypes and `Default` go through the macros that change and that do not.
+    /// gives the newtypes the `TryFrom<serde_json::Value>` that changes a value.
     #[test]
     fn changing_settings_golden() {
         let settings: CodeGenSettings = CodeGenSettings {
@@ -18369,7 +18359,7 @@ use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 #[json_schema(minimum = 1, maximum = 9)]
 pub struct Page1(u8);
 
-json_schema_rs::changing_schema_default!(Page1, "1");
+json_schema_rs::schema_default!(Page1, "1");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Page")]
@@ -18388,14 +18378,18 @@ impl Page0 {
     }
 }
 
-json_schema_rs::changing_schema_default!(Page0, "{\"page\":1}");
+json_schema_rs::schema_default!(Page0, "{\"page\":1}");
 
 json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
     1 => Page0,
 });
 
-json_schema_rs::changing_newtypes!(TYPE_VALIDATORS {
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
     0 => integer Page1(u8),
+});
+
+json_schema_rs::newtypes_from_json!(TYPE_VALIDATORS {
+    0 => Page1,
 });
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(

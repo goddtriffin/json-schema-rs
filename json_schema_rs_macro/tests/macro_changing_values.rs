@@ -1,18 +1,20 @@
 //! Types generated with `coerce_types`, `remove_additional` and `apply_defaults`, each compared
 //! with `CompiledSchema::validate_mut` on the same schema, settings and values: they take the
-//! same values, hold the same result and report the same errors, whichever way they are read.
+//! same values, hold the same result and report the same errors when read through
+//! `TryFrom<serde_json::Value>` or `Validated`. Read through a plain `Deserialize`, they are
+//! compared with the types generated without those settings.
 
 use json_schema_rs::{
     CoerceTypes, CompiledSchema, Registry, RemoveAdditional, Schema, TypeValidationError,
     Validated, ValidationError,
 };
 use json_schema_rs_macro::json_schema_to_rust;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Deserializer, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// What reading a value gives: the changed value, or the validation errors. The errors of a
-/// `Deserialize` are text only, so there is none to compare.
+/// What reading a value gives: the changed value, or the validation errors. The errors of
+/// `Validated` are text only, so there is none to compare.
 type Outcome = Result<Value, Vec<ValidationError>>;
 
 /// How a type reads a value.
@@ -105,34 +107,31 @@ fn validated_text<T: Serialize + TryFrom<Value, Error = TypeValidationError>>(
         .map_err(|_| Vec::new())
 }
 
-/// Reads through the type's own `Deserialize` from a buffered value.
-fn from_value<T: Serialize + DeserializeOwned>(value: &Value) -> Outcome {
-    serde_json::from_value::<T>(value.clone())
-        .map(|read| written(&read))
-        .map_err(|_| Vec::new())
+/// What a plain `from_value` and a plain `from_str` give for each of [`values`]: the value read, or
+/// the text of the error.
+fn plain_reads<T: Serialize + DeserializeOwned>() -> Vec<[Result<Value, String>; 2]> {
+    values()
+        .into_iter()
+        .map(|value| {
+            let text: String = value.to_string();
+            [
+                serde_json::from_value::<T>(value),
+                serde_json::from_str::<T>(&text),
+            ]
+            .map(|read| {
+                read.map(|read| written(&read))
+                    .map_err(|error| error.to_string())
+            })
+        })
+        .collect()
 }
 
-/// Reads through the type's own `Deserialize` from JSON text.
-fn from_text<T: Serialize + DeserializeOwned>(value: &Value) -> Outcome {
-    serde_json::from_str::<T>(&value.to_string())
-        .map(|read| written(&read))
-        .map_err(|_| Vec::new())
-}
-
-/// The ways to read a type that is validated only through `TryFrom<Value>` and `Validated`.
-fn boundary<T: Serialize + TryFrom<Value, Error = TypeValidationError>>() -> Vec<Reader> {
+/// The ways to read a type that change the value.
+fn readers<T: Serialize + TryFrom<Value, Error = TypeValidationError>>() -> Vec<Reader> {
     vec![
         ("TryFrom<Value>", try_from::<T>),
         ("Validated", validated::<T>),
         ("Validated text", validated_text::<T>),
-    ]
-}
-
-/// The ways to read a type whose own `Deserialize` validates.
-fn own<T: Serialize + DeserializeOwned>() -> Vec<Reader> {
-    vec![
-        ("Deserialize", from_value::<T>),
-        ("Deserialize text", from_text::<T>),
     ]
 }
 
@@ -182,13 +181,17 @@ fn differences(schema: &str, readers: &[Reader], all_settings: bool) -> Vec<Stri
     out
 }
 
-/// A test per schema: its type generated with coercion alone and with every setting at its
-/// strongest, both compared with `validate_mut`.
+/// Two tests per schema: its type generated with coercion alone and with every setting at its
+/// strongest, both compared with `validate_mut`, and their plain reads compared with those of the
+/// type generated without the settings.
 macro_rules! compared {
-    ($($(#[$doc:meta])* $name:ident($type:ident, $($entries:ident),+): $schema:literal;)+) => {$(
+    ($($(#[$doc:meta])* $name:ident: $schema:literal;)+) => {$(
         mod $name {
             use super::*;
 
+            mod off {
+                json_schema_rs_macro::json_schema_to_rust!($schema);
+            }
             mod coerced {
                 json_schema_rs_macro::json_schema_to_rust!($schema, coerce_types = Scalars);
             }
@@ -204,9 +207,8 @@ macro_rules! compared {
             $(#[$doc])*
             #[test]
             fn reads_what_validate_mut_leaves() {
-                let coerced: Vec<Reader> =
-                    [$($entries::<coerced::schema_0::$type>()),+].concat();
-                let all: Vec<Reader> = [$($entries::<all::schema_0::$type>()),+].concat();
+                let coerced: Vec<Reader> = readers::<coerced::schema_0::Root>();
+                let all: Vec<Reader> = readers::<all::schema_0::Root>();
                 let expected: Vec<String> = Vec::new();
                 let actual: Vec<String> = [
                     differences($schema, &coerced, false),
@@ -215,27 +217,41 @@ macro_rules! compared {
                 .concat();
                 assert_eq!(expected, actual);
             }
+
+            #[test]
+            fn plain_reads_are_those_without_the_settings() {
+                let off: Vec<[Result<Value, String>; 2]> = plain_reads::<off::schema_0::Root>();
+                let expected: [Vec<[Result<Value, String>; 2]>; 2] = [off.clone(), off];
+                let actual: [Vec<[Result<Value, String>; 2]>; 2] = [
+                    plain_reads::<coerced::schema_0::Root>(),
+                    plain_reads::<all::schema_0::Root>(),
+                ];
+                assert_eq!(expected, actual);
+            }
         }
     )+};
 }
 
 compared! {
-    structs(Root, boundary): r#"{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","maxLength":6,"default":"carrot"},"tags":{"type":"array","items":{"type":"string"},"default":["veg"]}}}"#;
+    structs: r#"{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","maxLength":6,"default":"carrot"},"tags":{"type":"array","items":{"type":"string"},"default":["veg"]}}}"#;
     /// The change happens at the outermost type: a `default` is not filled or coerced by the
     /// types reading it.
-    nested(Root, boundary): r##"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"child":{"$ref":"#/$defs/Node"},"children":{"type":"array","items":{"$ref":"#/$defs/Node"},"default":[]}},"$defs":{"Node":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":["integer","null"]},"note":{"type":"string","default":"n"}}}}}"##;
-    recursive(Root, boundary): r##"{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string"},"child":{"$ref":"#"},"children":{"type":"array","items":{"$ref":"#"}}}}"##;
+    nested: r##"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"child":{"$ref":"#/$defs/Node"},"children":{"type":"array","items":{"$ref":"#/$defs/Node"},"default":[]}},"$defs":{"Node":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":["integer","null"]},"note":{"type":"string","default":"n"}}}}}"##;
+    recursive: r##"{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string"},"child":{"$ref":"#"},"children":{"type":"array","items":{"$ref":"#"}}}}"##;
     /// Members a branch declares stay, and nothing inside a branch changes.
-    union_fields(Root, boundary): r#"{"type":"object","properties":{"id":{"type":"integer"},"choice":{"anyOf":[{"type":"object","required":["size"],"additionalProperties":false,"properties":{"size":{"type":"integer"}}},{"type":"object","additionalProperties":false,"properties":{"size":{"type":"boolean"},"w":{"type":"string","default":"x"}}}]}}}"#;
-    root_any_of(Root, boundary, own): r#"{"type":["object","integer"],"anyOf":[{"type":"object","required":["kind"],"properties":{"kind":{"const":"a"},"size":{"type":"integer"}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"b"},"size":{"type":"string"}}},{"type":"integer"}]}"#;
-    root_one_of(Root, boundary, own): r#"{"type":["string","integer"],"oneOf":[{"type":"integer","minimum":5},{"type":"string","minLength":2}]}"#;
-    integer_newtype(Root, own): r#"{"title":"Root","type":"integer","minimum":1,"maximum":50}"#;
-    string_newtype(Root, own): r#"{"title":"Root","type":"string","minLength":1,"maxLength":3}"#;
-    number_newtype(Root, own): r#"{"title":"Root","type":"number","exclusiveMinimum":0}"#;
-    root_array(Root, boundary): r#"{"title":"Root","type":"array","maxItems":2,"items":{"type":"integer"}}"#;
-    root_map(Root, boundary): r#"{"title":"Root","type":"object","maxProperties":2,"additionalProperties":{"type":["string","array"],"items":{}}}"#;
-    string_enum(Root, boundary): r#"{"title":"Root","type":"string","enum":["7","a","true"]}"#;
-    all_of(Root, boundary): r#"{"allOf":[{"type":"object","required":["id"],"properties":{"id":{"type":["integer","boolean"]}}},{"type":"object","properties":{"id":{"type":["boolean","string"]},"name":{"type":"string","default":"d"}}}],"unevaluatedProperties":false}"#;
+    union_fields: r#"{"type":"object","properties":{"id":{"type":"integer"},"choice":{"anyOf":[{"type":"object","required":["size"],"additionalProperties":false,"properties":{"size":{"type":"integer"}}},{"type":"object","additionalProperties":false,"properties":{"size":{"type":"boolean"},"w":{"type":"string","default":"x"}}}]}}}"#;
+    root_any_of: r#"{"type":["object","integer"],"anyOf":[{"type":"object","required":["kind"],"properties":{"kind":{"const":"a"},"size":{"type":"integer"}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"b"},"size":{"type":"string"}}},{"type":"integer"}]}"#;
+    root_one_of: r#"{"type":["string","integer"],"oneOf":[{"type":"integer","minimum":5},{"type":"string","minLength":2}]}"#;
+    root_type_array: r#"{"title":"Root","type":["integer","boolean","array"],"maxItems":2,"items":{"type":"integer"}}"#;
+    /// Nothing inside a branch changes, though the property holds the branch's newtype.
+    newtype_in_a_branch: r#"{"type":"object","properties":{"id":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},"name":{"type":"string","minLength":1}}}"#;
+    integer_newtype: r#"{"title":"Root","type":"integer","minimum":1,"maximum":50}"#;
+    string_newtype: r#"{"title":"Root","type":"string","minLength":1,"maxLength":3}"#;
+    number_newtype: r#"{"title":"Root","type":"number","exclusiveMinimum":0}"#;
+    root_array: r#"{"title":"Root","type":"array","maxItems":2,"items":{"type":"integer"}}"#;
+    root_map: r#"{"title":"Root","type":"object","maxProperties":2,"additionalProperties":{"type":["string","array"],"items":{}}}"#;
+    string_enum: r#"{"title":"Root","type":"string","enum":["7","a","true"]}"#;
+    all_of: r#"{"allOf":[{"type":"object","required":["id"],"properties":{"id":{"type":["integer","boolean"]}}},{"type":"object","properties":{"id":{"type":["boolean","string"]},"name":{"type":"string","default":"d"}}}],"unevaluatedProperties":false}"#;
 }
 
 mod page {
@@ -251,15 +267,16 @@ mod page {
 }
 use page::schema_0::Root as Page;
 
-/// A plain `Deserialize` validates and changes each newtype by itself, and nothing else.
+/// A plain read of a struct changes neither the struct nor the newtypes it holds.
 #[test]
-fn plain_deserialize_of_a_struct_changes_its_newtypes_alone() {
-    let expected: (bool, bool, bool) = (true, false, false);
-    let actual: (bool, bool, bool) = (
-        serde_json::from_value::<Page>(json!({"page": "2"})).is_ok(),
-        serde_json::from_value::<Page>(json!({"on": "true"})).is_ok(),
-        serde_json::from_value::<Page>(json!({"utm": 1})).is_ok(),
-    );
+fn plain_deserialize_of_a_struct_changes_nothing() {
+    let expected: [bool; 3] = [false; 3];
+    let actual: [bool; 3] = [
+        json!({"page": "2"}),
+        json!({"on": "true"}),
+        json!({"utm": 1}),
+    ]
+    .map(|value| serde_json::from_value::<Page>(value).is_ok());
     assert_eq!(expected, actual);
 }
 
@@ -283,15 +300,86 @@ fn default_holds_what_apply_defaults_inserts() {
     assert_eq!(expected, actual);
 }
 
-/// `""` becomes the `null` the schema allows. Read alone, the property's newtype is the
-/// `integer` beside that `null`, which cannot hold it; the whole object can.
+/// `""` becomes the `null` the schema allows, which the property's `Option` holds.
 #[test]
-fn a_null_from_coercion_needs_the_type_holding_the_option() {
-    let expected: (bool, bool) = (true, false);
-    let actual: (bool, bool) = (
-        Page::try_from(json!({"limit": ""})).is_ok(),
-        serde_json::from_value::<Page>(json!({"limit": ""})).is_ok(),
+fn an_optional_newtype_holds_the_null_of_coercion() {
+    let expected: Value = json!({"limit": null, "page": 1});
+    let actual: Value = serde_json::to_value(Page::try_from(json!({"limit": ""})).expect("page"))
+        .expect("serializes");
+    assert_eq!(expected, actual);
+}
+
+mod offset {
+    use super::json_schema_to_rust;
+
+    json_schema_to_rust!(
+        r#"{"type":"object","properties":{"page":{"type":"integer","minimum":0,"maximum":50}}}"#,
+        coerce_types = Scalars
     );
+}
+
+/// Only `TryFrom` coerces the `null` of an optional integer to 0; a plain read leaves it out.
+#[test]
+fn a_null_is_coerced_by_try_from_and_absent_in_a_plain_read() {
+    use offset::schema_0::Root;
+    let value: Value = json!({"page": null});
+    let expected: (Value, Value) = (json!({}), json!({"page": 0}));
+    let actual: (Value, Value) = (
+        serde_json::to_value(serde_json::from_value::<Root>(value.clone()).expect("plain"))
+            .expect("serializes"),
+        serde_json::to_value(Root::try_from(value).expect("coerced")).expect("serializes"),
+    );
+    assert_eq!(expected, actual);
+}
+
+mod label {
+    use super::json_schema_to_rust;
+
+    json_schema_to_rust!(
+        r#"{"title":"Label","type":"string","minLength":2}"#,
+        apply_defaults = true
+    );
+}
+use label::schema_0::Label;
+
+/// A format that cannot say what comes next (as postcard's): it reads what it is asked for, and
+/// here only a string can be.
+struct NotSelfDescribing(&'static str);
+
+impl<'de> Deserializer<'de> for NotSelfDescribing {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("not self-describing"))
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_str(self.0)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str bytes byte_buf option unit
+        unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+/// A newtype asks its format for the type it wraps, never for any value.
+#[test]
+fn a_newtype_reads_from_a_format_that_is_not_self_describing() {
+    let expected: Result<String, String> = Ok("ab".to_string());
+    let actual: Result<String, String> = Label::deserialize(NotSelfDescribing("ab"))
+        .map(Label::into_inner)
+        .map_err(|error| error.to_string());
+    assert_eq!(expected, actual);
+}
+
+/// The error of a newtype read from text says where it is.
+#[test]
+fn a_newtype_error_in_text_keeps_its_line_and_column() {
+    let error: serde_json::Error =
+        serde_json::from_str::<Vec<Label>>("[\"ab\",\n \"c\"]").expect_err("too short");
+    let expected: (usize, usize) = (2, 5);
+    let actual: (usize, usize) = (error.line(), error.column());
     assert_eq!(expected, actual);
 }
 

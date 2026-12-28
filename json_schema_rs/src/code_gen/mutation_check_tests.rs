@@ -1,9 +1,9 @@
-//! Checks that generated types change a value exactly as [`CompiledSchema::validate_mut`] does
-//! (DESIGN.md, *Changing what a generated type reads*).
+//! Checks that the `TryFrom<serde_json::Value>` of generated types changes a value exactly as
+//! [`CompiledSchema::validate_mut`] does (DESIGN.md, *Changing what a generated type reads*).
 //!
 //! For every input of the official JSON Schema Test Suite and every benchmark fixture, under
 //! several settings, the static of its generated types is built as generated code holds it. The
-//! root type's `deserialize` must give the verdict, the changed value and the errors
+//! root type's `deserialize` (what `TryFrom` calls) must give the verdict, the changed value and the errors
 //! `validate_mut` gives on the same schema, instance and settings; every other type must change
 //! each value as its schemas, compiled from the documents as read, do. A root that only holds
 //! `allOf` or `$ref` validates as the schemas it names, with or without these settings, so its

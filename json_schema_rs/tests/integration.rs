@@ -4372,7 +4372,8 @@ fn main() {
         "changed_before_validating" => {
             // A query string's members, all strings: read into the types the schema asks for, with
             // unknown members dropped and defaults filled in, by the struct as a whole and by a
-            // newtype read alone.
+            // newtype read alone through `TryFrom<Value>` or `Validated`. A plain read of either
+            // changes nothing.
             let code_gen: CodeGenSettings = CodeGenSettings::builder()
                 .coerce_types(json_schema_rs::CoerceTypes::Scalars)
                 .remove_additional(json_schema_rs::RemoveAdditional::Disallowed)
@@ -4384,6 +4385,7 @@ fn main() {
                 &code_gen,
             );
             let main_rs = r#"use compile_test::{Page, Search};
+use json_schema_rs::Validated;
 use serde_json::json;
 
 fn main() {
@@ -4394,17 +4396,22 @@ fn main() {
         json!({"q": "pea", "page": 3, "exact": true, "near": "12"}),
         json!({"q": "veg", "page": 1}),
         true,
-        json!(7),
-        (true, true, true),
+        json!([7, 7]),
+        (true, true, true, true, true),
     );
     let actual = (
         serde_json::to_value(&search).unwrap(),
         serde_json::to_value(&defaults).unwrap(),
         defaults == Search::default(),
-        serde_json::to_value(serde_json::from_str::<Page>("\"7\"").unwrap()).unwrap(),
+        json!([
+            Page::try_from(json!("7")).unwrap(),
+            serde_json::from_str::<Validated<Page>>("\"7\"").unwrap(),
+        ]),
         (
             Search::try_from(json!({"q": "pea", "page": "0"})).is_err(),
-            serde_json::from_str::<Page>("\"x\"").is_err(),
+            serde_json::from_str::<Page>("\"7\"").is_err(),
+            serde_json::from_value::<Search>(json!({"q": "pea", "page": "3"})).is_err(),
+            Page::try_from(json!("x")).is_err(),
             Page::try_from(100).is_err(),
         ),
     );

@@ -47,7 +47,6 @@ pub use error::{
     ValidationErrorKind, ValidationResult,
 };
 pub use eval::ErrorIter;
-pub(crate) use generated::read_trusted;
 pub use generated::{
     EmbeddedDocument, EmbeddedDocumentError, EmbeddedDocumentKind, EmbeddedSchemaError,
     NewtypeValue, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,

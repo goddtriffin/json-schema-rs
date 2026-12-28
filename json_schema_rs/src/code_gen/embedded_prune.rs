@@ -10,7 +10,8 @@
 //! JSON Pointer (and with it every error location) stays the same; an array element is replaced
 //! by `{}`, never removed. The pruned documents compile to the same validator as the documents
 //! read, by construction. Types that insert defaults (`CodeGenSettings::apply_defaults`) read
-//! `default` too, so it then stays at each compiled position. The suite-wide tests in `embedding_check_tests` check it.
+//! `default` too, so it then stays at each compiled position. The suite-wide tests in
+//! `embedding_check_tests` check it.
 
 use crate::json_schema::{Dialect, SpecVersion};
 use serde_json::{Map, Value};
