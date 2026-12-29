@@ -2096,6 +2096,23 @@ const APPLICATORS_NOT_EVALUATED: &[(&str, &str)] = &[
         "conditions",
         r#"{"type":"object","if":true,"then":{"properties":{"a":{"type":"string"}}}}"#,
     ),
+    (
+        "else",
+        r#"{"type":"object","if":false,"else":{"properties":{"a":{"type":"string"}}}}"#,
+    ),
+    (
+        "dependent_schemas",
+        r#"{"type":"object","dependentSchemas":{"a":false}}"#,
+    ),
+    (
+        "unevaluated_properties",
+        r#"{"type":"object","unevaluatedProperties":false}"#,
+    ),
+    (
+        "unevaluated_items",
+        r#"{"type":"array","unevaluatedItems":false}"#,
+    ),
+    ("disallow", r#"{"disallow":["integer"]}"#),
 ];
 
 /// Schemas made of assertions, two beside applicators, for a dialect without the validation
@@ -2121,6 +2138,11 @@ const ASSERTIONS_NOT_EVALUATED: &[(&str, &str)] = &[
         "nullable",
         r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#,
     ),
+    ("min_properties", r#"{"minProperties":1}"#),
+    ("dependent_required", r#"{"dependentRequired":{"a":["b"]}}"#),
+    ("min_contains", r#"{"contains":true,"minContains":2}"#),
+    ("max_contains", r#"{"contains":true,"maxContains":1}"#),
+    ("divisible_by", r#"{"divisibleBy":2}"#),
 ];
 
 /// The `main.rs` of [`vocabularies_not_evaluated`]: each value breaks a keyword its dialect does
@@ -2157,6 +2179,16 @@ fn main() {
         ("max_properties", json!({"a": 1})),
         ("required_beside_properties", json!({})),
         ("nullable", json!("a")),
+        ("else", json!({"a": 1})),
+        ("dependent_schemas", json!({"a": 1})),
+        ("unevaluated_properties", json!({"a": 1})),
+        ("unevaluated_items", json!([1])),
+        ("disallow", json!(1)),
+        ("min_properties", json!({})),
+        ("dependent_required", json!({"a": 1})),
+        ("min_contains", json!([1])),
+        ("max_contains", json!([1, 2])),
+        ("divisible_by", json!(1)),
     ];
     let mut actual: Vec<&str> = cases
         .into_iter()

@@ -34,9 +34,9 @@ pub use json_schema::{
     JsonSchema, Schema, SchemaRef, schema_value_from_slice, schema_value_from_str, skip_bom,
     skip_bom_bytes,
 };
-pub(crate) use keyword_value::ValueShape;
 #[cfg(feature = "codegen")]
-pub(crate) use keyword_value::vocabulary_read;
+pub(crate) use keyword_value::evaluated;
+pub(crate) use keyword_value::{ValueShape, vocabulary_read};
 pub use openapi::OpenApiSource;
 pub(crate) use openapi::{OpenApiKeywords, SchemaObjects, enum_allows_null, schema_objects};
 #[cfg(feature = "async")]

@@ -10,7 +10,7 @@
 //! that shapes a type has to ask.
 
 use crate::json_schema::{
-    Dialect, FormatMode, JsonSchema, RefSiblings, Schema, TypeSet, VocabularyKind, vocabulary_read,
+    Dialect, FormatMode, JsonSchema, RefSiblings, Schema, TypeSet, VocabularyKind, evaluated,
 };
 use serde_json::{Number, Value};
 use std::collections::BTreeMap;
@@ -230,18 +230,10 @@ impl<'r> Keywords<'r> {
     /// Whether the dialect evaluates `keyword`, one the model keeps raw: it defines the keyword,
     /// and the vocabulary that holds it is read.
     fn evaluates(&self, keyword: &str) -> bool {
-        if !self.siblings || !self.defines(keyword) {
-            return false;
-        }
-        let vocabulary: VocabularyKind = match keyword {
-            "minProperties" | "maxProperties" | "minContains" | "maxContains"
-            | "dependentRequired" | "divisibleBy" => VocabularyKind::Validation,
-            "patternProperties" | "propertyNames" | "dependentSchemas" | "dependencies"
-            | "contains" | "not" | "disallow" | "if" | "then" | "else" | "prefixItems"
-            | "additionalItems" | "items" => VocabularyKind::Applicator,
-            "unevaluatedProperties" | "unevaluatedItems" => VocabularyKind::Unevaluated,
-            _ => return true,
-        };
-        vocabulary_read(self.dialect, vocabulary)
+        self.siblings
+            && self
+                .dialect
+                .keyword(keyword)
+                .is_some_and(|keyword| evaluated(keyword, self.dialect))
     }
 }

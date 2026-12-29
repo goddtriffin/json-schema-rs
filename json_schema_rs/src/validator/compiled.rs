@@ -25,7 +25,7 @@ use crate::json_schema::draft3;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, JsonSchema, JsonType,
     Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef, Scope, SpecVersion,
-    TypeSet, UnknownFormats, ValueShape, VocabularyKind,
+    TypeSet, UnknownFormats, ValueShape, VocabularyKind, vocabulary_read,
 };
 use crate::number;
 use crate::shown::escaped;
@@ -1975,18 +1975,10 @@ struct DialectFacts {
 
 impl DialectFacts {
     fn of(dialect: Dialect) -> DialectFacts {
-        let applicators: bool = dialect.vocabulary_active(VocabularyKind::Applicator);
-        // Drafts without vocabularies keep `unevaluated*` with the applicators.
-        let unevaluated: bool = dialect.vocabulary_active(VocabularyKind::Unevaluated)
-            || (applicators
-                && !dialect
-                    .vocabularies()
-                    .iter()
-                    .any(|v| VocabularyKind::from_uri(v.uri) == Some(VocabularyKind::Unevaluated)));
         DialectFacts {
-            applicators,
+            applicators: dialect.vocabulary_active(VocabularyKind::Applicator),
             assertions: dialect.vocabulary_active(VocabularyKind::Validation),
-            unevaluated,
+            unevaluated: vocabulary_read(dialect, VocabularyKind::Unevaluated),
             tuple_items: dialect.keyword("prefixItems").is_none(),
         }
     }

@@ -3675,9 +3675,10 @@ the competitor survey: `research/synthesis.md` §12–§18.
 - **Only evaluated keywords shape a type.** The builder reads a schema only through `Keywords`
   (`type_graph/keywords.rs`), which hides what the validator does not evaluate there: `$ref` siblings a draft
   ignores, keywords the draft does not define, and the applicator or validation keywords of a dialect without
-  that vocabulary. A type built from a hidden keyword would reject what the schema accepts: without the
-  applicator vocabulary `properties` and `allOf` give any value, not a struct. This holds the same for a root and
-  for a schema another names, since the dialect is read per schema. A `$defs` entry is still emitted, as any
+  that vocabulary. Which vocabulary a keyword needs is the owner in its [keyword-value](#keyword-values) entry, so a
+  new keyword cannot be forgotten here. A type built from a hidden keyword would reject what the schema accepts:
+  without the applicator vocabulary `properties` and `allOf` give any value, not a struct. This holds the same for a
+  root and for a schema another names, since the dialect is read per schema. A `$defs` entry is still emitted, as any
   value when no keyword of it counts. One view, not a check at each use: a forgotten check is invisible until a
   schema with an unusual dialect meets it.
 - **Boolean schemas are conjunctions too.** A `true` root is the empty conjunction (any value); `false` is an
