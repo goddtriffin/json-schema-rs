@@ -3993,6 +3993,13 @@ on traversal order.
   definition (`"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}`, or a branch of a union
   definition carrying the definition's properties) is another type: it is named by what holds it (`Owner`, or
   the branch label `XB`), not by its first `$ref`, and its own children are qualified by that name.
+- **A definition nothing refers to is still named after its key.** Such a conjunction
+  (`"B": {"allOf": [{"$ref": "#/$defs/A"}, {"required": ["b"]}]}`) has no holder to name it, so its key is a spare
+  proposal, taken only when no other tier has one (`NameTier::SpareDefinition`): referred to by a property `owner` it
+  stays `Owner`. Once taken, the key counts as any `$defs` key does, in clashes and as the prefix of its children. The
+  items of an array definition get the singular of its key the same way (`Tags` → `Tag`,
+  `NameTier::SpareItem`), but yield to every key: beside a definition `Tag` they are `TagsTag`. Why spare tiers and
+  not the key's own tier: that would rename the type of every such definition that is referred to.
 - **A schema's root union takes the root's name without a suffix** (`Root`, the title, or `root_name`:
   `{"title": "Config", "oneOf": [...]}` is `Config`), unless another item wants that name (a `$defs/Root`, a
   property `config`): then it keeps the suffix (`RootOneOf`). Other unions not named by a `$defs` key take

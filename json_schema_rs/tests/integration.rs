@@ -1819,6 +1819,7 @@ const SCENARIOS: &[&str] = &[
     "denied_keys_beside_typed_keys",
     "root_dynamic_scope",
     "types_inferred_without_type",
+    "unreferenced_definitions",
     "ignored_keywords",
     "vocabularies_not_evaluated",
     "schemas_below_an_unknown_keyword",
@@ -2623,6 +2624,27 @@ fn main() {
 }
 "##;
     (lib_rs, files, main_rs)
+}
+
+/// Definitions nothing refers to, whose conjunctions are not only their own: the types are named
+/// after the keys.
+fn unreferenced_definitions(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let lib_rs: Vec<u8> = generate_single(
+        r##"{"$defs":{"A":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"B":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}},"required":["b"]}]},"Tags":{"type":"array","items":{"type":"object","properties":{"t":{"type":"integer"}},"required":["t"]}}}}"##,
+        default_code_gen,
+    );
+    let main_rs = r#"use compile_test::{B, Tag};
+use serde_json::{Value, json};
+
+fn main() {
+    let b: B = serde_json::from_value(json!({"id": "x", "b": 1})).unwrap();
+    let tags: Vec<Tag> = vec![Tag { t: 1, additional: Default::default() }];
+    let expected: (Value, Value) = (json!({"id": "x", "b": 1}), json!([{"t": 1}]));
+    let actual: (Value, Value) = (serde_json::to_value(&b).unwrap(), serde_json::to_value(&tags).unwrap());
+    assert_eq!(expected, actual);
+}
+"#;
+    (lib_rs, vec![], main_rs)
 }
 
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
@@ -6819,6 +6841,7 @@ fn main() {
         "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
         "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
         "types_inferred_without_type" => types_inferred_without_type(default_code_gen),
+        "unreferenced_definitions" => unreferenced_definitions(default_code_gen),
         "schemas_below_an_unknown_keyword" => schemas_below_an_unknown_keyword(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };

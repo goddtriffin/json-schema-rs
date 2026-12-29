@@ -315,6 +315,35 @@ struct Context {
     /// The `$defs` / `definitions` key of the node's conjunction when it is that definition's
     /// own (see [`Builder::own_definition`]); set by [`Builder::request`] for the node it builds.
     definition: Option<String>,
+    /// What names the node when nothing else does: the `$defs` / `definitions` key it is
+    /// requested as, or for the items of such a definition, the key's singular.
+    spare: Option<Spare>,
+}
+
+/// A name taken only by a node with no other (see [`Context::spare`]).
+#[derive(Debug, Clone)]
+struct Spare {
+    /// [`NameTier::SpareDefinition`] or [`NameTier::SpareItem`].
+    tier: NameTier,
+    text: String,
+}
+
+impl Context {
+    /// The `$defs` / `definitions` key the node is named by, or is when nothing else names it.
+    fn definition_key(&self) -> Option<Spare> {
+        self.definition
+            .clone()
+            .map(|text| Spare {
+                tier: NameTier::SpareDefinition,
+                text,
+            })
+            .or_else(|| self.spare.clone())
+    }
+
+    /// The text of [`Context::spare`].
+    fn spare_text(&self) -> Option<String> {
+        self.spare.as_ref().map(|spare| spare.text.clone())
+    }
 }
 
 /// Subschemas the typed model keeps raw that codegen types (`then`, `else` and the values of
@@ -908,6 +937,7 @@ impl<'r> Builder<'_, 'r> {
                 parent: None,
                 is_root: true,
                 definition: None,
+                spare: None,
             },
         )?;
         let mut definitions: Vec<(String, TypeId)> = Vec::new();
@@ -937,6 +967,10 @@ impl<'r> Builder<'_, 'r> {
                         parent: None,
                         is_root: false,
                         definition: None,
+                        spare: Some(Spare {
+                            tier: NameTier::SpareDefinition,
+                            text: key.clone(),
+                        }),
                     },
                 )?;
                 definitions.push((key.clone(), id));
@@ -1332,6 +1366,14 @@ impl<'r> Builder<'_, 'r> {
                 tier,
                 origin: origin.clone(),
                 text: key.clone(),
+                qualifier: context.parent.clone(),
+            });
+        }
+        if let Some(ref spare) = context.spare {
+            self.graph.proposals[id.index()].push(NameProposal {
+                tier: spare.tier,
+                origin: origin.clone(),
+                text: spare.text.clone(),
                 qualifier: context.parent.clone(),
             });
         }
@@ -2444,6 +2486,7 @@ impl<'r> Builder<'_, 'r> {
                             parent: context.parent.clone(),
                             is_root: false,
                             definition: None,
+                            spare: None,
                         },
                     )?
                 }
@@ -2585,6 +2628,7 @@ impl<'r> Builder<'_, 'r> {
         } else {
             let conjuncts: Vec<Conjunct<'r>> = facts.items.clone();
             let pointer: String = conjuncts[0].pointer.clone();
+            let key: Option<Spare> = context.definition_key();
             self.request(
                 Request {
                     conjuncts,
@@ -2594,9 +2638,16 @@ impl<'r> Builder<'_, 'r> {
                     schema_index: self.schema_index,
                     origin: pointer,
                     key_name: context.key_name.as_deref().map(singular),
-                    parent: context.parent.clone(),
+                    parent: context
+                        .parent
+                        .clone()
+                        .or_else(|| key.as_ref().map(|key| key.text.clone())),
                     is_root: false,
                     definition: None,
+                    spare: key.map(|key| Spare {
+                        tier: NameTier::SpareItem,
+                        text: singular(&key.text),
+                    }),
                 },
             )?
         };
@@ -2700,6 +2751,7 @@ impl<'r> Builder<'_, 'r> {
                 parent: None,
                 is_root: false,
                 definition: None,
+                spare: None,
             },
         )?;
         object.deny_unknown = false;
@@ -2863,6 +2915,7 @@ impl<'r> Builder<'_, 'r> {
                         parent: Some(parent.clone()),
                         is_root: false,
                         definition: None,
+                        spare: None,
                     },
                 )?
             };
@@ -2902,6 +2955,7 @@ impl<'r> Builder<'_, 'r> {
                         parent: context.parent.clone(),
                         is_root: false,
                         definition: None,
+                        spare: None,
                     },
                 )?)
             } else {
@@ -3067,6 +3121,7 @@ impl<'r> Builder<'_, 'r> {
                     parent: context.parent.clone(),
                     is_root: context.is_root,
                     definition: None,
+                    spare: context.definition_key(),
                 },
             )?;
             if self.settings.self_validating
@@ -3236,6 +3291,7 @@ impl<'r> Builder<'_, 'r> {
                         parent: Some(parent.clone()),
                         is_root: false,
                         definition: None,
+                        spare: None,
                     },
                 );
                 variants.push(Variant {
@@ -3284,6 +3340,7 @@ impl<'r> Builder<'_, 'r> {
                     parent: Some(parent.clone()),
                     is_root: false,
                     definition: None,
+                    spare: None,
                 },
             )?;
             let (tag_values, tag_default): (Vec<String>, bool) = DiscriminatorTags::of(tags, i);
@@ -3537,6 +3594,7 @@ impl<'r> Builder<'_, 'r> {
                 parent: context.parent.clone(),
                 is_root: context.is_root,
                 definition: None,
+                spare: context.definition_key(),
             },
         )?;
         Ok(id)
@@ -3624,8 +3682,8 @@ fn both_patterns(a: &str, b: &str) -> String {
 }
 
 /// The text a node's derived names (union variants, map values) start from: the key it is
-/// reached under, else its `$defs` key, else its title, else `Root`. A root named by
-/// `root_name` takes that name first.
+/// reached under, else its `$defs` key, else its title, else its spare name ([`Context::spare`]),
+/// else `Root`. A root named by `root_name` takes that name first.
 fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> String {
     root_name
         .filter(|_| context.is_root)
@@ -3637,6 +3695,7 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
                 .into_iter()
                 .find_map(|c| non_empty(c.schema.title.as_deref()))
         })
+        .or_else(|| context.spare_text())
         .unwrap_or_else(|| "Root".to_string())
 }
 
@@ -3778,7 +3837,7 @@ fn singular(key: &str) -> String {
 /// [`NameProposal::qualifier`]): its own name's proposals in [`NameTier`] order. That is the
 /// `$defs` key, then the title, then the key it is reached under; with
 /// [`ModelNameSource::PropertyKeyFirst`], the `$defs` key, then the key, then `Root` for a root,
-/// then the title.
+/// then the title. A type with none of them takes its spare name ([`Context::spare`]).
 fn parent_name(flat: &Flat<'_>, context: &Context, settings: &CodeGenSettings) -> String {
     let definition = || context.definition.clone();
     let title = || {
@@ -3796,6 +3855,7 @@ fn parent_name(flat: &Flat<'_>, context: &Context, settings: &CodeGenSettings) -
             .or_else(|| context.is_root.then(|| "Root".to_string()))
             .or_else(title),
     }
+    .or_else(|| context.spare_text())
     .unwrap_or_else(|| "Root".to_string())
 }
 

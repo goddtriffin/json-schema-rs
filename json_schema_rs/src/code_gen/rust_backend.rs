@@ -924,7 +924,7 @@ fn cede_default_root_names(
                     .iter()
                     .enumerate()
                     .any(|(other, (proposal, _, _))| {
-                        proposal.tier == NameTier::Definition
+                        proposal.tier.is_definition_key()
                             && wanted[other].0 == wanted[root].0
                             && clash(wanted[root].1, wanted[other].1)
                     })
@@ -1041,7 +1041,7 @@ fn item_base_name(proposal: &NameProposal) -> String {
 /// drops it unless another item wants the bare name ([`keep_root_union_suffixes`]).
 fn union_suffix(graph: &TypeGraph, id: TypeId, proposal: &NameProposal) -> Option<&'static str> {
     match (graph.node(id), proposal.tier) {
-        (_, NameTier::Given | NameTier::Definition) => None,
+        (_, NameTier::Given | NameTier::Definition | NameTier::SpareDefinition) => None,
         (TypeNode::Union(u), _) => match u.kind {
             UnionKind::AnyOf => Some("AnyOf"),
             UnionKind::OneOf => Some("OneOf"),
@@ -1065,7 +1065,7 @@ impl KeepRank {
     fn of(tier: NameTier) -> KeepRank {
         match tier {
             NameTier::Given => KeepRank::Given,
-            NameTier::Definition => KeepRank::Definition,
+            NameTier::Definition | NameTier::SpareDefinition => KeepRank::Definition,
             _ => KeepRank::Derived,
         }
     }
@@ -1101,7 +1101,7 @@ fn qualify_collisions<K>(
         if !collides[i] && !RESERVED_NAMES.contains(&base.as_str()) {
             continue;
         }
-        if candidates[i].0.tier == NameTier::Definition
+        if candidates[i].0.tier.is_definition_key()
             && written[base.as_str()] == 1
             && !RESERVED_NAMES.contains(&base.as_str())
         {
@@ -21815,6 +21815,125 @@ pub type Root = serde_json::Value;
                 "type": "object",
                 "properties": {"owner": {"allOf": [{"$ref": "#/definitions/Person"}, {"required": ["id"]}]}},
                 "definitions": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The names of a schema whose definitions are `definitions` beside `A`, an object, and that
+    /// refers to none of them.
+    fn unreferenced_names(definitions: &serde_json::Value) -> Vec<String> {
+        let mut schema: serde_json::Value = serde_json::json!({"$defs": {
+            "A": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        }});
+        for (key, definition) in definitions.as_object().unwrap() {
+            schema["$defs"][key] = definition.clone();
+        }
+        names_and_variants(&schema, &default_settings())
+    }
+
+    #[test]
+    fn unreferenced_definition_is_named_after_its_key_in_every_form() {
+        let b: serde_json::Value =
+            serde_json::json!({"properties": {"b": {"type": "integer"}}, "required": ["b"]});
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "B::A(A)", "B::B(BB)", "BB", "Root"]),
+            strings(&["A", "B", "B::A(A)", "B::B(BB)", "BB", "Root"]),
+            strings(&[
+                "A",
+                "B",
+                "B::B(BB)",
+                "B::BVariant0(BVariant0)",
+                "BB",
+                "BVariant0",
+                "Root",
+            ]),
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "Root"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"allOf": [{"$ref": "#/$defs/A"}, b]}),
+            serde_json::json!({"$ref": "#/$defs/A", "required": ["c"], "properties": {"c": {}}}),
+            serde_json::json!({"allOf": [b, {"properties": {"c": {"type": "string"}}}]}),
+            serde_json::json!({"anyOf": [{"$ref": "#/$defs/A"}, b]}),
+            serde_json::json!({"oneOf": [{"$ref": "#/$defs/A"}, b]}),
+            serde_json::json!({"allOf": [{"anyOf": [{"$ref": "#/$defs/A"}, b]}, {"properties": {"c": {}}}]}),
+            serde_json::json!({"anyOf": [{"allOf": [{"$ref": "#/$defs/A"}, b]}, {"type": "null"}]}),
+            serde_json::json!({"enum": ["x", "y"]}),
+        ]
+        .into_iter()
+        .map(|definition| unreferenced_names(&serde_json::json!({"B": definition})))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unreferenced_array_definition_names_its_items_after_the_singular_of_its_key() {
+        let item: serde_json::Value =
+            serde_json::json!({"type": "object", "properties": {"t": {}}});
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["A", "Root", "Tag"]),
+            strings(&["A", "Root", "Tag", "TagsTag"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"Tags": {"type": "array", "items": item}}),
+            serde_json::json!({
+                "Tags": {"type": "array", "items": item},
+                "Tag": {"type": "object", "properties": {"u": {}}}
+            }),
+        ]
+        .iter()
+        .map(unreferenced_names)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// As the keys of any other definitions that differ only in case.
+    #[test]
+    fn unreferenced_definitions_whose_keys_give_one_name_are_numbered() {
+        let conjunction = |key: &str| -> serde_json::Value {
+            serde_json::json!({"allOf": [{"$ref": "#/$defs/A"}, {"required": [key], "properties": {key: {}}}]})
+        };
+        let expected: Vec<String> = strings(&["A", "BX0", "BX1", "Root"]);
+        let actual: Vec<String> = unreferenced_names(
+            &serde_json::json!({"b_x": conjunction("p"), "B-x": conjunction("q")}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unreferenced_definition_keeps_its_key_over_a_property() {
+        let expected: Vec<String> = strings(&["B", "Person", "Root", "RootB"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {"b": {"type": "object", "properties": {"n": {"type": "integer"}}}},
+                "definitions": {
+                    "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "B": {"allOf": [{"$ref": "#/definitions/Person"}, {"required": ["id"]}]}
+                }
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_definition_a_property_refers_to_is_named_after_the_property() {
+        let expected: Vec<String> = strings(&["Owner", "Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"$ref": "#/$defs/B"}},
+                "$defs": {
+                    "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "B": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}
+                }
             }),
             &default_settings(),
         );
