@@ -209,10 +209,8 @@ pub(crate) struct Variant {
     pub(crate) is_ref: bool,
     /// When the variant stands for several branches (string `enum` / `const` branches merged
     /// into one enum), each branch's validation target, in branch order; when it stands for the
-    /// union's own conjunction without the union (`Builder::kept_branches`), the union's target;
-    /// when its type holds schemas only for their loop, the target without them
-    /// (`Builder::variant_target`). Empty for any other variant, which validates at its type's
-    /// target.
+    /// union's own conjunction without the union (`Builder::loop_union`), the union's target.
+    /// Empty for any other variant, which validates at its type's target.
     pub(crate) branches: Vec<Option<ValidationTarget>>,
     /// The `discriminator` values that select this variant (under
     /// [`Discriminators::Tagged`](crate::Discriminators::Tagged), when the union has a

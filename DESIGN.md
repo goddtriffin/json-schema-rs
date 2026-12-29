@@ -3710,14 +3710,21 @@ of them. The builder finds the loops as the strongly connected components of the
 `$ref`, `allOf`, `anyOf` and `oneOf` (`type_graph/loops.rs`; a property, an item, `not`, `if` or `dependentSchemas`
 is not a step, since a union there shapes another type or none).
 
-**Rule.** A union with a branch that leads back to its owner is *answered* when one of its branches is in the
-conjunction, or the same union was distributed into it before. An answered union adds only the branches that add
-something to the type:
+**Rule.** The branches of a union with a branch that leads back to its owner are first read through the unions
+inside them: a branch on the loop that is only a union (besides a `type` and annotations), written in place or
+named by a `$ref`, stands for its own branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as
+`{"$ref": X}` is; left whole, the wrapper is a schema of its own that no conjunction holds, and every set of
+wrappers gets a type.
+
+The union is *answered* when one of these branches is in the conjunction, or the same union was distributed into it
+before. An answered union adds only the branches that add something to the type:
 
 - a branch that leaves the loop;
 - a branch on the loop through which a value can be valid without returning to a schema of the conjunction, and that
-  no union distributed before offered (that union has a variant for it). When that leaves no branch, the offered
-  ones with the shortest way off the loop, so the way out stays typed.
+  no union distributed before offered (that union has a variant for it);
+- when the conjunction holds no branch that leaves the loop yet, those by which the loop's other schemas leave it
+  (the schemas in the conjunction, and those with a way out). The last variant takes the values that leave there,
+  before a union further out is asked, and would leave their properties untyped.
 
 With none to add, the conjunction is one struct: a child holds the base's properties and its own. Otherwise the
 variants are those branches, then the conjunction without the union, which reads every value the others do not take.
@@ -3726,18 +3733,24 @@ variants are those branches, then the conjunction without the union, which reads
 |------|-------|
 | a base and n children that name it | n + 1, and one per child definition when self-validating |
 | n definitions that each name all the others | one struct per pair, one union per definition |
+| the same, each reference inside a union with `null` | the same |
+| the same, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
 
 - **Sound for `anyOf` and `oneOf` alike.** A type may read more than its schema accepts, never less, and the verdict
   is the validator's, which still applies the whole keyword (`oneOf`'s exactly one included). Leaving out a branch
   only leaves out properties: a value that has them keeps them as unknown keys, as a value of two `anyOf` branches
-  keeps those of the branch not taken. The last variant also accepts what the others do, so the union is written as
-  an `anyOf`, and it has no discriminator tags; the tags on the union that is distributed first are unaffected.
+  keeps those of the branch not taken. The last variant also accepts what the others do, and branches read through a
+  union inside a `oneOf` can overlap, so such a union is written as an `anyOf`, and it has no discriminator tags;
+  the tags on the union that is distributed first are unaffected.
 - **Independent of order.** A union is answered by what the conjunction holds, and all unions of a conjunction are
-  decided at once, round by round. The branches kept stay in schema order.
-- **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown.
-  The number of types stays exponential where the combinations are real: a loop with exponentially many paths on
-  which no schema names an earlier one, and definitions that name only later ones (no loop). Every combination is
-  then a set of typed properties that a value can have.
+  decided at once, round by round. The branches kept stay in schema order, those of other schemas after them, then
+  what adds nothing: the conjunction without the union, or a branch that is the union's owner again.
+- **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown,
+  and a value that holds through several branches keeps the properties of the first variant that takes it, as in any
+  `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like any
+  other of the loop. The number of types stays exponential where the combinations are real: a loop with
+  exponentially many paths on which no schema names an earlier one, and definitions that name only later ones (no
+  loop). Every combination is then a set of typed properties that a value can have.
 - Rejected: `serde_json::Value` for a branch that leads back (small loops lose their typed variants); a limit on
   the number of types; answering a union by any branch in the conjunction without a loop, which changes types that
   are small and exact.

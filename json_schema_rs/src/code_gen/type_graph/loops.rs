@@ -8,6 +8,7 @@
 use super::keywords::Keywords;
 use crate::json_schema::{JsonSchema, Registry, Schema, SchemaRef, Scope};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// A schema object and the scope it is evaluated in (inside its own `$id`).
 type Located<'r> = (&'r JsonSchema, Scope);
@@ -18,6 +19,8 @@ pub(super) struct Loops {
     /// Schema address → index in `loops`.
     of: HashMap<usize, usize>,
     loops: Vec<Vec<Member>>,
+    /// Loop and the schemas of it that are held → [`Loops::ways_out`].
+    ways_out: HashMap<(usize, Vec<usize>), Rc<HashSet<usize>>>,
 }
 
 /// A schema on a loop, and what it needs of the loop's other schemas to accept a value.
@@ -62,7 +65,12 @@ impl Loops {
         self.of(owner, registry) == self.of(branch, registry)
     }
 
-    fn of<'r>(&mut self, schema: Located<'r>, registry: &'r Registry<'r>) -> Option<usize> {
+    /// The loop `schema` is on.
+    pub(super) fn of<'r>(
+        &mut self,
+        schema: Located<'r>,
+        registry: &'r Registry<'r>,
+    ) -> Option<usize> {
         let key: usize = address(schema.0);
         if !self.of.contains_key(&key) {
             self.explore(schema, registry);
@@ -70,57 +78,31 @@ impl Loops {
         self.of.get(&key).copied()
     }
 
-    /// The schemas on `owner`'s loop that can accept a value without the schemas `held`, each
-    /// with the number of steps its shortest way off the loop takes. Evaluation that returns to
-    /// a schema at the same value never ends, so a schema without a way accepts nothing there.
-    /// Linear in the size of the loop.
+    /// The schemas on `owner`'s loop that can accept a value without the schemas `held`.
+    /// Evaluation that returns to a schema at the same value never ends, so a schema without a
+    /// way out accepts nothing there. Linear in the size of the loop, once per set of its schemas
+    /// that are held.
     pub(super) fn ways_out<'r>(
         &mut self,
         owner: Located<'r>,
         held: &HashSet<usize>,
         registry: &'r Registry<'r>,
-    ) -> HashMap<usize, usize> {
-        let mut steps: HashMap<usize, usize> = HashMap::new();
+    ) -> Rc<HashSet<usize>> {
         let Some(index) = self.of(owner, registry) else {
-            return steps;
+            return Rc::default();
         };
+        let mut held: Vec<usize> = held
+            .iter()
+            .copied()
+            .filter(|schema| self.of.get(schema) == Some(&index))
+            .collect();
+        held.sort_unstable();
         let members: &[Member] = &self.loops[index];
-        // Schema → the needs it answers, each as (member, need).
-        let mut answers: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        let mut open: Vec<Vec<bool>> = Vec::with_capacity(members.len());
-        let mut left: Vec<usize> = Vec::with_capacity(members.len());
-        let mut round: Vec<usize> = Vec::new();
-        for (m, member) in members.iter().enumerate() {
-            for (n, need) in member.needs.iter().enumerate() {
-                for schema in need {
-                    answers.entry(*schema).or_default().push((m, n));
-                }
-            }
-            open.push(vec![true; member.needs.len()]);
-            left.push(member.needs.len());
-            if member.needs.is_empty() && !held.contains(&member.address) {
-                round.push(member.address);
-            }
-        }
-        let mut step: usize = 0;
-        while !round.is_empty() {
-            let mut next: Vec<usize> = Vec::new();
-            for schema in round {
-                steps.insert(schema, step);
-                for &(m, n) in answers.get(&schema).into_iter().flatten() {
-                    if !std::mem::replace(&mut open[m][n], false) {
-                        continue;
-                    }
-                    left[m] -= 1;
-                    if left[m] == 0 && !held.contains(&members[m].address) {
-                        next.push(members[m].address);
-                    }
-                }
-            }
-            round = next;
-            step += 1;
-        }
-        steps
+        Rc::clone(
+            self.ways_out
+                .entry((index, held))
+                .or_insert_with_key(|(_, held)| Rc::new(find_ways_out(members, held))),
+        )
     }
 
     /// Finds the loop of every schema `start` leads to in place that is not known yet: Tarjan's
@@ -212,6 +194,41 @@ impl Loops {
             .collect();
         self.loops.push(loop_members);
     }
+}
+
+/// [`Loops::ways_out`] of a loop, with `held` in order.
+fn find_ways_out(members: &[Member], held: &[usize]) -> HashSet<usize> {
+    let is_held = |schema: usize| held.binary_search(&schema).is_ok();
+    let mut out: HashSet<usize> = HashSet::new();
+    // Schema → the needs it answers, each as (member, need).
+    let mut answers: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut open: Vec<Vec<bool>> = Vec::with_capacity(members.len());
+    let mut left: Vec<usize> = Vec::with_capacity(members.len());
+    let mut found: Vec<usize> = Vec::new();
+    for (m, member) in members.iter().enumerate() {
+        for (n, need) in member.needs.iter().enumerate() {
+            for schema in need {
+                answers.entry(*schema).or_default().push((m, n));
+            }
+        }
+        open.push(vec![true; member.needs.len()]);
+        left.push(member.needs.len());
+        if member.needs.is_empty() && !is_held(member.address) {
+            found.push(member.address);
+        }
+    }
+    while let Some(schema) = found.pop() {
+        out.insert(schema);
+        for &(m, n) in answers.get(&schema).into_iter().flatten() {
+            if std::mem::replace(&mut open[m][n], false) {
+                left[m] -= 1;
+                if left[m] == 0 && !is_held(members[m].address) {
+                    found.push(members[m].address);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl<'r> Applied<'r> {
@@ -360,9 +377,112 @@ mod tests {
             "required": ["leaf"]
         });
         let expected: Vec<(usize, usize, usize)> =
-            vec![(3, 21, 15), (4, 38, 26), (8, 156, 100), (16, 632, 392)];
+            vec![(3, 18, 15), (4, 32, 26), (8, 128, 100), (16, 512, 392)];
         let actual: Vec<(usize, usize, usize)> =
             type_counts(|n: usize| mutual_unions(n, "anyOf", 0, std::slice::from_ref(&leaf)));
+        assert_eq!(expected, actual);
+    }
+
+    /// `n` objects whose `anyOf` names every other one through `wrap(i, j)`; the root is a `$ref`
+    /// to the first.
+    fn wrapped_unions(n: usize, wrap: impl Fn(usize, usize) -> Vec<Value>) -> Value {
+        let mut root: Value = mutual_unions(n, "anyOf", 0, &[]);
+        for i in 0..n {
+            let branches: Vec<Value> = (0..n)
+                .filter(|j: &usize| *j != i)
+                .map(|j: usize| {
+                    let mut inner: Vec<Value> = vec![json!({"$ref": format!("#/$defs/D{j}")})];
+                    inner.extend(wrap(i, j));
+                    json!({"anyOf": inner})
+                })
+                .collect();
+            root["$defs"][format!("D{i}")]["anyOf"] = Value::Array(branches);
+        }
+        root["$defs"]["Leaf"] = json!({
+            "type": "object",
+            "properties": {"leaf": {"type": "integer"}},
+            "required": ["leaf"]
+        });
+        root
+    }
+
+    #[test]
+    fn mutual_unions_through_an_inline_union_with_an_object_stay_quadratic() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 19, 16), (4, 33, 27), (8, 129, 101), (16, 513, 393)];
+        let actual: Vec<(usize, usize, usize)> =
+            type_counts(|n: usize| wrapped_unions(n, |_, _| vec![json!({"$ref": "#/$defs/Leaf"})]));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mutual_unions_through_a_nullable_wrapper_generate_a_type_per_pair_of_definitions() {
+        // One more than without the wrappers: `Leaf`, which nothing names.
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 10, 7), (4, 17, 11), (8, 65, 37), (16, 257, 137)];
+        let actual: Vec<(usize, usize, usize)> =
+            type_counts(|n: usize| wrapped_unions(n, |_, _| vec![json!({"type": "null"})]));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mutual_unions_through_inline_unions_with_an_exit_each_stay_polynomial() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 37, 16), (4, 107, 27), (5, 256, 41), (6, 532, 58)];
+        let actual: Vec<(usize, usize, usize)> = [3, 4, 5, 6]
+            .into_iter()
+            .map(|n: usize| {
+                let root: Value = wrapped_unions(n, |i: usize, j: usize| {
+                    vec![json!({"type": "object", "required": [format!("x{i}{j}")]})]
+                });
+                (n, type_count(&root, true), type_count(&root, false))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn base_whose_one_of_wraps_each_child_generates_types_in_proportion_to_the_children() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 15, 12), (4, 19, 15), (8, 35, 27), (16, 67, 51)];
+        let actual: Vec<(usize, usize, usize)> = type_counts(|n: usize| {
+            let mut root: Value = base_and_children(n, "oneOf", "Base");
+            let children: Vec<Value> = (0..n)
+                .map(|i: usize| {
+                    json!({"anyOf": [
+                        {"$ref": format!("#/$defs/C{i}")},
+                        {"$ref": "#/$defs/Leaf"}
+                    ]})
+                })
+                .collect();
+            root["$defs"]["Base"]["oneOf"] = Value::Array(children);
+            root["$defs"]["Leaf"] = json!({
+                "type": "object",
+                "properties": {"leaf": {"type": "integer"}},
+                "required": ["leaf"]
+            });
+            root
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mutual_unions_through_a_named_union_stay_quadratic() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 22, 19), (4, 37, 31), (8, 137, 109), (16, 529, 409)];
+        let actual: Vec<(usize, usize, usize)> = type_counts(|n: usize| {
+            let mut root: Value = wrapped_unions(n, |_, _| vec![json!({"$ref": "#/$defs/Leaf"})]);
+            for i in 0..n {
+                for branch in 0..n - 1 {
+                    let name: String = format!("W{i}_{branch}");
+                    let reference: Value = json!({"$ref": format!("#/$defs/{name}")});
+                    let union: &mut Value = &mut root["$defs"][format!("D{i}")]["anyOf"][branch];
+                    let wrapper: Value = std::mem::replace(union, reference);
+                    root["$defs"][name] = wrapper;
+                }
+            }
+            root
+        });
         assert_eq!(expected, actual);
     }
 

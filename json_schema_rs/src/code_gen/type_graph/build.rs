@@ -37,7 +37,7 @@ use crate::validator::content::{Content, ContentCodecs};
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -55,7 +55,7 @@ mod skip {
     pub(super) const KEEPS_SCOPE: u8 = 1 << 5;
     /// Set on a schema whose union is consumed and leads back to it ([`super::Loops`]): it stays
     /// in the conjunction even when nothing else of it shapes the type, so that a union further
-    /// on sees which schemas the value has passed ([`super::Builder::kept_branches`]).
+    /// on sees which schemas the value has passed ([`super::Builder::loop_union`]).
     pub(super) const ON_LOOP: u8 = 1 << 6;
 }
 
@@ -111,7 +111,7 @@ struct Flat<'r> {
     /// it contributes). Not part of the node's identity: a target's own conjuncts are.
     refs: Rc<Refs<'r>>,
     /// The request's conjunct, when a request of one conjunct made a conjunction that answers a
-    /// union on its loop ([`Builder::kept_branches`]). Not part of the node's identity.
+    /// union on its loop ([`Builder::loop_union`]). Not part of the node's identity.
     seed: Option<Box<Conjunct<'r>>>,
     /// The conjunction answers a union on its loop.
     answers: bool,
@@ -171,6 +171,73 @@ impl Drop for Refs<'_> {
                 .ok()
                 .and_then(|mut refs| refs.rest.take());
         }
+    }
+}
+
+/// A union on a loop as it is distributed ([`Builder::loop_union`]).
+struct LoopUnion<'r> {
+    /// The conjunction already answers the union: a variant without it comes last.
+    answered: bool,
+    /// See [`UnionLeaves::flattened`].
+    flattened: bool,
+    branches: Vec<LoopBranch<'r>>,
+    /// How many branches `branches` was chosen from: the first index free for another.
+    count: usize,
+}
+
+impl LoopUnion<'_> {
+    /// Whether every branch the types allow is a variant, and nothing else is.
+    fn is_as_written(&self) -> bool {
+        !self.answered && !self.flattened
+    }
+}
+
+/// A branch of a [`LoopUnion`] that is a variant.
+struct LoopBranch<'r> {
+    index: usize,
+    conjunct: Conjunct<'r>,
+    /// The types of the unions the branch was written in, when they rule out a type the
+    /// conjunction admits.
+    types: Option<TypeSet>,
+}
+
+/// The branches of a union ([`Builder::union_leaves`]).
+struct UnionLeaves<'r> {
+    /// A branch leads back to the union's owner. Without one, `list` stays empty.
+    on_loop: bool,
+    /// A branch was replaced by the branches of the union it was.
+    flattened: bool,
+    list: Vec<UnionLeaf<'r>>,
+    count: usize,
+}
+
+struct UnionLeaf<'r> {
+    /// Its position in the union: as written, or in the list when that is flattened.
+    index: usize,
+    conjunct: Conjunct<'r>,
+    /// It leads back to the union's owner.
+    on_loop: bool,
+    /// [`Builder::shaping_schemas`] of the branch.
+    shaping: Rc<HashSet<usize>>,
+    /// The identity of its own conjunction.
+    keys: Vec<(usize, u8)>,
+    /// The types of the unions the branch was written in, and those it admits itself in them.
+    outer: TypeSet,
+    types: TypeSet,
+}
+
+impl<'r> UnionLeaf<'r> {
+    /// The branch as a variant of a conjunction that admits `types`; `None` when it admits none
+    /// of them.
+    fn variant(&self, types: TypeSet) -> Option<LoopBranch<'r>> {
+        if intersect_types(types, self.types).is_empty() {
+            return None;
+        }
+        Some(LoopBranch {
+            index: self.index,
+            conjunct: self.conjunct.clone(),
+            types: (!types.iter().all(|t| covers(self.outer, t))).then_some(self.outer),
+        })
     }
 }
 
@@ -644,7 +711,8 @@ pub(crate) fn build<'r>(
             dynamic_anchors: OnceCell::new(),
             loops: RefCell::new(Loops::default()),
             shaping: RefCell::new(HashMap::new()),
-            variant_targets: HashMap::new(),
+            union_leaves: RefCell::new(HashMap::new()),
+            loop_exits: RefCell::new(HashMap::new()),
             plain_nullable: None,
         };
         let roots: SchemaRoots = builder.build_schema().map_err(|e| CodeGenError::Batch {
@@ -802,8 +870,10 @@ struct Builder<'g, 'r> {
     loops: RefCell<Loops>,
     /// Schema address → [`Builder::shaping_schemas`].
     shaping: RefCell<HashMap<usize, Rc<HashSet<usize>>>>,
-    /// The nodes with a [`Builder::variant_target`].
-    variant_targets: HashMap<TypeId, ValidationTarget>,
+    /// Schema address, scope and [`skip`] bit of a union → [`Builder::union_leaves`].
+    union_leaves: RefCell<HashMap<(usize, Scope, u8), Rc<UnionLeaves<'r>>>>,
+    /// Loop → [`Builder::loop_exits`].
+    loop_exits: RefCell<HashMap<usize, Rc<Vec<(usize, UnionLeaf<'r>)>>>>,
     /// The inner node of the node being built when it is a plain nullable union's `Option`
     /// (see [`TypeGraph::plain_nullables`]).
     plain_nullable: Option<TypeId>,
@@ -911,9 +981,6 @@ impl<'r> Builder<'_, 'r> {
             {
                 self.graph.targets[id.index()] = Some(target);
                 self.sources.insert(id, sources);
-                if let Some(target) = self.variant_target(&flat) {
-                    self.variant_targets.insert(id, target);
-                }
             }
             if self.settings.schema_defaults {
                 self.graph.default_targets[id.index()] =
@@ -1082,23 +1149,6 @@ impl<'r> Builder<'_, 'r> {
             },
             sources,
         ))
-    }
-
-    /// What a value must satisfy for a union to choose `flat`'s node as a variant, when that is
-    /// not the node's own target: without the schemas that are there only for their loop. Read
-    /// from the union, the loop is cut at another schema than where the value was validated, and
-    /// such a schema may reject it.
-    fn variant_target(&self, flat: &Flat<'r>) -> Option<ValidationTarget> {
-        if !flat.answers || flat.conjuncts.first()?.skips(skip::KEEPS_SCOPE) {
-            return None;
-        }
-        let shaping: Vec<Conjunct<'r>> = flat
-            .conjuncts
-            .iter()
-            .filter(|c| !c.skips(skip::ON_LOOP) || contributes(&c.keywords(self.registry), c.skip))
-            .cloned()
-            .collect();
-        self.targets_of(&shaping).map(|(target, _)| target)
     }
 
     /// The schema objects `s` (evaluated in `scope`) applies to the same instance through `$ref`,
@@ -1335,17 +1385,19 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// Marks consumed every union of the conjunction that is answered and has no branch to add
-    /// ([`Builder::kept_branches`]). All are decided on the same conjunction, so their order does
+    /// ([`Builder::loop_union`]). All are decided on the same conjunction, so their order does
     /// not matter; each round consumes at least one. Returns whether any union is answered.
     fn settle_unions(&self, conjuncts: &mut [Conjunct<'r>]) -> CodeGenResult<bool> {
         let mut answers: bool = false;
         loop {
             let mut settled: Vec<(usize, u8)> = Vec::new();
             for (i, c) in conjuncts.iter().enumerate() {
-                for (kind, branches) in unions_of(c, self.registry) {
-                    if let Some(kept) = self.kept_branches(conjuncts, i, kind, branches)? {
+                for (kind, _) in unions_of(c, self.registry) {
+                    if let Some(union) = self.loop_union(conjuncts, i, kind)?
+                        && union.answered
+                    {
                         answers = true;
-                        if kept.is_empty() {
+                        if union.branches.is_empty() {
                             settled.push((i, consumed_bit(kind)));
                         }
                     }
@@ -1360,108 +1412,143 @@ impl<'r> Builder<'_, 'r> {
         }
     }
 
-    /// The branches still to distribute (by index) of a union that leads back to its owner
-    /// `conjuncts[owner]` at the same value and that the conjunction already answers. `None`: the
-    /// union is distributed whole.
+    /// How the union `kind` of `conjuncts[owner]` is distributed when it leads back to its owner at
+    /// the same value and something beside it shapes the type (alone, the union is the whole
+    /// type). `None`: any other union, whose variants are its branches as written.
     ///
-    /// Such a union is answered when one of its branches is in the conjunction (`Base` names
-    /// `Dog`, whose `allOf` names `Base`: in the type of `Dog`, `Base`'s union is answered by
-    /// `Dog`), or when the same union was distributed before. The conjunction without the union
-    /// is then a type for the value, so every other branch only adds properties to it, and
-    /// distributing them all would build a type for each set of schemas the loop can gather. A
-    /// branch is kept when it adds something:
+    /// A union written inside one of its branches is part of it ([`Builder::union_leaves`]), so
+    /// `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is decided as `{"$ref": X}` is.
+    ///
+    /// The union is answered when one of its branches is in the conjunction (`Base` names `Dog`,
+    /// whose `allOf` names `Base`: in the type of `Dog`, `Base`'s union is answered by `Dog`), or
+    /// when the same union was distributed before. The conjunction without the union is then a
+    /// type for the value, so every other branch only adds properties to it, and distributing
+    /// them all would build a type for each set of schemas the loop can gather. A branch is kept
+    /// when it adds something:
     /// - it leaves the loop, or
     /// - it stays on it, a value can be valid through it without returning to a schema of the
     ///   conjunction ([`Loops::ways_out`]), and no union distributed before offered it (that
-    ///   union has a variant for it). When that leaves nothing, the offered branches with the
-    ///   shortest way out are kept, so a way out stays typed.
-    fn kept_branches(
+    ///   union has a variant for it).
+    ///
+    /// The last variant, the conjunction without the union, takes the values that leave the loop
+    /// at another schema than those of the conjunction, before any variant of a union further out
+    /// is tried. So the branches the loop's other schemas leave it by are variants here too,
+    /// unless the conjunction holds one already ([`Builder::loop_exits`]).
+    fn loop_union(
         &self,
         conjuncts: &[Conjunct<'r>],
         owner: usize,
         kind: UnionKind,
-        branches: &'r [Schema],
-    ) -> CodeGenResult<Option<Vec<usize>>> {
+    ) -> CodeGenResult<Option<LoopUnion<'r>>> {
         let c: &Conjunct<'r> = &conjuncts[owner];
         let bit: u8 = consumed_bit(kind);
-        // Alone, the union is the whole type.
-        if !self.is_shaped_beside(conjuncts, owner, bit) || !self.is_on_loop(c, branches) {
+        if !self.is_shaped_beside(conjuncts, owner, bit) {
             return Ok(None);
         }
+        let leaves: Rc<UnionLeaves<'r>> = self.union_leaves(c, kind)?;
+        if !leaves.on_loop {
+            return Ok(None);
+        }
+        let types: TypeSet = conjuncts
+            .iter()
+            .filter_map(|c| c.keywords(self.registry).type_())
+            .fold(all_types(), intersect_types);
         let held: HashSet<usize> = conjuncts.iter().map(|c| address(c.schema)).collect();
         let own: Rc<HashSet<usize>> = self.shaping_schemas(c)?;
-        // Per object branch: its index, conjunct, and the schemas that shape it.
-        let mut others: Vec<(usize, Conjunct<'r>, Rc<HashSet<usize>>)> = Vec::new();
-        let mut answered: bool = conjuncts.iter().enumerate().any(|(i, other)| {
+        // The same union of the same schema, distributed before; else a branch in the conjunction
+        // (one that is the owner alone says nothing about the other branches).
+        let answered: bool = conjuncts.iter().enumerate().any(|(i, other)| {
             i != owner && other.skips(bit) && std::ptr::eq(other.schema, c.schema)
-        });
-        for (i, branch) in branches.iter().enumerate() {
-            let Some(branch) = self.object_branch(c, branch) else {
-                continue;
-            };
-            let shaping: Rc<HashSet<usize>> = self.shaping_schemas(&branch)?;
-            if !shaping.is_subset(&held) {
-                others.push((i, branch, shaping));
-            } else if !shaping.is_subset(&own) {
-                // A branch that is the owner alone says nothing about the other branches.
-                answered = true;
-            }
-        }
+        }) || leaves
+            .list
+            .iter()
+            .any(|leaf| leaf.shaping.is_subset(&held) && !leaf.shaping.is_subset(&own));
+        let mut out: LoopUnion<'r> = LoopUnion {
+            answered,
+            flattened: leaves.flattened,
+            branches: Vec::new(),
+            count: leaves.count,
+        };
         if !answered {
-            return Ok(None);
-        }
-        let mut loops = self.loops.borrow_mut();
-        let ways_out: HashMap<usize, usize> =
-            loops.ways_out((c.schema, c.scope), &held, self.registry);
-        let mut kept: Vec<usize> = Vec::new();
-        // Kept only when nothing else is: each with the steps of its way out.
-        let mut offered: Vec<(usize, usize)> = Vec::new();
-        let mut offers: Option<Vec<Rc<HashSet<usize>>>> = None;
-        for (i, branch, shaping) in others {
-            let leads_back: bool = loops.leads_back(
-                (c.schema, c.scope),
-                (branch.schema, branch.scope),
-                self.registry,
+            // A branch that is the owner again takes what the others would type further.
+            let (again, others): (Vec<_>, Vec<_>) = leaves
+                .list
+                .iter()
+                .partition(|leaf| leaf.on_loop && leaf.shaping.is_subset(&own));
+            out.branches.extend(
+                others
+                    .into_iter()
+                    .chain(again)
+                    .filter_map(|leaf| leaf.variant(types)),
             );
-            if !leads_back {
-                kept.push(i);
-                continue;
-            }
-            let Some(&steps) = ways_out.get(&address(branch.schema)) else {
-                continue;
-            };
-            if offers.is_none() {
-                offers = Some(self.offered_before(conjuncts)?);
-            }
-            if offers.iter().flatten().any(|offer| *offer == shaping) {
-                offered.push((steps, i));
-            } else {
-                kept.push(i);
-            }
+            return Ok(Some(out));
         }
-        if kept.is_empty()
-            && let Some(shortest) = offered.iter().map(|(steps, _)| *steps).min()
-        {
-            kept.extend(
-                offered
+        let ways_out: Rc<HashSet<usize>> =
+            self.loops
+                .borrow_mut()
+                .ways_out((c.schema, c.scope), &held, self.registry);
+        let mut offers: Option<Vec<Rc<UnionLeaves<'r>>>> = None;
+        for leaf in &leaves.list {
+            if leaf.shaping.is_subset(&held) {
+                continue;
+            }
+            if leaf.on_loop {
+                if !ways_out.contains(&address(leaf.conjunct.schema)) {
+                    continue;
+                }
+                if offers.is_none() {
+                    offers = Some(self.offered_before(conjuncts)?);
+                }
+                if offers
                     .iter()
-                    .filter(|(steps, _)| *steps == shortest)
-                    .map(|(_, i)| *i),
-            );
+                    .flatten()
+                    .flat_map(|union| &union.list)
+                    .any(|offer| offer.shaping == leaf.shaping)
+                {
+                    continue;
+                }
+            }
+            out.branches.extend(leaf.variant(types));
         }
-        Ok(Some(kept))
+        let exits: Rc<Vec<(usize, UnionLeaf<'r>)>> = self.loop_exits(c)?;
+        let is_held =
+            |leaf: &UnionLeaf<'r>| !leaf.shaping.is_empty() && leaf.shaping.is_subset(&held);
+        if exits.iter().any(|(_, leaf)| is_held(leaf)) {
+            return Ok(Some(out));
+        }
+        let mut seen: HashSet<&[(usize, u8)]> = leaves
+            .list
+            .iter()
+            .map(|leaf| leaf.keys.as_slice())
+            .collect();
+        for (member, leaf) in exits.iter() {
+            if (held.contains(member) || ways_out.contains(member))
+                && !leaf.shaping.is_empty()
+                && let Some(mut branch) = leaf.variant(types)
+                && seen.insert(leaf.keys.as_slice())
+            {
+                branch.index = out.count;
+                out.count += 1;
+                out.branches.push(branch);
+            }
+        }
+        Ok(Some(out))
     }
 
-    /// The branches of the unions consumed in the conjunction, each as the schemas that shape it.
-    fn offered_before(&self, conjuncts: &[Conjunct<'r>]) -> CodeGenResult<Vec<Rc<HashSet<usize>>>> {
-        let mut out: Vec<Rc<HashSet<usize>>> = Vec::new();
+    /// The branches of the unions on a loop consumed in the conjunction.
+    fn offered_before(
+        &self,
+        conjuncts: &[Conjunct<'r>],
+    ) -> CodeGenResult<Vec<Rc<UnionLeaves<'r>>>> {
+        let mut out: Vec<Rc<UnionLeaves<'r>>> = Vec::new();
         for c in conjuncts.iter().filter(|c| c.skips(skip::ON_LOOP)) {
             let s: Keywords<'r> = c.keywords(self.registry);
-            for (bit, list) in [(skip::ANY_OF, s.any_of()), (skip::ONE_OF, s.one_of())] {
-                for branch in list.into_iter().flatten().filter(|_| c.skips(bit)) {
-                    if let Some(branch) = self.object_branch(c, branch) {
-                        out.push(self.shaping_schemas(&branch)?);
-                    }
+            for (kind, list) in [
+                (UnionKind::AnyOf, s.any_of()),
+                (UnionKind::OneOf, s.one_of()),
+            ] {
+                if list.is_some() && c.skips(consumed_bit(kind)) {
+                    out.push(self.union_leaves(c, kind)?);
                 }
             }
         }
@@ -1477,25 +1564,199 @@ impl<'r> Builder<'_, 'r> {
         })
     }
 
-    /// Whether one of `branches`, the entries of a union of `owner`, leads back to `owner`.
-    fn is_on_loop(&self, owner: &Conjunct<'r>, branches: &'r [Schema]) -> bool {
-        let mut loops = self.loops.borrow_mut();
-        branches.iter().filter_map(Schema::as_object).any(|b| {
-            let branch: (&'r JsonSchema, Scope) = (b, self.registry.enter(owner.scope, b));
-            loops.leads_back((owner.schema, owner.scope), branch, self.registry)
+    /// The branches of the union `kind` of `owner`. On a loop, a branch that is only a union
+    /// leading back to `owner` stands for that union's branches, and so on; the same branch
+    /// written twice counts once then.
+    fn union_leaves(
+        &self,
+        owner: &Conjunct<'r>,
+        kind: UnionKind,
+    ) -> CodeGenResult<Rc<UnionLeaves<'r>>> {
+        let key: (usize, Scope, u8) = (address(owner.schema), owner.scope, consumed_bit(kind));
+        if let Some(known) = self.union_leaves.borrow().get(&key) {
+            return Ok(Rc::clone(known));
+        }
+        let place: (&'r JsonSchema, Scope) = (owner.schema, owner.scope);
+        let written: Vec<(usize, Conjunct<'r>)> = self.union_branches(owner, kind);
+        let count: usize = self.union_list(owner, kind).len();
+        let on_loop = |c: &Conjunct<'r>| {
+            self.loops
+                .borrow_mut()
+                .leads_back(place, (c.schema, c.scope), self.registry)
+        };
+        let mut out: UnionLeaves<'r> = UnionLeaves {
+            on_loop: written.iter().any(|(_, branch)| on_loop(branch)),
+            flattened: false,
+            list: Vec::new(),
+            count,
+        };
+        if out.on_loop {
+            let mut opened: HashSet<usize> = HashSet::new();
+            let mut stack: Vec<(usize, Conjunct<'r>, TypeSet)> = written
+                .into_iter()
+                .rev()
+                .map(|(i, branch)| (i, branch, all_types()))
+                .collect();
+            while let Some((index, branch, types)) = stack.pop() {
+                let on_loop: bool = on_loop(&branch);
+                if on_loop && let Some((inner, kind, own)) = self.only_a_union(&branch)? {
+                    out.flattened = true;
+                    if opened.insert(address(inner.schema)) {
+                        let types: TypeSet = own.map_or(types, |own| intersect_types(types, own));
+                        stack.extend(
+                            self.union_branches(&inner, kind)
+                                .into_iter()
+                                .rev()
+                                .map(|(i, branch)| (i, branch, types)),
+                        );
+                    }
+                    continue;
+                }
+                out.list
+                    .push(self.union_leaf(index, branch, on_loop, types)?);
+            }
+            if out.flattened {
+                let mut seen: HashSet<Vec<(usize, u8)>> = HashSet::new();
+                out.list.retain(|leaf| seen.insert(leaf.keys.clone()));
+                for (i, leaf) in out.list.iter_mut().enumerate() {
+                    leaf.index = i;
+                }
+                out.count = out.list.len();
+            }
+        }
+        let out: Rc<UnionLeaves<'r>> = Rc::new(out);
+        self.union_leaves.borrow_mut().insert(key, Rc::clone(&out));
+        Ok(out)
+    }
+
+    fn union_leaf(
+        &self,
+        index: usize,
+        conjunct: Conjunct<'r>,
+        on_loop: bool,
+        outer: TypeSet,
+    ) -> CodeGenResult<UnionLeaf<'r>> {
+        let flat: Flat<'r> = self.walk(vec![(conjunct.clone(), false)])?.0;
+        let types: TypeSet = flat
+            .conjuncts
+            .iter()
+            .filter_map(|c| c.keywords(self.registry).type_())
+            .fold(outer, intersect_types);
+        Ok(UnionLeaf {
+            index,
+            on_loop,
+            shaping: self.shaping_schemas(&conjunct)?,
+            keys: flat.keys(),
+            outer,
+            types,
+            conjunct,
         })
     }
 
-    /// A union's branch as a conjunct to look into, for its schemas only (it has no location);
-    /// `None` for a boolean branch.
-    fn object_branch(&self, owner: &Conjunct<'r>, branch: &'r Schema) -> Option<Conjunct<'r>> {
-        let schema: &'r JsonSchema = branch.as_object()?;
-        Some(Conjunct {
-            schema,
-            scope: self.registry.enter(owner.scope, schema),
-            pointer: String::new(),
-            skip: 0,
-        })
+    /// The conjunct whose union is all that `c` is, with the union's keyword and the `type`
+    /// written around it: `c` itself, or what its `$ref`s and `allOf`s lead to. `None` when
+    /// anything else of `c` shapes a type.
+    #[expect(clippy::type_complexity)]
+    fn only_a_union(
+        &self,
+        c: &Conjunct<'r>,
+    ) -> CodeGenResult<Option<(Conjunct<'r>, UnionKind, Option<TypeSet>)>> {
+        let flat: Flat<'r> = self.walk(vec![(c.clone(), false)])?.0;
+        let Some((owner, kind, _)) = first_union(&flat, self.registry) else {
+            return Ok(None);
+        };
+        let alone: bool = !flat.never
+            && flat.conjuncts.iter().enumerate().all(|(i, c)| {
+                let consumed: u8 = if i == owner { consumed_bit(kind) } else { 0 };
+                !contributes_besides_type(&c.keywords(self.registry), c.skip | consumed)
+                    && !(self.rust_types && c.schema.extensions.contains_key(RUST_TYPE))
+            });
+        if !alone {
+            return Ok(None);
+        }
+        let types: Option<TypeSet> = flat
+            .conjuncts
+            .iter()
+            .filter_map(|c| c.keywords(self.registry).type_())
+            .reduce(intersect_types);
+        Ok(Some((flat.conjuncts[owner].clone(), kind, types)))
+    }
+
+    /// The branches that leave `owner`'s loop, each with the schema of the loop whose union it is
+    /// a branch of. A union without a branch on the loop is not one that leaves it.
+    fn loop_exits(&self, owner: &Conjunct<'r>) -> CodeGenResult<Rc<Vec<(usize, UnionLeaf<'r>)>>> {
+        let Some(index) = self
+            .loops
+            .borrow_mut()
+            .of((owner.schema, owner.scope), self.registry)
+        else {
+            return Ok(Rc::default());
+        };
+        if let Some(known) = self.loop_exits.borrow().get(&index) {
+            return Ok(Rc::clone(known));
+        }
+        let mut out: Vec<(usize, UnionLeaf<'r>)> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::from([address(owner.schema)]);
+        let mut queue: VecDeque<Conjunct<'r>> = VecDeque::from([owner.clone()]);
+        while let Some(mut c) = queue.pop_front() {
+            let member: usize = address(c.schema);
+            c.skip = 0;
+            let mut onward: Vec<Conjunct<'r>> = Vec::new();
+            for kind in [UnionKind::AnyOf, UnionKind::OneOf] {
+                let (inside, outside): (Vec<_>, Vec<_>) = self
+                    .union_branches(&c, kind)
+                    .into_iter()
+                    .partition(|(_, b)| self.is_on_loop(index, b));
+                if inside.is_empty() {
+                    continue;
+                }
+                onward.extend(inside.into_iter().map(|(_, branch)| branch));
+                for (i, branch) in outside {
+                    out.push((member, self.union_leaf(i, branch, false, all_types())?));
+                }
+            }
+            let mut never: bool = false;
+            let keywords: Keywords<'r> = c.keywords(self.registry);
+            let (_, drop_self): (bool, bool) = self.expand_ref(&mut c, &mut onward, &mut never)?;
+            if !drop_self {
+                self.expand_all_of(&mut c, &keywords, &mut onward, &mut never);
+            }
+            onward.retain(|c| self.is_on_loop(index, c) && seen.insert(address(c.schema)));
+            queue.extend(onward);
+        }
+        let out: Rc<Vec<(usize, UnionLeaf<'r>)>> = Rc::new(out);
+        self.loop_exits.borrow_mut().insert(index, Rc::clone(&out));
+        Ok(out)
+    }
+
+    fn is_on_loop(&self, index: usize, c: &Conjunct<'r>) -> bool {
+        self.loops
+            .borrow_mut()
+            .of((c.schema, c.scope), self.registry)
+            == Some(index)
+    }
+
+    fn union_list(&self, owner: &Conjunct<'r>, kind: UnionKind) -> &'r [Schema] {
+        let s: Keywords<'r> = owner.keywords(self.registry);
+        match kind {
+            UnionKind::AnyOf => s.any_of(),
+            UnionKind::OneOf | UnionKind::TypeArray => s.one_of(),
+        }
+        .unwrap_or_default()
+    }
+
+    /// The branches of the union `kind` of `owner` as written, with their positions, without
+    /// the `false` ones.
+    fn union_branches(&self, owner: &Conjunct<'r>, kind: UnionKind) -> Vec<(usize, Conjunct<'r>)> {
+        let base_pointer: String = union_pointer(owner, kind);
+        self.union_list(owner, kind)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, branch)| {
+                self.branch_conjunct(owner, &base_pointer, i, branch)
+                    .map(|c| (i, c))
+            })
+            .collect()
     }
 
     /// The schemas of the conjunction of `c` alone that shape a type by more than a `type`: what
@@ -2219,9 +2480,8 @@ impl<'r> Builder<'_, 'r> {
         }
         // A union keyword: one variant per branch, with the other conjuncts distributed in.
         if let Some((owner, kind, branches)) = first_union(flat, self.registry) {
-            let kept: Option<Vec<usize>> =
-                self.kept_branches(&flat.conjuncts, owner, kind, branches)?;
-            if kept.is_none()
+            let on_loop: Option<LoopUnion<'r>> = self.loop_union(&flat.conjuncts, owner, kind)?;
+            if on_loop.as_ref().is_none_or(LoopUnion::is_as_written)
                 && let Some(node) = self.compose_ref_union(flat, mask, context, &annotations)?
             {
                 return Ok(node);
@@ -2231,7 +2491,7 @@ impl<'r> Builder<'_, 'r> {
                 mask,
                 context,
                 (owner, kind, branches),
-                kept.as_deref(),
+                on_loop,
                 annotations,
             );
         }
@@ -2661,10 +2921,11 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// The union of `flat`'s conjunct `owner` with every other conjunct distributed into its
-    /// `branches`. With `kept` ([`Builder::kept_branches`]) the conjunction answers the union: its
-    /// variants are those branches, then the conjunction without the union, which takes every
-    /// value the others do not. That last one also accepts what they accept, so the variants are
-    /// an `anyOf`'s whatever the keyword; validation still applies the keyword itself.
+    /// `branches`, or those `on_loop` gives. When the conjunction answers the union
+    /// ([`Builder::loop_union`]), a last variant is the conjunction without the union, which takes
+    /// every value the others do not. It also accepts what they accept, and two branches that
+    /// stand for the branches of one inside them can both hold, so the variants of such a union
+    /// are an `anyOf`'s whatever the keyword; validation still applies the keyword itself.
     #[expect(clippy::too_many_lines)]
     fn build_union(
         &mut self,
@@ -2672,20 +2933,18 @@ impl<'r> Builder<'_, 'r> {
         mask: TypeSet,
         context: &Context,
         (owner, keyword_kind, branches): (usize, UnionKind, &'r [Schema]),
-        kept: Option<&[usize]>,
+        on_loop: Option<LoopUnion<'r>>,
         annotations: Annotations,
     ) -> CodeGenResult<TypeNode> {
         let mut consumed: u8 = consumed_bit(keyword_kind);
-        // With nothing else shaping the type, no conjunct is carried into the branches.
-        if self.is_shaped_beside(&flat.conjuncts, owner, consumed)
-            && self.is_on_loop(&flat.conjuncts[owner], branches)
-        {
+        if on_loop.is_some() {
             consumed |= skip::ON_LOOP;
         }
-        let kind: UnionKind = if kept.is_some() {
-            UnionKind::AnyOf
-        } else {
+        let as_written: bool = on_loop.as_ref().is_none_or(LoopUnion::is_as_written);
+        let kind: UnionKind = if as_written {
             keyword_kind
+        } else {
+            UnionKind::AnyOf
         };
         // Every other conjunct (and the owner without this keyword) applies to each variant;
         // annotations stay on the union.
@@ -2711,42 +2970,49 @@ impl<'r> Builder<'_, 'r> {
             carried.clear();
         }
         let owner_conjunct: &Conjunct<'r> = &flat.conjuncts[owner];
-        let keyword: &str = match keyword_kind {
-            UnionKind::AnyOf => owner_conjunct.schema.any_of_keyword(),
-            UnionKind::OneOf | UnionKind::TypeArray => "oneOf",
-        };
-        let base_pointer: String = pointer_push(&owner_conjunct.pointer, keyword);
-        let tags: Option<DiscriminatorTags> = if kept.is_none() {
+        let tags: Option<DiscriminatorTags> = if as_written {
             self.union_tags(owner_conjunct, branches)
         } else {
             None
         };
-        let mut live: Vec<(usize, Conjunct<'r>)> = branches
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| kept.is_none_or(|kept| kept.contains(i)))
-            .filter_map(|(i, branch)| {
-                self.branch_conjunct(owner_conjunct, &base_pointer, i, branch)
-                    .map(|c| (i, c))
-            })
-            .collect();
+        let answered: bool = on_loop.as_ref().is_some_and(|union| union.answered);
+        let mut masks: HashMap<usize, TypeSet> = HashMap::new();
+        let (mut live, count): (Vec<(usize, Conjunct<'r>)>, usize) = match on_loop {
+            None => (
+                self.union_branches(owner_conjunct, keyword_kind),
+                branches.len(),
+            ),
+            Some(union) => {
+                let mut live: Vec<(usize, Conjunct<'r>)> = Vec::new();
+                for branch in union.branches {
+                    if let Some(types) = branch.types {
+                        masks.insert(branch.index, types);
+                    }
+                    live.push((branch.index, branch.conjunct));
+                }
+                (live, union.count)
+            }
+        };
         // Its index and target: it validates as the union, which it answers.
-        let without_union: Option<(usize, Vec<Option<ValidationTarget>>)> = kept.map(|_| {
+        let without_union: Option<(usize, Vec<Option<ValidationTarget>>)> = answered.then(|| {
             let target: Vec<Option<ValidationTarget>> = if self.settings.self_validating {
                 vec![self.validation_target(flat).map(|(target, _)| target)]
             } else {
                 Vec::new()
             };
-            (branches.len(), target)
+            (count, target)
         });
-        if let Some(index) = without_union.as_ref().map(|(index, _)| *index) {
+        if answered {
             // `true` adds nothing to the carried conjuncts.
             live.push((
-                index,
+                count,
                 Conjunct {
                     schema: empty_schema(),
                     scope: owner_conjunct.scope,
-                    pointer: pointer_push(&base_pointer, &index.to_string()),
+                    pointer: pointer_push(
+                        &union_pointer(owner_conjunct, keyword_kind),
+                        &count.to_string(),
+                    ),
                     skip: 0,
                 },
             ));
@@ -2766,7 +3032,7 @@ impl<'r> Builder<'_, 'r> {
                 &carried,
                 live,
                 tags.as_ref(),
-                without_union.as_ref(),
+                (without_union.as_ref(), &masks),
                 annotations,
             );
         }
@@ -2799,7 +3065,6 @@ impl<'r> Builder<'_, 'r> {
             )?;
             if self.settings.self_validating
                 && carried.is_empty()
-                && kept.is_none()
                 && self.is_plain_nullable(flat, owner, kind, branches, *index, value)?
             {
                 self.plain_nullable = Some(inner);
@@ -2815,7 +3080,7 @@ impl<'r> Builder<'_, 'r> {
             &carried,
             rest,
             tags.as_ref(),
-            without_union.as_ref(),
+            (without_union.as_ref(), &masks),
             annotations,
         )?;
         let id: TypeId = self.graph.push(inner);
@@ -2899,7 +3164,7 @@ impl<'r> Builder<'_, 'r> {
 
     /// The union of `live` (branch index, conjunct), each with the `carried` conjuncts. The branch
     /// at the index of `without_union` stands for the carried conjuncts alone, and validates at the
-    /// targets there.
+    /// targets there. `masks` holds the types of the branches written inside a narrower `type`.
     #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     fn union_of(
         &mut self,
@@ -2910,7 +3175,10 @@ impl<'r> Builder<'_, 'r> {
         carried: &[Conjunct<'r>],
         live: Vec<(usize, Conjunct<'r>)>,
         tags: Option<&DiscriminatorTags>,
-        without_union: Option<&(usize, Vec<Option<ValidationTarget>>)>,
+        (without_union, masks): (
+            Option<&(usize, Vec<Option<ValidationTarget>>)>,
+            &HashMap<usize, TypeSet>,
+        ),
         annotations: Annotations,
     ) -> CodeGenResult<TypeNode> {
         // Branches that are sets of strings (`enum` / `const`) become one string enum with all
@@ -3001,6 +3269,9 @@ impl<'r> Builder<'_, 'r> {
             };
             let mut conjuncts: Vec<Conjunct<'r>> = carried.to_vec();
             conjuncts.push(branch);
+            let mask: TypeSet = masks
+                .get(&i)
+                .map_or(mask, |types| mask_within(mask, *types));
             let ty: TypeId = self.request(
                 Request { conjuncts, mask },
                 &Context {
@@ -3018,14 +3289,7 @@ impl<'r> Builder<'_, 'r> {
                 title,
                 label,
                 is_ref,
-                branches: targets
-                    .or_else(|| {
-                        self.variant_targets
-                            .get(&ty)
-                            .cloned()
-                            .map(|t| vec![Some(t)])
-                    })
-                    .unwrap_or_default(),
+                branches: targets.unwrap_or_default(),
                 tag_values,
                 tag_default,
             });
@@ -3708,6 +3972,23 @@ fn intersect_types(a: TypeSet, b: TypeSet) -> TypeSet {
             t != JsonType::Integer || a.contains(JsonType::Integer) || b.contains(JsonType::Integer)
         })
         .fold(TypeSet::empty(), TypeSet::with)
+}
+
+/// The types of `mask` that `types` admits.
+fn mask_within(mask: TypeSet, types: TypeSet) -> TypeSet {
+    JsonType::ALL
+        .into_iter()
+        .filter(|&t| mask.contains(t) && covers(types, t))
+        .fold(TypeSet::empty(), TypeSet::with)
+}
+
+/// JSON Pointer of the union `kind` of `owner`.
+fn union_pointer(owner: &Conjunct<'_>, kind: UnionKind) -> String {
+    let keyword: &str = match kind {
+        UnionKind::AnyOf => owner.schema.any_of_keyword(),
+        UnionKind::OneOf | UnionKind::TypeArray => "oneOf",
+    };
+    pointer_push(&owner.pointer, keyword)
 }
 
 /// `types` restricted to `mask`: each masked type the set admits (`number` admits
