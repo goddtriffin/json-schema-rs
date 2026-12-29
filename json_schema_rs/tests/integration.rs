@@ -1725,6 +1725,11 @@ const SCENARIOS: &[&str] = &[
     "allof_merged",
     "allof_shared_union",
     "allof_shared_union_plain",
+    "union_loop_children",
+    "union_loop_children_dropped",
+    "union_loop_defaults",
+    "union_loop_mutual",
+    "union_loop_mutual_plain",
     "allof_ref_union_outer_required",
     "allof_ref_union_nullable",
     "oneof_union",
@@ -4174,6 +4179,215 @@ fn main() {
 }
 "#,
             ),
+            // The tag picks the child; a value with both children's properties keeps them all.
+            "union_loop_children" => (
+                UNION_LOOP_CHILDREN_SCHEMA,
+                CodeGenSettings::builder()
+                    .self_validating(false)
+                    .discriminators(json_schema_rs::Discriminators::Tagged)
+                    .build(),
+                r#"fn main() {
+    use compile_test::Pet;
+    let read = |json: serde_json::Value| -> (String, serde_json::Value) {
+        let pet: Pet = serde_json::from_value(json).unwrap();
+        let children: String = match &pet {
+            Pet::PetVariant0(cat) => format!("cat {}", cat.lives),
+            Pet::PetVariant1(dog) => format!("dog {}", dog.bark),
+        };
+        (children, serde_json::to_value(&pet).unwrap())
+    };
+    let expected: Vec<(String, serde_json::Value)> = vec![
+        ("cat 9".to_string(), serde_json::json!({"kind": "cat", "lives": 9})),
+        ("dog loud".to_string(), serde_json::json!({"kind": "dog", "bark": "loud", "note": "old"})),
+        ("cat 9".to_string(), serde_json::json!({"kind": "cat", "lives": 9, "bark": "loud"})),
+        ("dog loud".to_string(), serde_json::json!({"kind": "dog", "lives": 9, "bark": "loud"})),
+        ("dog loud".to_string(), serde_json::json!({"kind": "dog", "bark": "loud", "extra": [true]})),
+    ];
+    let actual: Vec<(String, serde_json::Value)> = vec![
+        read(serde_json::json!({"kind": "cat", "lives": 9})),
+        read(serde_json::json!({"kind": "dog", "bark": "loud", "note": "old"})),
+        read(serde_json::json!({"kind": "cat", "lives": 9, "bark": "loud"})),
+        read(serde_json::json!({"kind": "dog", "lives": 9, "bark": "loud"})),
+        read(serde_json::json!({"kind": "dog", "bark": "loud", "extra": [true]})),
+    ];
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            // Without tags the first child that reads wins, and keys its struct does not name go.
+            "union_loop_children_dropped" => (
+                UNION_LOOP_CHILDREN_SCHEMA,
+                CodeGenSettings::builder()
+                    .self_validating(false)
+                    .unknown_properties(UnknownProperties::Drop)
+                    .build(),
+                r#"fn main() {
+    use compile_test::Pet;
+    let read = |json: serde_json::Value| -> (String, serde_json::Value) {
+        let pet: Pet = serde_json::from_value(json).unwrap();
+        let children: String = match &pet {
+            Pet::PetVariant0(cat) => format!("cat {}", cat.lives),
+            Pet::PetVariant1(dog) => format!("dog {}", dog.bark),
+        };
+        (children, serde_json::to_value(&pet).unwrap())
+    };
+    let expected: Vec<(String, serde_json::Value)> = vec![
+        ("cat 9".to_string(), serde_json::json!({"kind": "cat", "lives": 9})),
+        ("dog loud".to_string(), serde_json::json!({"kind": "dog", "bark": "loud", "note": "old"})),
+        ("cat 9".to_string(), serde_json::json!({"kind": "cat", "lives": 9})),
+        ("cat 9".to_string(), serde_json::json!({"kind": "dog", "lives": 9})),
+        ("dog loud".to_string(), serde_json::json!({"kind": "dog", "bark": "loud"})),
+    ];
+    let actual: Vec<(String, serde_json::Value)> = vec![
+        read(serde_json::json!({"kind": "cat", "lives": 9})),
+        read(serde_json::json!({"kind": "dog", "bark": "loud", "note": "old"})),
+        read(serde_json::json!({"kind": "cat", "lives": 9, "bark": "loud"})),
+        read(serde_json::json!({"kind": "dog", "lives": 9, "bark": "loud"})),
+        read(serde_json::json!({"kind": "dog", "bark": "loud", "extra": [true]})),
+    ];
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            // `apply_defaults` fills the defaults beside a union on a loop, not those in its branches.
+            "union_loop_defaults" => (
+                r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"v":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"object","properties":{"a":{"type":"string","default":"da"}},"anyOf":[{"$ref":"#/$defs/B"},{"$ref":"#/$defs/Leaf"}]},"B":{"type":"object","properties":{"b":{"type":"string","default":"db"}},"required":["b"],"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/Leaf"}]},"Leaf":{"type":"object","properties":{"leaf":{"type":"integer"},"more":{"type":"integer","default":7}},"required":["leaf"]}}}"##,
+                CodeGenSettings::builder().apply_defaults(true).build(),
+                r#"fn main() {
+    let read = |v: serde_json::Value| -> Option<serde_json::Value> {
+        let root: compile_test::Root =
+            compile_test::Root::try_from(serde_json::json!({"v": v})).ok()?;
+        Some(serde_json::to_value(&root).unwrap()["v"].clone())
+    };
+    let expected: Vec<Option<serde_json::Value>> = vec![
+        Some(serde_json::json!({"a": "da", "leaf": 1})),
+        Some(serde_json::json!({"a": "da", "b": "s", "leaf": 1})),
+        Some(serde_json::json!({"a": "s", "b": "s", "leaf": 1, "more": 2})),
+        None,
+    ];
+    let actual: Vec<Option<serde_json::Value>> = vec![
+        read(serde_json::json!({"leaf": 1})),
+        read(serde_json::json!({"b": "s", "leaf": 1})),
+        read(serde_json::json!({"a": "s", "b": "s", "leaf": 1, "more": 2})),
+        read(serde_json::json!({"a": "s", "b": "s"})),
+    ];
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            // The types accept exactly what the library validator does, and values round-trip.
+            "union_loop_mutual" => (
+                UNION_LOOP_MUTUAL_SCHEMA,
+                default_code_gen.clone(),
+                r#"const SCHEMA: &str = include_str!("schema.json");
+
+fn main() {
+    let schema: json_schema_rs::Schema = json_schema_rs::Schema::try_from(SCHEMA).unwrap();
+    // Every set of the properties that the definitions name, and one that none names.
+    let sets = |field: &str, properties: &[(&str, serde_json::Value)]| -> Vec<serde_json::Value> {
+        (0..1_u32 << properties.len())
+            .map(|set| {
+                let object: serde_json::Map<String, serde_json::Value> = properties
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| set & (1 << i) != 0)
+                    .map(|(_, (name, value))| (name.to_string(), value.clone()))
+                    .collect();
+                serde_json::json!({field: object})
+            })
+            .collect()
+    };
+    let s: serde_json::Value = serde_json::json!("s");
+    let one: serde_json::Value = serde_json::json!(1);
+    let instances: Vec<serde_json::Value> = [
+        sets("mutual", &[("p1", s.clone()), ("p2", s.clone()), ("p3", s.clone()), ("leaf", one.clone()), ("other", one.clone())]),
+        sets("mutual", &[("p1", one.clone()), ("p2", one.clone()), ("p3", one.clone()), ("leaf", s.clone())]),
+        sets("mutual", &[("p1", one.clone()), ("p2", one.clone()), ("p3", one.clone()), ("leaf", one.clone())]),
+        sets("entered_inside", &[("p2", s.clone()), ("q", s.clone()), ("leaf", one.clone()), ("flag", serde_json::json!(true))]),
+        sets("entered_inside", &[("p2", one.clone()), ("q", s.clone()), ("leaf", s.clone()), ("flag", serde_json::json!(true))]),
+        sets("closed", &[("k1", s.clone()), ("k2", s.clone()), ("leaf", one.clone()), ("other", one.clone())]),
+        sets("child", &[("kind", s.clone()), ("c", one.clone()), ("d", one.clone()), ("leaf", one.clone())]),
+    ]
+    .concat();
+    let expected: Vec<Option<serde_json::Value>> = instances
+        .iter()
+        .map(|i| json_schema_rs::validate(&schema, i).is_ok().then(|| i.clone()))
+        .collect();
+    let actual: Vec<Option<serde_json::Value>> = instances
+        .iter()
+        .map(|i| {
+            let root: compile_test::Root = compile_test::Root::try_from(i.clone()).ok()?;
+            Some(serde_json::to_value(&root).unwrap())
+        })
+        .collect();
+    let valid: usize = expected.iter().flatten().count();
+    assert_eq!((expected, 56), (actual, valid));
+
+    // Read on its own, a type that is one definition starts there: `Cat` does not count itself
+    // among the branches of `Pet`.
+    let children: Vec<serde_json::Value> =
+        sets("child", &[("kind", s.clone()), ("c", one.clone()), ("d", one.clone()), ("leaf", one.clone())]);
+    let expected: Vec<Option<compile_test::Root>> = children
+        .iter()
+        .map(|i| compile_test::Root::try_from(i.clone()).ok())
+        .collect();
+    let actual: Vec<Option<compile_test::Root>> = children
+        .iter()
+        .map(|i| serde_json::from_value(i.clone()).ok())
+        .collect();
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            // Without self-validation every valid value still reads, and round-trips.
+            "union_loop_mutual_plain" => (
+                UNION_LOOP_MUTUAL_SCHEMA,
+                CodeGenSettings::builder().self_validating(false).build(),
+                r#"const SCHEMA: &str = include_str!("schema.json");
+
+fn main() {
+    let schema: json_schema_rs::Schema = json_schema_rs::Schema::try_from(SCHEMA).unwrap();
+    // Every set of the properties that the definitions name, and one that none names.
+    let sets = |field: &str, properties: &[(&str, serde_json::Value)]| -> Vec<serde_json::Value> {
+        (0..1_u32 << properties.len())
+            .map(|set| {
+                let object: serde_json::Map<String, serde_json::Value> = properties
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| set & (1 << i) != 0)
+                    .map(|(_, (name, value))| (name.to_string(), value.clone()))
+                    .collect();
+                serde_json::json!({field: object})
+            })
+            .collect()
+    };
+    let s: serde_json::Value = serde_json::json!("s");
+    let one: serde_json::Value = serde_json::json!(1);
+    let instances: Vec<serde_json::Value> = [
+        sets("mutual", &[("p1", s.clone()), ("p2", s.clone()), ("p3", s.clone()), ("leaf", one.clone()), ("other", one.clone())]),
+        sets("mutual", &[("p1", one.clone()), ("p2", one.clone()), ("p3", one.clone()), ("leaf", s.clone())]),
+        sets("mutual", &[("p1", one.clone()), ("p2", one.clone()), ("p3", one.clone()), ("leaf", one.clone())]),
+        sets("entered_inside", &[("p2", s.clone()), ("q", s.clone()), ("leaf", one.clone()), ("flag", serde_json::json!(true))]),
+        sets("entered_inside", &[("p2", one.clone()), ("q", s.clone()), ("leaf", s.clone()), ("flag", serde_json::json!(true))]),
+        sets("closed", &[("k1", s.clone()), ("k2", s.clone()), ("leaf", one.clone()), ("other", one.clone())]),
+        sets("child", &[("kind", s.clone()), ("c", one.clone()), ("d", one.clone()), ("leaf", one.clone())]),
+    ]
+    .concat();
+    let expected: Vec<serde_json::Value> = instances
+        .into_iter()
+        .filter(|i| json_schema_rs::validate(&schema, i).is_ok())
+        .collect();
+    let actual: Vec<serde_json::Value> = expected
+        .iter()
+        .map(|i| {
+            let root: compile_test::Root = serde_json::from_value(i.clone()).unwrap();
+            serde_json::to_value(&root).unwrap()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
             "allof_shared_union_plain" => (
                 SHARED_UNION_SCHEMA,
                 CodeGenSettings::builder().self_validating(false).build(),
@@ -4263,17 +4477,19 @@ fn main() {
             ),
             _ => panic!("unknown scenario: {scenario_name}"),
         };
-    // The `self_validating` and `allof_shared_union` scenarios' `main` compares with the library
-    // validator on the same schema, read from `src/schema.json`.
-    let extra_files: Vec<(PathBuf, Vec<u8>)> =
-        if matches!(scenario_name, "self_validating" | "allof_shared_union") {
-            vec![(
-                PathBuf::from("schema.json"),
-                schema_json.as_bytes().to_vec(),
-            )]
-        } else {
-            vec![]
-        };
+    // These scenarios' `main` compares with the library validator on the same schema, read from
+    // `src/schema.json`.
+    let extra_files: Vec<(PathBuf, Vec<u8>)> = if matches!(
+        scenario_name,
+        "self_validating" | "allof_shared_union" | "union_loop_mutual" | "union_loop_mutual_plain"
+    ) {
+        vec![(
+            PathBuf::from("schema.json"),
+            schema_json.as_bytes().to_vec(),
+        )]
+    } else {
+        vec![]
+    };
     (
         generate_single(schema_json, &code_gen),
         extra_files,
@@ -4285,6 +4501,15 @@ fn main() {
 /// (serde's first match is wrong for `50`), an overlapping `oneOf` (`"abc"` matches both
 /// branches) and a `$defs` type with `not`.
 const SELF_VALIDATING_SCHEMA: &str = r##"{"type":"object","properties":{"name":{"type":"string","minLength":2},"count":{"type":"integer","multipleOf":3},"tags":{"type":"array","items":{"type":"string"},"minItems":1},"size":{"anyOf":[{"type":"integer","maximum":10,"title":"Small"},{"type":"integer","title":"Large"}]},"code":{"oneOf":[{"type":"string","maxLength":3,"title":"Short"},{"type":"string","pattern":"^a","title":"AStart"}]},"pet":{"$ref":"#/$defs/Pet"}},"required":["name"],"$defs":{"Pet":{"type":"object","properties":{"age":{"type":"integer"}},"not":{"required":["bad"]}}}}"##;
+
+/// The schema of the `union_loop_children` scenarios: a base object whose `oneOf` names its
+/// children, each an `allOf` of the base and its own properties.
+const UNION_LOOP_CHILDREN_SCHEMA: &str = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/$defs/Pet","$defs":{"Pet":{"type":"object","properties":{"kind":{"type":"string"},"note":{"type":"string","default":"none"}},"required":["kind"],"oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],"discriminator":{"propertyName":"kind","mapping":{"cat":"#/$defs/Cat","dog":"#/$defs/Dog"}}},"Cat":{"allOf":[{"$ref":"#/$defs/Pet"},{"type":"object","properties":{"lives":{"type":"integer"}},"required":["lives"]}]},"Dog":{"allOf":[{"$ref":"#/$defs/Pet"},{"type":"object","properties":{"bark":{"type":"string"}},"required":["bark"]}]}}}"##;
+
+/// The schema of the `union_loop_mutual` scenarios: definitions whose unions name each other at
+/// the same value, beside an object off the loop. From `E1`, the loop is cut at another schema
+/// than from `E2` or `E3`. `K1` allows no other properties.
+const UNION_LOOP_MUTUAL_SCHEMA: &str = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"mutual":{"$ref":"#/$defs/D1"},"entered_inside":{"$ref":"#/$defs/E1"},"closed":{"$ref":"#/$defs/K1"},"child":{"$ref":"#/$defs/Cat"}},"$defs":{"D1":{"type":"object","properties":{"p1":{"type":"string"}},"anyOf":[{"$ref":"#/$defs/D2"},{"$ref":"#/$defs/D3"},{"$ref":"#/$defs/Leaf"}]},"D2":{"type":"object","properties":{"p2":{"type":"string"}},"anyOf":[{"$ref":"#/$defs/D1"},{"$ref":"#/$defs/D3"},{"$ref":"#/$defs/Leaf"}]},"D3":{"type":"object","properties":{"p3":{"type":"string"}},"oneOf":[{"$ref":"#/$defs/D1"},{"$ref":"#/$defs/D2"},{"$ref":"#/$defs/Leaf"}]},"Pet":{"type":"object","properties":{"kind":{"type":"string"}},"oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"},{"$ref":"#/$defs/Leaf"}]},"Cat":{"allOf":[{"$ref":"#/$defs/Pet"},{"type":"object","properties":{"c":{"type":"integer"}}}]},"Dog":{"allOf":[{"$ref":"#/$defs/Pet"},{"type":"object","properties":{"d":{"type":"integer"}}}]},"Leaf":{"type":"object","properties":{"leaf":{"type":"integer"}},"required":["leaf"]},"E1":{"allOf":[{"oneOf":[{"$ref":"#/$defs/E2"},{"$ref":"#/$defs/E3"}]},{"$ref":"#/$defs/E3"}]},"E2":{"type":"object","properties":{"p2":{"type":"string"}},"anyOf":[{"$ref":"#/$defs/Leaf"},{"allOf":[{"$ref":"#/$defs/E1"},{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}]},{"$ref":"#/$defs/E1"}]},"E3":{"type":"object","properties":{"flag":{"type":"boolean"}}},"K1":{"type":"object","properties":{"k1":{"type":"string"}},"anyOf":[{"$ref":"#/$defs/K2"},{"$ref":"#/$defs/Leaf"}],"unevaluatedProperties":false},"K2":{"type":"object","properties":{"k2":{"type":"string"}},"anyOf":[{"$ref":"#/$defs/K1"},{"$ref":"#/$defs/Leaf"}]}}}"##;
 
 /// The schema of the `allof_shared_union` scenarios (#552): `D1` to `D3` are each a `oneOf` of
 /// two tagged branches that reach the previous definition through `allOf`.

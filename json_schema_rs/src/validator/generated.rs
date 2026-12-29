@@ -883,6 +883,10 @@ impl<'a> TypeValidators<'a> {
     /// deserialization*). An `anyOf` evaluates its variants in order and stops at the first that
     /// matches and reads.
     ///
+    /// An `anyOf` whose last variant is `union` itself *answers itself*: the last variant reads
+    /// every value of the union that the others do not take. Such a union validates the value as
+    /// type `union` once, unless it is trusted, and never asks the last variant's schema again.
+    ///
     /// # Errors
     ///
     /// A `D::Error` made with [`de::Error::custom`](serde::de::Error::custom) from:
@@ -1069,9 +1073,19 @@ impl<'a> TypeValidators<'a> {
         let (schema, types) = self
             .compiled()
             .map_err(|error| Some(TypeValidationError::from(error)))?;
+        // Of a union that answers itself, a value is any that satisfies the union, and the last
+        // variant reads those no other takes. A trusted value satisfied it where it was
+        // validated; on an in-place loop, asking again from here can give another verdict.
+        let answers_itself: bool = union.is_some() && union == variants.last().copied();
+        if answers_itself && !trusted() {
+            schema
+                .validate_at(&types[variants[variants.len() - 1]], value)
+                .map_err(|errors| Some(TypeValidationError::Invalid(errors)))?;
+        }
         let mut matched: bool = false;
         for position in 0..variants.len() {
-            if Self::variant_matches(schema, types, variants, nullable, position, value) {
+            let last: bool = answers_itself && position + 1 == variants.len();
+            if last || Self::variant_matches(schema, types, variants, nullable, position, value) {
                 matched = true;
                 if let Ok(variant) = read_trusted(|| read(position, value)) {
                     return Ok(variant);
@@ -2530,6 +2544,50 @@ mod tests {
         let expected: Result<usize, String> = Ok(0);
         let actual: Result<usize, String> =
             read_trusted(|| union_position(UnionMatch::OneOf, &json!(1)));
+        assert_eq!(expected, actual);
+    }
+
+    /// [`union_position`] of an `anyOf` that answers itself: the integer variant, then the union.
+    fn self_answering_position(instance: &Value) -> Result<usize, String> {
+        union_validators()
+            .deserialize_union::<_, Position>(
+                instance,
+                "Number",
+                UnionMatch::AnyOf,
+                Some(0),
+                &[2, 0],
+            )
+            .map(|Position(position)| position)
+            .map_err(|error: serde_json::Error| error.to_string())
+    }
+
+    #[test]
+    fn deserialize_union_that_answers_itself_takes_a_matching_variant_before_the_last() {
+        let expected: Result<usize, String> = Ok(0);
+        let actual: Result<usize, String> = self_answering_position(&json!(1));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_union_that_answers_itself_reads_what_no_other_variant_takes_as_the_last() {
+        let expected: Result<usize, String> = Ok(1);
+        let actual: Result<usize, String> = self_answering_position(&json!("s"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_union_that_answers_itself_gives_the_union_errors_for_an_invalid_value() {
+        let instance: Value = json!(null);
+        let expected: Result<usize, String> =
+            Err(TypeValidationError::Invalid(union_errors("Any", &instance)).to_string());
+        let actual: Result<usize, String> = self_answering_position(&instance);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_union_that_answers_itself_does_not_validate_a_trusted_value_again() {
+        let expected: Result<usize, String> = Ok(1);
+        let actual: Result<usize, String> = read_trusted(|| self_answering_position(&json!(null)));
         assert_eq!(expected, actual);
     }
 
