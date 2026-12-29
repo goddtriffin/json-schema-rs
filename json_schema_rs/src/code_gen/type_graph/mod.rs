@@ -7,6 +7,7 @@
 //! [`passes`] rewrite it in a fixed order (DESIGN.md, *Passes*).
 
 mod build;
+mod keywords;
 pub(crate) mod passes;
 
 pub(crate) use build::{RawSubschemas, TargetSources, build};

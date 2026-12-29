@@ -144,7 +144,8 @@ the retriever). When found:
   default has said which draft unknown dialects should follow; a fixed 2020-12 would ignore that.
 
 Only when the metaschema cannot be loaded does the fallback apply (logged at `debug`). The validator skips
-the `validation` and `applicator` keywords when their vocabulary is not in force. A loaded custom
+the `validation` and `applicator` keywords when their vocabulary is not in force, and codegen
+[builds no type from them](#codegen-intermediate-representation). A loaded custom
 metaschema is embedded in generated types (pruned to `$schema`, `$id` and `$vocabulary`) so they validate
 with the same vocabularies as the library ([Self-validating types](#self-validating-types)).
 `UnknownSchemaUri::Reject` refuses before any registry exists, so custom metaschemas need `Fallback`.
@@ -3671,6 +3672,14 @@ the competitor survey: `research/synthesis.md` §12–§18.
 - **Ids are reserved before nodes are built**: the root and every `$defs` / `definitions` entry first, then each
   child as it is requested. A `$ref` back to a node under construction reaches its reserved id, so recursive
   schemas terminate and recursion is a cycle in the graph; `$defs` entries nobody references are still emitted.
+- **Only evaluated keywords shape a type.** The builder reads a schema only through `Keywords`
+  (`type_graph/keywords.rs`), which hides what the validator does not evaluate there: `$ref` siblings a draft
+  ignores, keywords the draft does not define, and the applicator or validation keywords of a dialect without
+  that vocabulary. A type built from a hidden keyword would reject what the schema accepts: without the
+  applicator vocabulary `properties` and `allOf` give any value, not a struct. This holds the same for a root and
+  for a schema another names, since the dialect is read per schema. A `$defs` entry is still emitted, as any
+  value when no keyword of it counts. One view, not a check at each use: a forgotten check is invisible until a
+  schema with an unusual dialect meets it.
 - **Boolean schemas are conjunctions too.** A `true` root is the empty conjunction (any value); `false` is an
   unsatisfiable conjunction, an enum with no values.
 - **Constraints that do not change the Rust type** (`minLength`, `pattern`, `minItems`, ...) ride on the node for
@@ -3958,7 +3967,8 @@ from it.
   check only repeats the first, and looking below each conjunction makes codegen quadratic.
 - **Reached means evaluated.** A target counts as reached only through keywords the validator evaluates there:
   not through `allOf` beside a `$ref` whose draft ignores its siblings, or in a dialect without the applicator
-  vocabulary. Otherwise a check the first target never makes would be dropped.
+  vocabulary. Otherwise a check the first target never makes would be dropped. Conjunctions follow the same
+  [evaluated keywords](#codegen-intermediate-representation), so nothing is reached that is not evaluated.
 - **Identity.** With the setting on, a schema object with an assertion or applicator the type graph does not
   model (`multipleOf`, `not`, `if`, `patternProperties`, `dependentRequired`, ...; every non-annotation dialect
   keyword in `extensions`) stays in its conjunction instead of being dropped as shapeless, so

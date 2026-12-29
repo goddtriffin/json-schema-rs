@@ -1807,6 +1807,7 @@ const SCENARIOS: &[&str] = &[
     "denied_keys_beside_typed_keys",
     "root_dynamic_scope",
     "ignored_keywords",
+    "vocabularies_not_evaluated",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2051,6 +2052,189 @@ fn one_module_per_schema(modules: &[(&str, &str, &CodeGenSettings)]) -> Generate
         let _ = writeln!(lib_rs, "pub mod {module};");
     }
     (lib_rs.into_bytes(), files)
+}
+
+/// Schemas made of applicators beside a `type`, for a dialect without the applicator vocabulary.
+const APPLICATORS_NOT_EVALUATED: &[(&str, &str)] = &[
+    ("all_of", r#"{"allOf":[{"type":"string"}]}"#),
+    (
+        "any_of",
+        r#"{"anyOf":[{"type":"string"},{"type":"boolean"}]}"#,
+    ),
+    (
+        "one_of",
+        r#"{"oneOf":[{"type":"string"},{"type":"boolean"}]}"#,
+    ),
+    ("single_any_of", r#"{"anyOf":[{"type":"string"}]}"#),
+    (
+        "properties",
+        r#"{"type":"object","properties":{"a":{"type":"string"}}}"#,
+    ),
+    (
+        "additional_properties",
+        r#"{"type":"object","additionalProperties":false}"#,
+    ),
+    (
+        "pattern_properties",
+        r#"{"type":"object","patternProperties":{"a":{"type":"string"}},"additionalProperties":false}"#,
+    ),
+    (
+        "property_names",
+        r#"{"type":"object","propertyNames":false}"#,
+    ),
+    ("items", r#"{"type":"array","items":{"type":"string"}}"#),
+    (
+        "prefix_items",
+        r#"{"type":"array","prefixItems":[{"type":"string"}],"items":false}"#,
+    ),
+    (
+        "contains",
+        r#"{"type":"array","contains":{"type":"string"}}"#,
+    ),
+    ("not", r#"{"type":"integer","not":{"type":"integer"}}"#),
+    (
+        "conditions",
+        r#"{"type":"object","if":true,"then":{"properties":{"a":{"type":"string"}}}}"#,
+    ),
+];
+
+/// Schemas made of assertions, two beside applicators, for a dialect without the validation
+/// vocabulary.
+const ASSERTIONS_NOT_EVALUATED: &[(&str, &str)] = &[
+    ("type", r#"{"type":"string"}"#),
+    ("enum", r#"{"enum":["a"]}"#),
+    ("const", r#"{"const":"a"}"#),
+    ("minimum", r#"{"minimum":5}"#),
+    ("exclusive_maximum", r#"{"exclusiveMaximum":5}"#),
+    ("multiple_of", r#"{"multipleOf":2}"#),
+    ("max_length", r#"{"maxLength":1}"#),
+    ("pattern", r#"{"pattern":"^a"}"#),
+    ("max_items", r#"{"maxItems":0}"#),
+    ("unique_items", r#"{"uniqueItems":true}"#),
+    ("required", r#"{"required":["a"]}"#),
+    ("max_properties", r#"{"maxProperties":0}"#),
+    (
+        "required_beside_properties",
+        r#"{"properties":{"a":{}},"required":["a"]}"#,
+    ),
+    (
+        "nullable",
+        r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#,
+    ),
+];
+
+/// The `main.rs` of [`vocabularies_not_evaluated`]: each value breaks a keyword its dialect does
+/// not evaluate, and `p` must still hold what `B` asks for.
+const VOCABULARIES_NOT_EVALUATED_MAIN: &str = r#"use compile_test::{P, Root};
+use serde_json::{Value, json};
+
+fn main() {
+    let cases: Vec<(&str, Value)> = vec![
+        ("all_of", json!(1)),
+        ("any_of", json!(1)),
+        ("one_of", json!(1)),
+        ("single_any_of", json!(1)),
+        ("properties", json!({"a": 1})),
+        ("additional_properties", json!({"a": 1})),
+        ("pattern_properties", json!({"a": 1})),
+        ("property_names", json!({"a": 1})),
+        ("items", json!([1])),
+        ("prefix_items", json!([1, 2])),
+        ("contains", json!([1])),
+        ("not", json!(1)),
+        ("conditions", json!({"a": 1})),
+        ("type", json!(1)),
+        ("enum", json!(1)),
+        ("const", json!(1)),
+        ("minimum", json!(1)),
+        ("exclusive_maximum", json!(7)),
+        ("multiple_of", json!(1)),
+        ("max_length", json!("ab")),
+        ("pattern", json!("b")),
+        ("max_items", json!([1])),
+        ("unique_items", json!([1, 1])),
+        ("required", json!({})),
+        ("max_properties", json!({"a": 1})),
+        ("required_beside_properties", json!({})),
+        ("nullable", json!("a")),
+    ];
+    let mut actual: Vec<&str> = cases
+        .into_iter()
+        .filter(|(name, value)| Root::try_from(json!({ *name: value })).is_err())
+        .map(|(name, _)| name)
+        .collect();
+    let two: Value = json!({"a": 1, "b": 2});
+    if Root::try_from(json!({"p": two})).is_err() {
+        actual.push("the root with a p of two properties");
+    }
+    if P::try_from(two).is_err() {
+        actual.push("a p of two properties");
+    }
+    if P::try_from(json!({"a": 1})).is_err() {
+        actual.push("a p of one property");
+    }
+    let expected: Vec<&str> = vec!["the root with a p of two properties", "a p of two properties"];
+    assert_eq!(expected, actual);
+}
+"#;
+
+/// A 2020-12 document whose definitions name dialects without the applicator or the validation
+/// vocabulary. `p` names `plain`, whose `allOf` is not evaluated, and `B`, which that `allOf`
+/// names: a value of `p` must be valid at both, read on its own too.
+fn vocabularies_not_evaluated(settings: &CodeGenSettings) -> Vec<u8> {
+    const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
+    let mut documents: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let mut properties: serde_json::Map<String, serde_json::Value> =
+        serde_json::Map::from_iter([(
+            "p".to_string(),
+            serde_json::json!({"allOf": [{"$ref": "plain"}, {"$ref": "B"}]}),
+        )]);
+    let mut definitions: serde_json::Map<String, serde_json::Value> = serde_json::Map::from_iter([
+        ("T".to_string(), serde_json::json!({"$dynamicAnchor": "T"})),
+        (
+            "plain".to_string(),
+            serde_json::json!({"$id": "plain", "$schema": "https://x.test/no-applicator", "type": "object", "maxProperties": 5, "properties": {"a": {"type": "integer"}}, "allOf": [{"$ref": "B"}]}),
+        ),
+        (
+            "B".to_string(),
+            serde_json::json!({"$id": "B", "$schema": DRAFT, "type": "object", "maxProperties": 1, "properties": {"a": {"type": "integer"}}}),
+        ),
+    ]);
+    for (missing, kept, schemas) in [
+        ("applicator", "validation", APPLICATORS_NOT_EVALUATED),
+        ("validation", "applicator", ASSERTIONS_NOT_EVALUATED),
+    ] {
+        let uri: String = format!("https://x.test/no-{missing}");
+        let vocabulary = |name: &str| format!("https://json-schema.org/draft/2020-12/vocab/{name}");
+        documents.insert(
+            uri.clone(),
+            serde_json::json!({
+                "$id": uri,
+                "$schema": DRAFT,
+                "$vocabulary": {vocabulary("core"): true, vocabulary(kept): true},
+            }),
+        );
+        for (name, text) in schemas {
+            let mut schema: serde_json::Value = serde_json::from_str(text).expect("schema JSON");
+            schema["$id"] = serde_json::json!(name);
+            schema["$schema"] = serde_json::json!(uri);
+            definitions.insert((*name).to_string(), schema);
+            properties.insert((*name).to_string(), serde_json::json!({"$ref": name}));
+        }
+    }
+    let root: serde_json::Value = serde_json::json!({
+        "$schema": DRAFT,
+        "$id": "https://x.test/root",
+        "title": "Root",
+        "type": "object",
+        "properties": properties,
+        "$defs": definitions,
+    });
+    let schema: Schema = Schema::try_from(root.to_string().as_str()).expect("parse");
+    let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
+    let output = generate_rust(input, settings).expect("generate");
+    output.per_schema[0].clone()
 }
 
 /// The `main.rs` of [`denied_keys_beside_typed_keys`].
@@ -4423,6 +4607,11 @@ fn main() {
 "#;
             (output.per_schema[0].clone(), vec![], main_rs)
         }
+        "vocabularies_not_evaluated" => (
+            vocabularies_not_evaluated(default_code_gen),
+            vec![],
+            VOCABULARIES_NOT_EVALUATED_MAIN,
+        ),
         "openapi_components" => {
             // An OpenAPI 3.0 document: a type per component, `nullable` adds null, a component
             // `$ref` reaches the sibling type, boolean `exclusiveMinimum` bounds the id, and an
