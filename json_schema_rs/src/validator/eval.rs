@@ -377,8 +377,8 @@ struct Context {
     /// The trace mode's record, made on its first unit (`None` in the other modes, so their
     /// contexts stay a pointer larger than without the trace).
     trace: Option<Box<TraceRecord>>,
-    /// The most errors the limited mode collects.
-    limit: usize,
+    /// The most errors the limited mode collects (`u32` keeps the context small).
+    limit: u32,
     /// Whether the limited mode holds its limit: every evaluation then fails at once and no
     /// further error is built.
     stopped: bool,
@@ -411,6 +411,11 @@ impl Context {
         self.trace.get_or_insert_default()
     }
 
+    /// Whether the error list holds as many errors as the limited mode collects.
+    fn at_limit(&self) -> bool {
+        self.errors.len() >= self.limit as usize
+    }
+
     /// Records `error`: in the trace under the subschema being evaluated in the verbose trace,
     /// in the error list otherwise.
     fn record<M: Mode>(&mut self, error: ValidationError) {
@@ -418,7 +423,7 @@ impl Context {
             self.trace().push(TraceKind::Error(error));
         } else {
             self.errors.push(error);
-            if M::LIMITED && self.errors.len() >= self.limit {
+            if M::LIMITED && self.at_limit() {
                 self.stopped = true;
             }
         }
@@ -1053,7 +1058,7 @@ impl CompiledSchema {
     /// [`CompiledSchema::validate`] ending at the `limit`-th error.
     fn validate_limited<I: Instance>(&self, instance: &I, limit: usize) -> ValidationResult {
         let mut cx: Context = Context {
-            limit,
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
             ..self.context()
         };
         let valid: bool =
@@ -3246,7 +3251,7 @@ impl CompiledSchema {
                 let properties: Vec<ValidationError> = cx.errors.split_off(errors);
                 // They precede the `properties` errors, so the limited mode builds them even
                 // when those reached its limit.
-                cx.stopped = M::LIMITED && cx.errors.len() >= cx.limit;
+                cx.stopped = M::LIMITED && cx.at_limit();
                 for name in required
                     .iter()
                     .flat_map(|required| &required.names)
@@ -3273,7 +3278,7 @@ impl CompiledSchema {
                     );
                 }
                 cx.errors.extend(properties);
-                cx.stopped = M::LIMITED && cx.errors.len() >= cx.limit;
+                cx.stopped = M::LIMITED && cx.at_limit();
             }
             return;
         }
