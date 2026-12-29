@@ -926,7 +926,7 @@ impl<'r> Builder<'_, 'r> {
                     .chain(std::iter::once(keyword.to_string()))
                     .chain(path)
                     .collect();
-                if let Some(uri) = self.registry.location_uri(c.scope, &segments) {
+                if let Some(uri) = self.registry.written_location_uri(c.scope, &segments) {
                     return Some(uri);
                 }
             }
@@ -997,7 +997,7 @@ impl<'r> Builder<'_, 'r> {
             if !reached.contains(&address(c.schema)) {
                 let pointer: JsonPointer = JsonPointer::try_from(c.pointer.as_str()).ok()?;
                 let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
-                let uri: String = self.registry.location_uri(c.scope, &segments)?;
+                let uri: String = self.registry.written_location_uri(c.scope, &segments)?;
                 local |= uri.starts_with("json-schema:");
                 uris.push(uri);
                 sources.push((c.schema, c.scope));

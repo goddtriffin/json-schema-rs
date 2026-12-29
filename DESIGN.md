@@ -522,6 +522,14 @@ stack, pre-order):
   python-jsonschema does).
 - **Dereferencing** rewrites a target that parsing left as written (below an unknown keyword) before it takes
   the reference's place, where its boolean `required` would name the property that refers to it.
+- **Codegen names a schema where its document writes it.** The forms a `$ref` finds below an unknown keyword
+  are rewritten in the parsed target only; the document, and the copy generated code embeds, keeps them as
+  written. So a schema the parsed target holds at `extends/0` may be written at `extends`.
+  `draft3::rewritten_places` maps the two by running the rewriting itself on numbered stand-ins: one rule for
+  every form, which cannot fall behind the rewriting. Entry URIs (`Registry::written_location_uri`) and
+  [pruning](#self-validating-types) use it. The names of a `type` list that also holds schemas are the one form
+  with nothing to point at: the embedded copy writes each as the schema it stands for (`{"type": "integer"}`),
+  so a union variant made from one has a schema to validate against.
 - **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords and
   draft 4's in their fields, without the mark. The registry and codegen rewrite and check a copy of it
   ([Keyword values](#keyword-values)), so it means and is refused what the parsed document is. The copy is
@@ -4188,13 +4196,14 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
   written, would resolve elsewhere after the move (an absolute `file:` URI or path, a `..` past the common
   directory) keeps its URIs as read; the registry checks every one against the moved URIs (`Registry::moves_with`).
 - **Pruning.** Each static embeds only what its types' validation reads (`code_gen/embedded_prune.rs`): at every
-  position a compiled node came from, every keyword some draft may assert stays; annotations (except `default`
-  under `apply_defaults`), unknown keywords and unreached `$defs` go; where the draft ignores what is beside a
-  `$ref`, only the `$ref` and anchors stay; a subschema no node came from (a `then` without an `if`) becomes `{}`;
-  on the path from a document's root only `$schema` and `$vocabulary` stay (they decide dialects), and `$id` / `id`
-  where the registry found it opening a resource or naming a custom metaschema (it decides scopes). Members are
-  removed, never renumbered (an array element off the path becomes `{}`), so every JSON Pointer, and every error
-  location, is unchanged. A type that needs one field of a large schema embeds that field's schema, not the
+  position a compiled node came from, every keyword its dialect defines and may assert stays; annotations (except
+  `default` under `apply_defaults`), keywords the dialect does not define (another draft's too) and unreached `$defs`
+  go; where the draft ignores what is beside a `$ref`, only the `$ref` and anchors stay (and draft 3's boolean
+  `required`, which the schema holding the property reads); a subschema no node came from (a `then` without an `if`)
+  becomes `{}`; on the path from a document's root only `$schema` and `$vocabulary` stay (they decide dialects), and
+  `$id` / `id` where the registry found it opening a resource or naming a custom metaschema (it decides scopes).
+  Members are removed, never renumbered (an array element off the path becomes `{}`), so every JSON Pointer, and every
+  error location, is unchanged. A type that needs one field of a large schema embeds that field's schema, not the
   document. When a `$ref` leads into an `enum`, a `const` or an inserted `default`, all documents stay whole: the
   value cannot be cut, and the registry resolves every reference in it.
 - **Pruning keeps validation, by construction.** Each entry compiles once, from the documents as read; that compile
@@ -4205,13 +4214,15 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
   unreached `$defs` entry compiles to nothing, and an `$id` off the compiled positions opens no resource the
   registry did not find (the draft-7 case: an `$id` beside a `$ref` is ignored, so it goes with the `$ref` rather
   than start counting). A dropped `$ref` cannot hide a document either: the static reaches every embedded document
-  by its URI, so the `$id`s in it stay known (an entry may name one). Rebasing and fragment entries keep every
-  resolution by the checks above. Equivalence is tested, not re-proven per generation: the suite-wide tests
-  (`code_gen/embedding_check_tests.rs`) embed every target of every JSON-Schema-Test-Suite schema and benchmark
-  fixture, together and alone (up to 16 per input), and so for schemas that hold every schema keyword where its
-  dialect ignores it, and require the same compiled form (`CompiledSchema::same_validation`) and the same result on
-  every instance, errors included. Codegen does not compile the pruned text again: that compile would be about a
-  fifth of generation on the largest fixture.
+  by its URI, so the `$id`s in it stay known (an entry may name one). An `$id` below an unknown keyword is known only
+  once a `$ref` leads there, so an entry in such a resource is a JSON Pointer from the document's root. Rebasing and
+  fragment entries keep every resolution by the checks above. Equivalence is tested, not re-proven per generation: the
+  suite-wide tests (`code_gen/embedding_check_tests.rs`) embed every target of every JSON-Schema-Test-Suite schema and
+  benchmark fixture, together and alone (up to 16 per input), and so for schemas that hold every schema keyword where
+  its dialect ignores or lacks it and for draft 3's forms below an unknown keyword, and require the same compiled form
+  (`CompiledSchema::same_validation`) and the same result on every instance, errors included; the root type must also
+  reject what the validator of the schema itself does, for the same reasons. Codegen does not compile the pruned text
+  again: that compile would be about a fifth of generation on the largest fixture.
 
 Competitors: Corvus generates types backed by its evaluator and chooses union branches by evaluation, stopping at
 the second `oneOf` match (the model followed here); wol-soft checks `oneOf` exclusivity at run time in generated

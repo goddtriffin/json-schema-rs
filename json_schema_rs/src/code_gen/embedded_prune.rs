@@ -2,8 +2,8 @@
 //! *Self-validating types*).
 //!
 //! The compiler reports every position its nodes were built from (each subschema, `$ref` target
-//! and entry). The pruned document keeps, at each such position, every keyword that can decide
-//! validity, and on the path from the root to it only what scopes and dialects depend on:
+//! and entry). The pruned document keeps, at each such position, every keyword its dialect defines
+//! that can decide validity, and on the path from the root to it only what scopes and dialects depend on:
 //! `$schema`, `$vocabulary`, and `$id` / `id` where the registry found it opening a resource. It
 //! drops annotations (`title`, `description`, `examples`, ...), unknown keywords and the `$defs`
 //! no compiled schema reaches. Removing an object member never moves another position, so every
@@ -14,25 +14,13 @@
 //! `embedding_check_tests` check it.
 
 use crate::json_schema::registry::INSTANCE_KEYWORDS;
-use crate::json_schema::{Dialect, SpecVersion, SubschemaPosition};
+use crate::json_schema::{SubschemaPosition, draft3};
 use crate::validator::Reading;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::LazyLock;
-
-/// Every draft whose keywords a compiled schema object may hold.
-const DRAFTS: [SpecVersion; 10] = [
-    SpecVersion::Draft00,
-    SpecVersion::Draft01,
-    SpecVersion::Draft02,
-    SpecVersion::Draft03,
-    SpecVersion::Draft04,
-    SpecVersion::Draft05,
-    SpecVersion::Draft06,
-    SpecVersion::Draft07,
-    SpecVersion::Draft201909,
-    SpecVersion::Draft202012,
-];
 
 /// Keywords no draft's validation reads (annotations), and the definition containers, whose
 /// entries the compiler reaches through `$ref` positions instead. `contentEncoding` and
@@ -79,19 +67,17 @@ enum Mode {
     Schemas(SubschemaPosition),
 }
 
-/// Whether `key` may decide validity in a schema object of some draft of `dialects`.
-fn may_assert(dialects: &[Dialect], key: &str) -> bool {
-    !NEVER_ASSERTED.contains(&key) && dialects.iter().any(|d| d.keyword(key).is_some())
-}
-
 /// The compiled positions of one document as a tree of JSON Pointer segments.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Kept<'k> {
     /// How the node compiled from this position read it: `None` for a boolean schema, or no node.
     reading: Option<Reading>,
     /// Whether an id opens a resource at this position.
     resource: bool,
-    children: HashMap<&'k str, Kept<'k>>,
+    /// Whether this position or one below was read in draft 3, whose forms may be written
+    /// elsewhere ([`Kept::add_written_places`]).
+    draft3: bool,
+    children: HashMap<Cow<'k, str>, Kept<'k>>,
 }
 
 /// What nothing compiled sits in.
@@ -100,11 +86,22 @@ static NOTHING: LazyLock<Kept<'static>> = LazyLock::new(Kept::default);
 impl<'k> Kept<'k> {
     /// Adds a compiled position.
     pub(crate) fn insert(&mut self, pointer: &'k [String], reading: Option<Reading>) {
+        let draft3: bool = reading.is_some_and(|r| r.dialect.draft3_forms());
         let mut node: &mut Kept<'k> = self;
+        node.draft3 |= draft3;
         for segment in pointer {
-            node = node.children.entry(segment.as_str()).or_default();
+            node = node
+                .children
+                .entry(Cow::Borrowed(segment.as_str()))
+                .or_default();
+            node.draft3 |= draft3;
         }
-        node.reading = match (node.reading, reading) {
+        node.read_as(reading);
+    }
+
+    /// Adds how one more node read this position.
+    fn read_as(&mut self, reading: Option<Reading>) {
+        self.reading = match (self.reading, reading) {
             (Some(a), Some(b)) => Some(Reading {
                 dialect: b.dialect,
                 ref_only: a.ref_only && b.ref_only,
@@ -113,9 +110,80 @@ impl<'k> Kept<'k> {
         };
     }
 
-    /// Marks the positions on the tree where an id opens a resource, of `resources`
-    /// ([`Registry::resource_roots`](crate::json_schema::Registry)).
-    pub(crate) fn mark_resources(&mut self, resources: &[Vec<String>]) {
+    /// Adds the positions of `other`, a tree below the same place.
+    fn merge(&mut self, other: Kept<'k>) {
+        let mut stack: Vec<(&mut Kept<'k>, Kept<'k>)> = vec![(self, other)];
+        while let Some((node, other)) = stack.pop() {
+            node.read_as(other.reading);
+            node.resource |= other.resource;
+            node.draft3 |= other.draft3;
+            let mut in_both: HashMap<Cow<'k, str>, Kept<'k>> = HashMap::new();
+            for (segment, child) in other.children {
+                match node.children.entry(segment) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(child);
+                    }
+                    Entry::Occupied(entry) => {
+                        in_both.insert(entry.key().clone(), child);
+                    }
+                }
+            }
+            for (segment, child) in &mut node.children {
+                if let Some(other) = in_both.remove(segment) {
+                    stack.push((child, other));
+                }
+            }
+        }
+    }
+
+    /// Adds where `document` writes the schemas its compiled positions name elsewhere. Draft 3's
+    /// own forms are read rewritten (DESIGN.md, *Draft 3*), so the compiler names a schema in one
+    /// by where the rewriting puts it (`extends/0` for the one schema of `extends`), and a
+    /// document keeps a form as written below a keyword its draft does not define.
+    fn add_written_places(&mut self, document: &Value) {
+        let mut stack: Vec<(&mut Kept<'k>, &Value)> = vec![(self, document)];
+        while let Some((node, value)) = stack.pop() {
+            if !node.draft3 {
+                continue;
+            }
+            if let (Some(reading), Value::Object(map)) = (node.reading, value)
+                && !reading.ref_only
+                && reading.dialect.draft3_forms()
+            {
+                for (written, read) in draft3::rewritten_places(map, reading.dialect) {
+                    if written == read {
+                        continue;
+                    }
+                    let found: Option<Kept<'k>> = read
+                        .iter()
+                        .try_fold(&*node, |at, segment| at.children.get(segment.as_str()))
+                        .cloned();
+                    if let Some(found) = found {
+                        written
+                            .into_iter()
+                            .fold(&mut *node, |at, segment| {
+                                at.draft3 = true;
+                                at.children.entry(Cow::Owned(segment)).or_default()
+                            })
+                            .merge(found);
+                    }
+                }
+            }
+            for (segment, child) in &mut node.children {
+                let below: Option<&Value> = match value {
+                    Value::Object(map) => map.get(segment.as_ref()),
+                    Value::Array(items) => segment.parse().ok().and_then(|i: usize| items.get(i)),
+                    _ => None,
+                };
+                if let Some(below) = below {
+                    stack.push((child, below));
+                }
+            }
+        }
+    }
+
+    /// Marks the positions on the tree where an id opens a resource, of `resources`.
+    fn mark_resources(&mut self, resources: &[Vec<String>]) {
         for pointer in resources {
             let mut node: Option<&mut Kept<'k>> = Some(self);
             for segment in pointer {
@@ -135,7 +203,7 @@ impl<'k> Kept<'k> {
         let mut stack: Vec<&Kept<'k>> = vec![self];
         while let Some(node) = stack.pop() {
             for (key, child) in &node.children {
-                if INSTANCE_KEYWORDS.contains(key) && node.reads(key, keep_defaults) {
+                if INSTANCE_KEYWORDS.contains(&key.as_ref()) && node.reads(key, keep_defaults) {
                     return true;
                 }
                 stack.push(child);
@@ -154,27 +222,37 @@ impl<'k> Kept<'k> {
         })
     }
 
-    /// Whether `key` stays in the object at this position, on the path or not.
-    fn keeps(&self, key: &str, keep_defaults: bool, may_assert: impl Fn(&str) -> bool) -> bool {
-        let identity: bool = DIALECT.contains(&key) || (self.resource && IDS.contains(&key));
+    /// Whether `key`, holding `value`, stays in the object at this position, on the path or not.
+    fn keeps(&self, key: &str, value: &Value, keep_defaults: bool) -> bool {
+        // An id that opens a resource is one of the dialect around it, which this position's own
+        // need not define.
+        if DIALECT.contains(&key) || (self.resource && IDS.contains(&key)) {
+            return true;
+        }
         match self.reading {
-            None => identity,
             Some(Reading { dialect, ref_only }) if ref_only => {
                 key == "$ref"
-                    || identity
                     || (ANCHORS.contains(&key) && dialect.keyword(key).is_some())
+                    // The schema that holds the property reads it, whatever is beside it.
+                    || (key == "required" && *value == Value::Bool(true) && dialect.draft3_forms())
             }
-            Some(_) => may_assert(key) || (keep_defaults && key == "default"),
+            _ => self.reads(key, keep_defaults),
         }
     }
 }
 
 /// Prunes `document` to the compiled positions `kept`, in one walk of the document guided by
-/// their tree. `keep_defaults`: whether the validator inserts defaults, so reads `default`.
-/// `kept` must not [enter instances](Kept::enters_instances).
-pub(crate) fn prune(document: &mut Value, kept: &Kept<'_>, keep_defaults: bool) {
-    let dialects: Vec<Dialect> = DRAFTS.into_iter().map(Dialect::for_spec_version).collect();
-    let may_assert = |key: &str| -> bool { may_assert(&dialects, key) };
+/// their tree. `resources`: where an id opens a resource
+/// ([`Registry::resource_roots`](crate::json_schema::Registry)). `keep_defaults`: whether the
+/// validator inserts defaults, so reads `default`. `kept` must not [enter instances](Kept::enters_instances).
+pub(crate) fn prune(
+    document: &mut Value,
+    kept: &mut Kept<'_>,
+    resources: &[Vec<String>],
+    keep_defaults: bool,
+) {
+    kept.add_written_places(document);
+    kept.mark_resources(resources);
     let mut stack: Vec<(&mut Value, &Kept<'_>, Mode)> = vec![(document, kept, Mode::Path)];
     while let Some((value, node, mode)) = stack.pop() {
         match (value, mode) {
@@ -188,9 +266,9 @@ pub(crate) fn prune(document: &mut Value, kept: &Kept<'_>, keep_defaults: bool) 
                 }
             }
             (Value::Object(map), _) => {
-                map.retain(|key, _| {
+                map.retain(|key, value| {
                     node.children.contains_key(key.as_str())
-                        || node.keeps(key, keep_defaults, may_assert)
+                        || node.keeps(key, value, keep_defaults)
                 });
                 for (key, child) in map.iter_mut() {
                     let next: Option<&Kept<'_>> = node.children.get(key.as_str());
@@ -260,8 +338,12 @@ mod tests {
         for (pointer, (_, reading)) in positions.iter().zip(kept) {
             tree.insert(pointer, Some(*reading));
         }
-        tree.mark_resources(&pointers(resources));
-        prune(&mut document, &tree, keep_defaults);
+        prune(
+            &mut document,
+            &mut tree,
+            &pointers(resources),
+            keep_defaults,
+        );
         document
     }
 
@@ -572,6 +654,68 @@ mod tests {
             "dependencies": {"a": ["b"], "c": {}},
             "prefixItems": [{}, true]
         });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn compiled_position_drops_what_its_dialect_does_not_define() {
+        let actual: Value = pruned_as_read(
+            json!({"minimum": 1, "dependentSchemas": {"a": {"$ref": "#/definitions/Z"}}}),
+            &[(&[], read_in(SpecVersion::Draft07))],
+            &[],
+            false,
+        );
+        let expected: Value = json!({"minimum": 1});
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft3_forms_as_written_keep_the_schemas_read_at_their_rewritten_places() {
+        let draft3: Reading = read_in(SpecVersion::Draft03);
+        let actual: Value = pruned_as_read(
+            json!({
+                "extends": {"title": "E", "disallow": {"title": "D", "minimum": 1}},
+                "disallow": ["string", {"title": "X", "maximum": 5}]
+            }),
+            &[
+                (&[], draft3),
+                (&["extends", "0"], draft3),
+                (&["extends", "0", "disallow", "0"], draft3),
+                (&["disallow", "0"], draft3),
+                (&["disallow", "1"], draft3),
+            ],
+            &[],
+            false,
+        );
+        let expected: Value = json!({
+            "extends": {"disallow": {"minimum": 1}},
+            "disallow": ["string", {"maximum": 5}]
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_in_a_draft3_form_as_written_still_opens_its_resource() {
+        let draft3: Reading = read_in(SpecVersion::Draft03);
+        let actual: Value = pruned_as_read(
+            json!({"extends": {"id": "https://example.com/e", "minimum": 1}}),
+            &[(&[], draft3), (&["extends", "0"], draft3)],
+            &[&["extends"]],
+            false,
+        );
+        let expected: Value = json!({"extends": {"id": "https://example.com/e", "minimum": 1}});
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn position_read_for_its_ref_only_keeps_a_draft3_required() {
+        let actual: Value = pruned_as_read(
+            json!({"$ref": "#/a", "required": true, "type": "string"}),
+            &[(&[], ref_only_in(SpecVersion::Draft03))],
+            &[],
+            false,
+        );
+        let expected: Value = json!({"$ref": "#/a", "required": true});
         assert_eq!(expected, actual);
     }
 

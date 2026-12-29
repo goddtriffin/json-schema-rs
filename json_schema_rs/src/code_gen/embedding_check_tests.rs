@@ -6,11 +6,12 @@
 //! keeps validation*). These tests check it against the validator itself: for every input of
 //! the official JSON Schema Test Suite and every benchmark fixture, the targets of its generated
 //! types (all together, as a static embeds them, and each alone, which prunes the most; up to 16
-//! per input) are
-//! compiled from the documents read and from the embedded ones. The two must compile to the same
-//! validator, and validate every instance and every value nested in it alike (verdict and every
-//! error). The suite hardly writes a keyword where validation ignores it, so schemas built here do,
-//! for every keyword that holds schemas in each draft.
+//! per input) are compiled from the documents read and from the embedded ones. The two must compile
+//! to the same validator, and validate every instance and every value nested in it alike (verdict
+//! and every error). The root type must reject what the validator of the schema itself rejects, for
+//! the same reasons. The suite hardly writes a keyword where validation ignores it, so schemas built
+//! here do, for every keyword that holds schemas in each draft; others hold draft 3's forms below an
+//! unknown keyword, where the document keeps them as written.
 
 use super::input::{CachingRetriever, CodeGenInput};
 use super::merge_check_tests::{
@@ -25,7 +26,7 @@ use crate::json_schema::{
     Dialect, InputFormat, JsonSchemaSettings, RefSiblings, Registry, Schema, SpecVersion,
     SubschemaPosition,
 };
-use crate::validator::{CompiledEntries, ValidationResult};
+use crate::validator::{CompiledEntries, CompiledSchema, ValidationResult};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -40,8 +41,9 @@ struct Report {
 }
 
 /// Generates `schema` (with `retriever` serving the documents its `$ref`s name) and checks the
-/// embedding of its types' targets against `instances`. A generation that fails is not checked
-/// (the suite holds schemas codegen rejects).
+/// embedding of its types' targets against `instances`, and its root type against the validator
+/// of `schema` itself. A generation that fails is not checked (the suite holds schemas codegen
+/// rejects).
 fn check_generation(
     name: &str,
     schema: &Schema,
@@ -72,6 +74,16 @@ fn check_generation(
         return;
     }
     check_entries(name, &sets[0], &targets, instances, report);
+    if let Some(root) = &graph.targets[graph.schemas[0].root.index()] {
+        check_root(
+            name,
+            &registries[0],
+            &sets[0],
+            &root.uris,
+            instances,
+            report,
+        );
+    }
     // Alone, at most `ALONE` targets spread over the list (a large fixture has hundreds).
     let step: usize = targets.len().div_ceil(ALONE);
     for target in targets.iter().step_by(step) {
@@ -82,6 +94,54 @@ fn check_generation(
             instances,
             report,
         );
+    }
+}
+
+/// What the errors say, each once and without the keyword location: a root type may enter past
+/// the keywords that only lead to its schema, and at a schema two of them lead to.
+fn failures(result: ValidationResult) -> BTreeSet<(String, String)> {
+    result
+        .err()
+        .into_iter()
+        .flatten()
+        .map(|error| {
+            (
+                error.instance_location.to_string(),
+                format!("{:?}", error.kind),
+            )
+        })
+        .collect()
+}
+
+/// Compares the root type of `set`, whose validator embeds `root`, with the validator of
+/// `registry`'s root schema.
+fn check_root(
+    name: &str,
+    registry: &Registry<'_>,
+    set: &EmbeddedSet,
+    root: &[String],
+    instances: &[Value],
+    report: &mut Report,
+) {
+    let Ok(schema) = CompiledSchema::new(registry) else {
+        return;
+    };
+    let entries: [Vec<String>; 1] = [root.to_vec()];
+    let Some(Ok((_, (embedded, nodes)))) = embedded_validators(set, &entries) else {
+        report
+            .mismatches
+            .push(format!("{name}: the root type has no validator"));
+        return;
+    };
+    for instance in instances {
+        let a: BTreeSet<(String, String)> = failures(schema.validate(instance));
+        let b: BTreeSet<(String, String)> = failures(embedded.validate_at(&nodes[0], instance));
+        if a != b {
+            report.mismatches.push(format!(
+                "{name}: the root type validates {instance} unlike the schema: {a:?} / {b:?}"
+            ));
+            return;
+        }
     }
 }
 
@@ -391,6 +451,293 @@ fn keywords_validation_ignores_leave_the_embedded_documents_valid() {
                     if report.checked == checked {
                         unchecked.push(name);
                     }
+                }
+            }
+        }
+    }
+    let expected: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let actual: (Vec<String>, Vec<String>) = (report.mismatches, unchecked);
+    assert_eq!(expected, actual);
+}
+
+/// Draft-3 schemas with every form only that draft has, alone and in each other. Below a keyword
+/// draft 3 does not define a document keeps them as written, while the validator reads them
+/// rewritten.
+fn draft3_forms() -> Vec<Value> {
+    let inner: [Value; 7] = [
+        json!({"dependencies": {"a": "b"}}),
+        json!({"type": "object", "properties": {"a": {"type": "string", "required": true}}}),
+        json!({"properties": {"a": {"$ref": "#/definitions/Named", "required": true}}}),
+        json!({"id": "https://example.com/inner", "divisibleBy": 2,
+            "properties": {"a": {"$ref": "#/definitions/In"}},
+            "definitions": {"In": {"type": "string"}}}),
+        json!({"id": "https://example.com/other", "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {"a": {"const": "s"}}}),
+        json!({"properties": {"a": {"extends": {"$ref": "#/definitions/Only"}}}}),
+        json!({"$ref": "#/definitions/Named"}),
+    ];
+    let mut forms: Vec<Value> = inner.to_vec();
+    for schema in &inner {
+        let wrapped: Vec<Value> = vec![
+            json!({"extends": schema}),
+            json!({"extends": [schema, {"title": "T", "divisibleBy": 3}]}),
+            json!({"type": schema}),
+            json!({"type": ["integer", schema]}),
+            json!({"type": [schema, "null"]}),
+            json!({"type": ["any", schema]}),
+            json!({"disallow": schema}),
+            json!({"disallow": ["string", schema]}),
+            json!({"disallow": "string", "extends": {"extends": schema}}),
+            json!({"items": schema}),
+            json!({"items": [schema], "additionalItems": {"type": ["null", schema]}}),
+            json!({"dependencies": {"a": schema, "b": "a"}}),
+            json!({"additionalProperties": {"disallow": schema}}),
+            json!({"patternProperties": {"^b": {"extends": schema}}}),
+            json!({"extends": {"type": ["integer", {"extends": schema}]}, "disallow": [schema]}),
+            json!({"extends": schema, "type": [schema], "disallow": schema,
+                "allOf": [schema], "anyOf": [schema, {}], "not": schema}),
+        ];
+        forms.extend(wrapped);
+    }
+    forms.iter_mut().for_each(number_ids);
+    forms
+}
+
+/// Numbers each `id` in `form`: a document holds an id once.
+fn number_ids(form: &mut Value) {
+    let mut ids: usize = 0;
+    let mut stack: Vec<&mut Value> = vec![form];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if let (true, Value::String(id)) = (key == "id", &mut *value) {
+                        ids += 1;
+                        id.push_str(&ids.to_string());
+                    }
+                    stack.push(value);
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+}
+
+/// The schemas of [`draft3_forms`] where parsing rewrites them and where it does not: in a
+/// property, a `$ref` target below an unknown keyword, and one a second `$ref` enters.
+fn draft3_roots() -> Vec<(String, Value)> {
+    let definitions: Value = json!({
+        "Named": {"type": ["object", "string"], "disallow": {"divisibleBy": 5}},
+        "Only": {"type": "object"},
+        "In": {"type": "string"}
+    });
+    let mut roots: Vec<(String, Value)> = Vec::new();
+    for form in draft3_forms() {
+        for (place, q, unknown) in [
+            ("a property", form.clone(), json!({})),
+            (
+                "a target",
+                json!({"$ref": "#/x-shared/Foo"}),
+                json!({"Foo": form}),
+            ),
+            (
+                "a required target",
+                json!({"$ref": "#/x-shared/Foo", "required": true}),
+                json!({"Foo": form}),
+            ),
+            (
+                "a target in a target",
+                json!({"$ref": "#/x-shared/Outer", "extends": {"$ref": "#/x-shared/Outer/items"}}),
+                json!({"Outer": {"items": form}}),
+            ),
+        ] {
+            roots.push((
+                format!("{form} in {place}"),
+                json!({
+                    "$schema": "http://json-schema.org/draft-03/schema#",
+                    "type": "object",
+                    "properties": {"q": q},
+                    "x-shared": unknown,
+                    "definitions": definitions
+                }),
+            ));
+        }
+        let mut resource: Value = form.clone();
+        resource["$schema"] = json!("http://json-schema.org/draft-03/schema#");
+        resource["id"] = json!("https://example.com/foo");
+        resource["definitions"] = definitions.clone();
+        roots.push((
+            format!("{form} in a resource of draft 4"),
+            json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "type": "object",
+                "properties": {"q": {"$ref": "#/x-shared/Foo"}},
+                "x-shared": {"Foo": resource},
+                "definitions": definitions
+            }),
+        ));
+    }
+    roots
+}
+
+/// Instances that tell the schemas of [`draft3_roots`] apart, each at the property they describe.
+fn draft3_instances() -> Vec<Value> {
+    let values: [Value; 14] = [
+        json!({}),
+        json!({"a": 1}),
+        json!({"a": "s"}),
+        json!({"a": "s", "b": 1}),
+        json!({"b": {}}),
+        json!({"b": {"a": 1}}),
+        json!({"a": {}, "b": 2}),
+        json!([]),
+        json!([{"a": 1}, {"a": 1}]),
+        json!([{"a": "s", "b": 0}, null]),
+        json!("s"),
+        json!(6),
+        json!(7),
+        json!(null),
+    ];
+    values
+        .iter()
+        .map(|v| json!({"q": v}))
+        .chain([json!({})])
+        .collect()
+}
+
+#[test]
+fn draft3_forms_leave_the_embedded_documents_valid() {
+    let mut report: Report = Report::default();
+    let mut unchecked: Vec<String> = Vec::new();
+    let instances: Vec<Value> = draft3_instances();
+    for lenient in [false, true] {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .lenient_draft3_keywords(lenient)
+            .build();
+        for (name, value) in draft3_roots() {
+            let name: String = format!("lenient {lenient}: {name}");
+            let parsed: Schema =
+                Schema::new_from_serde_value(&value, &settings).expect("schema parses");
+            let checked: usize = report.checked;
+            check_generation(
+                &name,
+                &parsed,
+                &BTreeMap::new(),
+                &settings,
+                &instances,
+                &mut report,
+            );
+            if report.checked == checked {
+                unchecked.push(name);
+            }
+        }
+    }
+    let expected: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let actual: (Vec<String>, Vec<String>) = (report.mismatches, unchecked);
+    assert_eq!(expected, actual);
+}
+
+/// A type's schema in a resource only the `$ref`s to it lead to, one of them pruned with the root.
+#[test]
+fn resource_below_an_unknown_keyword_stays_reachable_in_the_embedded_document() {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    let parsed: Schema = Schema::new_from_serde_value(
+        &json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$ref": "#/x-shared/Foo",
+            "x-shared": {"Foo": {"$id": "https://example.com/foo", "type": "object",
+                "minProperties": 1, "properties": {"a": {"$ref": "#/$defs/A"}},
+                "$defs": {"A": {"type": "object", "required": ["b"]}}}}
+        }),
+        &settings,
+    )
+    .expect("schema parses");
+    let mut report: Report = Report::default();
+    check_generation(
+        "a resource",
+        &parsed,
+        &BTreeMap::new(),
+        &settings,
+        &[json!({}), json!({"a": {}}), json!({"a": {"b": 1}})],
+        &mut report,
+    );
+    let expected: (Vec<String>, bool) = (Vec::new(), true);
+    let actual: (Vec<String>, bool) = (report.mismatches, report.checked > 0);
+    assert_eq!(expected, actual);
+}
+
+/// A keyword of another draft, holding a `$ref` nothing else follows, in a schema the document
+/// keeps as written.
+#[test]
+fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
+    let drafts: [(&str, SpecVersion); 6] = [
+        (
+            "http://json-schema.org/draft-03/schema#",
+            SpecVersion::Draft03,
+        ),
+        (
+            "http://json-schema.org/draft-04/schema#",
+            SpecVersion::Draft04,
+        ),
+        (
+            "http://json-schema.org/draft-06/schema#",
+            SpecVersion::Draft06,
+        ),
+        (
+            "http://json-schema.org/draft-07/schema#",
+            SpecVersion::Draft07,
+        ),
+        (
+            "https://json-schema.org/draft/2019-09/schema",
+            SpecVersion::Draft201909,
+        ),
+        (
+            "https://json-schema.org/draft/2020-12/schema",
+            SpecVersion::Draft202012,
+        ),
+    ];
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    let mut report: Report = Report::default();
+    let mut unchecked: Vec<String> = Vec::new();
+    for (schema, spec_version) in drafts {
+        let dialect: Dialect = Dialect::for_spec_version(spec_version);
+        for (_, other) in drafts {
+            for keyword in Dialect::for_spec_version(other).keywords() {
+                let Some(position) = keyword.subschemas else {
+                    continue;
+                };
+                if dialect.keyword(keyword.name).is_some() {
+                    continue;
+                }
+                let only: Value = json!({"$ref": "#/definitions/Only"});
+                let mut foo: Value = json!({"type": "object", "maxProperties": 1});
+                foo[keyword.name] = match position {
+                    SubschemaPosition::Single => only,
+                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray => json!([only]),
+                    SubschemaPosition::Map => json!({"k": only}),
+                };
+                let value: Value = json!({
+                    "$schema": schema,
+                    "type": "object",
+                    "properties": {"q": {"$ref": "#/x-shared/Foo"}},
+                    "x-shared": {"Foo": foo},
+                    "definitions": {"Only": {"type": "object", "minProperties": 1}}
+                });
+                let name: String = format!("{schema}: {}", keyword.name);
+                let parsed: Schema =
+                    Schema::new_from_serde_value(&value, &settings).expect("schema parses");
+                let checked: usize = report.checked;
+                check_generation(
+                    &name,
+                    &parsed,
+                    &BTreeMap::new(),
+                    &settings,
+                    &holding_instances(),
+                    &mut report,
+                );
+                if report.checked == checked {
+                    unchecked.push(name);
                 }
             }
         }

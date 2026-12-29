@@ -1808,6 +1808,7 @@ const SCENARIOS: &[&str] = &[
     "root_dynamic_scope",
     "ignored_keywords",
     "vocabularies_not_evaluated",
+    "schemas_below_an_unknown_keyword",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2267,6 +2268,97 @@ fn vocabularies_not_evaluated(settings: &CodeGenSettings) -> Vec<u8> {
     let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
     let output = generate_rust(input, settings).expect("generate");
     output.per_schema[0].clone()
+}
+
+/// The `main.rs` of [`schemas_below_an_unknown_keyword`]: what is wrong with each instance.
+const BELOW_UNKNOWN_KEYWORD_MAIN: &str = r##"use serde_json::{Value, json};
+
+/// Each instance `read` rejects, with the validation error.
+fn rejected<T, E: std::fmt::Display>(
+    instances: &[Value],
+    read: impl Fn(Value) -> Result<T, E>,
+) -> Vec<(Value, String)> {
+    instances
+        .iter()
+        .filter_map(|instance| Some((instance.clone(), read(instance.clone()).err()?.to_string())))
+        .collect()
+}
+
+fn main() {
+    let expected: [Vec<(Value, String)>; 5] = [
+        vec![(
+            json!({"q": {"a": 1}}),
+            r#"/q: missing property "b", required when "a" is present"#.to_string(),
+        )],
+        vec![(json!({"q": {}}), r#"/q: missing required property "c""#.to_string())],
+        vec![(
+            json!({"q": {"a": 1, "b": 2}}),
+            "/q: object has 2 propert(ies), maximum is 1".to_string(),
+        )],
+        vec![
+            (json!({"q": {}}), "/q: instance does not match any of the 2 subschema(s)".to_string()),
+            (json!({"q": "x"}), "/q: instance does not match any of the 2 subschema(s)".to_string()),
+        ],
+        vec![(json!({}), "object has 0 propert(ies), minimum is 1".to_string())],
+    ];
+    let actual: [Vec<(Value, String)>; 5] = [
+        rejected(
+            &[json!({}), json!({"q": {}}), json!({"q": {"a": 1}}), json!({"q": {"a": 1, "b": 2}})],
+            |v| compile_test::extends::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"q": {}}), json!({"q": {"c": "x"}})],
+            |v| compile_test::required::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"q": {"a": 1}}), json!({"q": {"a": 1, "b": 2}})],
+            |v| compile_test::other_draft::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"q": {"a": "x"}}), json!({"q": 1}), json!({"q": {}}), json!({"q": "x"})],
+            |v| compile_test::type_schemas::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"a": "x"})],
+            |v| compile_test::resource::Foo::try_from(v),
+        ),
+    ];
+    assert_eq!(expected, actual);
+}
+"##;
+
+/// Types from schemas only a `$ref` into an unknown keyword reaches, which their document keeps
+/// as written: draft-3 forms, a keyword of a later draft whose `$ref` nothing else follows, and a
+/// resource.
+fn schemas_below_an_unknown_keyword(settings: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "extends",
+            r##"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":"object","extends":{"dependencies":{"a":"b"}}}}}"##,
+            settings,
+        ),
+        (
+            "required",
+            r##"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":"object","properties":{"c":{"$ref":"#/definitions/S","required":true}}}},"definitions":{"S":{"type":"string"}}}"##,
+            settings,
+        ),
+        (
+            "other_draft",
+            r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":"object","maxProperties":1,"dependentSchemas":{"a":{"$ref":"#/definitions/Z"}}}},"definitions":{"Z":{"type":"object"}}}"##,
+            settings,
+        ),
+        (
+            "type_schemas",
+            r##"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":["integer",{"type":"object","properties":{"a":{"type":"string","required":true}}}]}}}"##,
+            settings,
+        ),
+        (
+            "resource",
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/x-shared/Foo","x-shared":{"Foo":{"$id":"https://example.com/foo","title":"Foo","type":"object","minProperties":1,"properties":{"a":{"type":"string"}}}}}"##,
+            settings,
+        ),
+    ]);
+    (lib_rs, files, BELOW_UNKNOWN_KEYWORD_MAIN)
 }
 
 /// The `main.rs` of [`denied_keys_beside_typed_keys`].
@@ -5980,6 +6072,7 @@ fn main() {
         "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
         "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
         "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
+        "schemas_below_an_unknown_keyword" => schemas_below_an_unknown_keyword(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };
 

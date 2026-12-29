@@ -529,11 +529,6 @@ fn embedding(
             kept.insert(&position.pointer, position.reading);
         }
     }
-    for (uri, kept) in &mut kept {
-        if let Some(resources) = set.resources.get(*uri) {
-            kept.mark_resources(resources);
-        }
-    }
     let keep_defaults: bool = set.mutations.apply_defaults;
     let whole: bool = kept
         .values()
@@ -548,8 +543,10 @@ fn embedding(
                     uri: uri.clone(),
                     reason: e.to_string(),
                 })?;
-            if let Some(kept) = kept.get(read.uri.as_str()).filter(|_| !whole) {
-                prune(&mut value, kept, keep_defaults);
+            if let Some(kept) = kept.get_mut(read.uri.as_str()).filter(|_| !whole) {
+                let resources: &[Vec<String>] =
+                    set.resources.get(&read.uri).map_or(&[], Vec::as_slice);
+                prune(&mut value, kept, resources, keep_defaults);
             }
             let json: String =
                 serde_json::to_string(&value).map_err(|e| CodeGenError::EmbedSerialization {
