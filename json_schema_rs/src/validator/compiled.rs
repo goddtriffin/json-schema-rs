@@ -1441,15 +1441,33 @@ impl CompiledSchemaBuilder {
 /// compiled schema and, per entry, the nodes of its URIs, in order.
 pub(crate) type CompiledEntries = (CompiledSchema, Vec<Box<[NodeId]>>);
 
-/// Where compiled schemas sit: each as its document's retrieval URI and JSON Pointer segments,
-/// sorted and deduplicated.
+/// How the compiler read a schema object.
 #[cfg(feature = "codegen")]
-pub(crate) type Positions = Vec<(String, Vec<String>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// The dialect of its resource.
+    pub(crate) dialect: Dialect,
+    /// Whether only its `$ref` was read: the dialect ignores what is beside one
+    /// ([`RefSiblings::Ignored`]).
+    pub(crate) ref_only: bool,
+}
+
+/// Where a compiled schema sits.
+#[cfg(feature = "codegen")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// Its document's retrieval URI.
+    pub(crate) uri: String,
+    /// Its JSON Pointer segments, from its document's root.
+    pub(crate) pointer: Vec<String>,
+    /// How it was read; `None` for a boolean schema.
+    pub(crate) reading: Option<Reading>,
+}
 
 /// A schema compiled for several entry points and the positions its nodes were built from (see
 /// [`CompiledSchema::with_entries_located`]).
 #[cfg(feature = "codegen")]
-pub(crate) type LocatedEntries = (CompiledEntries, Positions);
+pub(crate) type LocatedEntries = (CompiledEntries, Vec<Position>);
 
 impl CompiledSchema {
     /// Compiles the root schema of `registry` (and everything it references) with the default
@@ -1502,8 +1520,8 @@ impl CompiledSchema {
 
     /// [`CompiledSchema::with_entries`], also returning where every compiled schema sits: each
     /// schema position the compiled nodes were built from (a subschema, a `$ref` target, an
-    /// entry), as its document's retrieval URI and JSON Pointer segments, deduplicated and
-    /// sorted. Positions in the embedded standard metaschemas are left out.
+    /// entry), and how it was read, deduplicated and sorted by document and pointer. Positions in
+    /// the embedded standard metaschemas are left out.
     ///
     /// # Errors
     ///
@@ -1515,18 +1533,19 @@ impl CompiledSchema {
     ) -> Result<LocatedEntries, CompileErrors> {
         let mut compiler: Compiler<'_, '_> = Compiler::new(registry);
         compiler.located = Some(Vec::new());
-        let mut positions: Positions = Vec::new();
+        let mut positions: Vec<Position> = Vec::new();
         let entries: CompiledEntries = compiler.compile_entries_with(entries, |done| {
-            let mut located: Vec<(Scope, usize)> = done.located.clone().unwrap_or_default();
-            located.sort_unstable();
-            located.dedup();
-            for (scope, entry) in located {
+            for &(scope, entry, reading) in done.located.iter().flatten() {
                 if let Some(uri) = done.registry.document_uri(scope) {
-                    positions.push((uri.to_string(), done.location_segments(entry)));
+                    positions.push(Position {
+                        uri: uri.to_string(),
+                        pointer: done.location_segments(entry),
+                        reading,
+                    });
                 }
             }
         })?;
-        positions.sort_unstable();
+        positions.sort_unstable_by(|a, b| (&a.uri, &a.pointer).cmp(&(&b.uri, &b.pointer)));
         positions.dedup();
         Ok((entries, positions))
     }
@@ -2033,9 +2052,10 @@ struct Compiler<'r, 'a> {
     /// The custom keywords compiled so far, by [`CustomKeywordId`].
     custom_keywords: Vec<CompiledCustomKeyword>,
     errors: Vec<CompileError>,
-    /// When recording (see [`CompiledSchema::with_entries_located`]): every (scope, location
-    /// entry) a node was requested for.
-    located: Option<Vec<(Scope, usize)>>,
+    /// When recording (see [`CompiledSchema::with_entries_located`]): the scope and location
+    /// entry of every schema compiled, and how it was read.
+    #[cfg(feature = "codegen")]
+    located: Option<Vec<(Scope, usize, Option<Reading>)>>,
 }
 
 /// The schema object's keywords, read from the typed model and its `extensions` (or from a raw
@@ -2221,6 +2241,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             custom_definitions: Vec::new(),
             custom_keywords: Vec::new(),
             errors: Vec::new(),
+            #[cfg(feature = "codegen")]
             located: None,
             collect_annotations: false,
             annotations: IntMap::default(),
@@ -2456,14 +2477,23 @@ impl<'r, 'a> Compiler<'r, 'a> {
         segments
     }
 
+    /// When recording, records the boolean schema `source` at `location`. Its node serves every
+    /// place it is written; a schema object has one place, recorded where its node is compiled.
+    #[cfg(feature = "codegen")]
+    fn locate(&mut self, source: Source<'r>, scope: Scope, location: usize) {
+        if let (Source::Bool(_), Some(located)) = (source, &mut self.located) {
+            located.push((scope, location, None));
+        }
+    }
+
     /// The node for `source` in `scope`, queueing it when it is new.
     fn node_for(&mut self, source: Source<'r>, scope: Scope, location: usize) -> NodeId {
-        if let Some(located) = &mut self.located {
-            located.push((scope, location));
-        }
         let key: (usize, Scope) = (source.key(), scope);
         if let Some(id) = self.by_source.get(&key) {
-            return *id;
+            let id: NodeId = *id;
+            #[cfg(feature = "codegen")]
+            self.locate(source, scope, location);
+            return id;
         }
         let id: NodeId = self.new_node(source, scope, location);
         self.by_source.insert(key, id);
@@ -2472,9 +2502,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
 
     /// Queues `source` in `scope` as a new node.
     fn new_node(&mut self, source: Source<'r>, scope: Scope, location: usize) -> NodeId {
-        if let Some(located) = &mut self.located {
-            located.push((scope, location));
-        }
+        #[cfg(feature = "codegen")]
+        self.locate(source, scope, location);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a schema with more than u32::MAX nodes cannot be held in memory"
@@ -2523,6 +2552,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 ref_: parts.ref_,
                 ..Parts::default()
             };
+        }
+        #[cfg(feature = "codegen")]
+        if let Some(located) = &mut self.located {
+            let reading: Reading = Reading {
+                dialect,
+                ref_only: siblings_ignored,
+            };
+            located.push((pending.scope, pending.location, Some(reading)));
         }
         let mut keywords: Vec<Keyword> = self.lower(&parts, dialect, scope, pending.location);
         if !self.custom_definitions.is_empty() && !siblings_ignored {
@@ -3663,8 +3700,8 @@ impl crate::diagnostics::HasDiagnostic for CompileError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompileError, CompiledSchema, Compiler, EnumId, Keyword, Node};
-    use crate::json_schema::{Registry, Schema};
+    use super::{CompileError, CompiledSchema, Compiler, EnumId, Keyword, LocatedEntries, Node};
+    use crate::json_schema::{JsonSchemaSettings, Registry, Schema, SpecVersion};
     use serde_json::{Value, json};
 
     fn compile(schema: &Value) -> CompiledSchema {
@@ -3687,6 +3724,9 @@ mod tests {
         CompiledSchema::with_entries_located(&registry, entries)
             .expect("test schema compiles")
             .1
+            .into_iter()
+            .map(|position| (position.uri, position.pointer))
+            .collect()
     }
 
     fn position(pointer: &[&str]) -> (String, Vec<String>) {
@@ -3713,6 +3753,43 @@ mod tests {
             position(&["$defs", "A", "properties", "b"]),
             position(&["$defs", "B"]),
         ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether the root `{"$ref": .., "minimum": 1}` of draft `spec_version` was read for its
+    /// `$ref` only.
+    fn root_ref_only(spec_version: SpecVersion) -> Option<bool> {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .forced_spec_version(spec_version)
+            .build();
+        let schema: Schema = Schema::new_from_serde_value(
+            &json!({"$ref": "#/definitions/A", "minimum": 1, "definitions": {"A": {}}}),
+            &settings,
+        )
+        .expect("test schema parses");
+        let registry: Registry<'static> = Registry::builder()
+            .settings(settings)
+            .entry("json-schema:///#")
+            .build_owned(schema)
+            .expect("test registry builds");
+        let entries: [&[&str]; 1] = [&["json-schema:///#"]];
+        let (_, positions): LocatedEntries =
+            CompiledSchema::with_entries_located(&registry, &entries)
+                .expect("test schema compiles");
+        positions
+            .iter()
+            .find(|position| position.pointer.is_empty())?
+            .reading
+            .map(|reading| reading.ref_only)
+    }
+
+    #[test]
+    fn located_ref_reports_whether_its_siblings_were_read() {
+        let expected: (Option<bool>, Option<bool>) = (Some(true), Some(false));
+        let actual: (Option<bool>, Option<bool>) = (
+            root_ref_only(SpecVersion::Draft07),
+            root_ref_only(SpecVersion::Draft201909),
+        );
         assert_eq!(expected, actual);
     }
 

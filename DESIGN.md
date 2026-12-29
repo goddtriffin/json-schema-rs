@@ -4177,24 +4177,30 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
   written, would resolve elsewhere after the move (an absolute `file:` URI or path, a `..` past the common
   directory) keeps its URIs as read; the registry checks every one against the moved URIs (`Registry::moves_with`).
 - **Pruning.** Each static embeds only what its types' validation reads (`code_gen/embedded_prune.rs`): at every
-  position a compiled node came from, every keyword some draft may assert stays; annotations (except `default` under
-  `apply_defaults`), unknown keywords and unreached `$defs` go; on the path from a document's root only `$schema` and `$vocabulary` stay (they decide
-  dialects), and `$id` / `id` where the registry found it opening a resource or naming a custom metaschema (it
-  decides scopes). Members are removed, never renumbered (an array element off the path becomes `{}`), so every JSON
-  Pointer, and every error location, is unchanged. A type that needs one field of a large schema embeds that field's
-  schema, not the document.
+  position a compiled node came from, every keyword some draft may assert stays; annotations (except `default`
+  under `apply_defaults`), unknown keywords and unreached `$defs` go; where the draft ignores what is beside a
+  `$ref`, only the `$ref` and anchors stay; a subschema no node came from (a `then` without an `if`) becomes `{}`;
+  on the path from a document's root only `$schema` and `$vocabulary` stay (they decide dialects), and `$id` / `id`
+  where the registry found it opening a resource or naming a custom metaschema (it decides scopes). Members are
+  removed, never renumbered (an array element off the path becomes `{}`), so every JSON Pointer, and every error
+  location, is unchanged. A type that needs one field of a large schema embeds that field's schema, not the
+  document. When a `$ref` leads into an `enum`, a `const` or an inserted `default`, all documents stay whole: the
+  value cannot be cut, and the registry resolves every reference in it.
 - **Pruning keeps validation, by construction.** Each entry compiles once, from the documents as read; that compile
-  reports the positions its nodes came from, and the pruner keeps everything a node there can read. What it drops
-  changes no compiled node: annotations and unknown keywords assert nothing, an unreached `$defs` entry compiles to
-  nothing, and an `$id` off the compiled positions opens no resource the registry did not find (the draft-7 case: an
-  `$id` beside a `$ref` is ignored, so it goes with the `$ref` rather than start counting). A dropped `$ref` cannot
-  hide a document either: the static reaches every embedded document by its URI, so the `$id`s in it stay known (an
-  entry may name one). Rebasing and fragment entries keep every resolution by the checks above. Equivalence is
-  tested, not re-proven per generation: the suite-wide tests (`code_gen/embedding_check_tests.rs`) embed every
-  target of every JSON-Schema-Test-Suite schema and benchmark fixture, together and alone (up to 16 per input), and
-  require the same compiled form (`CompiledSchema::same_validation`) and the same result on every instance, errors
-  included. Codegen does not compile the pruned text again: that compile would be about a fifth of generation on the
-  largest fixture.
+  reports the positions its nodes came from and how it read each (its dialect, and whether a `$ref` hid the rest),
+  and the pruner keeps what a node there can read and nothing it cannot. One rule decides what validation reads, so
+  no `$ref` can stay whose target went: the registry resolves every `$ref` it finds, also under keywords validation
+  ignores. What the pruner drops changes no compiled node: annotations and unknown keywords assert nothing, an
+  unreached `$defs` entry compiles to nothing, and an `$id` off the compiled positions opens no resource the
+  registry did not find (the draft-7 case: an `$id` beside a `$ref` is ignored, so it goes with the `$ref` rather
+  than start counting). A dropped `$ref` cannot hide a document either: the static reaches every embedded document
+  by its URI, so the `$id`s in it stay known (an entry may name one). Rebasing and fragment entries keep every
+  resolution by the checks above. Equivalence is tested, not re-proven per generation: the suite-wide tests
+  (`code_gen/embedding_check_tests.rs`) embed every target of every JSON-Schema-Test-Suite schema and benchmark
+  fixture, together and alone (up to 16 per input), and so for schemas that hold every schema keyword where its
+  dialect ignores it, and require the same compiled form (`CompiledSchema::same_validation`) and the same result on
+  every instance, errors included. Codegen does not compile the pruned text again: that compile would be about a
+  fifth of generation on the largest fixture.
 
 Competitors: Corvus generates types backed by its evaluator and chooses union branches by evaluation, stopping at
 the second `oneOf` match (the model followed here); wol-soft checks `oneOf` exclusivity at run time in generated

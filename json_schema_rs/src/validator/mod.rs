@@ -41,7 +41,7 @@ pub use compiled::{
     CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder, CustomKeyword,
 };
 #[cfg(feature = "codegen")]
-pub(crate) use compiled::{CompiledEntries, NodeId};
+pub(crate) use compiled::{CompiledEntries, NodeId, Reading};
 #[cfg(feature = "codegen")]
 pub(crate) use equivalence::validation_classes;
 pub use error::{

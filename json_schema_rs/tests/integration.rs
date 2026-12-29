@@ -1200,6 +1200,33 @@ fn integration_validator_unresolvable_ref_is_a_schema_error() {
     assert_eq!(expected, actual);
 }
 
+/// A draft 7 `$ref` hides the `allOf` beside it from validation, not from the registry: both
+/// refuse the reference in it that names nothing.
+#[test]
+fn unresolvable_ref_in_an_ignored_keyword_fails_validation_and_code_generation() {
+    let schema: Schema = Schema::try_from(r##"{"$schema":"http://json-schema.org/draft-07/schema#","properties":{"q":{"$ref":"#/definitions/A","allOf":[{"$ref":"#/definitions/Missing"}]}},"definitions":{"A":{}}}"##).expect("parse");
+    let errors: RegistryErrors = RegistryErrors::new(RegistryError::UnresolvableRef {
+        ref_str: "#/definitions/Missing".to_string(),
+        location: "/properties/q/allOf/0".to_string(),
+        target: "json-schema:///#/definitions/Missing".to_string(),
+        reason: "no such location".to_string(),
+    });
+    let expected: (Result<(), ValidateError>, String) = (
+        Err(ValidateError::Schema(SchemaError::Registry(errors.clone()))),
+        format!("schema at index 0: {errors}"),
+    );
+    let code_gen: CodeGenSettings = CodeGenSettings::default();
+    let generated: String = match generate_rust(std::slice::from_ref(&schema), &code_gen) {
+        Ok(_) => "generated".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let actual: (Result<(), ValidateError>, String) = (
+        json_schema_rs::validate(&schema, &serde_json::json!({})),
+        generated,
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn integration_validator_invalid_pattern_is_a_schema_error() {
     let schema: Schema = Schema::try_from(r#"{"pattern":"("}"#).expect("parse");
@@ -1779,6 +1806,7 @@ const SCENARIOS: &[&str] = &[
     "changed_before_validating",
     "denied_keys_beside_typed_keys",
     "root_dynamic_scope",
+    "ignored_keywords",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2264,6 +2292,22 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         .map(|child| child.value);
     let expected: (Option<i64>, serde_json::Value) = (Some(3), expected_json);
     let actual: (Option<i64>, serde_json::Value) = (deepest, serde_json::to_value(&node).unwrap());
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "ignored_keywords" => (
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"q":{"$ref":"#/definitions/Named","allOf":[{"$ref":"#/definitions/Only"}]},"t":{"then":{"$ref":"#/definitions/Only"}}},"definitions":{"Only":{"type":"object","minProperties":2},"Named":{"type":"object","maxProperties":1}}}"##,
+                default_code_gen.clone(),
+                r#"fn main() {
+    let accepts = |value: serde_json::Value| compile_test::Root::try_from(value).is_ok();
+    let expected: [bool; 4] = [true, true, true, false];
+    let actual: [bool; 4] = [
+        accepts(serde_json::json!({})),
+        accepts(serde_json::json!({"q": {"a": 1}})),
+        accepts(serde_json::json!({"t": {}})),
+        accepts(serde_json::json!({"q": {"a": 1, "b": 2}})),
+    ];
     assert_eq!(expected, actual);
 }
 "#,

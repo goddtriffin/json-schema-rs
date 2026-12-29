@@ -18,7 +18,7 @@
 //!
 //! [`CodeGenSettings::self_validating`]: super::CodeGenSettings::self_validating
 
-use super::embedded_prune::prune;
+use super::embedded_prune::{Kept, prune};
 use super::type_graph::{TargetSources, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget};
 use super::{CodeGenError, CodeGenResult};
 use crate::json_schema::{
@@ -520,11 +520,24 @@ fn embedding(
     })
     .map_err(CodeGenError::SelfValidation)?;
     let rebase = |uri: &str| -> String { set.rebase.apply(uri) };
-    let mut kept: HashMap<&str, Vec<&[String]>> = HashMap::new();
-    for (uri, pointer) in &located {
-        kept.entry(uri.as_str()).or_default().push(pointer);
+    let mut kept: HashMap<&str, Kept<'_>> = HashMap::new();
+    for document in &set.documents {
+        kept.insert(document.uri.as_str(), Kept::default());
     }
-    let none: Vec<&[String]> = Vec::new();
+    for position in &located {
+        if let Some(kept) = kept.get_mut(position.uri.as_str()) {
+            kept.insert(&position.pointer, position.reading);
+        }
+    }
+    for (uri, kept) in &mut kept {
+        if let Some(resources) = set.resources.get(*uri) {
+            kept.mark_resources(resources);
+        }
+    }
+    let keep_defaults: bool = set.mutations.apply_defaults;
+    let whole: bool = kept
+        .values()
+        .any(|kept| kept.enters_instances(keep_defaults));
     let documents: Vec<OwnedDocument> = set
         .documents
         .iter()
@@ -535,16 +548,9 @@ fn embedding(
                     uri: uri.clone(),
                     reason: e.to_string(),
                 })?;
-            let resources: Vec<&[String]> = set
-                .resources
-                .get(read.uri.as_str())
-                .map_or_else(Vec::new, |roots| roots.iter().map(Vec::as_slice).collect());
-            prune(
-                &mut value,
-                kept.get(read.uri.as_str()).unwrap_or(&none),
-                &resources,
-                set.mutations.apply_defaults,
-            );
+            if let Some(kept) = kept.get(read.uri.as_str()).filter(|_| !whole) {
+                prune(&mut value, kept, keep_defaults);
+            }
             let json: String =
                 serde_json::to_string(&value).map_err(|e| CodeGenError::EmbedSerialization {
                     uri: uri.clone(),

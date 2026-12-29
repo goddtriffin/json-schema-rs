@@ -9,7 +9,8 @@
 //! per input) are
 //! compiled from the documents read and from the embedded ones. The two must compile to the same
 //! validator, and validate every instance and every value nested in it alike (verdict and every
-//! error).
+//! error). The suite hardly writes a keyword where validation ignores it, so schemas built here do,
+//! for every keyword that holds schemas in each draft.
 
 use super::input::{CachingRetriever, CodeGenInput};
 use super::merge_check_tests::{
@@ -20,9 +21,12 @@ use super::rust_backend::prepare_graph;
 use super::rust_validators::{EmbeddedSet, embedded_validators};
 use super::settings::CodeGenSettings;
 use super::type_graph::TypeGraph;
-use crate::json_schema::{JsonSchemaSettings, Registry, Schema};
+use crate::json_schema::{
+    Dialect, InputFormat, JsonSchemaSettings, RefSiblings, Registry, Schema, SpecVersion,
+    SubschemaPosition,
+};
 use crate::validator::{CompiledEntries, ValidationResult};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -220,5 +224,228 @@ fn embedded_types_validate_like_the_documents_read_on_the_benchmark_fixtures() {
     }
     let expected: (Vec<String>, bool) = (Vec::new(), true);
     let actual: (Vec<String>, bool) = (report.mismatches, report.checked > 0);
+    assert_eq!(expected, actual);
+}
+
+/// The metaschema of a dialect with only the core and validation vocabularies.
+const NO_APPLICATORS: &str = "https://example.com/meta/no-applicators";
+
+/// Schemas with `keyword` (holding schemas at `position`) in the property `q`, named by its value
+/// and what is beside it: a `$ref`, or nothing (which leaves `then`, `else` and `additionalItems`
+/// ignored). What the keyword holds names a definition nothing else reaches or opens a resource
+/// with anchors, and the property `l` names it or is absent.
+fn schemas_holding(
+    keyword: &str,
+    position: SubschemaPosition,
+    schema: &str,
+    dialect: Dialect,
+) -> Vec<(String, Value)> {
+    let definitions: &str = if dialect.keyword("$defs").is_some() {
+        "$defs"
+    } else {
+        "definitions"
+    };
+    let id: &str = if dialect.keyword("$id").is_some() {
+        "$id"
+    } else {
+        "id"
+    };
+    let reference = |name: &str| json!({"$ref": format!("#/{definitions}/{name}")});
+    let contents: [(&str, Value); 3] = [
+        ("a reference", reference("Only")),
+        (
+            "a resource",
+            json!({id: "https://example.com/inner", "$anchor": "a", "$dynamicAnchor": "d",
+                definitions: {"In": {"type": "string"}}, "properties": {"n": reference("In")}}),
+        ),
+        (
+            "a nested reference",
+            json!({"title": "N", "properties": {"n": reference("Only")}}),
+        ),
+    ];
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (content_name, content) in contents {
+        let (value, path): (Value, &str) = match position {
+            SubschemaPosition::Single => (content, ""),
+            // Draft 3's one schema is read as an array of one.
+            SubschemaPosition::Array | SubschemaPosition::SingleOrArray => (json!([content]), "/0"),
+            SubschemaPosition::Map => (json!({"k": content}), "/k"),
+        };
+        for (beside_name, beside) in [("$ref", Some(reference("Named"))), ("nothing", None)] {
+            for named in [false, true] {
+                let mut q: Value = beside.clone().unwrap_or_else(|| json!({}));
+                q[keyword] = value.clone();
+                let mut properties: Value = json!({"q": q});
+                if named {
+                    let target: String = format!("#/properties/q/{keyword}{path}");
+                    properties["l"] = json!({"$ref": target});
+                }
+                out.push((
+                    format!("{keyword} with {content_name} beside {beside_name}, named: {named}"),
+                    json!({
+                        "$schema": schema,
+                        "type": "object",
+                        "properties": properties,
+                        definitions: {
+                            "Only": {"type": "object", "minProperties": 1},
+                            "Named": {"type": "object", "maxProperties": 1}
+                        }
+                    }),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Instances that tell the schemas of [`schemas_holding`] apart.
+fn holding_instances() -> Vec<Value> {
+    let values: [Value; 7] = [
+        json!({}),
+        json!({"k": 1}),
+        json!({"n": {}}),
+        json!({"n": "s", "k": {}}),
+        json!([1, {}]),
+        json!("s"),
+        json!(1),
+    ];
+    values
+        .iter()
+        .flat_map(|v| [json!({"q": v}), json!({"l": v}), v.clone()])
+        .collect()
+}
+
+/// Every keyword that holds schemas, where its draft (or a setting, or its dialect's vocabularies)
+/// ignores it and where not.
+#[test]
+fn keywords_validation_ignores_leave_the_embedded_documents_valid() {
+    let retriever: BTreeMap<String, Value> = BTreeMap::from([(
+        NO_APPLICATORS.to_string(),
+        json!({
+            "$id": NO_APPLICATORS,
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": {
+                "https://json-schema.org/draft/2020-12/vocab/core": true,
+                "https://json-schema.org/draft/2020-12/vocab/validation": true
+            }
+        }),
+    )]);
+    let instances: Vec<Value> = holding_instances();
+    let mut report: Report = Report::default();
+    let mut unchecked: Vec<String> = Vec::new();
+    for (schema, spec_version) in [
+        (
+            "http://json-schema.org/draft-03/schema#",
+            SpecVersion::Draft03,
+        ),
+        (
+            "http://json-schema.org/draft-04/schema#",
+            SpecVersion::Draft04,
+        ),
+        (
+            "http://json-schema.org/draft-06/schema#",
+            SpecVersion::Draft06,
+        ),
+        (
+            "http://json-schema.org/draft-07/schema#",
+            SpecVersion::Draft07,
+        ),
+        (
+            "https://json-schema.org/draft/2019-09/schema",
+            SpecVersion::Draft201909,
+        ),
+        (
+            "https://json-schema.org/draft/2020-12/schema",
+            SpecVersion::Draft202012,
+        ),
+        (NO_APPLICATORS, SpecVersion::Draft202012),
+    ] {
+        let dialect: Dialect = Dialect::for_spec_version(spec_version);
+        for ref_siblings in [RefSiblings::Ignored, RefSiblings::Evaluated] {
+            let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+                .ref_siblings(ref_siblings)
+                .build();
+            for keyword in dialect.keywords() {
+                let Some(position) = keyword.subschemas else {
+                    continue;
+                };
+                let mut cases: Vec<(String, Value)> =
+                    schemas_holding(keyword.name, position, schema, dialect);
+                if keyword.name == "items" {
+                    let one: SubschemaPosition = SubschemaPosition::Single;
+                    cases.extend(schemas_holding(keyword.name, one, schema, dialect));
+                }
+                for (name, value) in cases {
+                    let name: String = format!("{schema} {ref_siblings:?}: {name}");
+                    let parsed: Schema =
+                        Schema::new_from_serde_value(&value, &settings).expect("schema parses");
+                    let checked: usize = report.checked;
+                    check_generation(
+                        &name,
+                        &parsed,
+                        &retriever,
+                        &settings,
+                        &instances,
+                        &mut report,
+                    );
+                    if report.checked == checked {
+                        unchecked.push(name);
+                    }
+                }
+            }
+        }
+    }
+    let expected: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let actual: (Vec<String>, Vec<String>) = (report.mismatches, unchecked);
+    assert_eq!(expected, actual);
+}
+
+/// `OpenAPI` 3.0 ignores what is beside a `$ref`, as draft 4 does.
+#[test]
+fn keywords_beside_an_openapi_ref_leave_the_embedded_documents_valid() {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .input_format(InputFormat::OpenApi)
+        .build();
+    let named: Value = json!({"$ref": "#/components/schemas/Only"});
+    let mut report: Report = Report::default();
+    for (keyword, value) in [
+        ("allOf", json!([named])),
+        ("anyOf", json!([named])),
+        ("oneOf", json!([named])),
+        ("not", named.clone()),
+        ("items", named.clone()),
+        ("properties", json!({"k": named})),
+        ("additionalProperties", named.clone()),
+    ] {
+        let mut q: Map<String, Value> = Map::new();
+        q.insert("$ref".to_string(), json!("#/components/schemas/Named"));
+        q.insert(keyword.to_string(), value);
+        let document: Value = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "T", "version": "1"},
+            "paths": {},
+            "components": {"schemas": {
+                "Holder": {"type": "object", "properties": {"q": q}},
+                "Named": {"type": "object", "maxProperties": 1},
+                "Only": {"type": "object", "minProperties": 1}
+            }}
+        });
+        let parsed: Schema =
+            Schema::new_from_serde_value(&document, &settings).expect("document parses");
+        let checked: usize = report.checked;
+        check_generation(
+            keyword,
+            &parsed,
+            &BTreeMap::new(),
+            &settings,
+            &holding_instances(),
+            &mut report,
+        );
+        if report.checked == checked {
+            report.mismatches.push(format!("{keyword}: codegen failed"));
+        }
+    }
+    let expected: Vec<String> = Vec::new();
+    let actual: Vec<String> = report.mismatches;
     assert_eq!(expected, actual);
 }
