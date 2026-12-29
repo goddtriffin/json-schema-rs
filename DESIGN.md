@@ -3996,7 +3996,8 @@ on traversal order.
 - **A definition nothing refers to is still named after its key.** Such a conjunction
   (`"B": {"allOf": [{"$ref": "#/$defs/A"}, {"required": ["b"]}]}`) has no holder to name it, so its key is a spare
   proposal, taken only when no other tier has one (`NameTier::SpareDefinition`): referred to by a property `owner` it
-  stays `Owner`. Once taken, the key counts as any `$defs` key does, in clashes and as the prefix of its children. The
+  stays `Owner`. Once taken, the key counts as any `$defs` key does, in clashes and as the prefix of its children, but it
+  gives way to a definition named after its own key and to the default `Root` (the spare one becomes `Root0`). The
   items of an array definition get the singular of its key the same way (`Tags` → `Tag`,
   `NameTier::SpareItem`), but yield to every key: beside a definition `Tag` they are `TagsTag`. Why spare tiers and
   not the key's own tier: that would rename the type of every such definition that is referred to.

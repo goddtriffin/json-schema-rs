@@ -428,7 +428,7 @@ impl Plan {
         };
         let wanted: Vec<(String, Home)> = cede_root_names(graph, &candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = keep_root_union_suffixes(wanted, suffixed, &clash);
-        let wanted: Vec<(String, Home)> = cede_default_root_names(&candidates, wanted, &clash);
+        let wanted: Vec<(String, Home)> = cede_unwritten_names(&candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = qualify_collisions(&wanted, &candidates, &clash);
         let ranks: Vec<KeepRank> = candidates
             .iter()
@@ -911,39 +911,52 @@ fn cede_root_names(
 /// `wanted` with each default root name (`Root`, [`NameTier::Root`]) that a `$defs` /
 /// `definitions` key it `clash`es with also wants renamed to the first free `{name}0`,
 /// `{name}1`, ...: the key is the name the schema author wrote, so it keeps it, as an `OpenAPI`
-/// component named `Root` does beside the empty root of a document without `openapi_schema`.
-fn cede_default_root_names(
+/// component named `Root` does beside the empty root of a document without `openapi_schema`. A key
+/// that names its type only because nothing else does ([`NameTier::SpareDefinition`]) gives way in
+/// the same manner to both, so adding such a definition renames neither.
+fn cede_unwritten_names(
     candidates: &[Candidate],
     mut wanted: Vec<(String, Home)>,
     clash: &impl Fn(Home, Home) -> bool,
 ) -> Vec<(String, Home)> {
+    // The names that an item of either tier can cede to. Looked up by name, as a schema may have
+    // many definitions nothing refers to.
+    let mut kept: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (item, (proposal, _, _)) in candidates.iter().enumerate() {
+        if matches!(proposal.tier, NameTier::Root | NameTier::Definition) {
+            kept.entry(&wanted[item].0).or_default().push(item);
+        }
+    }
     let ceding: Vec<usize> = (0..candidates.len())
-        .filter(|&root| {
-            candidates[root].0.tier == NameTier::Root
-                && candidates
-                    .iter()
-                    .enumerate()
-                    .any(|(other, (proposal, _, _))| {
-                        proposal.tier.is_definition_key()
-                            && wanted[other].0 == wanted[root].0
-                            && clash(wanted[root].1, wanted[other].1)
-                    })
+        .filter(|&item| {
+            let cedes_to_root: bool = match candidates[item].0.tier {
+                NameTier::Root => false,
+                NameTier::SpareDefinition => true,
+                _ => return false,
+            };
+            kept.get(wanted[item].0.as_str())
+                .into_iter()
+                .flatten()
+                .any(|&other| {
+                    (cedes_to_root || candidates[other].0.tier == NameTier::Definition)
+                        && clash(wanted[item].1, wanted[other].1)
+                })
         })
         .collect();
-    for root in ceding {
-        let home: Home = wanted[root].1;
+    for item in ceding {
+        let home: Home = wanted[item].1;
         let taken = |name: &str| -> bool {
             wanted
                 .iter()
                 .enumerate()
                 .any(|(other, (base, other_home))| {
-                    other != root && base == name && clash(home, *other_home)
+                    other != item && base == name && clash(home, *other_home)
                 })
         };
-        let base: String = wanted[root].0.clone();
+        let base: String = wanted[item].0.clone();
         // At most `wanted.len()` names are taken, so one of the first `wanted.len() + 1`
         // numbers is free.
-        wanted[root].0 = (0..=wanted.len())
+        wanted[item].0 = (0..=wanted.len())
             .map(|n: usize| format!("{base}{n}"))
             .find(|candidate: &String| !taken(candidate))
             .expect("some numbered name is free");
@@ -21902,6 +21915,28 @@ pub type Root = serde_json::Value;
         let actual: Vec<String> = unreferenced_names(
             &serde_json::json!({"b_x": conjunction("p"), "B-x": conjunction("q")}),
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// Neither the root nor a definition named after its own key is renamed for a definition whose
+    /// key is only a spare name.
+    #[test]
+    fn unreferenced_definition_cedes_its_key_to_the_root_and_to_another_definition() {
+        let conjunction: serde_json::Value = serde_json::json!({"allOf": [{"$ref": "#/$defs/A"}, {"required": ["c"], "properties": {"c": {}}}]});
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["A", "Root", "Root0"]),
+            strings(&["A", "FooBar", "FooBar0", "Root"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"Root": conjunction}),
+            serde_json::json!({
+                "foo_bar": conjunction,
+                "FooBar": {"type": "object", "properties": {"u": {}}}
+            }),
+        ]
+        .iter()
+        .map(unreferenced_names)
+        .collect();
         assert_eq!(expected, actual);
     }
 
