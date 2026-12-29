@@ -21,7 +21,7 @@
 use super::compiled::{CompiledSchema, IntHasher, Keyword, Node, NodeId};
 use super::eval::DEPTH_LIMIT;
 use crate::json_schema::Scope;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// How much work one validation does (see [`Verdict::work`]) before it remembers verdicts. Real
@@ -242,12 +242,18 @@ struct Edge {
 const CHILDREN: u32 = 0;
 
 /// Pushes every subschema `node` applies to `edges`. `propertyNames` is left out: it applies to
-/// strings, where no recursion can go further into the instance.
+/// strings, where no recursion can go further into the instance. Without `hubs`, so are the targets
+/// of dynamic references.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per keyword, so a new applicator cannot be forgotten"
 )]
-fn push_edges(schema: &CompiledSchema, node: &Node, hubs: &Hubs<'_>, edges: &mut Vec<Edge>) {
+fn push_edges(
+    schema: &CompiledSchema,
+    node: &Node,
+    hubs: Option<&Hubs<'_>>,
+    edges: &mut Vec<Edge>,
+) {
     let mut group: u32 = CHILDREN;
     let mut push = |target: usize, group: u32, child: bool| {
         edges.push(Edge {
@@ -261,14 +267,18 @@ fn push_edges(schema: &CompiledSchema, node: &Node, hubs: &Hubs<'_>, edges: &mut
         match keyword {
             Keyword::Ref { target, .. } => push(target.index(), group, false),
             Keyword::DynamicRef(reference) => {
-                push(reference.fallback.index(), group, false);
-                if let Some(hub) = hubs.dynamic.get(&*reference.anchor) {
-                    push(*hub, group, false);
+                if let Some(hubs) = hubs {
+                    push(reference.fallback.index(), group, false);
+                    if let Some(hub) = hubs.dynamic.get(&*reference.anchor) {
+                        push(*hub, group, false);
+                    }
                 }
             }
             Keyword::RecursiveRef { fallback, .. } => {
-                push(fallback.index(), group, false);
-                push(hubs.recursive, group, false);
+                if let Some(hubs) = hubs {
+                    push(fallback.index(), group, false);
+                    push(hubs.recursive, group, false);
+                }
             }
             Keyword::Properties(id) | Keyword::ClosedProperties(id) => {
                 for (_, target) in schema.property_table(*id).iter() {
@@ -404,7 +414,7 @@ impl Graph {
             Vec::with_capacity(schema.nodes.len() + hubs.targets.len() + 1);
         for node in &schema.nodes {
             starts.push(edges.len());
-            push_edges(schema, node, &hubs, &mut edges);
+            push_edges(schema, node, Some(&hubs), &mut edges);
         }
         for targets in &hubs.targets {
             starts.push(edges.len());
@@ -482,77 +492,29 @@ impl Graph {
     }
 }
 
-/// Whether evaluating `entries` inside another resource can give another verdict than evaluating
-/// them on their own: a dynamic reference they lead to resolves to an anchor that a resource
-/// leading to them declares too, and the outermost such resource wins (2020-12 core §8.2.3.2).
-///
-/// Asked for one anchor at a time. Its own references are not followed back: they lead to the
-/// outermost resource that declares it, and nothing outside that one redirects it.
-pub(crate) fn depends_on_outer_scope(schema: &CompiledSchema, entries: &[NodeId]) -> bool {
-    if !schema.uses_dynamic_scope {
-        return false;
-    }
-    let graph: Graph = Graph::new(schema);
-    let count: usize = graph.starts.len() - 1;
-    let hubs: std::ops::Range<usize> = schema.nodes.len()..count;
-    // The graph leaves out `propertyNames`, whose values are the keys: they repeat no work.
-    let targets = |node: usize| -> Vec<usize> {
-        let names = schema
-            .nodes
-            .get(node)
-            .into_iter()
-            .flat_map(|node: &Node| &*node.keywords)
-            .filter_map(|keyword: &Keyword| match keyword {
-                Keyword::PropertyNames(names) => Some(names.index()),
-                _ => None,
-            });
-        graph
-            .of(node)
-            .iter()
-            .map(|edge: &Edge| edge.target)
-            .chain(names)
-            .collect()
-    };
-    let mut stack: Vec<usize> = entries.iter().map(|entry| entry.index()).collect();
-    let mut below: Vec<bool> = vec![false; count];
-    while let Some(node) = stack.pop() {
-        if !std::mem::replace(&mut below[node], true) {
-            stack.extend(targets(node));
-        }
-    }
-    let mut sources: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for node in 0..count {
-        for target in targets(node) {
-            sources[target].push(node);
-        }
-    }
-    hubs.filter(|hub: &usize| below[*hub]).any(|hub: usize| {
-        let declaring: HashSet<Scope> = graph
-            .of(hub)
-            .iter()
-            .map(|edge: &Edge| schema.nodes[edge.target].scope)
-            .collect();
-        entries.iter().any(|entry: &NodeId| {
-            let own: Scope = schema.nodes[entry.index()].scope;
-            let mut stack: Vec<usize> = vec![entry.index()];
-            let mut seen: Vec<bool> = vec![false; count];
-            seen[hub] = true;
-            while let Some(node) = stack.pop() {
-                if std::mem::replace(&mut seen[node], true) {
-                    continue;
-                }
-                if schema
-                    .nodes
-                    .get(node)
-                    .is_some_and(|node: &Node| node.scope != own && declaring.contains(&node.scope))
-                {
-                    return true;
-                }
-                stack.extend(&sources[node]);
-            }
-            false
+/// Per node, the subschemas it applies by itself: `propertyNames` included, and no target of a
+/// dynamic reference.
+pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
+    let mut edges: Vec<Edge> = Vec::new();
+    schema
+        .nodes
+        .iter()
+        .map(|node: &Node| {
+            push_edges(schema, node, None, &mut edges);
+            let names = node
+                .keywords
+                .iter()
+                .filter_map(|keyword: &Keyword| match keyword {
+                    Keyword::PropertyNames(names) => Some(names.index()),
+                    _ => None,
+                });
+            edges
+                .drain(..)
+                .map(|edge: Edge| edge.target)
+                .chain(names)
+                .collect()
         })
-    })
+        .collect()
 }
 
 /// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and returns whether
@@ -638,9 +600,9 @@ pub(crate) fn mark_remembered(schema: &mut CompiledSchema) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::ValidationError;
-    use super::super::compiled::{CompiledEntries, CompiledSchema, Keyword};
+    use super::super::compiled::{CompiledSchema, Keyword};
     use super::super::eval::{NODES, choice_key};
-    use super::{Graph, REMEMBER_AFTER, Verdict, Verdicts, depends_on_outer_scope};
+    use super::{Graph, REMEMBER_AFTER, Verdict, Verdicts};
     use crate::json_schema::{Registry, Schema, Scope};
     use serde_json::{Value, json};
 
@@ -1101,7 +1063,11 @@ mod tests {
         let expected: Vec<Option<u32>> = vec![Some(1); DEEP + 1];
         let mut actual: Vec<Option<u32>> = Vec::new();
         while let Some(at) = value {
-            actual.push(choices.get(choice_key(at, union)));
+            actual.push(
+                choices
+                    .get(choice_key(at, union))
+                    .map(|choice| choice.branch),
+            );
             value = at.get("child");
         }
         assert_eq!(expected, actual);
@@ -1483,82 +1449,5 @@ mod tests {
             assert!(few >= 150, "{dialect}: {few}");
             assert!(many <= 2 * few, "{dialect}: {few} edges, then {many}");
         }
-    }
-
-    /// Per schema, whether the schema at `/$defs/list` can be redirected from outside.
-    #[test]
-    fn outer_scope_matters_only_below_an_anchor_a_resource_around_it_declares() {
-        let list = |items: &Value, anchor: &Value| -> Value {
-            json!({"$id": "list", "items": items, "$defs": {"T": anchor}})
-        };
-        let bundle = |list: Value, reference: Value, anchor: Value| -> Value {
-            json!({
-                "$id": "https://x.test/root",
-                "properties": {"v": reference},
-                "$defs": {"list": list, "T": anchor}
-            })
-        };
-        let dynamic: Value = json!({"$dynamicRef": "#T"});
-        let to_list: Value = json!({"$ref": "list"});
-        let anchor: Value = json!({"$dynamicAnchor": "T"});
-        let expected: Vec<(&str, bool)> = vec![
-            ("redirected", true),
-            ("redirected below propertyNames", true),
-            ("reached through propertyNames", true),
-            ("no anchor outside", false),
-            ("outer resource does not lead to it", false),
-            ("no dynamic reference", false),
-        ];
-        let actual: Vec<(&str, bool)> = [
-            (
-                "redirected",
-                bundle(list(&dynamic, &anchor), to_list.clone(), anchor.clone()),
-            ),
-            (
-                "redirected below propertyNames",
-                bundle(
-                    list(&json!({"propertyNames": dynamic}), &anchor),
-                    to_list.clone(),
-                    anchor.clone(),
-                ),
-            ),
-            (
-                "reached through propertyNames",
-                bundle(
-                    list(&dynamic, &anchor),
-                    json!({"propertyNames": to_list}),
-                    anchor.clone(),
-                ),
-            ),
-            (
-                "no anchor outside",
-                bundle(list(&dynamic, &anchor), to_list.clone(), json!({})),
-            ),
-            (
-                "outer resource does not lead to it",
-                bundle(list(&dynamic, &anchor), json!({}), anchor.clone()),
-            ),
-            (
-                "no dynamic reference",
-                bundle(list(&json!({}), &anchor), to_list.clone(), anchor),
-            ),
-        ]
-        .into_iter()
-        .map(|(name, schema): (&str, Value)| {
-            let schema: Schema =
-                Schema::new_from_serde_value(&schema, &crate::JsonSchemaSettings::default())
-                    .expect("a valid schema");
-            let [root, uri]: [&str; 2] = ["https://x.test/root", "https://x.test/list"];
-            let registry: Registry = Registry::builder()
-                .entry(root)
-                .entry(uri)
-                .build(&schema)
-                .expect("a registry");
-            let (compiled, entries): CompiledEntries =
-                CompiledSchema::with_entries(&registry, &[&[root], &[uri]]).expect("compiles");
-            (name, depends_on_outer_scope(&compiled, &entries[1]))
-        })
-        .collect();
-        assert_eq!(expected, actual);
     }
 }

@@ -4157,14 +4157,19 @@ from it.
   matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
   union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
   has the validator's verdict.
-- **A plain read of a type inside another resource does not refuse what only the outer scope can judge.**
+- **A plain read of a type inside another resource refuses only what every outer scope refuses.**
   `serde_json::from_str` of a struct reads its fields on their own, where a `$dynamicRef` below a union or a constrained
-  newtype [resolves](#dynamic-references) without the resources around the struct. So a union is first
-  validated as a whole, and its variants are read by the choices recorded there; when it or a newtype refuses the value
-  and a resource that leads to it redirects one of its references, the value is read by its shape. This makes the plain
-  read lenient there, as it is for the struct around it: refusing a valid value is worse than leaving an invalid one to
-  `TryFrom`, which validates in the full scope. Whether a type is redirected is found once per type, when it first
-  refuses a value, and a schema without dynamic references skips all of this.
+  newtype [resolves](#dynamic-references) without the resources around the struct. So when a union or a newtype refuses
+  a value, it is asked again in each dynamic scope its type can be read in below another generated type, and read when
+  one accepts it, by the union choices made there. Refusing a valid value is worse than leaving an invalid one to
+  `TryFrom`, which validates in the full scope; a check that no scope lifts (a `minimum` beside the reference) still
+  holds. Those scopes are a walk over the static references from every type (`validator/outer_scope.rs`), done once,
+  when a type first refuses a value. A schema can give one type exponentially many, so past 32 the value is read by its
+  shape instead. A schema without dynamic references skips all of this.
+- **A type can be narrower than what an outer resource makes of its schema.** Codegen types a branch by the keywords
+  beside its `$dynamicRef`, so the variant the document's scope chose may not hold the value. Such a value, already
+  accepted, is read a second time without the recorded choices, as any variant that holds it, since the validator's
+  verdict decides what is refused.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
@@ -4187,7 +4192,8 @@ Both are sound because a child type is never narrower than a valid parent allows
 [Codegen intermediate representation](#codegen-intermediate-representation)), so a valid parent implies every
 newtype below it is valid and exactly one `oneOf` variant matches. The scope is a thread-local depth, left on
 drop (so also on panic) and entered only around those reads, so a plain `serde_json::from_str` still checks
-everything and `TryFrom` still gives exactly the validator's errors.
+every newtype and union it reads (below a dynamic reference, against
+[every outer scope](#self-validating-types)) and `TryFrom` still gives exactly the validator's errors.
 
 **Union choices are recorded, not recomputed.** `TryFrom`'s validation records the branch each union chose for
 each value, keyed by the value's and the union's address, and the instance is read through `ValueRef`, a
@@ -4217,9 +4223,10 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
   recorded choice is still moved.
 - **A recorded variant that cannot hold the value gives way to the next one.** The first branch that accepts a
   value may be one whose type is narrower than its schema (`{"required": ["a"]}` accepts an array and is a
-  struct), so an `anyOf` then reads the next matching variant, as the buffered path does. Only a mismatch at the
-  value itself counts, noted by the borrowing deserializer when a type refuses the value before it reads any of
-  it: trying the next variant after an error further down would read a deep value once per variant at every level.
+  struct), so an `anyOf` then reads the next variant that matches in the dynamic scope the choice was made in, kept
+  beside it. Only a mismatch at the value itself counts, noted by the borrowing deserializer when a type refuses the
+  value before it reads any of it: trying the next variant after an error further down would read a deep value once
+  per variant at every level.
 
 #### Changing what a generated type reads
 
