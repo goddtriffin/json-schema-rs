@@ -13,6 +13,7 @@
 //! through `$ref` reaches an id that already exists and the walk terminates. The walk is an
 //! explicit work queue: no recursion, whatever the schema depth.
 
+use super::keywords::{Keywords, empty_schema};
 use super::{
     Annotations, ArrayConstraints, Field, IntWidth, NameProposal, NameTier, Newtype,
     NumberConstraints, ObjectNode, SchemaRoots, StringConstraints, StringFormat, TypeGraph, TypeId,
@@ -27,7 +28,7 @@ use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{
     ContentMode, Dialect, FormatMode, IntegerSemantics, JsonSchema, JsonSchemaSettings, JsonType,
-    RefSiblings, Registry, Schema, SchemaRef, Scope, TypeSet, VocabularyKind,
+    Registry, Schema, SchemaRef, Scope, TypeSet,
 };
 use crate::number;
 use crate::validator::CompiledSchema;
@@ -72,6 +73,13 @@ impl Conjunct<'_> {
 
     fn skips(&self, bit: u8) -> bool {
         self.skip & bit != 0
+    }
+}
+
+impl<'r> Conjunct<'r> {
+    /// The keywords of the schema its dialect evaluates.
+    fn keywords(&self, registry: &Registry<'_>) -> Keywords<'r> {
+        Keywords::of(self.schema, registry.dialect(self.scope))
     }
 }
 
@@ -273,6 +281,7 @@ impl RawSubschemas {
         }
         // Parse each value, then find the raw values nested in it (their addresses are inside the
         // boxes).
+        let mut parsed_in: Vec<(&'a Registry<'a>, Scope)> = Vec::new();
         let mut next: usize = 0;
         while next < found.len() {
             let (address, ref value, registry, scope, keyword) = found[next];
@@ -284,6 +293,7 @@ impl RawSubschemas {
             let index: usize = out.parsed.len();
             out.index.insert(address, index);
             out.parsed.push(parsed);
+            parsed_in.push((registry, scope));
             let mut nested: Vec<Found<'a>> = Vec::new();
             walk_raw(
                 vec![(out.parsed[index].as_ref(), scope)],
@@ -294,23 +304,32 @@ impl RawSubschemas {
             found.extend(nested);
         }
         // Build the merged schemas: every schema object the walk reaches, parsed ones included.
-        let mut stack: Vec<&JsonSchema> = schemas.iter().filter_map(|s| s.as_object()).collect();
-        for registry in registries {
+        let mut stack: Vec<(&JsonSchema, &'a Registry<'a>, Scope)> = Vec::new();
+        for (schema, registry) in schemas.iter().zip(registries) {
+            if let Some(s) = schema.as_object() {
+                stack.push((s, registry, registry.enter(registry.root_scope(), s)));
+            }
             for target in registry.ref_targets() {
                 if let SchemaRef::Object(s) = target.schema {
-                    stack.push(s);
+                    stack.push((s, registry, registry.enter(target.scope, s)));
                 }
             }
         }
-        stack.extend(out.parsed.iter().map(AsRef::as_ref));
+        for (s, &(registry, scope)) in out.parsed.iter().zip(&parsed_in) {
+            stack.push((s.as_ref(), registry, scope));
+        }
+        let mut children: Vec<&JsonSchema> = Vec::new();
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         let mut unnamed: Vec<(usize, JsonSchema)> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
-        while let Some(s) = stack.pop() {
+        while let Some((s, registry, scope)) = stack.pop() {
             if !seen.insert(std::ptr::from_ref(s) as usize) {
                 continue;
             }
-            push_typed_children(s, &mut stack);
+            push_typed_children(s, &mut children);
+            for child in children.drain(..) {
+                stack.push((child, registry, registry.enter(scope, child)));
+            }
             if let (Some(t), Some(e)) = (out.position(s, "then"), out.position(s, "else")) {
                 pairs.push((t, e));
             }
@@ -324,6 +343,9 @@ impl RawSubschemas {
                             .map(|(a, _)| Schema::Object(Box::new(a.clone())))
                             .collect(),
                     ),
+                    // In draft 3's own form where the holder is read in draft 3: it has no
+                    // `anyOf`.
+                    draft3_forms: registry.dialect(scope).strict_draft3(),
                     ..Default::default()
                 };
                 unnamed.push((std::ptr::from_ref(s) as usize, any_of));
@@ -333,29 +355,35 @@ impl RawSubschemas {
             out.unnamed_any_of.insert(address, out.parsed.len());
             out.parsed.push(Box::new(any_of));
         }
+        out.merge_shared_properties(pairs);
+        Ok(out)
+    }
+
+    /// Builds the `anyOf` of every property both schemas of a (`then` index, `else` index) pair
+    /// define.
+    fn merge_shared_properties(&mut self, mut pairs: Vec<(usize, usize)>) {
         pairs.sort_unstable();
         pairs.dedup();
         for (then_index, else_index) in pairs {
-            let keys: Vec<String> = out.parsed[then_index]
+            let keys: Vec<String> = self.parsed[then_index]
                 .properties
                 .keys()
-                .filter(|k| out.parsed[else_index].properties.contains_key(*k))
+                .filter(|k| self.parsed[else_index].properties.contains_key(*k))
                 .cloned()
                 .collect();
             for key in keys {
                 let merged: JsonSchema = JsonSchema {
                     any_of: Some(vec![
-                        out.parsed[then_index].properties[&key].clone(),
-                        out.parsed[else_index].properties[&key].clone(),
+                        self.parsed[then_index].properties[&key].clone(),
+                        self.parsed[else_index].properties[&key].clone(),
                     ]),
                     ..Default::default()
                 };
-                out.merged
-                    .insert((then_index, else_index, key), out.parsed.len());
-                out.parsed.push(Box::new(merged));
+                self.merged
+                    .insert((then_index, else_index, key), self.parsed.len());
+                self.parsed.push(Box::new(merged));
             }
         }
-        Ok(out)
     }
 
     /// Index in `parsed` of `s`'s raw `keyword` (`then` / `else`) value.
@@ -386,7 +414,7 @@ impl RawSubschemas {
     }
 
     /// What the keys `s` does not name must be valid against, when `s` has `patternProperties`
-    /// whose values were parsed (its dialect defines the keyword): a key a pattern matches
+    /// whose values were parsed (its dialect evaluates the keyword): a key a pattern matches
     /// against that pattern's schema (a `false` pattern allows no such key), any other key
     /// against `additionalProperties` (absent allows any value). `None` without patterns.
     pub(crate) fn unnamed_keys<'s>(&'s self, s: &'s JsonSchema) -> Option<UnnamedKeys<'s>> {
@@ -431,17 +459,16 @@ impl RawSubschemas {
 /// keyword counts as a constraint, whether or not the dialect defines it: a schema taken as
 /// constrained still gets a faithful type, only a wider one than needed.
 fn accepts_any_value(s: &JsonSchema) -> bool {
-    s.type_.is_none()
-        && s.multiple_of.is_none()
-        && s.const_value.is_none()
-        && !shapes_besides_type_and_const(s, 0)
+    let keywords: Keywords<'_> = Keywords::of(s, Dialect::default());
+    keywords.multiple_of().is_none()
+        && !contributes(&keywords, 0)
         && s.extensions
             .keys()
             .all(|key| ANNOTATION_KEYWORDS.contains(&key.as_str()))
 }
 
 /// Walks the typed subschema objects from `stack` (each with its scope), queueing the raw
-/// subschema objects codegen types where the dialect defines their keyword, and with
+/// subschema objects codegen types where the dialect evaluates their keyword, and with
 /// `rust_types` the schema objects of each `x-rust-type`'s `parameters`.
 fn walk_raw<'a>(
     mut stack: Vec<(&JsonSchema, Scope)>,
@@ -453,7 +480,7 @@ fn walk_raw<'a>(
     while let Some((s, scope)) = stack.pop() {
         push_typed_children(s, &mut children);
         stack.extend(children.drain(..).map(|c| (c, registry.enter(scope, c))));
-        let dialect: Dialect = registry.dialect(scope);
+        let keywords: Keywords<'_> = Keywords::of(s, registry.dialect(scope));
         let mut queue = |keyword: &'static str, value: &Value| {
             if let Value::Object(map) = value {
                 found.push((
@@ -466,16 +493,13 @@ fn walk_raw<'a>(
             }
         };
         for keyword in ["then", "else"] {
-            if dialect.keyword(keyword).is_some()
-                && has_if(s)
-                && let Some(value) = s.extensions.get(keyword)
+            if has_if(&keywords)
+                && let Some(value) = keywords.raw(keyword)
             {
                 queue(keyword, value);
             }
         }
-        if dialect.keyword("patternProperties").is_some()
-            && let Some(Value::Object(patterns)) = s.extensions.get("patternProperties")
-        {
+        if let Some(Value::Object(patterns)) = keywords.raw("patternProperties") {
             patterns
                 .values()
                 .for_each(|value| queue("patternProperties", value));
@@ -496,8 +520,8 @@ fn walk_raw<'a>(
 /// Whether `s` has `if`. Without it, `then` and `else` are ignored ([2020-12 core
 /// §10.2.2.2](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-10.2.2.2)),
 /// as in the validator, so they neither shape the type nor are parsed.
-fn has_if(s: &JsonSchema) -> bool {
-    s.extensions.contains_key("if")
+fn has_if(s: &Keywords<'_>) -> bool {
+    s.raw("if").is_some()
 }
 
 /// The extension naming a subschema's type in an existing crate (see
@@ -883,16 +907,10 @@ impl<'r> Builder<'_, 'r> {
     /// conjunct that holds it. `None` when only a conjunct without a location ([`BUILT`]) does.
     fn number_location(&self, flat: &Flat<'r>, number: &str) -> Option<String> {
         for c in &flat.conjuncts {
-            let s: &'r JsonSchema = c.schema;
+            let s: Keywords<'r> = c.keywords(self.registry);
             let keywords = [
-                (
-                    "enum",
-                    s.enum_values.as_ref().map(|v| Value::Array(v.clone())),
-                ),
-                (
-                    "const",
-                    const_in(s, self.registry.dialect(c.scope)).cloned(),
-                ),
+                ("enum", s.enum_values().cloned().map(Value::Array)),
+                ("const", s.const_value().cloned()),
             ];
             for (keyword, value) in keywords {
                 let Some(value) = value else { continue };
@@ -908,7 +926,7 @@ impl<'r> Builder<'_, 'r> {
                     .chain(std::iter::once(keyword.to_string()))
                     .chain(path)
                     .collect();
-                if let Some(uri) = self.registry.location_uri(c.scope, &segments) {
+                if let Some(uri) = self.registry.written_location_uri(c.scope, &segments) {
                     return Some(uri);
                 }
             }
@@ -979,15 +997,14 @@ impl<'r> Builder<'_, 'r> {
             if !reached.contains(&address(c.schema)) {
                 let pointer: JsonPointer = JsonPointer::try_from(c.pointer.as_str()).ok()?;
                 let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
-                let uri: String = self.registry.location_uri(c.scope, &segments)?;
+                let uri: String = self.registry.written_location_uri(c.scope, &segments)?;
                 local |= uri.starts_with("json-schema:");
                 uris.push(uri);
                 sources.push((c.schema, c.scope));
             }
             let mut from: Vec<(&'r JsonSchema, Scope)> = vec![(c.schema, c.scope)];
             while let Some((s, scope)) = from.pop() {
-                let as_flattened: bool = std::ptr::eq(s, c.schema);
-                for (applied, scope) in self.applied_in_place(s, scope, as_flattened) {
+                for (applied, scope) in self.applied_in_place(s, scope) {
                     let first: bool = reached.insert(address(applied));
                     if through && first && !kept.contains(&address(applied)) {
                         from.push((applied, scope));
@@ -1008,41 +1025,30 @@ impl<'r> Builder<'_, 'r> {
 
     /// The schema objects `s` (evaluated in `scope`) applies to the same instance through `$ref`,
     /// `allOf` and the one-entry `anyOf` / `oneOf` flattened into the conjunction, each with its
-    /// scope. Beside a `$ref` whose dialect ignores its siblings, only the target.
-    ///
-    /// A dialect without the applicator vocabulary applies no `allOf`, but [`Builder::walk`]
-    /// flattens it all the same. `as_flattened` follows it too: for a conjunct, what flattening
-    /// took from it is no assertion of its own.
-    fn applied_in_place(
-        &self,
-        s: &'r JsonSchema,
-        scope: Scope,
-        as_flattened: bool,
-    ) -> Vec<(&'r JsonSchema, Scope)> {
-        let dialect: Dialect = self.registry.dialect(scope);
+    /// scope: those [`Builder::walk`] follows.
+    fn applied_in_place(&self, s: &'r JsonSchema, scope: Scope) -> Vec<(&'r JsonSchema, Scope)> {
+        let keywords: Keywords<'r> = Keywords::of(s, self.registry.dialect(scope));
         let mut out: Vec<(&'r JsonSchema, Scope)> = Vec::new();
-        if let Some(ref_str) = s.ref_.as_deref() {
-            if let Ok(resolved) = self.registry.resolve(scope, ref_str)
-                && let SchemaRef::Object(target) = resolved.schema
-            {
-                out.push((target, self.registry.enter(resolved.scope, target)));
-            }
-            if dialect.ref_siblings == RefSiblings::Ignored {
-                return out;
-            }
+        if let Some(ref_str) = keywords.ref_()
+            && let Ok(resolved) = self.registry.resolve(scope, ref_str)
+            && let SchemaRef::Object(target) = resolved.schema
+        {
+            out.push((target, self.registry.enter(resolved.scope, target)));
         }
-        if !as_flattened && !dialect.vocabulary_active(VocabularyKind::Applicator) {
-            return out;
-        }
-        let single_entries = [&s.any_of, &s.one_of]
+        let single_entries = [keywords.any_of(), keywords.one_of()]
             .into_iter()
             .filter(|_| self.settings.flatten_single_entry_combinators)
-            .filter_map(|list| match list.as_deref() {
+            .filter_map(|list| match list {
                 Some(entry @ [_]) => Some(entry),
                 _ => None,
             })
             .flatten();
-        for branch in s.all_of.iter().flatten().chain(single_entries) {
+        for branch in keywords
+            .all_of()
+            .into_iter()
+            .flatten()
+            .chain(single_entries)
+        {
             if let Schema::Object(b) = branch {
                 out.push((b, self.registry.enter(scope, b)));
             }
@@ -1084,7 +1090,7 @@ impl<'r> Builder<'_, 'r> {
                 continue;
             }
             wrappers.insert(scope);
-            stack.extend(self.applied_in_place(s, scope, false));
+            stack.extend(self.applied_in_place(s, scope));
         }
         wrappers.retain(|wrapper| {
             entered.iter().any(|scope| scope != wrapper)
@@ -1108,17 +1114,15 @@ impl<'r> Builder<'_, 'r> {
         }
         let consumed: u8 = skip::REF | skip::ALL_OF | skip::ANY_OF | skip::ONE_OF;
         // Siblings its draft ignores beside a `$ref` neither shape nor describe the type.
-        let ignores_siblings: bool = seed.schema.ref_.is_some()
-            && self.registry.dialect(seed.scope).ref_siblings == RefSiblings::Ignored;
-        Some(if ignores_siblings {
+        Some(if seed.keywords(self.registry).siblings() {
             Conjunct {
-                schema: empty_schema(),
-                skip: consumed | skip::KEEPS_SCOPE | skip::ANNOTATIONS,
+                skip: consumed | skip::KEEPS_SCOPE,
                 ..seed.clone()
             }
         } else {
             Conjunct {
-                skip: consumed | skip::KEEPS_SCOPE,
+                schema: empty_schema(),
+                skip: consumed | skip::KEEPS_SCOPE | skip::ANNOTATIONS,
                 ..seed.clone()
             }
         })
@@ -1253,24 +1257,23 @@ impl<'r> Builder<'_, 'r> {
     /// the walk from the target comes back to `c`). `None` otherwise, or when the `$ref` does
     /// not resolve (the walk reports it).
     fn pure_ref_target(&self, c: &Conjunct<'r>) -> Option<Conjunct<'r>> {
-        let s: &'r JsonSchema = c.schema;
-        let ref_str: &str = s.ref_.as_deref()?;
+        let s: Keywords<'r> = c.keywords(self.registry);
+        let ref_str: &str = s.ref_()?;
         if c.skips(skip::REF) {
             return None;
         }
-        let dialect: Dialect = self.registry.dialect(c.scope);
-        if dialect.ref_siblings != RefSiblings::Ignored {
+        if s.siblings() {
             let skip_bits: u8 = c.skip | skip::REF;
-            let single_entry = |list: &Option<Vec<Schema>>, bit: u8| {
-                matches!(list.as_deref(), Some([_])) && skip_bits & bit == 0
+            let single_entry = |list: Option<&[Schema]>, bit: u8| {
+                matches!(list, Some([_])) && skip_bits & bit == 0
             };
-            if (s.all_of.is_some() && skip_bits & skip::ALL_OF == 0)
+            if (s.all_of().is_some() && skip_bits & skip::ALL_OF == 0)
                 || (self.settings.flatten_single_entry_combinators
-                    && (single_entry(&s.any_of, skip::ANY_OF)
-                        || single_entry(&s.one_of, skip::ONE_OF)))
-                || contributes(s, skip_bits, dialect)
-                || (self.settings.validates() && asserts_beyond_shape(s, dialect))
-                || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
+                    && (single_entry(s.any_of(), skip::ANY_OF)
+                        || single_entry(s.one_of(), skip::ONE_OF)))
+                || contributes(&s, skip_bits)
+                || (self.settings.validates() && asserts_beyond_shape(&s))
+                || (self.rust_types && c.schema.extensions.contains_key(RUST_TYPE))
             {
                 return None;
             }
@@ -1419,15 +1422,20 @@ impl<'r> Builder<'_, 'r> {
                 continue;
             }
             let s: &'r JsonSchema = c.schema;
+            // A `false` root: no dialect decides what it means.
+            if std::ptr::eq(s, unsatisfiable_schema()) {
+                never = true;
+                continue;
+            }
+            let keywords: Keywords<'r> = c.keywords(self.registry);
             let mut children: Vec<Conjunct<'r>> = Vec::new();
             let (had_ref, drop_self): (bool, bool) =
                 self.expand_ref(&mut c, &mut children, &mut never)?;
             // Leading entries of `children` that are `$ref` targets (each starts a group).
             let ref_children: usize = children.len();
             refs.extend(children.iter().cloned());
-            if let Some(ref all_of) = s.all_of
+            if let Some(all_of) = keywords.all_of()
                 && !c.skips(skip::ALL_OF)
-                && !drop_self
             {
                 for (i, branch) in all_of.iter().enumerate() {
                     match branch {
@@ -1456,13 +1464,12 @@ impl<'r> Builder<'_, 'r> {
             }
             let keep: bool = c.skips(skip::KEEPS_SCOPE)
                 || !drop_self
-                    && (contributes(s, c.skip, self.registry.dialect(c.scope))
+                    && (contributes(&keywords, c.skip)
                         || (is_seed
                             && !had_ref
                             && !c.skips(skip::ANNOTATIONS)
                             && has_annotations(s, id_annotation(&c, self.registry)))
-                        || (self.settings.validates()
-                            && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
+                        || (self.settings.validates() && asserts_beyond_shape(&keywords))
                         || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
                         || keeps_changes);
             if keep {
@@ -1540,7 +1547,7 @@ impl<'r> Builder<'_, 'r> {
                 skip: c.skip & skip::ANNOTATIONS,
             }),
         }
-        let drop_self: bool = self.registry.dialect(c.scope).ref_siblings == RefSiblings::Ignored;
+        let drop_self: bool = !c.keywords(self.registry).siblings();
         c.skip |= skip::REF;
         Ok((true, drop_self))
     }
@@ -1555,13 +1562,13 @@ impl<'r> Builder<'_, 'r> {
         c: &mut Conjunct<'r>,
         children: &mut Vec<Conjunct<'r>>,
     ) -> bool {
-        let s: &'r JsonSchema = c.schema;
+        let s: Keywords<'r> = c.keywords(self.registry);
         let mut never: bool = false;
         for (keyword, list, bit) in [
-            (s.any_of_keyword(), &s.any_of, skip::ANY_OF),
-            ("oneOf", &s.one_of, skip::ONE_OF),
+            (c.schema.any_of_keyword(), s.any_of(), skip::ANY_OF),
+            ("oneOf", s.one_of(), skip::ONE_OF),
         ] {
-            let Some([branch]) = list.as_deref() else {
+            let Some([branch]) = list else {
                 continue;
             };
             if c.skips(bit) {
@@ -1591,7 +1598,7 @@ impl<'r> Builder<'_, 'r> {
         let beyond_shape = || {
             flat.conjuncts
                 .iter()
-                .any(|c| asserts_beyond_shape(c.schema, self.registry.dialect(c.scope)))
+                .any(|c| asserts_beyond_shape(&c.keywords(self.registry)))
         };
         let facts = || Facts::of(flat, mask, self.registry, self.raw);
         let constrained: bool = match node {
@@ -1629,7 +1636,7 @@ impl<'r> Builder<'_, 'r> {
                 let multiples: Vec<&serde_json::Number> = flat
                     .conjuncts
                     .iter()
-                    .filter_map(|c| c.schema.multiple_of.as_ref())
+                    .filter_map(|c| c.keywords(self.registry).multiple_of())
                     .collect();
                 NumberConstraints {
                     minimum: f.lower,
@@ -1656,9 +1663,10 @@ impl<'r> Builder<'_, 'r> {
             return format;
         }
         let asserted: bool = flat.conjuncts.iter().any(|c| {
-            c.schema.format.as_deref().is_some_and(|name| {
+            let keywords: Keywords<'r> = c.keywords(self.registry);
+            keywords.format().is_some_and(|name| {
                 StringFormat::of(name) == format && {
-                    let dialect: Dialect = self.registry.dialect(c.scope);
+                    let dialect: Dialect = keywords.dialect();
                     dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
                 }
             })
@@ -1675,10 +1683,11 @@ impl<'r> Builder<'_, 'r> {
     /// with a zero fraction, `1.0` included).
     fn integer_semantics(&self, flat: &Flat<'r>) -> IntegerSemantics {
         let lexical: bool = flat.conjuncts.iter().any(|c| {
-            c.schema
-                .type_
+            let keywords: Keywords<'r> = c.keywords(self.registry);
+            keywords
+                .type_()
                 .is_some_and(|t| t.contains(JsonType::Integer))
-                && self.registry.dialect(c.scope).integer_semantics == IntegerSemantics::Lexical
+                && keywords.dialect().integer_semantics == IntegerSemantics::Lexical
         });
         if lexical {
             IntegerSemantics::Lexical
@@ -1693,8 +1702,9 @@ impl<'r> Builder<'_, 'r> {
     /// forms, `chrono` an unpadded `1963-6-19`).
     fn checks_format(&self, flat: &Flat<'r>) -> bool {
         flat.conjuncts.iter().any(|c| {
-            c.schema.format.as_deref().is_some_and(|name| {
-                let dialect: Dialect = self.registry.dialect(c.scope);
+            let keywords: Keywords<'r> = c.keywords(self.registry);
+            keywords.format().is_some_and(|name| {
+                let dialect: Dialect = keywords.dialect();
                 dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
             })
         })
@@ -1923,7 +1933,7 @@ impl<'r> Builder<'_, 'r> {
             return Ok(node);
         }
         // A union keyword: one variant per branch, with the other conjuncts distributed in.
-        if let Some(union) = first_union(flat) {
+        if let Some(union) = first_union(flat, self.registry) {
             return self.build_union_or_held(flat, mask, context, union, annotations);
         }
         let facts: Facts = Facts::of(flat, mask, self.registry, self.raw);
@@ -2080,7 +2090,7 @@ impl<'r> Builder<'_, 'r> {
                 continue;
             }
             let own: Flat<'r> = self.flatten(vec![target.clone()])?;
-            if first_union(&own).is_some_and(|(_, _, branches)| branches.len() > 1) {
+            if first_union(&own, self.registry).is_some_and(|(_, _, branches)| branches.len() > 1) {
                 unions.push((target.clone(), own));
             }
         }
@@ -2099,7 +2109,7 @@ impl<'r> Builder<'_, 'r> {
             never: false,
             refs: Refs::list(Vec::new()),
         };
-        if rest.conjuncts.is_empty() || first_union(&rest).is_some() {
+        if rest.conjuncts.is_empty() || first_union(&rest, self.registry).is_some() {
             return Ok(None);
         }
         let facts: Facts<'r> = Facts::of(&rest, mask, self.registry, self.raw);
@@ -2160,9 +2170,8 @@ impl<'r> Builder<'_, 'r> {
             if !seen.insert(std::ptr::from_ref(s) as usize) {
                 continue;
             }
-            let siblings_ignored: bool = s.ref_.is_some()
-                && self.registry.dialect(scope).ref_siblings == RefSiblings::Ignored;
-            if !siblings_ignored
+            let keywords: Keywords<'r> = Keywords::of(s, self.registry.dialect(scope));
+            if keywords.siblings()
                 && ["readOnly", "writeOnly"]
                     .iter()
                     .any(|k| s.extensions.get(*k) == Some(&Value::Bool(true)))
@@ -2180,10 +2189,7 @@ impl<'r> Builder<'_, 'r> {
                     stack.push((t, self.registry.enter(resolved.scope, t)));
                 }
             }
-            if siblings_ignored {
-                continue;
-            }
-            for branch in s.all_of.iter().flatten() {
+            for branch in keywords.all_of().into_iter().flatten() {
                 if let Schema::Object(b) = branch {
                     stack.push((b, self.registry.enter(scope, b)));
                 }
@@ -2229,19 +2235,25 @@ impl<'r> Builder<'_, 'r> {
             if !seen.insert(std::ptr::from_ref(s) as usize) {
                 continue;
             }
-            let dialect: Dialect = self.registry.dialect(scope);
-            if !matches!(s.additional_properties, None | Some(Schema::Bool(true)))
-                || s.enum_values.is_some()
-                || const_in(s, dialect).is_some()
+            let keywords: Keywords<'r> = Keywords::of(s, self.registry.dialect(scope));
+            if !matches!(
+                keywords.additional_properties(),
+                None | Some(Schema::Bool(true))
+            ) || keywords.enum_values().is_some()
+                || keywords.const_value().is_some()
                 || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
-                || WHOLE_VALUE
-                    .iter()
-                    .any(|k| s.extensions.contains_key(*k) && dialect.keyword(k).is_some())
+                || WHOLE_VALUE.iter().any(|k| keywords.raw(k).is_some())
             {
                 return Ok(None);
             }
-            keys.extend(s.properties.keys().map(String::as_str));
-            keys.extend(s.required.iter().flatten().map(String::as_str));
+            keys.extend(keywords.properties().keys().map(String::as_str));
+            keys.extend(
+                keywords
+                    .required()
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
             if !follow {
                 continue;
             }
@@ -2256,7 +2268,10 @@ impl<'r> Builder<'_, 'r> {
                     stack.push((t, self.registry.enter(resolved.scope, t)));
                 }
             }
-            for list in [&s.all_of, &s.any_of, &s.one_of].into_iter().flatten() {
+            for list in [keywords.all_of(), keywords.any_of(), keywords.one_of()]
+                .into_iter()
+                .flatten()
+            {
                 for branch in list {
                     if let Schema::Object(b) = branch {
                         stack.push((b, self.registry.enter(scope, b)));
@@ -2390,7 +2405,7 @@ impl<'r> Builder<'_, 'r> {
                 c.skip |= skip::ANNOTATIONS | skip::REF | skip::ALL_OF;
                 c
             })
-            .filter(|c| contributes(c.schema, c.skip, self.registry.dialect(c.scope)))
+            .filter(|c| contributes(&c.keywords(self.registry), c.skip))
             .collect();
         let owner_conjunct: &Conjunct<'r> = &flat.conjuncts[owner];
         let keyword: &str = match kind {
@@ -2593,7 +2608,8 @@ impl<'r> Builder<'_, 'r> {
         let base_name: String = base_name(flat, context, self.settings.root_name.as_deref());
         let mut variants: Vec<Variant> = Vec::new();
         let mut combined_done: bool = false;
-        let labels: Vec<Option<String>> = variant_labels(&base_name, &live, &string_values);
+        let labels: Vec<Option<String>> =
+            variant_labels(&base_name, &live, &string_values, self.registry);
         let parent: String = parent_name(flat, context, self.settings);
         for (((i, branch), strings), label) in live.into_iter().zip(string_values).zip(labels) {
             if string_branches >= 2 && strings.is_some() {
@@ -2784,7 +2800,7 @@ impl<'r> Builder<'_, 'r> {
             let mut conjuncts: Vec<Conjunct<'r>> = carried.to_vec();
             conjuncts.push(branch.clone());
             let flat: Flat<'r> = self.flatten(conjuncts)?;
-            if flat.never || first_union(&flat).is_some() {
+            if flat.never || first_union(&flat, self.registry).is_some() {
                 out.push(None);
                 continue;
             }
@@ -2822,17 +2838,18 @@ impl<'r> Builder<'_, 'r> {
             return Ok(false);
         };
         let owner_conjunct: &Conjunct<'r> = &flat.conjuncts[owner];
-        let dialect: Dialect = self.registry.dialect(owner_conjunct.scope);
-        let only_null: bool = null.ref_.is_none()
-            && null.type_.and_then(TypeSet::single) == Some(JsonType::Null)
-            && !contributes_besides_type(null, 0, dialect)
-            && !asserts_beyond_shape(null, dialect);
+        let null_scope: Scope = self.registry.enter(owner_conjunct.scope, null);
+        let null: Keywords<'r> = Keywords::of(null, self.registry.dialect(null_scope));
+        let only_null: bool = null.ref_().is_none()
+            && null.type_().and_then(TypeSet::single) == Some(JsonType::Null)
+            && !contributes_besides_type(&null, 0)
+            && !asserts_beyond_shape(&null);
         if !only_null
             || owner_conjunct.schema.ref_.is_some()
             || flat
                 .conjuncts
                 .iter()
-                .any(|c| asserts_beyond_shape(c.schema, self.registry.dialect(c.scope)))
+                .any(|c| asserts_beyond_shape(&c.keywords(self.registry)))
         {
             return Ok(false);
         }
@@ -2848,12 +2865,11 @@ impl<'r> Builder<'_, 'r> {
     fn rejects_null(&self, c: &Conjunct<'r>) -> CodeGenResult<bool> {
         let flat: Flat<'r> = self.flatten(vec![c.clone()])?;
         Ok(flat.conjuncts.iter().any(|c| {
-            let s: &JsonSchema = c.schema;
-            s.ref_.is_none()
-                && (s.type_.is_some_and(|t| !t.contains(JsonType::Null))
-                    || const_in(s, self.registry.dialect(c.scope)).is_some_and(|v| !v.is_null())
-                    || s.enum_values
-                        .as_ref()
+            let s: Keywords<'r> = c.keywords(self.registry);
+            s.ref_().is_none()
+                && (s.type_().is_some_and(|t| !t.contains(JsonType::Null))
+                    || s.const_value().is_some_and(|v| !v.is_null())
+                    || s.enum_values()
                         .is_some_and(|values| values.iter().all(|v| !v.is_null())))
         }))
     }
@@ -2862,15 +2878,15 @@ impl<'r> Builder<'_, 'r> {
     fn is_null_only(&self, c: &Conjunct<'r>) -> CodeGenResult<bool> {
         // A branch's own `type` or `const` without `null` rules it out without flattening (a
         // conjunction only narrows; before 2019-09 a `$ref` makes its siblings ignored).
-        let s: &JsonSchema = c.schema;
-        if s.ref_.is_none()
-            && (s.type_.is_some_and(|t| !t.contains(JsonType::Null))
-                || const_in(s, self.registry.dialect(c.scope)).is_some_and(|v| !v.is_null()))
+        let s: Keywords<'r> = c.keywords(self.registry);
+        if s.ref_().is_none()
+            && (s.type_().is_some_and(|t| !t.contains(JsonType::Null))
+                || s.const_value().is_some_and(|v| !v.is_null()))
         {
             return Ok(false);
         }
         let flat: Flat<'r> = self.flatten(vec![c.clone()])?;
-        if first_union(&flat).is_some() {
+        if first_union(&flat, self.registry).is_some() {
             return Ok(false);
         }
         let facts: Facts<'r> = Facts::of(&flat, all_types(), self.registry, self.raw);
@@ -2926,12 +2942,6 @@ fn root_object(document: &Schema) -> &JsonSchema {
         Schema::Bool(true) => empty_schema(),
         Schema::Bool(false) => unsatisfiable_schema(),
     }
-}
-
-/// An empty schema object, for a `true` branch.
-fn empty_schema() -> &'static JsonSchema {
-    static EMPTY: std::sync::OnceLock<JsonSchema> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(JsonSchema::default)
 }
 
 /// `{"allOf": [false]}`: the schema object no value satisfies, standing in for a `false` root.
@@ -3017,10 +3027,11 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
 /// branch declares exactly one property (not as `false`) that no other branch declares or
 /// requires; else `None`, and the variant takes its position (`StepVariant1`). A name is never
 /// built from several property names, so a branch with more than one keeps its position.
-fn variant_labels(
+fn variant_labels<'r>(
     base: &str,
-    live: &[(usize, Conjunct<'_>)],
+    live: &[(usize, Conjunct<'r>)],
     strings: &[Option<Vec<Value>>],
+    registry: &Registry<'_>,
 ) -> Vec<Option<String>> {
     let letters = |text: &str| -> String {
         text.chars()
@@ -3028,13 +3039,14 @@ fn variant_labels(
             .map(|c| c.to_ascii_lowercase())
             .collect()
     };
-    let required: Vec<&[String]> = live
+    let keywords: Vec<Keywords<'r>> = live.iter().map(|(_, c)| c.keywords(registry)).collect();
+    let required: Vec<&[String]> = keywords
         .iter()
-        .map(|(_, c)| c.schema.required.as_deref().unwrap_or_default())
+        .map(|s| s.required().unwrap_or_default())
         .collect();
-    let single_type: Vec<Option<JsonType>> = live
+    let single_type: Vec<Option<JsonType>> = keywords
         .iter()
-        .map(|(_, c)| c.schema.type_.and_then(TypeSet::single))
+        .map(|s| s.type_().and_then(TypeSet::single))
         .collect();
     // How many branches require each key, and have each single type: counted once, so naming
     // n branches takes linear time, not a scan of every other branch per branch.
@@ -3055,8 +3067,8 @@ fn variant_labels(
     // How many branches name each key, declared or required: a declared key labels a branch
     // only when no other branch names it at all.
     let mut naming: HashMap<&str, (usize, usize)> = HashMap::new();
-    for (at, (_, c)) in live.iter().enumerate() {
-        for key in c.schema.properties.keys().chain(required[at]) {
+    for (at, s) in keywords.iter().enumerate() {
+        for key in s.properties().keys().chain(required[at]) {
             let (count, last) = naming.entry(key.as_str()).or_insert((0, usize::MAX));
             if *last != at {
                 *count += 1;
@@ -3066,10 +3078,10 @@ fn variant_labels(
     }
     // The declared-property label names a union's branches only when each declares exactly one
     // property and no other branch names it: one branch with several leaves every position.
-    let own_property: Option<Vec<&str>> = live
+    let own_property: Option<Vec<&str>> = keywords
         .iter()
-        .map(|(_, c)| {
-            let mut properties = c.schema.properties.iter();
+        .map(|s| {
+            let mut properties = s.properties().iter();
             match (properties.next(), properties.next()) {
                 (Some((key, schema)), None)
                     // A property declared `false` is one the branch forbids.
@@ -3172,55 +3184,48 @@ fn non_empty(s: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether `s` has a keyword that shapes the type in `dialect`, ignoring the `skip`ped ones.
-fn contributes(s: &JsonSchema, skip_bits: u8, dialect: Dialect) -> bool {
-    s.type_.is_some() || contributes_besides_type(s, skip_bits, dialect)
+/// Whether `s` has a keyword that shapes the type, ignoring the `skip`ped ones.
+fn contributes(s: &Keywords<'_>, skip_bits: u8) -> bool {
+    s.type_().is_some() || contributes_besides_type(s, skip_bits)
 }
 
 /// [`contributes`], not counting `type`.
-fn contributes_besides_type(s: &JsonSchema, skip_bits: u8, dialect: Dialect) -> bool {
-    const_in(s, dialect).is_some() || shapes_besides_type_and_const(s, skip_bits)
-}
-
-/// [`contributes_besides_type`], not counting `const`, whose meaning depends on the dialect.
-fn shapes_besides_type_and_const(s: &JsonSchema, skip_bits: u8) -> bool {
+fn contributes_besides_type(s: &Keywords<'_>, skip_bits: u8) -> bool {
     let skipped = |bit: u8| skip_bits & bit != 0;
-    !s.properties.is_empty()
-        || s.required.as_ref().is_some_and(|r| !r.is_empty())
-        || s.additional_properties.is_some()
-        || s.items.is_some()
-        || s.enum_values.is_some()
-        || s.minimum.is_some()
-        || s.maximum.is_some()
-        || s.exclusive_minimum.is_some()
-        || s.exclusive_maximum.is_some()
-        || s.min_length.is_some()
-        || s.max_length.is_some()
-        || s.pattern.is_some()
-        || s.format.is_some()
-        || s.unique_items.is_some()
-        || s.min_items.is_some()
-        || s.max_items.is_some()
-        || (s.any_of.is_some() && !skipped(skip::ANY_OF))
-        || (s.one_of.is_some() && !skipped(skip::ONE_OF))
-        || (s.ref_.is_some() && !skipped(skip::REF))
-        || (s.all_of.is_some() && !skipped(skip::ALL_OF))
-        || (has_if(s) && (s.extensions.contains_key("then") || s.extensions.contains_key("else")))
-        || s.extensions.contains_key("patternProperties")
+    s.const_value().is_some()
+        || !s.properties().is_empty()
+        || s.required().is_some_and(|r| !r.is_empty())
+        || s.additional_properties().is_some()
+        || s.items().is_some()
+        || s.enum_values().is_some()
+        || s.minimum().is_some()
+        || s.maximum().is_some()
+        || s.exclusive_minimum().is_some()
+        || s.exclusive_maximum().is_some()
+        || s.min_length().is_some()
+        || s.max_length().is_some()
+        || s.pattern().is_some()
+        || s.format().is_some()
+        || s.unique_items().is_some()
+        || s.min_items().is_some()
+        || s.max_items().is_some()
+        || (s.any_of().is_some() && !skipped(skip::ANY_OF))
+        || (s.one_of().is_some() && !skipped(skip::ONE_OF))
+        || (s.ref_().is_some() && !skipped(skip::REF))
+        || (s.all_of().is_some() && !skipped(skip::ALL_OF))
+        || (has_if(s) && (s.raw("then").is_some() || s.raw("else").is_some()))
+        || s.raw("patternProperties").is_some()
 }
 
 /// Whether `s` has an assertion or applicator the type graph does not model (`multipleOf`,
 /// `not`, `if`, `patternProperties`, ...): with self-validating types such a schema stays in
 /// its conjunction, so it is part of the node's identity and of its validation target, and two
 /// schemas that validate differently never share a node.
-fn asserts_beyond_shape(s: &JsonSchema, dialect: Dialect) -> bool {
-    s.multiple_of.is_some()
-        || s.extensions.keys().any(|key| {
-            dialect.keyword(key).is_some()
-                && !ANNOTATION_KEYWORDS.contains(&key.as_str())
-                && !CONTENT_KEYWORDS.contains(&key.as_str())
-        })
-        || asserts_content(s, dialect)
+fn asserts_beyond_shape(s: &Keywords<'_>) -> bool {
+    s.multiple_of().is_some()
+        || s.raw_names()
+            .any(|key| !ANNOTATION_KEYWORDS.contains(&key) && !CONTENT_KEYWORDS.contains(&key))
+        || asserts_content(s)
 }
 
 /// Keywords kept in `extensions` that never decide whether an instance is valid.
@@ -3239,41 +3244,17 @@ const CONTENT_KEYWORDS: [&str; 2] = ["contentEncoding", "contentMediaType"];
 
 /// Whether `s`'s `contentEncoding` / `contentMediaType` check its strings: the dialect asserts
 /// and defines them, and they name an encoding or media type the validator checks.
-fn asserts_content(s: &JsonSchema, dialect: Dialect) -> bool {
-    if dialect.content_mode != ContentMode::Assertion {
+fn asserts_content(s: &Keywords<'_>) -> bool {
+    if s.dialect().content_mode != ContentMode::Assertion {
         return false;
     }
-    let read = |name: &str| -> Option<&str> {
-        dialect
-            .keyword(name)
-            .and_then(|_| s.extensions.get(name))
-            .and_then(Value::as_str)
-    };
+    let read = |name: &str| -> Option<&str> { s.raw(name).and_then(Value::as_str) };
     Content::lower(
         read("contentEncoding"),
         read("contentMediaType"),
         &ContentCodecs::default(),
     )
     .is_some()
-}
-
-/// `s`'s `const`, when its dialect defines the keyword (draft 6 and later). Before draft 6 it is
-/// an unknown keyword, which the validator ignores, so codegen ignores it too.
-fn const_in(s: &JsonSchema, dialect: Dialect) -> Option<&Value> {
-    s.const_value
-        .as_ref()
-        .filter(|_| dialect.keyword("const").is_some())
-}
-
-/// Whether `s` has `keyword` (one the model keeps raw, such as `patternProperties` or
-/// `prefixItems`) with at least one entry, and its dialect defines it.
-fn has_keyword_entries(s: &JsonSchema, keyword: &str, dialect: Dialect) -> bool {
-    dialect.keyword(keyword).is_some()
-        && match s.extensions.get(keyword) {
-            Some(Value::Object(entries)) => !entries.is_empty(),
-            Some(Value::Array(entries)) => !entries.is_empty(),
-            _ => false,
-        }
 }
 
 /// Whether `s` carries an annotation, `id` being its [`id_annotation`].
@@ -3296,9 +3277,9 @@ fn id_annotation<'a>(c: &'a Conjunct<'_>, registry: &'a Registry<'_>) -> Option<
         .or_else(|| c.schema.id_in(registry.dialect(c.scope)))
 }
 
-/// Whether `s` contributes only `type` in `dialect` (given `skip_bits`).
-fn contributes_only_type(s: &JsonSchema, skip_bits: u8, dialect: Dialect) -> bool {
-    s.type_.is_some() && !contributes_besides_type(s, skip_bits, dialect)
+/// Whether `s` contributes only `type` (given `skip_bits`).
+fn contributes_only_type(s: &Keywords<'_>, skip_bits: u8) -> bool {
+    s.type_().is_some() && !contributes_besides_type(s, skip_bits)
 }
 
 /// Drops carried conjuncts (annotations skipped) that only restate `type` already implied by
@@ -3308,21 +3289,20 @@ fn drop_redundant_type_conjuncts(conjuncts: &mut Vec<Conjunct<'_>>, registry: &R
         .iter()
         .enumerate()
         .filter(|(_, c)| {
-            c.skips(skip::ANNOTATIONS)
-                && contributes_only_type(c.schema, c.skip, registry.dialect(c.scope))
+            c.skips(skip::ANNOTATIONS) && contributes_only_type(&c.keywords(registry), c.skip)
         })
         .map(|(i, _)| i)
         .collect();
     let mut removed: BTreeSet<usize> = BTreeSet::new();
     for i in candidates {
-        let Some(own) = conjuncts[i].schema.type_ else {
+        let Some(own) = conjuncts[i].keywords(registry).type_() else {
             continue;
         };
         let others: Option<TypeSet> = conjuncts
             .iter()
             .enumerate()
             .filter(|(j, _)| *j != i && !removed.contains(j))
-            .filter_map(|(_, c)| c.schema.type_)
+            .filter_map(|(_, c)| c.keywords(registry).type_())
             .reduce(intersect_types);
         if let Some(others) = others
             && others.iter().all(|t| covers(own, t))
@@ -3367,18 +3347,21 @@ fn apply_mask(types: TypeSet, mask: TypeSet) -> TypeSet {
 }
 
 /// The first `anyOf` / `oneOf` keyword in the conjunction: (conjunct index, kind, branches).
-fn first_union<'r>(flat: &Flat<'r>) -> Option<(usize, UnionKind, &'r [Schema])> {
+fn first_union<'r>(
+    flat: &Flat<'r>,
+    registry: &Registry<'_>,
+) -> Option<(usize, UnionKind, &'r [Schema])> {
     flat.conjuncts.iter().enumerate().find_map(|(i, c)| {
-        let s: &'r JsonSchema = c.schema;
-        if let Some(ref any_of) = s.any_of
+        let s: Keywords<'r> = c.keywords(registry);
+        if let Some(any_of) = s.any_of()
             && !c.skips(skip::ANY_OF)
         {
-            return Some((i, UnionKind::AnyOf, any_of.as_slice()));
+            return Some((i, UnionKind::AnyOf, any_of));
         }
-        if let Some(ref one_of) = s.one_of
+        if let Some(one_of) = s.one_of()
             && !c.skips(skip::ONE_OF)
         {
-            return Some((i, UnionKind::OneOf, one_of.as_slice()));
+            return Some((i, UnionKind::OneOf, one_of));
         }
         None
     })
@@ -3491,13 +3474,13 @@ impl<'r> Facts<'r> {
         };
         let mut inferred: TypeSet = TypeSet::empty();
         for c in &flat.conjuncts {
-            let s: &'r JsonSchema = c.schema;
-            if let Some(t) = s.type_ {
+            let s: Keywords<'r> = c.keywords(registry);
+            if let Some(t) = s.type_() {
                 explicit = Some(explicit.map_or(t, |e| intersect_types(e, t)));
             }
             for values in [
-                s.enum_values.clone(),
-                const_in(s, registry.dialect(c.scope)).map(|v| vec![v.clone()]),
+                s.enum_values().cloned(),
+                s.const_value().map(|v| vec![v.clone()]),
             ] {
                 let Some(values) = values else { continue };
                 enum_values = Some(match enum_values {
@@ -3512,44 +3495,44 @@ impl<'r> Facts<'r> {
                     }
                 });
             }
-            facts.lower = tighter(facts.lower.take(), s.minimum.clone(), Ordering::Greater);
+            facts.lower = tighter(facts.lower.take(), s.minimum().cloned(), Ordering::Greater);
             facts.exclusive_lower = tighter(
                 facts.exclusive_lower.take(),
-                s.exclusive_minimum.clone(),
+                s.exclusive_minimum().cloned(),
                 Ordering::Greater,
             );
-            facts.upper = tighter(facts.upper.take(), s.maximum.clone(), Ordering::Less);
+            facts.upper = tighter(facts.upper.take(), s.maximum().cloned(), Ordering::Less);
             facts.exclusive_upper = tighter(
                 facts.exclusive_upper.take(),
-                s.exclusive_maximum.clone(),
+                s.exclusive_maximum().cloned(),
                 Ordering::Less,
             );
-            if s.minimum.is_some()
-                || s.maximum.is_some()
-                || s.exclusive_minimum.is_some()
-                || s.exclusive_maximum.is_some()
-                || s.multiple_of.is_some()
+            if s.minimum().is_some()
+                || s.maximum().is_some()
+                || s.exclusive_minimum().is_some()
+                || s.exclusive_maximum().is_some()
+                || s.multiple_of().is_some()
             {
                 inferred.insert(JsonType::Number);
             }
             if facts.format.is_none() {
-                facts.format.clone_from(&s.format);
+                facts.format = s.format().cloned();
             }
             let sc: &mut StringConstraints = &mut facts.string_constraints;
-            sc.min_length = max_opt(sc.min_length, s.min_length);
-            sc.max_length = min_opt(sc.max_length, s.max_length);
-            sc.pattern = match (sc.pattern.take(), &s.pattern) {
-                (None, p) => p.clone(),
+            sc.min_length = max_opt(sc.min_length, s.min_length());
+            sc.max_length = min_opt(sc.max_length, s.max_length());
+            sc.pattern = match (sc.pattern.take(), s.pattern()) {
+                (None, p) => p.cloned(),
                 (Some(a), Some(b)) if a != *b => Some(both_patterns(&a, b)),
                 (a, _) => a,
             };
-            if s.min_length.is_some() || s.max_length.is_some() || s.pattern.is_some() {
+            if s.min_length().is_some() || s.max_length().is_some() || s.pattern().is_some() {
                 inferred.insert(JsonType::String);
             }
             // With a prefix (`prefixItems`), `items` applies only to the elements after it, so
             // it does not type every element.
-            if let Some(Schema::Object(items)) = &s.items
-                && !has_keyword_entries(s, "prefixItems", registry.dialect(c.scope))
+            if let Some(Schema::Object(items)) = s.items()
+                && !s.has_entries("prefixItems")
             {
                 facts.items.push(Conjunct {
                     schema: items,
@@ -3558,19 +3541,19 @@ impl<'r> Facts<'r> {
                     skip: 0,
                 });
             }
-            facts.unique_items |= s.unique_items == Some(true);
+            facts.unique_items |= s.unique_items() == Some(true);
             let ac: &mut ArrayConstraints = &mut facts.array_constraints;
-            ac.min_items = max_opt(ac.min_items, s.min_items);
-            ac.max_items = min_opt(ac.max_items, s.max_items);
-            if s.items.is_some()
-                || s.min_items.is_some()
-                || s.max_items.is_some()
-                || s.unique_items.is_some()
+            ac.min_items = max_opt(ac.min_items, s.min_items());
+            ac.max_items = min_opt(ac.max_items, s.max_items());
+            if s.items().is_some()
+                || s.min_items().is_some()
+                || s.max_items().is_some()
+                || s.unique_items().is_some()
             {
                 inferred.insert(JsonType::Array);
             }
-            let required: &[String] = s.required.as_deref().unwrap_or(&[]);
-            for (key, property) in &s.properties {
+            let required: &[String] = s.required().unwrap_or(&[]);
+            for (key, property) in s.properties() {
                 let entry: &mut PropertyFacts<'r> =
                     facts.properties.entry(key.clone()).or_default();
                 match property {
@@ -3601,12 +3584,11 @@ impl<'r> Facts<'r> {
             // A key the schema does not name is checked against each `patternProperties` pattern
             // it matches, and against `additionalProperties` only when it matches none, so with
             // patterns its value takes one of those schemas: their `anyOf` when there are several.
-            let patterned: bool =
-                has_keyword_entries(s, "patternProperties", registry.dialect(c.scope));
+            let patterned: bool = s.has_entries("patternProperties");
             let unnamed: UnnamedKeys<'r> = if patterned {
-                raw.unnamed_keys(s).unwrap_or(UnnamedKeys::Any)
+                raw.unnamed_keys(c.schema).unwrap_or(UnnamedKeys::Any)
             } else {
-                match &s.additional_properties {
+                match s.additional_properties() {
                     None | Some(Schema::Bool(true)) => UnnamedKeys::Any,
                     Some(Schema::Bool(false)) => UnnamedKeys::OneOf(Vec::new()),
                     Some(Schema::Object(a)) => {
@@ -3629,7 +3611,7 @@ impl<'r> Facts<'r> {
                         skip: 0,
                     }),
                     _ => {
-                        if let Some(any_of) = raw.unnamed_any_of(s) {
+                        if let Some(any_of) = raw.unnamed_any_of(c.schema) {
                             facts.additional.push(Conjunct {
                                 schema: any_of,
                                 scope: c.scope,
@@ -3647,16 +3629,16 @@ impl<'r> Facts<'r> {
                 },
             }
             if patterned
-                || !s.properties.is_empty()
-                || s.required.is_some()
-                || s.additional_properties.is_some()
+                || !s.properties().is_empty()
+                || s.required().is_some()
+                || s.additional_properties().is_some()
             {
                 inferred.insert(JsonType::Object);
             }
         }
         // `required` names a property declared only in another conjunct: mark it there too.
         for c in &flat.conjuncts {
-            for key in c.schema.required.as_deref().unwrap_or(&[]) {
+            for key in c.keywords(registry).required().unwrap_or(&[]) {
                 if let Some(entry) = facts.properties.get_mut(key) {
                     entry.required = true;
                 }
@@ -3669,16 +3651,21 @@ impl<'r> Facts<'r> {
         // it takes what the base gives any key it does not name (`additionalProperties`, else any
         // value); when the base forbids such keys, it is no field at all.
         for c in &flat.conjuncts {
-            if registry.dialect(c.scope).keyword("then").is_none() || !has_if(c.schema) {
+            let keywords: Keywords<'r> = c.keywords(registry);
+            if !has_if(&keywords) {
                 continue;
             }
             let s: &'r JsonSchema = c.schema;
-            let branches: Vec<&'r JsonSchema> = ["then", "else"]
+            // Each branch as its own dialect reads it.
+            let branches: Vec<Keywords<'r>> = ["then", "else"]
                 .into_iter()
                 .filter_map(|k| raw.get(s, k))
+                .map(|branch| {
+                    Keywords::of(branch, registry.dialect(registry.enter(c.scope, branch)))
+                })
                 .collect();
-            for &branch in &branches {
-                for (key, property) in &branch.properties {
+            for branch in &branches {
+                for (key, property) in branch.properties() {
                     // Defined by the base, or already added from `then`.
                     if facts.properties.contains_key(key) {
                         continue;
@@ -3687,25 +3674,30 @@ impl<'r> Facts<'r> {
                         continue;
                     };
                     let in_both: bool = branches.len() == 2
-                        && branches.iter().all(|b| b.properties.contains_key(key));
-                    let conjuncts: Vec<Conjunct<'r>> = if in_both {
-                        let Some(merged) = raw.merged(s, key) else {
+                        && branches.iter().all(|b| b.properties().contains_key(key));
+                    let conjuncts: Vec<Conjunct<'r>> =
+                        if in_both && branches.iter().any(|b| b.dialect() != keywords.dialect()) {
+                            // The merged schema is read in one dialect, `s`'s: the parent's
+                            // validation alone checks a value two dialects describe.
+                            Vec::new()
+                        } else if in_both {
+                            let Some(merged) = raw.merged(s, key) else {
+                                continue;
+                            };
+                            vec![Conjunct {
+                                schema: merged,
+                                scope: c.scope,
+                                pointer: format!(
+                                    "{BUILT}{}",
+                                    pointer_push(&pointer_push(&c.pointer, "then|else"), key)
+                                ),
+                                skip: 0,
+                            }]
+                        } else if facts.deny_unknown {
                             continue;
+                        } else {
+                            facts.additional.clone()
                         };
-                        vec![Conjunct {
-                            schema: merged,
-                            scope: c.scope,
-                            pointer: format!(
-                                "{BUILT}{}",
-                                pointer_push(&pointer_push(&c.pointer, "then|else"), key)
-                            ),
-                            skip: 0,
-                        }]
-                    } else if facts.deny_unknown {
-                        continue;
-                    } else {
-                        facts.additional.clone()
-                    };
                     let entry: &mut PropertyFacts<'r> =
                         facts.properties.entry(key.clone()).or_default();
                     entry.description = non_empty(p.description.as_deref());

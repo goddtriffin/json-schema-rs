@@ -25697,33 +25697,148 @@ pub use super::shared::Root;
         assert_eq!(expected, actual);
     }
 
+    /// The code for `schema`, whose `$schema` or a definition's is `https://x.test/meta`: 2020-12
+    /// with only the core vocabulary and `vocabularies`.
+    fn generate_with_vocabularies(
+        schema: &str,
+        vocabularies: &[&str],
+        settings: &CodeGenSettings,
+    ) -> String {
+        let active: serde_json::Map<String, serde_json::Value> = ["core"]
+            .iter()
+            .chain(vocabularies)
+            .map(|name| {
+                (
+                    format!("https://json-schema.org/draft/2020-12/vocab/{name}"),
+                    serde_json::json!(true),
+                )
+            })
+            .collect();
+        let meta: serde_json::Value = serde_json::json!({
+            "$id": "https://x.test/meta",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": active,
+        });
+        let documents: std::collections::BTreeMap<String, serde_json::Value> =
+            std::collections::BTreeMap::from([("https://x.test/meta".to_string(), meta)]);
+        let schema: Schema = Schema::try_from(schema).unwrap();
+        let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
+        let output: super::GenerateRustOutput = generate_rust(input, settings).unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// What `generate_with_vocabularies` gives for each `(evaluated, schema)`, and for a schema
+    /// with only the evaluated keywords.
+    fn with_and_without_ignored_keywords(
+        vocabularies: &[&str],
+        cases: &[(&str, &str)],
+    ) -> (Vec<String>, Vec<String>) {
+        let generate = |keywords: &str| {
+            let schema: String = format!(
+                r#"{{"$schema":"https://x.test/meta","title":"Root"{}{keywords}}}"#,
+                if keywords.is_empty() { "" } else { "," }
+            );
+            generate_with_vocabularies(&schema, vocabularies, &default_settings())
+        };
+        cases
+            .iter()
+            .map(|(evaluated, all)| (generate(evaluated), generate(all)))
+            .unzip()
+    }
+
+    /// Without the applicator vocabulary the subschemas of a root count for nothing.
+    #[test]
+    fn applicators_out_of_force_do_not_shape_a_root() {
+        let (expected, actual): (Vec<String>, Vec<String>) = with_and_without_ignored_keywords(
+            &["validation"],
+            &[
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","properties":{"a":{"type":"string"}}"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","additionalProperties":false"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","patternProperties":{"a":{"type":"string"}},"additionalProperties":false"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","if":true,"then":{"properties":{"a":{"type":"string"}}}"#,
+                ),
+                (
+                    r#""type":"array""#,
+                    r#""type":"array","items":{"type":"string"}"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","allOf":[{"required":["a"]}]"#,
+                ),
+                ("", r#""anyOf":[{"type":"string"},{"type":"integer"}]"#),
+                ("", r#""oneOf":[{"type":"string"}]"#),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Without the validation vocabulary the assertions of a root count for nothing.
+    #[test]
+    fn assertions_out_of_force_do_not_shape_a_root() {
+        let (expected, actual): (Vec<String>, Vec<String>) = with_and_without_ignored_keywords(
+            &["applicator"],
+            &[
+                ("", r#""type":"string""#),
+                ("", r#""enum":["a","b"]"#),
+                ("", r#""const":"a""#),
+                ("", r#""minimum":0,"maximum":10"#),
+                ("", r#""minLength":2,"pattern":"^a""#),
+                ("", r#""minItems":1,"uniqueItems":true"#),
+                (
+                    r#""properties":{"a":{}}"#,
+                    r#""properties":{"a":{"type":"string"}},"required":["a"]"#,
+                ),
+                (
+                    r#""items":{}"#,
+                    r#""items":{"type":"string"},"uniqueItems":true"#,
+                ),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema whose dialect evaluates no `allOf` does not reach the schema named there, so a
+    /// property that names both is validated at both.
+    #[test]
+    fn schema_beside_one_whose_all_of_is_not_evaluated_is_a_target() {
+        let generated: String = generate_with_vocabularies(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","properties":{"p":{"allOf":[{"$ref":"plain"},{"$ref":"B"}]}},"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://x.test/meta","type":"object","maxProperties":5,"allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"a":{"type":"integer"}}}}}"#,
+            &["validation"],
+            &CodeGenSettings::default(),
+        );
+        let expected: Vec<&str> = vec![
+            r#"&["https://x.test/plain#", "https://x.test/B#"],"#,
+            r##"&["#"],"##,
+            r#"&["https://x.test/B#"],"#,
+        ];
+        let actual: Vec<&str> = validation_targets(&generated);
+        assert_eq!(expected, actual);
+    }
+
     /// A dialect without the applicator vocabulary evaluates no `allOf`, so a schema named only
     /// there stays a target too.
     #[test]
     fn schema_named_in_an_all_of_its_dialect_ignores_stays_a_target() {
-        let meta: serde_json::Value = serde_json::json!({
-            "$id": "https://example.com/meta",
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$vocabulary": {
-                "https://json-schema.org/draft/2020-12/vocab/core": true,
-                "https://json-schema.org/draft/2020-12/vocab/validation": true
-            }
-        });
-        let schema: Schema = serde_json::from_str(
-            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"allOf":[{"$ref":"plain"}],"maxProperties":5}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://example.com/meta","allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"#,
-        )
-        .unwrap();
-        let documents: std::collections::BTreeMap<String, serde_json::Value> =
-            std::collections::BTreeMap::from([("https://example.com/meta".to_string(), meta)]);
-        let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
-        let output: super::GenerateRustOutput =
-            generate_rust(input, &CodeGenSettings::default()).unwrap();
-        let generated: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let generated: String = generate_with_vocabularies(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"allOf":[{"$ref":"plain"}],"maxProperties":5}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://x.test/meta","allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"#,
+            &["validation"],
+            &CodeGenSettings::default(),
+        );
         let expected: Vec<&str> = vec![
             r##"&["#/allOf/0/properties/p", "https://x.test/B#"],"##,
             r##"&["#"],"##,
             r#"&["https://x.test/B#"],"#,
-            r#"&["https://x.test/plain#"],"#,
         ];
         let actual: Vec<&str> = validation_targets(&generated);
         assert_eq!(expected, actual);

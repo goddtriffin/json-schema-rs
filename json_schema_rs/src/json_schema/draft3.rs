@@ -96,6 +96,37 @@ pub(crate) fn has_draft3_object(
 /// schema's boolean `required` is lifted into its parent before the property is reached, and
 /// the schemas moved into `anyOf`, `allOf` or `not` are visited at their new place. Iterative.
 pub(crate) fn normalize(root: &mut Value, dialect: Dialect, settings: &JsonSchemaSettings) {
+    rewrite_objects(root, dialect, settings, |map, dialect| {
+        rewrite(map, dialect, settings);
+    });
+}
+
+/// Writes each name of a `type` list that also holds schemas as the schema it stands for
+/// (`{"type": name}`), in every schema object of `root` read in draft 3: [`normalize`] reads the
+/// same from it, and each of its branches is then a schema the document holds.
+#[cfg(feature = "codegen")]
+pub(crate) fn write_type_branches(
+    root: &mut Value,
+    dialect: Dialect,
+    settings: &JsonSchemaSettings,
+) {
+    rewrite_objects(root, dialect, settings, |map, _| {
+        if let Some(types @ Value::Array(_)) = map.get_mut("type")
+            && let Types::Union(branches) = classify(types, Unknown::MatchesAll)
+        {
+            *types = Value::Array(branches);
+        }
+    });
+}
+
+/// Applies `rewrite` to every schema object of `root` read in draft 3, given that object's
+/// dialect, before its subschemas are visited. Iterative.
+fn rewrite_objects(
+    root: &mut Value,
+    dialect: Dialect,
+    settings: &JsonSchemaSettings,
+    rewrite: impl Fn(&mut Map<String, Value>, Dialect),
+) {
     let mut stack: Vec<(&mut Value, Dialect, bool)> = vec![(root, dialect, true)];
     while let Some((node, parent, is_root)) = stack.pop() {
         let Value::Object(map) = node else {
@@ -107,7 +138,7 @@ pub(crate) fn normalize(root: &mut Value, dialect: Dialect, settings: &JsonSchem
             embedded_dialect(map, parent, settings).unwrap_or(parent)
         };
         if dialect.draft3_forms() {
-            rewrite(map, dialect, settings);
+            rewrite(map, dialect);
         }
         for (key, child) in map.iter_mut() {
             let Some(position) = subschemas_under(key, dialect) else {
@@ -175,6 +206,88 @@ fn rewrite(map: &mut Map<String, Value>, dialect: Dialect, settings: &JsonSchema
     } else {
         rewrite_to_draft4(map);
     }
+}
+
+/// Where the rewriting of [`normalize`] puts each schema in the `type`, `extends` and `disallow`
+/// of `map`, a schema object read in `dialect`: its JSON Pointer segments below `map` as written
+/// and as rewritten. A schema the rewriting drops (one beside `"any"` in `type`) is not listed.
+/// The rewriting itself says it, run on numbered stand-ins for the schemas.
+#[cfg(feature = "codegen")]
+pub(crate) fn rewritten_places(
+    map: &Map<String, Value>,
+    dialect: Dialect,
+) -> Vec<(Vec<String>, Vec<String>)> {
+    const NUMBER: &str = "#";
+    let mut places: Vec<Vec<String>> = Vec::new();
+    let mut stand_in = |place: Vec<String>| -> Value {
+        places.push(place);
+        json!({ NUMBER: places.len() - 1 })
+    };
+    let mut forms: Map<String, Value> = Map::new();
+    for key in ["type", "extends", "disallow"] {
+        let form: Value = match map.get(key) {
+            None => continue,
+            Some(Value::Object(_)) => stand_in(vec![key.to_string()]),
+            Some(Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| match item {
+                    Value::Object(_) => stand_in(vec![key.to_string(), index.to_string()]),
+                    other => other.clone(),
+                })
+                .collect(),
+            Some(other) => other.clone(),
+        };
+        forms.insert(key.to_string(), form);
+    }
+    if places.is_empty() {
+        return Vec::new();
+    }
+    if dialect.strict_draft3() {
+        rewrite_in_place(&mut forms);
+    } else {
+        // What is there already decides where a form goes.
+        for key in ["allOf", "anyOf", "not"] {
+            let taken: Value = match map.get(key) {
+                None => continue,
+                Some(Value::Array(items)) => vec![Value::Null; items.len()].into(),
+                Some(_) => Value::Null,
+            };
+            forms.insert(key.to_string(), taken);
+        }
+        rewrite_to_draft4(&mut forms);
+    }
+    let mut found: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut stack: Vec<(&Value, Vec<String>)> = forms
+        .iter()
+        .map(|(key, value)| (value, vec![key.clone()]))
+        .collect();
+    while let Some((value, at)) = stack.pop() {
+        let below = |segment: String| -> Vec<String> { [at.as_slice(), &[segment]].concat() };
+        match value {
+            Value::Object(object) => {
+                let written: Option<&Vec<String>> = object
+                    .get(NUMBER)
+                    .and_then(Value::as_u64)
+                    .and_then(|number| places.get(usize::try_from(number).ok()?));
+                if let Some(written) = written {
+                    found.push((written.clone(), at));
+                } else {
+                    stack.extend(
+                        object
+                            .iter()
+                            .map(|(key, value)| (value, below(key.clone()))),
+                    );
+                }
+            }
+            Value::Array(items) => {
+                let items = items.iter().enumerate();
+                stack.extend(items.map(|(index, item)| (item, below(index.to_string()))));
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Gives the forms of one schema object the one shape each that [`normalize`] writes, under their
@@ -776,6 +889,110 @@ fn append_all_of(map: &mut Map<String, Value>, schemas: Vec<Value>) -> bool {
 mod tests {
     use super::*;
     use crate::json_schema::spec_version::SpecVersion;
+
+    /// [`rewritten_places`] of `schema`, each as `written -> rewritten`, sorted.
+    #[cfg(feature = "codegen")]
+    fn places(schema: &Value, lenient: bool) -> Vec<String> {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .lenient_draft3_keywords(lenient)
+            .build();
+        let dialect: Dialect = settings
+            .dialect_settings()
+            .apply_overrides(Dialect::for_spec_version(SpecVersion::Draft03));
+        let map: &Map<String, Value> = schema.as_object().expect("an object");
+        let mut places: Vec<String> = rewritten_places(map, dialect)
+            .into_iter()
+            .map(|(written, read)| format!("{} -> {}", written.join("/"), read.join("/")))
+            .collect();
+        places.sort();
+        places
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn strict_places_move_only_the_one_schema_of_a_form() {
+        let expected: Vec<&str> = vec![
+            "disallow/1 -> disallow/1",
+            "extends -> extends/0",
+            "type/1 -> type/1",
+        ];
+        let actual: Vec<String> = places(
+            &json!({"extends": {}, "type": ["null", {}], "disallow": ["string", {}]}),
+            false,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn lenient_places_are_in_draft4_keywords() {
+        let expected: Vec<&str> = vec![
+            "disallow/1 -> not/anyOf/1",
+            "extends/0 -> allOf/0",
+            "extends/1 -> allOf/1",
+            "type -> anyOf/0",
+        ];
+        let actual: Vec<String> = places(
+            &json!({"extends": [{}, {}], "type": {}, "disallow": ["string", {}]}),
+            true,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn lenient_places_follow_the_draft4_keywords_already_there() {
+        let expected: Vec<&str> = vec![
+            "disallow -> allOf/3/not/anyOf/0",
+            "extends -> allOf/2",
+            "type/0 -> allOf/1/anyOf/0",
+        ];
+        let actual: Vec<String> = places(
+            &json!({
+                "extends": {},
+                "type": [{}],
+                "disallow": {},
+                "allOf": [{}],
+                "anyOf": [{}],
+                "not": {}
+            }),
+            true,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn schema_beside_any_in_type_has_no_place() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = places(&json!({"type": ["any", {}]}), false);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn type_branches_are_written_as_schemas_where_the_type_holds_one() {
+        let mut actual: Value = json!({
+            "type": ["null", {"type": ["string", {}]}],
+            "extends": {"type": ["string", "null"]},
+            "items": {"type": {}},
+            "disallow": ["string", {}],
+            "properties": {"a": {"type": ["any", {}]}}
+        });
+        write_type_branches(
+            &mut actual,
+            Dialect::for_spec_version(SpecVersion::Draft03),
+            &JsonSchemaSettings::default(),
+        );
+        let expected: Value = json!({
+            "type": [{"type": "null"}, {"type": [{"type": "string"}, {}]}],
+            "extends": {"type": ["string", "null"]},
+            "items": {"type": {}},
+            "disallow": ["string", {}],
+            "properties": {"a": {"type": ["any", {}]}}
+        });
+        assert_eq!(expected, actual);
+    }
 
     /// `document` normalised with `lenient_draft3_keywords`: into draft 4's keywords.
     fn normalized(document: Value) -> Value {

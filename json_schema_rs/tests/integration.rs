@@ -1200,6 +1200,33 @@ fn integration_validator_unresolvable_ref_is_a_schema_error() {
     assert_eq!(expected, actual);
 }
 
+/// A draft 7 `$ref` hides the `allOf` beside it from validation, not from the registry: both
+/// refuse the reference in it that names nothing.
+#[test]
+fn unresolvable_ref_in_an_ignored_keyword_fails_validation_and_code_generation() {
+    let schema: Schema = Schema::try_from(r##"{"$schema":"http://json-schema.org/draft-07/schema#","properties":{"q":{"$ref":"#/definitions/A","allOf":[{"$ref":"#/definitions/Missing"}]}},"definitions":{"A":{}}}"##).expect("parse");
+    let errors: RegistryErrors = RegistryErrors::new(RegistryError::UnresolvableRef {
+        ref_str: "#/definitions/Missing".to_string(),
+        location: "/properties/q/allOf/0".to_string(),
+        target: "json-schema:///#/definitions/Missing".to_string(),
+        reason: "no such location".to_string(),
+    });
+    let expected: (Result<(), ValidateError>, String) = (
+        Err(ValidateError::Schema(SchemaError::Registry(errors.clone()))),
+        format!("schema at index 0: {errors}"),
+    );
+    let code_gen: CodeGenSettings = CodeGenSettings::default();
+    let generated: String = match generate_rust(std::slice::from_ref(&schema), &code_gen) {
+        Ok(_) => "generated".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let actual: (Result<(), ValidateError>, String) = (
+        json_schema_rs::validate(&schema, &serde_json::json!({})),
+        generated,
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn integration_validator_invalid_pattern_is_a_schema_error() {
     let schema: Schema = Schema::try_from(r#"{"pattern":"("}"#).expect("parse");
@@ -1779,6 +1806,9 @@ const SCENARIOS: &[&str] = &[
     "changed_before_validating",
     "denied_keys_beside_typed_keys",
     "root_dynamic_scope",
+    "ignored_keywords",
+    "vocabularies_not_evaluated",
+    "schemas_below_an_unknown_keyword",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2025,6 +2055,312 @@ fn one_module_per_schema(modules: &[(&str, &str, &CodeGenSettings)]) -> Generate
     (lib_rs.into_bytes(), files)
 }
 
+/// Schemas made of applicators beside a `type`, for a dialect without the applicator vocabulary.
+const APPLICATORS_NOT_EVALUATED: &[(&str, &str)] = &[
+    ("all_of", r#"{"allOf":[{"type":"string"}]}"#),
+    (
+        "any_of",
+        r#"{"anyOf":[{"type":"string"},{"type":"boolean"}]}"#,
+    ),
+    (
+        "one_of",
+        r#"{"oneOf":[{"type":"string"},{"type":"boolean"}]}"#,
+    ),
+    ("single_any_of", r#"{"anyOf":[{"type":"string"}]}"#),
+    (
+        "properties",
+        r#"{"type":"object","properties":{"a":{"type":"string"}}}"#,
+    ),
+    (
+        "additional_properties",
+        r#"{"type":"object","additionalProperties":false}"#,
+    ),
+    (
+        "pattern_properties",
+        r#"{"type":"object","patternProperties":{"a":{"type":"string"}},"additionalProperties":false}"#,
+    ),
+    (
+        "property_names",
+        r#"{"type":"object","propertyNames":false}"#,
+    ),
+    ("items", r#"{"type":"array","items":{"type":"string"}}"#),
+    (
+        "prefix_items",
+        r#"{"type":"array","prefixItems":[{"type":"string"}],"items":false}"#,
+    ),
+    (
+        "contains",
+        r#"{"type":"array","contains":{"type":"string"}}"#,
+    ),
+    ("not", r#"{"type":"integer","not":{"type":"integer"}}"#),
+    (
+        "conditions",
+        r#"{"type":"object","if":true,"then":{"properties":{"a":{"type":"string"}}}}"#,
+    ),
+    (
+        "else",
+        r#"{"type":"object","if":false,"else":{"properties":{"a":{"type":"string"}}}}"#,
+    ),
+    (
+        "dependent_schemas",
+        r#"{"type":"object","dependentSchemas":{"a":false}}"#,
+    ),
+    (
+        "unevaluated_properties",
+        r#"{"type":"object","unevaluatedProperties":false}"#,
+    ),
+    (
+        "unevaluated_items",
+        r#"{"type":"array","unevaluatedItems":false}"#,
+    ),
+    ("disallow", r#"{"disallow":["integer"]}"#),
+];
+
+/// Schemas made of assertions, two beside applicators, for a dialect without the validation
+/// vocabulary.
+const ASSERTIONS_NOT_EVALUATED: &[(&str, &str)] = &[
+    ("type", r#"{"type":"string"}"#),
+    ("enum", r#"{"enum":["a"]}"#),
+    ("const", r#"{"const":"a"}"#),
+    ("minimum", r#"{"minimum":5}"#),
+    ("exclusive_maximum", r#"{"exclusiveMaximum":5}"#),
+    ("multiple_of", r#"{"multipleOf":2}"#),
+    ("max_length", r#"{"maxLength":1}"#),
+    ("pattern", r#"{"pattern":"^a"}"#),
+    ("max_items", r#"{"maxItems":0}"#),
+    ("unique_items", r#"{"uniqueItems":true}"#),
+    ("required", r#"{"required":["a"]}"#),
+    ("max_properties", r#"{"maxProperties":0}"#),
+    (
+        "required_beside_properties",
+        r#"{"properties":{"a":{}},"required":["a"]}"#,
+    ),
+    (
+        "nullable",
+        r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#,
+    ),
+    ("min_properties", r#"{"minProperties":1}"#),
+    ("dependent_required", r#"{"dependentRequired":{"a":["b"]}}"#),
+    ("min_contains", r#"{"contains":true,"minContains":2}"#),
+    ("max_contains", r#"{"contains":true,"maxContains":1}"#),
+    ("divisible_by", r#"{"divisibleBy":2}"#),
+];
+
+/// The `main.rs` of [`vocabularies_not_evaluated`]: each value breaks a keyword its dialect does
+/// not evaluate, and `p` must still hold what `B` asks for.
+const VOCABULARIES_NOT_EVALUATED_MAIN: &str = r#"use compile_test::{P, Root};
+use serde_json::{Value, json};
+
+fn main() {
+    let cases: Vec<(&str, Value)> = vec![
+        ("all_of", json!(1)),
+        ("any_of", json!(1)),
+        ("one_of", json!(1)),
+        ("single_any_of", json!(1)),
+        ("properties", json!({"a": 1})),
+        ("additional_properties", json!({"a": 1})),
+        ("pattern_properties", json!({"a": 1})),
+        ("property_names", json!({"a": 1})),
+        ("items", json!([1])),
+        ("prefix_items", json!([1, 2])),
+        ("contains", json!([1])),
+        ("not", json!(1)),
+        ("conditions", json!({"a": 1})),
+        ("type", json!(1)),
+        ("enum", json!(1)),
+        ("const", json!(1)),
+        ("minimum", json!(1)),
+        ("exclusive_maximum", json!(7)),
+        ("multiple_of", json!(1)),
+        ("max_length", json!("ab")),
+        ("pattern", json!("b")),
+        ("max_items", json!([1])),
+        ("unique_items", json!([1, 1])),
+        ("required", json!({})),
+        ("max_properties", json!({"a": 1})),
+        ("required_beside_properties", json!({})),
+        ("nullable", json!("a")),
+        ("else", json!({"a": 1})),
+        ("dependent_schemas", json!({"a": 1})),
+        ("unevaluated_properties", json!({"a": 1})),
+        ("unevaluated_items", json!([1])),
+        ("disallow", json!(1)),
+        ("min_properties", json!({})),
+        ("dependent_required", json!({"a": 1})),
+        ("min_contains", json!([1])),
+        ("max_contains", json!([1, 2])),
+        ("divisible_by", json!(1)),
+    ];
+    let mut actual: Vec<&str> = cases
+        .into_iter()
+        .filter(|(name, value)| Root::try_from(json!({ *name: value })).is_err())
+        .map(|(name, _)| name)
+        .collect();
+    let two: Value = json!({"a": 1, "b": 2});
+    if Root::try_from(json!({"p": two})).is_err() {
+        actual.push("the root with a p of two properties");
+    }
+    if P::try_from(two).is_err() {
+        actual.push("a p of two properties");
+    }
+    if P::try_from(json!({"a": 1})).is_err() {
+        actual.push("a p of one property");
+    }
+    let expected: Vec<&str> = vec!["the root with a p of two properties", "a p of two properties"];
+    assert_eq!(expected, actual);
+}
+"#;
+
+/// A 2020-12 document whose definitions name dialects without the applicator or the validation
+/// vocabulary. `p` names `plain`, whose `allOf` is not evaluated, and `B`, which that `allOf`
+/// names: a value of `p` must be valid at both, read on its own too.
+fn vocabularies_not_evaluated(settings: &CodeGenSettings) -> Vec<u8> {
+    const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
+    let mut documents: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let mut properties: serde_json::Map<String, serde_json::Value> =
+        serde_json::Map::from_iter([(
+            "p".to_string(),
+            serde_json::json!({"allOf": [{"$ref": "plain"}, {"$ref": "B"}]}),
+        )]);
+    let mut definitions: serde_json::Map<String, serde_json::Value> = serde_json::Map::from_iter([
+        ("T".to_string(), serde_json::json!({"$dynamicAnchor": "T"})),
+        (
+            "plain".to_string(),
+            serde_json::json!({"$id": "plain", "$schema": "https://x.test/no-applicator", "type": "object", "maxProperties": 5, "properties": {"a": {"type": "integer"}}, "allOf": [{"$ref": "B"}]}),
+        ),
+        (
+            "B".to_string(),
+            serde_json::json!({"$id": "B", "$schema": DRAFT, "type": "object", "maxProperties": 1, "properties": {"a": {"type": "integer"}}}),
+        ),
+    ]);
+    for (missing, kept, schemas) in [
+        ("applicator", "validation", APPLICATORS_NOT_EVALUATED),
+        ("validation", "applicator", ASSERTIONS_NOT_EVALUATED),
+    ] {
+        let uri: String = format!("https://x.test/no-{missing}");
+        let vocabulary = |name: &str| format!("https://json-schema.org/draft/2020-12/vocab/{name}");
+        documents.insert(
+            uri.clone(),
+            serde_json::json!({
+                "$id": uri,
+                "$schema": DRAFT,
+                "$vocabulary": {vocabulary("core"): true, vocabulary(kept): true},
+            }),
+        );
+        for (name, text) in schemas {
+            let mut schema: serde_json::Value = serde_json::from_str(text).expect("schema JSON");
+            schema["$id"] = serde_json::json!(name);
+            schema["$schema"] = serde_json::json!(uri);
+            definitions.insert((*name).to_string(), schema);
+            properties.insert((*name).to_string(), serde_json::json!({"$ref": name}));
+        }
+    }
+    let root: serde_json::Value = serde_json::json!({
+        "$schema": DRAFT,
+        "$id": "https://x.test/root",
+        "title": "Root",
+        "type": "object",
+        "properties": properties,
+        "$defs": definitions,
+    });
+    let schema: Schema = Schema::try_from(root.to_string().as_str()).expect("parse");
+    let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
+    let output = generate_rust(input, settings).expect("generate");
+    output.per_schema[0].clone()
+}
+
+/// The `main.rs` of [`schemas_below_an_unknown_keyword`]: what is wrong with each instance.
+const BELOW_UNKNOWN_KEYWORD_MAIN: &str = r##"use serde_json::{Value, json};
+
+/// Each instance `read` rejects, with the validation error.
+fn rejected<T, E: std::fmt::Display>(
+    instances: &[Value],
+    read: impl Fn(Value) -> Result<T, E>,
+) -> Vec<(Value, String)> {
+    instances
+        .iter()
+        .filter_map(|instance| Some((instance.clone(), read(instance.clone()).err()?.to_string())))
+        .collect()
+}
+
+fn main() {
+    let expected: [Vec<(Value, String)>; 5] = [
+        vec![(
+            json!({"q": {"a": 1}}),
+            r#"/q: missing property "b", required when "a" is present"#.to_string(),
+        )],
+        vec![(json!({"q": {}}), r#"/q: missing required property "c""#.to_string())],
+        vec![(
+            json!({"q": {"a": 1, "b": 2}}),
+            "/q: object has 2 propert(ies), maximum is 1".to_string(),
+        )],
+        vec![
+            (json!({"q": {}}), "/q: instance does not match any of the 2 subschema(s)".to_string()),
+            (json!({"q": "x"}), "/q: instance does not match any of the 2 subschema(s)".to_string()),
+        ],
+        vec![(json!({}), "object has 0 propert(ies), minimum is 1".to_string())],
+    ];
+    let actual: [Vec<(Value, String)>; 5] = [
+        rejected(
+            &[json!({}), json!({"q": {}}), json!({"q": {"a": 1}}), json!({"q": {"a": 1, "b": 2}})],
+            |v| compile_test::extends::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"q": {}}), json!({"q": {"c": "x"}})],
+            |v| compile_test::required::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"q": {"a": 1}}), json!({"q": {"a": 1, "b": 2}})],
+            |v| compile_test::other_draft::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"q": {"a": "x"}}), json!({"q": 1}), json!({"q": {}}), json!({"q": "x"})],
+            |v| compile_test::type_schemas::Root::try_from(v),
+        ),
+        rejected(
+            &[json!({}), json!({"a": "x"})],
+            |v| compile_test::resource::Foo::try_from(v),
+        ),
+    ];
+    assert_eq!(expected, actual);
+}
+"##;
+
+/// Types from schemas only a `$ref` into an unknown keyword reaches, which their document keeps
+/// as written: draft-3 forms, a keyword of a later draft whose `$ref` nothing else follows, and a
+/// resource.
+fn schemas_below_an_unknown_keyword(settings: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "extends",
+            r##"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":"object","extends":{"dependencies":{"a":"b"}}}}}"##,
+            settings,
+        ),
+        (
+            "required",
+            r##"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":"object","properties":{"c":{"$ref":"#/definitions/S","required":true}}}},"definitions":{"S":{"type":"string"}}}"##,
+            settings,
+        ),
+        (
+            "other_draft",
+            r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":"object","maxProperties":1,"dependentSchemas":{"a":{"$ref":"#/definitions/Z"}}}},"definitions":{"Z":{"type":"object"}}}"##,
+            settings,
+        ),
+        (
+            "type_schemas",
+            r##"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"q":{"$ref":"#/x-shared/Foo"}},"x-shared":{"Foo":{"type":["integer",{"type":"object","properties":{"a":{"type":"string","required":true}}}]}}}"##,
+            settings,
+        ),
+        (
+            "resource",
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/x-shared/Foo","x-shared":{"Foo":{"$id":"https://example.com/foo","title":"Foo","type":"object","minProperties":1,"properties":{"a":{"type":"string"}}}}}"##,
+            settings,
+        ),
+    ]);
+    (lib_rs, files, BELOW_UNKNOWN_KEYWORD_MAIN)
+}
+
 /// The `main.rs` of [`denied_keys_beside_typed_keys`].
 const DENIED_KEYS_MAIN: &str = r#"use serde_json::{Value, json};
 
@@ -2264,6 +2600,22 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         .map(|child| child.value);
     let expected: (Option<i64>, serde_json::Value) = (Some(3), expected_json);
     let actual: (Option<i64>, serde_json::Value) = (deepest, serde_json::to_value(&node).unwrap());
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "ignored_keywords" => (
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"q":{"$ref":"#/definitions/Named","allOf":[{"$ref":"#/definitions/Only"}]},"t":{"then":{"$ref":"#/definitions/Only"}}},"definitions":{"Only":{"type":"object","minProperties":2},"Named":{"type":"object","maxProperties":1}}}"##,
+                default_code_gen.clone(),
+                r#"fn main() {
+    let accepts = |value: serde_json::Value| compile_test::Root::try_from(value).is_ok();
+    let expected: [bool; 4] = [true, true, true, false];
+    let actual: [bool; 4] = [
+        accepts(serde_json::json!({})),
+        accepts(serde_json::json!({"q": {"a": 1}})),
+        accepts(serde_json::json!({"t": {}})),
+        accepts(serde_json::json!({"q": {"a": 1, "b": 2}})),
+    ];
     assert_eq!(expected, actual);
 }
 "#,
@@ -4379,6 +4731,11 @@ fn main() {
 "#;
             (output.per_schema[0].clone(), vec![], main_rs)
         }
+        "vocabularies_not_evaluated" => (
+            vocabularies_not_evaluated(default_code_gen),
+            vec![],
+            VOCABULARIES_NOT_EVALUATED_MAIN,
+        ),
         "openapi_components" => {
             // An OpenAPI 3.0 document: a type per component, `nullable` adds null, a component
             // `$ref` reaches the sibling type, boolean `exclusiveMinimum` bounds the id, and an
@@ -5715,6 +6072,7 @@ fn main() {
         "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
         "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
         "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
+        "schemas_below_an_unknown_keyword" => schemas_below_an_unknown_keyword(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };
 

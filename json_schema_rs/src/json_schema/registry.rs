@@ -42,6 +42,8 @@
 
 use super::depth::{SCHEMA_NESTING_LIMIT, check_model_nesting, schema_fits, value_fits};
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
+#[cfg(feature = "codegen")]
+use super::draft3::{has_draft3_object, rewritten_places, subschemas_under, write_type_branches};
 use super::error::{JsonSchemaParseError, JsonSchemaParseResult};
 use super::json_schema::{
     JsonSchema, Schema, SchemaRef, opens_embedded_resource, read_unparsed_model,
@@ -61,8 +63,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
+#[cfg(feature = "codegen")]
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "codegen")]
+use std::sync::{Mutex, PoisonError};
 
 mod bundle;
 mod canonicalize;
@@ -946,6 +952,8 @@ pub(crate) struct RegistryDocument<'r> {
     /// The scope of its retrieval URI when its references are written otherwise to be read without
     /// the `OpenAPI` root (see [`Registry::document_json`]).
     loaded_openapi: Option<Scope>,
+    /// Its index in the registry's documents; `None` for a metaschema that is only a `$schema`.
+    index: Option<usize>,
 }
 
 /// Where a `$ref` target's schema lives.
@@ -987,6 +995,10 @@ struct Resource {
     id: Option<Box<str>>,
     /// `$ref` as written in this resource → its target.
     refs: HashMap<String, Target>,
+    /// Whether it opens in a value outside the schema positions that a `$ref` entered
+    /// ([`Document::entered`]); set once the registry is built.
+    #[cfg(feature = "codegen")]
+    in_entered: bool,
 }
 
 impl Resource {
@@ -1340,7 +1352,36 @@ pub struct Registry<'a> {
     /// named in turn), each read only for its `$vocabulary` and base draft: retrieval URI, its
     /// strict spelling ([`strict_spelling`]) and root, in the order they were loaded.
     metaschemas: Vec<(Uri, Option<Box<str>>, Arc<Schema>)>,
+    /// The detached schemas with an object read in draft 3, by their document and the length of
+    /// their JSON Pointer in it, then by that pointer: finding the ones a location is in asks
+    /// once per length, not once per schema.
+    #[cfg(feature = "codegen")]
+    written: BTreeMap<(usize, usize), HashMap<Vec<String>, Written>>,
 }
+
+/// A detached schema as its document writes it, where parsing may have rewritten it (DESIGN.md,
+/// *Draft 3*).
+#[cfg(feature = "codegen")]
+#[derive(Debug)]
+struct Written {
+    /// As its document writes it, except that a `type` list with schemas has each of its names
+    /// written as a schema too ([`write_type_branches`]), as in [`Registry::document_json`].
+    value: Value,
+    /// The scope it is entered from.
+    scope: Scope,
+    /// What it was parsed with.
+    dialect: Dialect,
+    settings: JsonSchemaSettings,
+    /// [`rewritten_places`] of each object in `value` asked for so far, by its JSON Pointer
+    /// segments in the document. Kept because working it out reads the whole of a form, once for
+    /// each schema in it otherwise.
+    places: Mutex<HashMap<Vec<String>, WrittenByRead>>,
+}
+
+/// Where each schema in the forms of an object is written, by where it is read: JSON Pointer
+/// segments below the object.
+#[cfg(feature = "codegen")]
+type WrittenByRead = BTreeMap<Vec<String>, Vec<String>>;
 
 /// A `$ref` waiting to be resolved: the scope it appears in, the reference as written, and where
 /// the schema that has it is.
@@ -1532,6 +1573,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 detached: Vec::new(),
                 resources: Vec::new(),
                 metaschemas: Vec::new(),
+                #[cfg(feature = "codegen")]
+                written: BTreeMap::new(),
             },
             by_uri: HashMap::new(),
             root_base,
@@ -1634,10 +1677,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 errors.push(error);
             }
         }
-        match ErrorList::from_vec(errors) {
-            Some(errors) => Err(errors),
-            None => Ok(self.registry),
+        if let Some(errors) = ErrorList::from_vec(errors) {
+            return Err(errors);
         }
+        #[cfg(feature = "codegen")]
+        self.registry.mark_entered_resources();
+        Ok(self.registry)
     }
 
     /// Adds a document under its retrieval `uri` and discovers it.
@@ -2016,6 +2061,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             child_ids: HashMap::new(),
             id: None,
             refs: HashMap::new(),
+            #[cfg(feature = "codegen")]
+            in_entered: false,
         });
         if !duplicate {
             // `$ref`s parked for this URI go back to `pending`.
@@ -2960,6 +3007,23 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 uri: target_uri.to_string(),
                 reason: e.to_string(),
             })?;
+        #[cfg(feature = "codegen")]
+        if has_draft3_object(value, dialect, &settings) {
+            let mut value: Value = value.clone();
+            write_type_branches(&mut value, dialect, &settings);
+            let written: Written = Written {
+                value,
+                scope,
+                dialect,
+                settings,
+                places: Mutex::default(),
+            };
+            self.registry
+                .written
+                .entry((document, pointer.len()))
+                .or_default()
+                .insert(pointer.to_vec(), written);
+        }
         let index: usize = self.registry.detached.len();
         self.registry.detached.push(schema);
         self.detached_at.insert(key, index);
@@ -3811,6 +3875,129 @@ impl<'a> Registry<'a> {
         Some(uri)
     }
 
+    /// [`Registry::location_uri`] of a schema at `pointer` of the parsed schemas, naming it where
+    /// its document writes it: the two differ below a `$ref` target that parsing rewrote from
+    /// draft 3's forms. `None` also for a schema only the rewriting makes, which no document writes.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn written_location_uri(&self, scope: Scope, pointer: &[String]) -> Option<String> {
+        let document: usize = self.resources[scope.0].document;
+        // The innermost first: a target may lie in another, whose rewriting moves it.
+        let mut around = self
+            .written
+            .range((document, 0)..=(document, pointer.len()))
+            .rev()
+            .filter_map(|(&(_, length), written)| {
+                let (at, below) = pointer.split_at(length);
+                Some((written.get(at)?, at, below))
+            })
+            .peekable();
+        if around.peek().is_none() {
+            return self.location_uri(self.reachable_scope(scope), pointer);
+        }
+        let written: Vec<String> =
+            around.find_map(|(written, at, below)| self.written_place(written, at, below))?;
+        self.location_uri(self.reachable_scope(scope), &written)
+    }
+
+    /// `scope`, or its document's when its resource opens below a keyword the dialect does not
+    /// define or in data: only a `$ref` leading there finds its id, a JSON Pointer from the
+    /// document's root always does.
+    #[cfg(feature = "codegen")]
+    fn reachable_scope(&self, scope: Scope) -> Scope {
+        let resource: &Resource = &self.resources[scope.0];
+        if resource.in_entered {
+            self.documents[resource.document].scope
+        } else {
+            scope
+        }
+    }
+
+    /// Sets [`Resource::in_entered`].
+    #[cfg(feature = "codegen")]
+    fn mark_entered_resources(&mut self) {
+        let entered: HashSet<(usize, &[String])> = self
+            .documents
+            .iter()
+            .enumerate()
+            .flat_map(|(index, document)| {
+                document
+                    .entered
+                    .iter()
+                    .map(move |entered| (index, entered.pointer()))
+            })
+            .collect();
+        if entered.is_empty() {
+            return;
+        }
+        for resource in &mut self.resources {
+            resource.in_entered = (0..=resource.pointer.len())
+                .any(|end| entered.contains(&(resource.document, &resource.pointer[..end])));
+        }
+    }
+
+    /// Where the document of `from`, a target at `at` in it, writes what is at `below` in the
+    /// schema parsed from it, as JSON Pointer segments of the document.
+    #[cfg(feature = "codegen")]
+    fn written_place(
+        &self,
+        from: &Written,
+        at: &[String],
+        below: &[String],
+    ) -> Option<Vec<String>> {
+        let mut place: Vec<String> = at.to_vec();
+        let mut value: &Value = &from.value;
+        let mut scope: Scope = from.scope;
+        let mut left: &[String] = below;
+        // `value` is a schema here each time round.
+        while let Some(key) = left.first() {
+            let Value::Object(object) = value else {
+                return None;
+            };
+            scope = self.enter_node(scope, Node::Raw(object));
+            let dialect: Dialect = self.resources[scope.0].dialect;
+            if dialect.draft3_forms() {
+                let mut places = from.places.lock().unwrap_or_else(PoisonError::into_inner);
+                let places: &WrittenByRead = places.entry(place.clone()).or_insert_with(|| {
+                    rewritten_places(object, dialect)
+                        .into_iter()
+                        .map(|(written, read)| (read, written))
+                        .collect()
+                });
+                // No schema of a form is read inside another, so the one `left` is in, if any, is
+                // the last that does not sort after `left`.
+                let rewritten: Option<(&Vec<String>, &Vec<String>)> = places
+                    .range::<[String], _>((Bound::Unbounded, Bound::Included(left)))
+                    .next_back()
+                    .filter(|(read, _)| left.starts_with(read));
+                if let Some((read, written)) = rewritten {
+                    value = written.iter().try_fold(value, |v, key| raw_get(v, key))?;
+                    place.extend_from_slice(written);
+                    left = left.get(read.len()..)?;
+                    continue;
+                }
+                if matches!(key.as_str(), "type" | "extends" | "disallow") {
+                    return None;
+                }
+            }
+            // How far the next schema is; below a keyword that holds none there is none.
+            let steps: usize = match subschemas_under(key, dialect) {
+                Some(SubschemaPosition::Single) => 1,
+                Some(SubschemaPosition::SingleOrArray)
+                    if object.get(key).is_some_and(Value::is_object) =>
+                {
+                    1
+                }
+                Some(_) => left.len().min(2),
+                None => left.len(),
+            };
+            let (taken, rest) = left.split_at(steps);
+            value = taken.iter().try_fold(value, |v, key| raw_get(v, key))?;
+            place.extend_from_slice(taken);
+            left = rest;
+        }
+        Some(place)
+    }
+
     /// The target of `ref_str`, a `$ref` written in a schema whose scope (after
     /// [`Registry::enter`]) is `scope`.
     ///
@@ -3848,12 +4035,14 @@ impl<'a> Registry<'a> {
         let mut out: Vec<RegistryDocument<'_>> = self
             .documents
             .iter()
-            .filter_map(|document| {
+            .enumerate()
+            .filter_map(|(index, document)| {
                 Some(RegistryDocument {
                     uri: self.resources[document.scope.0].strict_uri(),
                     schema: document.root.schema_ref(),
                     kind: document.kind?,
                     loaded_openapi: document.loaded_openapi.then_some(document.scope),
+                    index: Some(index),
                 })
             })
             .collect();
@@ -3865,6 +4054,7 @@ impl<'a> Registry<'a> {
                     schema: schema.as_schema_ref(),
                     kind: RegistryDocumentKind::Loaded,
                     loaded_openapi: None,
+                    index: None,
                 });
             }
         }
@@ -3885,7 +4075,9 @@ impl<'a> Registry<'a> {
 
     /// The JSON of `document` (one of [`Registry::embeddable_documents`]) for a registry given
     /// these documents as JSON Schema: an `OpenAPI` document's references back into the root name
-    /// where the converted root holds each schema. `targets` is [`Registry::reference_targets`].
+    /// where the converted root holds each schema, and a draft-3 `type` that a detached schema has
+    /// as written holds a schema for each of its names, so that every branch of the union it reads
+    /// as has a location. `targets` is [`Registry::reference_targets`].
     #[cfg(feature = "codegen")]
     pub(crate) fn document_json(
         &self,
@@ -3896,11 +4088,30 @@ impl<'a> Registry<'a> {
             SchemaRef::Bool(b) => return Ok(b.to_string()),
             SchemaRef::Object(schema) => schema,
         };
-        let Some(scope) = document.loaded_openapi else {
+        let mut written = document
+            .index
+            .into_iter()
+            .flat_map(|index| self.written.range((index, 0)..=(index, usize::MAX)))
+            .flat_map(|(_, written)| written)
+            .peekable();
+        if document.loaded_openapi.is_none() && written.peek().is_none() {
             return serde_json::to_string(schema);
-        };
+        }
         let mut value: Value = serde_json::to_value(schema)?;
-        bundle::rewrite_refs(self, &mut value, scope, None, targets);
+        for (pointer, w) in written {
+            let target: Option<&mut Value> =
+                pointer.iter().try_fold(&mut value, |v, segment| match v {
+                    Value::Object(o) => o.get_mut(segment),
+                    Value::Array(a) => a.get_mut(segment.parse::<usize>().ok()?),
+                    _ => None,
+                });
+            if let Some(target) = target {
+                write_type_branches(target, w.dialect, &w.settings);
+            }
+        }
+        if let Some(scope) = document.loaded_openapi {
+            bundle::rewrite_refs(self, &mut value, scope, None, targets);
+        }
         serde_json::to_string(&value)
     }
 
@@ -11179,6 +11390,226 @@ mod tests {
         );
         let actual: (String, Vec<String>) =
             location_uri_round_trip(&root, &["$defs", "B", "properties", "x"]);
+        assert_eq!(expected, actual);
+    }
+
+    /// Where a draft-3 document with `x/A` a `$ref` target writes what its parsed schemas hold
+    /// at `pointer`, a JSON Pointer.
+    #[cfg(feature = "codegen")]
+    fn written_location(target: &Value, pointer: &str) -> Option<String> {
+        let root: JsonSchema = parse(&json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "properties": {"a": {"$ref": "#/x/A"}},
+            "x": {"A": target}
+        }));
+        let registry: Registry<'_> = Registry::new(&root).expect("build registry");
+        let pointer: JsonPointer = JsonPointer::try_from(pointer).expect("a JSON Pointer");
+        let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
+        registry.written_location_uri(registry.root_scope(), &segments)
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_of_the_one_schema_of_a_draft3_form_has_no_index() {
+        let target: Value = json!({"extends": {"properties": {"b": {"extends": {}}}}});
+        let expected: Option<String> =
+            Some("json-schema:///#/x/A/extends/properties/b/extends".to_string());
+        let actual: Option<String> =
+            written_location(&target, "/x/A/extends/0/properties/b/extends/0");
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_outside_the_draft3_targets_is_unchanged() {
+        let expected: Option<String> = Some("json-schema:///#/properties/a".to_string());
+        let actual: Option<String> = written_location(&json!({"extends": {}}), "/properties/a");
+        assert_eq!(expected, actual);
+    }
+
+    /// Where a draft-3 document with `x` writes what its parsed schemas hold at `pointer`, a
+    /// JSON Pointer; each of `targets` is the `$ref` of a property.
+    #[cfg(feature = "codegen")]
+    fn written_location_among(x: &Value, targets: &[&str], pointer: &str) -> Option<String> {
+        let properties: Map<String, Value> = targets
+            .iter()
+            .map(|target| ((*target).to_string(), json!({"$ref": target})))
+            .collect();
+        let root: JsonSchema = parse(&json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "properties": properties,
+            "x": x
+        }));
+        let registry: Registry<'_> = Registry::new(&root).expect("build registry");
+        let pointer: JsonPointer = JsonPointer::try_from(pointer).expect("a JSON Pointer");
+        let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
+        registry.written_location_uri(registry.root_scope(), &segments)
+    }
+
+    /// `A` holds the target `A/extends/properties/b`, itself with a form.
+    #[cfg(feature = "codegen")]
+    const NESTED_TARGETS: [&str; 2] = ["#/x/A", "#/x/A/extends/properties/b"];
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_in_a_target_in_another_is_read_from_the_inner_one() {
+        let expected: Option<String> =
+            Some("json-schema:///#/x/A/extends/properties/b/extends".to_string());
+        let actual: Option<String> = written_location_among(
+            &json!({"A": {"extends": {"properties": {"b": {"extends": {}}}}}}),
+            &NESTED_TARGETS,
+            "/x/A/extends/properties/b/extends/0",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_in_a_target_in_another_is_found_through_the_outer_one() {
+        let expected: Option<String> =
+            Some("json-schema:///#/x/A/extends/properties/b/extends".to_string());
+        let actual: Option<String> = written_location_among(
+            &json!({"A": {"extends": {"properties": {"b": {"extends": {}}}}}}),
+            &NESTED_TARGETS,
+            "/x/A/extends/0/properties/b/extends/0",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The one schema of `A`'s `extends` is a target where it is written, `A/extends`, and read at
+    /// `A/extends/0`, which that target does not hold.
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_the_inner_target_lacks_is_found_through_the_outer_one() {
+        let expected: Option<String> = Some("json-schema:///#/x/A/extends/extends".to_string());
+        let actual: Option<String> = written_location_among(
+            &json!({"A": {"extends": {"extends": {}}}}),
+            &["#/x/A", "#/x/A/extends"],
+            "/x/A/extends/0/extends/0",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_in_a_target_whose_name_starts_with_another_is_its_own() {
+        let expected: Option<String> = Some("json-schema:///#/x/A10/extends".to_string());
+        let actual: Option<String> = written_location_among(
+            &json!({"A1": {"extends": [{}]}, "A10": {"extends": {}}}),
+            &["#/x/A1", "#/x/A10"],
+            "/x/A10/extends/0",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn location_beside_a_target_whose_name_starts_it_is_unchanged() {
+        let expected: Option<String> = Some("json-schema:///#/x/A10/extends/0".to_string());
+        let actual: Option<String> = written_location_among(
+            &json!({"A1": {"extends": {}}, "A10": {"extends": {}}}),
+            &["#/x/A1"],
+            "/x/A10/extends/0",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_in_targets_with_escaped_names() {
+        let expected: Vec<Option<String>> = [
+            "json-schema:///#/x/a~1b/extends",
+            "json-schema:///#/x/a~0b/extends",
+            "json-schema:///#/x/%C3%A9/extends",
+        ]
+        .map(|uri| Some(uri.to_string()))
+        .to_vec();
+        let x: Value = json!({
+            "a/b": {"extends": {}},
+            "a~b": {"extends": {}},
+            "é": {"extends": {}},
+            "a": {"b": {"extends": [{}]}}
+        });
+        let targets: [&str; 4] = ["#/x/a~1b", "#/x/a~0b", "#/x/%C3%A9", "#/x/a/b"];
+        let actual: Vec<Option<String>> =
+            ["/x/a~1b/extends/0", "/x/a~0b/extends/0", "/x/é/extends/0"]
+                .map(|pointer| written_location_among(&x, &targets, pointer))
+                .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    /// Entries past the tenth sort between the first ones (`extends/10` before `extends/2`).
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_locations_of_a_draft3_form_with_many_schemas() {
+        let mut entries: Vec<Value> = vec![json!("null")];
+        entries.extend((1..12).map(|_| json!({"extends": {}})));
+        let x: Value = json!({"A": {"type": entries}});
+        let expected: Vec<Option<String>> = (0..12)
+            .map(|i| {
+                let below: &str = if i == 0 { "" } else { "/extends" };
+                Some(format!("json-schema:///#/x/A/type/{i}{below}"))
+            })
+            .collect();
+        let actual: Vec<Option<String>> = (0..12)
+            .map(|i| {
+                let below: &str = if i == 0 { "" } else { "/extends/0" };
+                written_location_among(&x, &["#/x/A"], &format!("/x/A/type/{i}{below}"))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn schema_only_the_rewriting_makes_has_no_written_location() {
+        let expected: Option<String> = None;
+        let actual: Option<String> =
+            written_location(&json!({"disallow": ["string"]}), "/x/A/disallow/0");
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn written_location_in_a_resource_only_a_ref_leads_to_is_from_the_document_root() {
+        let root: JsonSchema = parse(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$ref": "#/x/A",
+            "x": {"A": {"$id": "https://example.com/a", "properties": {"b": {}}}}
+        }));
+        let registry: Registry<'_> = Registry::new(&root).expect("build registry");
+        let target: Resolved<'_> = registry
+            .resolve(registry.root_scope(), "#/x/A")
+            .expect("the target");
+        let resource: &JsonSchema = target.schema.as_object().expect("an object");
+        let scope: Scope = registry.enter(target.scope, resource);
+        let pointer: Vec<String> = ["x", "A", "properties", "b"].map(str::to_string).to_vec();
+        let expected: Option<String> = Some("json-schema:///#/x/A/properties/b".to_string());
+        let actual: Option<String> = registry.written_location_uri(scope, &pointer);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn document_json_holds_a_schema_for_each_name_of_a_draft3_type_with_schemas() {
+        let root: JsonSchema = parse(&json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "properties": {"a": {"$ref": "#/x/A"}},
+            "x": {"A": {"type": ["null", {}]}, "B": {"type": ["null", {}]}}
+        }));
+        let registry: Registry<'_> = Registry::new(&root).expect("build registry");
+        let json: String = registry
+            .document_json(
+                &registry.embeddable_documents()[0],
+                &registry.reference_targets(),
+            )
+            .expect("serialises");
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "properties": {"a": {"$ref": "#/x/A"}},
+            "x": {"A": {"type": [{"type": "null"}, {}]}, "B": {"type": ["null", {}]}}
+        });
+        let actual: Value = serde_json::from_str(&json).expect("JSON");
         assert_eq!(expected, actual);
     }
 
