@@ -1147,6 +1147,15 @@ impl CompiledSchema {
         valid
     }
 
+    /// Whether `instance` satisfies `keyword` alone, in no dynamic scope.
+    pub(super) fn holds<I: Instance>(&self, keyword: &Keyword, instance: &I) -> bool {
+        let at: At<'_, '_, I> = At {
+            instance,
+            location: &Location::ROOT,
+        };
+        self.keyword::<Verdict, _>(keyword, at, &mut self.context(), None)
+    }
+
     /// A fresh evaluation state. Its depth starts `max_depth` levels below the guard, so a lower
     /// limit costs the hot path nothing: the check stays a compare with a constant.
     fn context(&self) -> Context {

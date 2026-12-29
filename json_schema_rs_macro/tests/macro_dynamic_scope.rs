@@ -63,6 +63,16 @@ mod narrower_variant {
     pub use schema_0::Root;
 }
 
+/// A newtype with a check of its own that can be read in more dynamic scopes than are asked.
+mod many_scopes {
+    use super::json_schema_to_rust;
+
+    json_schema_to_rust!(
+        r##"{"$id":"https://x.test/root","title":"Root","type":"object","properties":{"r0":{"$ref":"r0"}},"$defs":{"name":{"$id":"name","type":"string","minLength":2,"$dynamicRef":"#T0","$defs":{"T":{"$dynamicAnchor":"T0"}}},"r0":{"$id":"r0","type":"object","properties":{"name":{"$ref":"name"},"r1":{"$ref":"r1"},"r2":{"$ref":"r2"},"r3":{"$ref":"r3"},"r4":{"$ref":"r4"},"x":{"$dynamicRef":"#T0"}},"$defs":{"T":{"$dynamicAnchor":"T0"}}},"r1":{"$id":"r1","type":"object","properties":{"name":{"$ref":"name"},"r0":{"$ref":"r0"},"r2":{"$ref":"r2"},"r3":{"$ref":"r3"},"r4":{"$ref":"r4"},"x":{"$dynamicRef":"#T1"}},"$defs":{"T":{"$dynamicAnchor":"T1"}}},"r2":{"$id":"r2","type":"object","properties":{"name":{"$ref":"name"},"r0":{"$ref":"r0"},"r1":{"$ref":"r1"},"r3":{"$ref":"r3"},"r4":{"$ref":"r4"},"x":{"$dynamicRef":"#T2"}},"$defs":{"T":{"$dynamicAnchor":"T2"}}},"r3":{"$id":"r3","type":"object","properties":{"name":{"$ref":"name"},"r0":{"$ref":"r0"},"r1":{"$ref":"r1"},"r2":{"$ref":"r2"},"r4":{"$ref":"r4"},"x":{"$dynamicRef":"#T3"}},"$defs":{"T":{"$dynamicAnchor":"T3"}}},"r4":{"$id":"r4","type":"object","properties":{"name":{"$ref":"name"},"r0":{"$ref":"r0"},"r1":{"$ref":"r1"},"r2":{"$ref":"r2"},"r3":{"$ref":"r3"},"x":{"$dynamicRef":"#T4"}},"$defs":{"T":{"$dynamicAnchor":"T4"}}}}}"##
+    );
+    pub use schema_0::Root;
+}
+
 /// For each text: whether `TryFrom` takes it, and whether reading it does.
 fn taken<T>(texts: &[&str]) -> Vec<(bool, bool)>
 where
@@ -104,6 +114,14 @@ fn plain_read_keeps_a_newtype_check_beside_a_redirected_reference() {
     let expected: Vec<(bool, bool)> = vec![(true, true), (false, false), (false, false)];
     let actual: Vec<(bool, bool)> =
         taken::<newtype::Root>(&[r#"{"v":"abcd"}"#, r#"{"v":"a"}"#, r#"{"v":"abcde"}"#]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn plain_read_keeps_a_newtype_check_in_too_many_scopes_to_ask() {
+    let expected: Vec<(bool, bool)> = vec![(true, true), (false, false)];
+    let actual: Vec<(bool, bool)> =
+        taken::<many_scopes::Root>(&[r#"{"r0":{"name":"ab"}}"#, r#"{"r0":{"name":"a"}}"#]);
     assert_eq!(expected, actual);
 }
 

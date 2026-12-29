@@ -46,10 +46,13 @@
 //! it reads, so every union below reads the branch it chose there. A plain read
 //! (`serde_json::from_str`) of a union validates it at the union, and so do the reads of its
 //! variants. When the union, or a constrained newtype, refuses the value, it is asked again in each
-//! dynamic scope its type can be read in below another type
+//! dynamic scope its type can be read in below another type of the same [`TypeValidators`]
 //! ([`outer_scope`](super::outer_scope)): a value that one of them accepts may be valid inside the
 //! type being read, which only that type's validator knows, so it is read. One that all refuse is
-//! an error. Of a type with too many such scopes to ask, any value that has its shape is read.
+//! an error. Of a type with too many such scopes to ask, only the checks that no scope can change
+//! are made. The scopes that types of another [`TypeValidators`] give (a type of one input that
+//! holds a type of the module several inputs share) are not known here, so a plain read can refuse
+//! a value that `TryFrom` accepts there.
 //!
 //! The type of a variant can be narrower than what an outer resource makes of its schema. An
 //! accepted value that the chosen variant cannot hold is read once more without the recorded
@@ -1417,7 +1420,8 @@ impl<'a> TypeValidators<'a> {
 
     /// The union choices made for `value`, which type `index` refuses on its own, where another
     /// type can hold it and it is valid (see the module docs, *Dynamic scope*): `None` when it is
-    /// valid nowhere. No choices when the type can be held in too many scopes to ask each.
+    /// valid nowhere. When the type can be held in too many scopes to ask each, no choices, and `None`
+    /// only when a check that no scope changes refuses it.
     ///
     /// Each entry of the type is asked alone, as no more is known of where a value is than that
     /// each accepts it somewhere.
@@ -1434,6 +1438,9 @@ impl<'a> TypeValidators<'a> {
         let mut told: bool = true;
         for entry in &types[index] {
             let Some(scopes) = outer.of(*entry) else {
+                if !outer.may_accept(schema, *entry, value) {
+                    return None;
+                }
                 told = false;
                 continue;
             };

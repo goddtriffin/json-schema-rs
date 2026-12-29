@@ -4158,15 +4158,22 @@ from it.
   matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
   union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
   has the validator's verdict.
-- **A plain read of a type inside another resource refuses only what every outer scope refuses.**
+- **A plain read of a type inside another resource refuses only what every known outer scope refuses.**
   `serde_json::from_str` of a struct reads its fields on their own, where a `$dynamicRef` below a union or a constrained
   newtype [resolves](#dynamic-references) without the resources around the struct. So when a union or a newtype refuses
   a value, it is asked again in each dynamic scope its type can be read in below another generated type, and read when
   one accepts it, by the union choices made there. Refusing a valid value is worse than leaving an invalid one to
   `TryFrom`, which validates in the full scope; a check that no scope lifts (a `minimum` beside the reference) still
   holds. Those scopes are a walk over the static references from every type (`validator/outer_scope.rs`), done once,
-  when a type first refuses a value. A schema can give one type exponentially many, so past 32 the value is read by its
-  shape instead. A schema without dynamic references skips all of this.
+  when a type first refuses a value. A schema without dynamic references skips all of this. Two limits:
+  - **Only types of one set of validators know of each other.** When several inputs share a type (separate files or
+    macro inputs), the shared module has validators of its own, which hold the types of that module alone. A scope that
+    only a type outside it gives is not asked, so a plain read can refuse a value inside such a type that its `TryFrom`
+    accepts. `TryFrom` is not affected: it validates in the full scope.
+  - **At most 32 scopes are asked.** A schema can give one type exponentially many. Past the limit only the checks that
+    no scope can change are made: a `minLength` beside the reference still holds, while the reference itself,
+    `unevaluatedProperties`, `unevaluatedItems` and an `if`, `not`, `contains` or `propertyNames` over a reference
+    count as satisfied, and a `oneOf` asks for one matching branch.
 - **A type can be narrower than what an outer resource makes of its schema.** Codegen types a branch by the keywords
   beside its `$dynamicRef`, so the variant the document's scope chose may not hold the value. Such a value, already
   accepted, is read a second time without the recorded choices, as any variant that holds it, since the validator's
