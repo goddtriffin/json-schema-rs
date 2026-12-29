@@ -3994,6 +3994,22 @@ impl<'a> Registry<'a> {
         self.resources[scope.0].dynamic_anchors.contains_key(name)
     }
 
+    /// Whether a dynamic reference evaluated below the resource `scope` is in may resolve to that
+    /// resource: it declares a `$dynamicAnchor`, or has `"$recursiveAnchor": true` at its root.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn may_redirect_dynamic_references(&self, scope: Scope) -> bool {
+        !self.resources[scope.0].dynamic_anchors.is_empty()
+            || self
+                .resolve(scope, "#")
+                .is_ok_and(|root| self.has_recursive_anchor(&root))
+    }
+
+    /// Whether [`Registry::may_redirect_dynamic_references`] holds for any resource.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn any_resource_may_redirect_dynamic_references(&self) -> bool {
+        (0..self.resources.len()).any(|index| self.may_redirect_dynamic_references(Scope(index)))
+    }
+
     /// The schema `target` names, found by the steps [`Builder::locate`] took: each in the
     /// dialect of the resource its schema is in, which need not be the target's (a draft-3
     /// resource may sit below the `allOf` of a newer one). `None` when a step fails, which is

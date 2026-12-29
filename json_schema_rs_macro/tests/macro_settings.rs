@@ -786,6 +786,22 @@ fn schema_defaults_struct_default_holds_property_defaults() {
     assert_eq!(expected, actual);
 }
 
+mod schema_defaults_of_a_recursive_union {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"title":"Veg","type":"object","properties":{"name":{"type":"string"},"beside":{"anyOf":[{"$ref":"#"},{"$ref":"#"}]}},"default":{"beside":{"beside":{"name":"pea"}}}}"##,
+        schema_defaults = true
+    );
+}
+
+#[test]
+fn schema_defaults_struct_default_goes_through_a_union_of_the_struct_itself() {
+    let expected: serde_json::Value = serde_json::json!({"beside": {"beside": {"name": "pea"}}});
+    let actual: serde_json::Value =
+        serde_json::to_value(schema_defaults_of_a_recursive_union::schema_0::Veg::default())
+            .expect("serialize");
+    assert_eq!(expected, actual);
+}
+
 // --- root_name ---
 
 mod root_name {

@@ -1669,6 +1669,8 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   | schema | the same field typed `BTreeMap<String, T>` |
   | `false` | `#[serde(deny_unknown_fields)]`, no field |
 
+  When `allOf` or `$ref` puts `false` beside a schema, `false` wins: no unnamed key is valid under both, so
+  the struct denies them and has no map.
   An object with no properties is the map itself. With `patternProperties`, the two type unnamed keys
   together (see [patternProperties](#patternproperties)).
 - **`UnknownProperties` setting overrides the schema:** `Capture` puts the map on every struct, `Drop`
@@ -2615,6 +2617,14 @@ deserialize → serialize round trip writes back exactly the keys the instance h
   for it. `schema_defaults` adds an `impl Default` built from the defaults, to every struct, enum,
   union and newtype whose schema (or, for a struct, a property) has one, recursive array and map
   newtypes (`struct A(pub Vec<A>)`) included.
+- **Whether a default fits the Rust type is a graph search.** `Option`, `Box`, a union and a held type
+  read the same value as the types they lead to, so for one value each of those types is visited once,
+  however many union variants or cycles lead to it, and the answer for a nested value is kept. Following
+  every path instead doubles the work per level of a union whose variants name the union itself
+  (`{"default": 1, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]}`). A held type is asked about the whole object,
+  not about the keys the structs around it leave: it names none of theirs and takes any key it does not name
+  (see *allOf*), so the answer is the same. Asking per set of keys left would visit a type once per set, of
+  which there can be exponentially many.
 - **Rejected: materializing the default** (`#[serde(default = "fn")]`): every defaulted option would be
   written back out, so `{"tabWidth": 4}` would come back as a different instance, and a required field's
   absence (an invalid instance) would be accepted. typify, go-jsonschema, jsonschema2pojo, NJsonSchema,
@@ -3936,6 +3946,19 @@ from it.
   minus any an earlier conjunct already reaches (validating that one validates it). The type mask is not part of
   it: the Rust type already rejects other JSON types. A node with no single location (any value, or a property
   both `then` and `else` define) has no target and no methods; its parent's validator covers it.
+- **A root that only wraps `allOf` or `$ref` keeps its place in the dynamic scope.** Such a root shapes nothing,
+  so it shares the type of the schema it names and validates there. That leaves out the resources evaluation goes
+  through on the way, and a `$dynamicRef` / `$recursiveRef` below could resolve elsewhere, accepting what the root
+  rejects. So when one of those resources declares an anchor the root's compiled schema uses dynamically, the root
+  gets a type of its own that validates at the root (`Builder::scope_keeper`). Every other root stays shared, so
+  schemas without dynamic references generate the same code. Only roots need this: any other type read on its own
+  has no outer scope, and one read inside a root is judged by the root's validator. For the same reason, when a
+  resource of the registry declares such an anchor, no type lists a second target that it already reaches
+  through a wrapper. One question per document is enough: where no dynamic reference is below, that second
+  check only repeats the first, and looking below each conjunction makes codegen quadratic.
+- **Reached means evaluated.** A target counts as reached only through keywords the validator evaluates there:
+  not through `allOf` beside a `$ref` whose draft ignores its siblings, or in a dialect without the applicator
+  vocabulary. Otherwise a check the first target never makes would be dropped.
 - **Identity.** With the setting on, a schema object with an assertion or applicator the type graph does not
   model (`multipleOf`, `not`, `if`, `patternProperties`, `dependentRequired`, ...; every non-annotation dialect
   keyword in `extensions`) stays in its conjunction instead of being dropped as shapeless, so
@@ -4052,7 +4075,10 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 - **Objects and arrays only.** Scalar unions are decided by JSON type, and their variant order (integers before
   numbers) is not their branch order.
 - **No dynamic scope.** With `$dynamicRef` / `$recursiveRef`, the same union at the same value can decide
-  differently in different scopes, so nothing is recorded.
+  differently in different scopes, so nothing is recorded. Limit: such a union then tries its variants each from
+  its own resource, so where an outer resource redirects a dynamic reference inside a variant, deserializing can
+  reject a value the schema accepts. An entry point never accepts one the schema rejects: it validates the
+  whole value first.
 - **Any recorded choice is true.** It is the union's own verdict at that value wherever it was evaluated (inside a
   failing branch, `not`, `if`).
 - **A union that chose differently at the same value records nothing.** Only an
@@ -4097,8 +4123,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
 - **`validate_mut`'s own walk.** The static's compiled schema changes the value at the entry of the type, then
   validates it, then reads it. A root type that validates as its own schema gives `validate_mut`'s verdict, value
   and errors. A root that only wraps `allOf` or `$ref` validates as the schemas it names, with these settings off
-  too. So it can report one error twice, or with a keyword location that starts at the named schema; and with a
-  `$dynamicRef` below, the root's resource is not in the dynamic scope, so its verdict can differ. Checked by
+  too, so it can report one error twice, or with a keyword location that starts at the named schema. (One that
+  redirects a dynamic reference below validates as its own schema, see
+  [Self-validating types](#self-validating-types).) Checked by
   `code_gen/mutation_check_tests.rs` over the official test suite and the benchmark fixtures, and on compiled
   types by `json_schema_rs_macro/tests/macro_changing_values.rs`.
 - **An alias gets no changes.** A nullable root (`pub type Root = Option<RootInner>;`) and a root that is a plain

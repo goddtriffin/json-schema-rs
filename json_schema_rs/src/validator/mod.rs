@@ -33,6 +33,8 @@ mod tests_mutate;
 mod value_ref;
 
 pub use best_match::best_match;
+#[cfg(all(test, feature = "codegen"))]
+pub(crate) use compiled::COMPILED_NODES;
 #[cfg(feature = "linear-regex")]
 pub use compiled::RegexEngine;
 pub use compiled::{

@@ -1669,6 +1669,9 @@ fn mod_rs_content_by_dir(output_relatives: &[PathBuf]) -> BTreeMap<PathBuf, BTre
 /// template (with `compile_test` standing for the package name).
 type ScenarioFiles = (Vec<u8>, Vec<(PathBuf, Vec<u8>)>, &'static str);
 
+/// The `lib.rs` and the other files of a [`ScenarioFiles`].
+type GeneratedModules = (Vec<u8>, Vec<(PathBuf, Vec<u8>)>);
+
 /// Build+deserialize scenarios every build runs.
 const SCENARIOS: &[&str] = &[
     "kitchen_sink",
@@ -1774,6 +1777,8 @@ const SCENARIOS: &[&str] = &[
     "openapi_discriminator_tagged",
     "read_write_only_optional",
     "changed_before_validating",
+    "denied_keys_beside_typed_keys",
+    "root_dynamic_scope",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2004,6 +2009,210 @@ fn types_named_like_macro_internals(default_code_gen: &CodeGenSettings) -> Scena
 }
 "##;
     (lib_rs.into_bytes(), files, main_rs)
+}
+
+/// A `lib.rs` with one module per schema, each generated with its settings.
+fn one_module_per_schema(modules: &[(&str, &str, &CodeGenSettings)]) -> GeneratedModules {
+    let mut lib_rs: String = String::new();
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for (module, schema, settings) in modules {
+        files.push((
+            PathBuf::from(format!("{module}.rs")),
+            generate_single(schema, settings),
+        ));
+        let _ = writeln!(lib_rs, "pub mod {module};");
+    }
+    (lib_rs.into_bytes(), files)
+}
+
+/// The `main.rs` of [`denied_keys_beside_typed_keys`].
+const DENIED_KEYS_MAIN: &str = r#"use serde_json::{Value, json};
+
+/// Which of the instances `read` takes.
+fn taken<T, E>(read: impl Fn(Value) -> Result<T, E>) -> Vec<Value> {
+    [json!({}), json!({"a": 1}), json!({"a": "x"}), json!({"z": 1}), json!({"x-1": 1}), json!({"b": 2})]
+        .into_iter()
+        .filter(|instance| read(instance.clone()).is_ok())
+        .collect()
+}
+
+fn main() {
+    let none: Vec<Value> = vec![json!({})];
+    let named: Vec<Value> = vec![json!({}), json!({"a": 1})];
+    let expected: Vec<(&str, Vec<Value>)> = vec![
+        ("typed_first", none.clone()),
+        ("denied_first", none.clone()),
+        ("named_in_denying", named.clone()),
+        ("built", named.clone()),
+        ("shape", named.clone()),
+        ("named_in_typed", none.clone()),
+        ("named_in_both", vec![json!({}), json!({"a": 1}), json!({"b": 2})]),
+        ("patterns", vec![json!({}), json!({"x-1": 1})]),
+        ("refs", named.clone()),
+        ("nested", named),
+        (
+            "unevaluated_around",
+            vec![json!({}), json!({"a": 1}), json!({"z": 1}), json!({"x-1": 1}), json!({"b": 2})],
+        ),
+        ("unevaluated_beside", none),
+        ("the builder", vec![json!({"a": 1})]),
+    ];
+    let built: compile_test::built::Root =
+        compile_test::built::Root::builder().a(1).try_into().unwrap();
+    let actual: Vec<(&str, Vec<Value>)> = vec![
+        ("typed_first", taken(compile_test::typed_first::Root::try_from)),
+        ("denied_first", taken(compile_test::denied_first::Root::try_from)),
+        ("named_in_denying", taken(compile_test::named_in_denying::Root::try_from)),
+        ("built", taken(compile_test::built::Root::try_from)),
+        ("shape", taken(serde_json::from_value::<compile_test::shape::Root>)),
+        ("named_in_typed", taken(compile_test::named_in_typed::Root::try_from)),
+        ("named_in_both", taken(compile_test::named_in_both::Root::try_from)),
+        ("patterns", taken(compile_test::patterns::Root::try_from)),
+        ("refs", taken(compile_test::refs::Root::try_from)),
+        ("nested", taken(|q: Value| compile_test::nested::Root::try_from(json!({"q": q})))),
+        ("unevaluated_around", taken(compile_test::unevaluated_around::Root::try_from)),
+        ("unevaluated_beside", taken(compile_test::unevaluated_beside::Root::try_from)),
+        ("the builder", vec![serde_json::to_value(&built).unwrap()]),
+    ];
+    assert_eq!(expected, actual);
+}
+"#;
+
+/// One schema types the keys it does not name and another applied beside it denies them: which
+/// instances each generated root takes.
+fn denied_keys_beside_typed_keys(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let with_builders: CodeGenSettings = CodeGenSettings {
+        builders: true,
+        ..default_code_gen.clone()
+    };
+    let shape_only: CodeGenSettings = CodeGenSettings {
+        self_validating: false,
+        constrained_newtypes: false,
+        ..default_code_gen.clone()
+    };
+    let named_in_denying: &str = r#"{"type":"object","allOf":[{"additionalProperties":{"type":"integer","minimum":1}},{"properties":{"a":{"type":"integer"}},"additionalProperties":false}]}"#;
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "typed_first",
+            r#"{"type":"object","allOf":[{"additionalProperties":{"type":"integer","minimum":1}},{"additionalProperties":false}]}"#,
+            default_code_gen,
+        ),
+        (
+            "denied_first",
+            r#"{"type":"object","allOf":[{"additionalProperties":false},{"additionalProperties":{"type":"integer","minimum":1}}]}"#,
+            default_code_gen,
+        ),
+        ("named_in_denying", named_in_denying, default_code_gen),
+        ("built", named_in_denying, &with_builders),
+        ("shape", named_in_denying, &shape_only),
+        (
+            "named_in_typed",
+            r#"{"type":"object","allOf":[{"properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"integer"}},{"additionalProperties":false}]}"#,
+            default_code_gen,
+        ),
+        (
+            "named_in_both",
+            r#"{"type":"object","allOf":[{"properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"integer"}},{"properties":{"a":true,"b":true},"additionalProperties":false}]}"#,
+            default_code_gen,
+        ),
+        (
+            "patterns",
+            r#"{"type":"object","allOf":[{"additionalProperties":{"type":"integer","minimum":1}},{"patternProperties":{"^x-":true},"additionalProperties":false}]}"#,
+            default_code_gen,
+        ),
+        (
+            "refs",
+            r##"{"type":"object","allOf":[{"$ref":"#/$defs/typed"},{"$ref":"#/$defs/closed"}],"$defs":{"typed":{"additionalProperties":{"type":"integer","minimum":1}},"closed":{"properties":{"a":true},"additionalProperties":false}}}"##,
+            default_code_gen,
+        ),
+        (
+            "nested",
+            r#"{"type":"object","properties":{"q":{"type":"object","allOf":[{"additionalProperties":{"type":"integer","minimum":1}},{"properties":{"a":true},"additionalProperties":false}]}}}"#,
+            default_code_gen,
+        ),
+        (
+            "unevaluated_around",
+            r#"{"type":"object","allOf":[{"additionalProperties":{"type":"integer","minimum":1}}],"unevaluatedProperties":false}"#,
+            default_code_gen,
+        ),
+        (
+            "unevaluated_beside",
+            r#"{"type":"object","allOf":[{"additionalProperties":{"type":"integer","minimum":1}},{"unevaluatedProperties":false}]}"#,
+            default_code_gen,
+        ),
+    ]);
+    (lib_rs, files, DENIED_KEYS_MAIN)
+}
+
+/// Roots that only wrap a schema in another resource, with a dynamic reference below: which
+/// instances each generated root takes. In every module but `unredirected`, a resource outside
+/// the wrapped schema's redirects the reference to one that rejects the last instance.
+fn root_dynamic_scope(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "referenced",
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "all_of",
+            r##"{"$id":"https://x.test/root","allOf":[{"$ref":"list"}],"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"object","properties":{"v":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "between",
+            r##"{"$id":"https://x.test/root","$ref":"mid","$defs":{"mid":{"$id":"mid","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "nullable",
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":["object","null"],"properties":{"v":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "recursive",
+            r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://x.test/root","$recursiveAnchor":true,"allOf":[{"$ref":"tree"},{"maxProperties":1}],"$defs":{"tree":{"$id":"tree","$recursiveAnchor":true,"type":"object","properties":{"v":{"$recursiveRef":"#"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "unredirected",
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$anchor":"T","type":"string"},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+            default_code_gen,
+        ),
+    ]);
+    let main_rs = r#"use serde_json::{Value, json};
+
+/// Which of `instances` `read` takes.
+fn taken<T, E>(instances: &[Value], read: impl Fn(Value) -> Result<T, E>) -> Vec<bool> {
+    instances.iter().map(|instance| read(instance.clone()).is_ok()).collect()
+}
+
+fn main() {
+    let lists: [Value; 2] = [json!(["a"]), json!([1])];
+    let objects: [Value; 2] = [json!({"v": "a"}), json!({"v": 1})];
+    let trees: [Value; 2] = [json!({"v": {"v": {}}}), json!({"v": {"a": 1, "b": 1}})];
+    let expected: Vec<(&str, Vec<bool>)> = vec![
+        ("referenced", vec![true, false]),
+        ("all_of", vec![true, false]),
+        ("list read on its own", vec![true, true]),
+        ("between", vec![true, false]),
+        ("nullable", vec![true, false]),
+        ("recursive", vec![true, false]),
+        ("unredirected", vec![true, true]),
+    ];
+    let actual: Vec<(&str, Vec<bool>)> = vec![
+        ("referenced", taken(&lists, compile_test::referenced::Root::try_from)),
+        ("all_of", taken(&objects, compile_test::all_of::Root::try_from)),
+        ("list read on its own", taken(&objects, compile_test::all_of::List::try_from)),
+        ("between", taken(&lists, compile_test::between::Root::try_from)),
+        ("nullable", taken(&objects, compile_test::nullable::RootInner::try_from)),
+        ("recursive", taken(&trees, compile_test::recursive::Root::try_from)),
+        ("unredirected", taken(&lists, compile_test::unredirected::Root::try_from)),
+    ];
+    assert_eq!(expected, actual);
+}
+"#;
+    (lib_rs, files, main_rs)
 }
 
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
@@ -5504,6 +5713,8 @@ fn main() {
             (output.per_schema[0].clone(), vec![], main_rs)
         }
         "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
+        "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
+        "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };
 
