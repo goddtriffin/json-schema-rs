@@ -4597,6 +4597,7 @@ fn main() {
 ///   order of the definitions and of the branches;
 /// - `wrapped`, `nullable`, `exits`, `base`: each reference sits in an `anyOf` with something else;
 /// - `own_ids`: the definitions are resources of their own.
+#[expect(clippy::too_many_lines)]
 fn union_loop_shapes_schema() -> String {
     let own = |name: &str, keyword: &str, branches: Vec<serde_json::Value>| -> serde_json::Value {
         serde_json::json!({

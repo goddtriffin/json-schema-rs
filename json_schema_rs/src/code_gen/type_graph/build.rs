@@ -211,6 +211,13 @@ struct UnionLeaves<'r> {
     count: usize,
 }
 
+/// The branches that leave a loop, each with the address of the loop's schema it is written in.
+type LoopExits<'r> = Vec<(usize, UnionLeaf<'r>)>;
+
+/// The variant that is the conjunction without an answered union: its index and the targets it
+/// validates at.
+type WithoutUnion = (usize, Vec<Option<ValidationTarget>>);
+
 struct UnionLeaf<'r> {
     /// Its position in the union: as written, or in the list when that is flattened.
     index: usize,
@@ -873,7 +880,7 @@ struct Builder<'g, 'r> {
     /// Schema address, scope and [`skip`] bit of a union → [`Builder::union_leaves`].
     union_leaves: RefCell<HashMap<(usize, Scope, u8), Rc<UnionLeaves<'r>>>>,
     /// Loop → [`Builder::loop_exits`].
-    loop_exits: RefCell<HashMap<usize, Rc<Vec<(usize, UnionLeaf<'r>)>>>>,
+    loop_exits: RefCell<HashMap<usize, Rc<LoopExits<'r>>>>,
     /// The inner node of the node being built when it is a plain nullable union's `Option`
     /// (see [`TypeGraph::plain_nullables`]).
     plain_nullable: Option<TypeId>,
@@ -1510,7 +1517,7 @@ impl<'r> Builder<'_, 'r> {
             }
             out.branches.extend(leaf.variant(types));
         }
-        let exits: Rc<Vec<(usize, UnionLeaf<'r>)>> = self.loop_exits(c)?;
+        let exits: Rc<LoopExits<'r>> = self.loop_exits(c)?;
         let is_held =
             |leaf: &UnionLeaf<'r>| !leaf.shaping.is_empty() && leaf.shaping.is_subset(&held);
         if exits.iter().any(|(_, leaf)| is_held(leaf)) {
@@ -1656,7 +1663,6 @@ impl<'r> Builder<'_, 'r> {
     /// The conjunct whose union is all that `c` is, with the union's keyword and the `type`
     /// written around it: `c` itself, or what its `$ref`s and `allOf`s lead to. `None` when
     /// anything else of `c` shapes a type.
-    #[expect(clippy::type_complexity)]
     fn only_a_union(
         &self,
         c: &Conjunct<'r>,
@@ -1668,8 +1674,8 @@ impl<'r> Builder<'_, 'r> {
         let alone: bool = !flat.never
             && flat.conjuncts.iter().enumerate().all(|(i, c)| {
                 let consumed: u8 = if i == owner { consumed_bit(kind) } else { 0 };
-                !contributes_besides_type(&c.keywords(self.registry), c.skip | consumed)
-                    && !(self.rust_types && c.schema.extensions.contains_key(RUST_TYPE))
+                !(contributes_besides_type(&c.keywords(self.registry), c.skip | consumed)
+                    || self.rust_types && c.schema.extensions.contains_key(RUST_TYPE))
             });
         if !alone {
             return Ok(None);
@@ -1684,7 +1690,7 @@ impl<'r> Builder<'_, 'r> {
 
     /// The branches that leave `owner`'s loop, each with the schema of the loop whose union it is
     /// a branch of. A union without a branch on the loop is not one that leaves it.
-    fn loop_exits(&self, owner: &Conjunct<'r>) -> CodeGenResult<Rc<Vec<(usize, UnionLeaf<'r>)>>> {
+    fn loop_exits(&self, owner: &Conjunct<'r>) -> CodeGenResult<Rc<LoopExits<'r>>> {
         let Some(index) = self
             .loops
             .borrow_mut()
@@ -1695,7 +1701,7 @@ impl<'r> Builder<'_, 'r> {
         if let Some(known) = self.loop_exits.borrow().get(&index) {
             return Ok(Rc::clone(known));
         }
-        let mut out: Vec<(usize, UnionLeaf<'r>)> = Vec::new();
+        let mut out: LoopExits<'r> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::from([address(owner.schema)]);
         let mut queue: VecDeque<Conjunct<'r>> = VecDeque::from([owner.clone()]);
         while let Some(mut c) = queue.pop_front() {
@@ -1724,7 +1730,7 @@ impl<'r> Builder<'_, 'r> {
             onward.retain(|c| self.is_on_loop(index, c) && seen.insert(address(c.schema)));
             queue.extend(onward);
         }
-        let out: Rc<Vec<(usize, UnionLeaf<'r>)>> = Rc::new(out);
+        let out: Rc<LoopExits<'r>> = Rc::new(out);
         self.loop_exits.borrow_mut().insert(index, Rc::clone(&out));
         Ok(out)
     }
@@ -2994,7 +3000,7 @@ impl<'r> Builder<'_, 'r> {
             }
         };
         // Its index and target: it validates as the union, which it answers.
-        let without_union: Option<(usize, Vec<Option<ValidationTarget>>)> = answered.then(|| {
+        let without_union: Option<WithoutUnion> = answered.then(|| {
             let target: Vec<Option<ValidationTarget>> = if self.settings.self_validating {
                 vec![self.validation_target(flat).map(|(target, _)| target)]
             } else {
@@ -3175,10 +3181,7 @@ impl<'r> Builder<'_, 'r> {
         carried: &[Conjunct<'r>],
         live: Vec<(usize, Conjunct<'r>)>,
         tags: Option<&DiscriminatorTags>,
-        (without_union, masks): (
-            Option<&(usize, Vec<Option<ValidationTarget>>)>,
-            &HashMap<usize, TypeSet>,
-        ),
+        (without_union, masks): (Option<&WithoutUnion>, &HashMap<usize, TypeSet>),
         annotations: Annotations,
     ) -> CodeGenResult<TypeNode> {
         // Branches that are sets of strings (`enum` / `const`) become one string enum with all

@@ -16,9 +16,10 @@ type Located<'r> = (&'r JsonSchema, Scope);
 /// The loops found so far. Every schema is on exactly one: most on one of their own.
 #[derive(Default)]
 pub(super) struct Loops {
-    /// Schema address → index in `loops`.
+    /// Schema address → index in `members`.
     of: HashMap<usize, usize>,
-    loops: Vec<Vec<Member>>,
+    /// The schemas of each loop.
+    members: Vec<Vec<Member>>,
     /// Loop and the schemas of it that are held → [`Loops::ways_out`].
     ways_out: HashMap<(usize, Vec<usize>), Rc<HashSet<usize>>>,
 }
@@ -97,7 +98,7 @@ impl Loops {
             .filter(|schema| self.of.get(schema) == Some(&index))
             .collect();
         held.sort_unstable();
-        let members: &[Member] = &self.loops[index];
+        let members: &[Member] = &self.members[index];
         Rc::clone(
             self.ways_out
                 .entry((index, held))
@@ -160,12 +161,12 @@ impl Loops {
 
     /// Records the members of a strongly connected component.
     fn close<'r>(&mut self, members: &[Located<'r>], registry: &'r Registry<'r>) {
-        let index: usize = self.loops.len();
+        let index: usize = self.members.len();
         self.of
             .extend(members.iter().map(|(member, _)| (address(member), index)));
         // A schema on a loop of its own is never asked for its ways out.
         if members.len() == 1 {
-            self.loops.push(Vec::new());
+            self.members.push(Vec::new());
             return;
         }
         let inside = |(schema, _): &Located<'r>| self.of.get(&address(schema)) == Some(&index);
@@ -192,7 +193,7 @@ impl Loops {
                 }
             })
             .collect();
-        self.loops.push(loop_members);
+        self.members.push(loop_members);
     }
 }
 
