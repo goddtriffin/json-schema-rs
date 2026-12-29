@@ -25687,11 +25687,11 @@ pub use super::shared::Root;
             r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"$ref":"old"}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"old":{"$id":"old","$schema":"http://json-schema.org/draft-07/schema#","maxProperties":5,"type":"object","allOf":[{"$ref":"A","allOf":[{"$ref":"B"}]}]},"A":{"$id":"A","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"##,
         );
         let expected: Vec<&str> = vec![
-            r##"&["https://x.test/old#", "https://x.test/B#"],"##,
+            r#"&["https://x.test/old#", "https://x.test/B#"],"#,
             r##"&["#"],"##,
-            r##"&["https://x.test/A#"],"##,
-            r##"&["https://x.test/B#"],"##,
-            r##"&["https://x.test/old#"],"##,
+            r#"&["https://x.test/A#"],"#,
+            r#"&["https://x.test/B#"],"#,
+            r#"&["https://x.test/old#"],"#,
         ];
         let actual: Vec<&str> = validation_targets(&generated);
         assert_eq!(expected, actual);
@@ -25710,7 +25710,7 @@ pub use super::shared::Root;
             }
         });
         let schema: Schema = serde_json::from_str(
-            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"allOf":[{"$ref":"plain"}],"maxProperties":5}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://example.com/meta","allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"##,
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"allOf":[{"$ref":"plain"}],"maxProperties":5}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://example.com/meta","allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"#,
         )
         .unwrap();
         let documents: std::collections::BTreeMap<String, serde_json::Value> =
@@ -25722,8 +25722,8 @@ pub use super::shared::Root;
         let expected: Vec<&str> = vec![
             r##"&["#/allOf/0/properties/p", "https://x.test/B#"],"##,
             r##"&["#"],"##,
-            r##"&["https://x.test/B#"],"##,
-            r##"&["https://x.test/plain#"],"##,
+            r#"&["https://x.test/B#"],"#,
+            r#"&["https://x.test/plain#"],"#,
         ];
         let actual: Vec<&str> = validation_targets(&generated);
         assert_eq!(expected, actual);
