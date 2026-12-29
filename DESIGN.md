@@ -3997,7 +3997,8 @@ on traversal order.
   (`"B": {"allOf": [{"$ref": "#/$defs/A"}, {"required": ["b"]}]}`) has no holder to name it, so its key is a spare
   proposal, taken only when no other tier has one (`NameTier::SpareDefinition`): referred to by a property `owner` it
   stays `Owner`. Once taken, the key counts as any `$defs` key does, in clashes and as the prefix of its children, but it
-  gives way to a definition named after its own key and to the default `Root` (the spare one becomes `Root0`). The
+  gives way to a definition named after its own key and to a schema's root, titled or not (the spare one becomes
+  `Root0`): adding a definition nothing refers to must not rename the type of the document. The
   items of an array definition get the singular of its key the same way (`Tags` → `Tag`,
   `NameTier::SpareItem`), but yield to every key: beside a definition `Tag` they are `TagsTag`. Why spare tiers and
   not the key's own tier: that would rename the type of every such definition that is referred to.

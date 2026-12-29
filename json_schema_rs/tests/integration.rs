@@ -2720,20 +2720,22 @@ fn main() {
 }
 
 /// Definitions nothing refers to, whose conjunctions are not only their own: the types are named
-/// after the keys.
+/// after the keys, but the root keeps its title.
 fn unreferenced_definitions(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
     let lib_rs: Vec<u8> = generate_single(
-        r##"{"$defs":{"A":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"B":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}},"required":["b"]}]},"Tags":{"type":"array","items":{"type":"object","properties":{"t":{"type":"integer"}},"required":["t"]}}}}"##,
+        r##"{"title":"Doc","type":"object","properties":{"d":{"type":"integer"}},"$defs":{"Doc":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"c":{"type":"integer"}},"required":["c"]}]},"A":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"B":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}},"required":["b"]}]},"Tags":{"type":"array","items":{"type":"object","properties":{"t":{"type":"integer"}},"required":["t"]}}}}"##,
         default_code_gen,
     );
-    let main_rs = r#"use compile_test::{B, Tag};
+    let main_rs = r#"use compile_test::{B, Doc, Doc0, Tag};
 use serde_json::{Value, json};
 
 fn main() {
     let b: B = serde_json::from_value(json!({"id": "x", "b": 1})).unwrap();
     let tags: Vec<Tag> = vec![Tag { t: 1, additional: Default::default() }];
-    let expected: (Value, Value) = (json!({"id": "x", "b": 1}), json!([{"t": 1}]));
-    let actual: (Value, Value) = (serde_json::to_value(&b).unwrap(), serde_json::to_value(&tags).unwrap());
+    let root: Doc = Doc { d: Some(2), additional: Default::default() };
+    let definition: Doc0 = Doc0 { c: 3, id: "y".to_string(), additional: Default::default() };
+    let expected: Value = json!([{"id": "x", "b": 1}, [{"t": 1}], {"d": 2}, {"id": "y", "c": 3}]);
+    let actual: Value = json!([b, tags, root, definition]);
     assert_eq!(expected, actual);
 }
 "#;

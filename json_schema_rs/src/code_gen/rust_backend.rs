@@ -427,8 +427,10 @@ impl Plan {
             }
         };
         let wanted: Vec<(String, Home)> = cede_root_names(graph, &candidates, wanted, &clash);
+        // Before the root unions get their suffixes back, so that a spare name costs none its own.
+        let wanted: Vec<(String, Home)> = cede_spare_names(&candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = keep_root_union_suffixes(wanted, suffixed, &clash);
-        let wanted: Vec<(String, Home)> = cede_unwritten_names(&candidates, wanted, &clash);
+        let wanted: Vec<(String, Home)> = cede_default_root_names(&candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = qualify_collisions(&wanted, &candidates, &clash);
         let ranks: Vec<KeepRank> = candidates
             .iter()
@@ -909,38 +911,65 @@ fn cede_root_names(
 }
 
 /// `wanted` with each default root name (`Root`, [`NameTier::Root`]) that a `$defs` /
-/// `definitions` key it `clash`es with also wants renamed to the first free `{name}0`,
-/// `{name}1`, ...: the key is the name the schema author wrote, so it keeps it, as an `OpenAPI`
-/// component named `Root` does beside the empty root of a document without `openapi_schema`. A key
-/// that names its type only because nothing else does ([`NameTier::SpareDefinition`]) gives way in
-/// the same manner to both, so adding such a definition renames neither.
-fn cede_unwritten_names(
+/// `definitions` key it `clash`es with also wants renamed ([`cede_names`]): the key is the name the
+/// schema author wrote, so it keeps it, as an `OpenAPI` component named `Root` does beside the
+/// empty root of a document without `openapi_schema`.
+fn cede_default_root_names(
+    candidates: &[Candidate],
+    wanted: Vec<(String, Home)>,
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<(String, Home)> {
+    cede_names(
+        candidates,
+        wanted,
+        clash,
+        |proposal| proposal.tier == NameTier::Root,
+        |proposal| proposal.tier == NameTier::Definition,
+    )
+}
+
+/// `wanted` with each key that names its type only because nothing else does
+/// ([`NameTier::SpareDefinition`]) renamed ([`cede_names`]) when a definition named after its own
+/// key or a schema's root (titled or not) wants the same name: adding a definition nothing refers
+/// to renames neither.
+fn cede_spare_names(
+    candidates: &[Candidate],
+    wanted: Vec<(String, Home)>,
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<(String, Home)> {
+    cede_names(
+        candidates,
+        wanted,
+        clash,
+        |proposal| proposal.tier == NameTier::SpareDefinition,
+        // The empty pointer is the root's.
+        |proposal| proposal.tier == NameTier::Definition || proposal.origin.1.is_empty(),
+    )
+}
+
+/// `wanted` with each item that `cedes` its name, when one that `keeps` it `clash`es with it and
+/// wants the same, renamed to the first free `{name}0`, `{name}1`, ...
+fn cede_names(
     candidates: &[Candidate],
     mut wanted: Vec<(String, Home)>,
     clash: &impl Fn(Home, Home) -> bool,
+    cedes: impl Fn(&NameProposal) -> bool,
+    keeps: impl Fn(&NameProposal) -> bool,
 ) -> Vec<(String, Home)> {
-    // The names that an item of either tier can cede to. Looked up by name, as a schema may have
-    // many definitions nothing refers to.
-    let mut kept: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (item, (proposal, _, _)) in candidates.iter().enumerate() {
-        if matches!(proposal.tier, NameTier::Root | NameTier::Definition) {
-            kept.entry(&wanted[item].0).or_default().push(item);
+    // Looked up by name, as a schema may have many definitions nothing refers to.
+    let mut kept: HashMap<&str, Vec<Home>> = HashMap::new();
+    for ((proposal, _, _), (name, home)) in candidates.iter().zip(&wanted) {
+        if keeps(proposal) {
+            kept.entry(name).or_default().push(*home);
         }
     }
     let ceding: Vec<usize> = (0..candidates.len())
         .filter(|&item| {
-            let cedes_to_root: bool = match candidates[item].0.tier {
-                NameTier::Root => false,
-                NameTier::SpareDefinition => true,
-                _ => return false,
-            };
-            kept.get(wanted[item].0.as_str())
-                .into_iter()
-                .flatten()
-                .any(|&other| {
-                    (cedes_to_root || candidates[other].0.tier == NameTier::Definition)
-                        && clash(wanted[item].1, wanted[other].1)
-                })
+            let (name, home): &(String, Home) = &wanted[item];
+            cedes(&candidates[item].0)
+                && kept
+                    .get(name.as_str())
+                    .is_some_and(|homes| homes.iter().any(|&other| clash(*home, other)))
         })
         .collect();
     for item in ceding {
@@ -21937,6 +21966,55 @@ pub type Root = serde_json::Value;
         .iter()
         .map(unreferenced_names)
         .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A definition whose key is a spare name leaves the root its title, a root union without a
+    /// suffix included.
+    #[test]
+    fn unreferenced_all_of_definition_cedes_its_key_to_a_titled_root() {
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["Cfg", "Cfg0", "Person"]),
+            strings(&["Cfg", "Cfg0", "CfgInner", "Person"]),
+            strings(&[
+                "Cfg",
+                "Cfg0",
+                "Cfg::Boolean(bool)",
+                "Cfg::String(String)",
+                "Person",
+            ]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"type": "object", "properties": {"x": {"type": "integer"}}}),
+            serde_json::json!({"type": ["object", "null"], "properties": {"x": {"type": "integer"}}}),
+            serde_json::json!({"oneOf": [{"type": "string"}, {"type": "boolean"}]}),
+        ]
+        .into_iter()
+        .map(|mut schema: serde_json::Value| {
+            schema["title"] = serde_json::json!("Cfg");
+            schema["$defs"] = serde_json::json!({
+                "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                "Cfg": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}
+            });
+            names_and_variants(&schema, &default_settings())
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A definition named after its own key keeps it, and a titled root is numbered.
+    #[test]
+    fn plain_definition_keeps_its_key_over_a_titled_root() {
+        let expected: Vec<String> = strings(&["Cfg", "Cfg0"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "title": "Cfg",
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "$defs": {"Cfg": {"type": "object", "properties": {"y": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
         assert_eq!(expected, actual);
     }
 
