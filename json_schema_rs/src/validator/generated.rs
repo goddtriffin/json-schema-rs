@@ -33,6 +33,12 @@
 //! through) and reads the recorded variant directly, without evaluating any variant again. A
 //! value with no recorded choice, or any other deserializer, takes the buffered path.
 //!
+//! The recorded branch is the first one that accepts the value, and its Rust type may not hold it:
+//! `{"required": ["a"]}` accepts an array and is a struct. An `anyOf` then reads the next variant
+//! whose schema accepts the value and whose type holds it, as the buffered path does. Only a
+//! variant that fails at the value itself is passed over ([`ValueRef`] tells): one that fails
+//! below it is the error, so no value is read once for each variant of every union around it.
+//!
 //! # In-place loops
 //!
 //! A union whose variant leads back to the union itself at the same value (`{"anyOf": [{"anyOf":
@@ -63,7 +69,9 @@ use super::compiled::LocatedEntries;
 use super::compiled::{CompiledEntries, Keyword, NodeId, Union};
 use super::eval::{UnionChoices, union_address};
 use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
-use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_any_union_value, take_union_value};
+use super::value_ref::{
+    UNION_TOKEN, UnionValue, ValueRef, note_misfit, take_misfit, take_union_value,
+};
 use super::{CompileErrors, CompiledSchema, SchemaError, ValidationError};
 use crate::error_list::ErrorList;
 use crate::json_schema::{
@@ -71,7 +79,7 @@ use crate::json_schema::{
     RegistryBuilder, Schema,
 };
 use crate::shown::escaped;
-use serde::de::{DeserializeOwned, Error as _, Visitor};
+use serde::de::{DeserializeOwned, DeserializeSeed, Error as _, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -173,11 +181,50 @@ fn trusted() -> bool {
 fn accept_mismatch(
     union: Option<usize>,
     error: TypeValidationError,
-) -> Result<bool, Option<TypeValidationError>> {
+) -> Result<bool, TypeValidationError> {
     match error {
         TypeValidationError::UnionMismatch { .. } if union.is_some() => Ok(true),
-        error => Err(Some(error)),
+        error => Err(error),
     }
+}
+
+/// Why [`TypeValidators::read_union`] gives no variant.
+enum UnreadUnion {
+    /// The value is not the union's, or the embedded schemas cannot be used.
+    Refused(TypeValidationError),
+    /// The value is the union's, but the Rust type of no variant holds it: the error of the first
+    /// variant whose schema accepts it, or of the first variant when none does alone. `None` for
+    /// a union without variants.
+    Unheld(Option<serde_json::Error>),
+}
+
+impl From<TypeValidationError> for UnreadUnion {
+    fn from(error: TypeValidationError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl UnreadUnion {
+    /// The error text for the union `name`. It leaves out the value, which the variant's error
+    /// describes: every union around this one repeats the text.
+    fn message(self, name: &str) -> String {
+        match self {
+            Self::Refused(error) => error.to_string(),
+            Self::Unheld(error) => unheld(name, error.as_ref()),
+        }
+    }
+}
+
+/// The error text of a value the union `name` accepts and none of its variants holds, with
+/// `error`, a variant's.
+fn unheld(name: &str, error: Option<&impl fmt::Display>) -> String {
+    let mut text: String =
+        format!("no variant of {name} can hold this value, which its schema accepts");
+    if let Some(error) = error {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+    }
+    text
 }
 
 /// Runs `read` inside a trusted scope: the deserialization of a value that passed validation.
@@ -307,6 +354,27 @@ pub trait UnionVariants: Sized {
     ) -> Result<Self, D::Error>;
 }
 
+/// Reads the variant at a position of the union `T`.
+struct VariantSeed<T>(usize, std::marker::PhantomData<T>);
+
+impl<'de, T: UnionVariants> DeserializeSeed<'de> for VariantSeed<T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        T::read_variant(self.0, deserializer)
+    }
+}
+
+/// Reads the value [`ValueRef`] gave a union, which it repeats without end.
+fn read_given<'de, S: DeserializeSeed<'de>, A: SeqAccess<'de>>(
+    given: &mut A,
+    seed: S,
+) -> Result<S::Value, A::Error> {
+    given
+        .next_element_seed(seed)?
+        .ok_or_else(|| A::Error::custom("the value of a union is missing"))
+}
+
 /// Reads a union through [`TypeValidators::deserialize_union`]: the recorded variant when the
 /// deserializer gave the value's address and a choice was recorded for it, else the buffered
 /// path.
@@ -319,21 +387,75 @@ struct UnionVisitor<'v, 'a, T> {
     union_type: std::marker::PhantomData<T>,
 }
 
-impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
-    type Value = T;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a {} variant", self.name)
+impl<T: UnionVariants> UnionVisitor<'_, '_, T> {
+    /// The recorded variant's position for the value [`ValueRef`] gave.
+    fn recorded(&self, given: UnionValue) -> Option<usize> {
+        if !given.container {
+            return None;
+        }
+        self.validators
+            .recorded_variant(given.address, self.union?, self.variants, T::NULLABLE)
     }
 
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        if let (Some(address), Some(union)) = (take_union_value(), self.union)
-            && let Some(position) =
-                self.validators
-                    .recorded_variant(address, union, self.variants, T::NULLABLE)
-        {
-            return T::read_variant(position, deserializer);
+    /// Reads the variant recorded at `position` for the value at `address`, or the next one that
+    /// can hold it (see the module docs, *Union choices*).
+    fn read_recorded<'de, A: SeqAccess<'de>>(
+        &self,
+        given: &mut A,
+        address: usize,
+        position: usize,
+    ) -> Result<T, A::Error> {
+        // A misfit noted before this read is not this value's, whatever its address.
+        take_misfit(address);
+        read_given(given, VariantSeed(position, std::marker::PhantomData)).or_else(
+            |error: A::Error| {
+                if take_misfit(address) {
+                    self.read_next(given, address, position, &error)
+                } else {
+                    Err(error)
+                }
+            },
+        )
+    }
+
+    /// Reads the first variant after the `recorded` one that accepts the value at `address` and
+    /// can hold it. `error` is the recorded variant's.
+    #[cold]
+    fn read_next<'de, A: SeqAccess<'de>>(
+        &self,
+        given: &mut A,
+        address: usize,
+        recorded: usize,
+        error: &A::Error,
+    ) -> Result<T, A::Error> {
+        // The recorded branch of a `oneOf` is the only one that accepts the value.
+        if self.kind == UnionMatch::AnyOf {
+            let value: Value = read_given(given, std::marker::PhantomData)?;
+            let (schema, types) = self.validators.compiled().map_err(A::Error::custom)?;
+            for position in (0..self.variants.len()).filter(|position| *position != recorded) {
+                if !TypeValidators::variant_matches(
+                    schema,
+                    types,
+                    self.variants,
+                    T::NULLABLE,
+                    position,
+                    &value,
+                ) {
+                    continue;
+                }
+                match read_given(given, VariantSeed(position, std::marker::PhantomData)) {
+                    Err(_) if take_misfit(address) => {}
+                    read => return read,
+                }
+            }
         }
+        // A union around this one may have a variant that holds the value.
+        note_misfit(address);
+        Err(A::Error::custom(unheld(self.name, Some(error))))
+    }
+
+    /// Reads a value without a recorded choice from any deserializer.
+    fn read_buffered<'de, D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
         let value: Value = Value::deserialize(deserializer)?;
         self.validators
             .read_union(
@@ -344,13 +466,30 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
                 &value,
                 |position, value| T::read_variant(position, value),
             )
-            .map_err(|error: Option<TypeValidationError>| match error {
-                Some(error) => D::Error::custom(error),
-                None => D::Error::custom(format!(
-                    "{value} does not deserialize into a {} variant whose schema it satisfies",
-                    self.name
-                )),
-            })
+            .map_err(|error: UnreadUnion| D::Error::custom(error.message(self.name)))
+    }
+}
+
+impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a {} variant", self.name)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        self.read_buffered(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut given: A) -> Result<T, A::Error> {
+        // Only `ValueRef` gives a union a sequence, and it notes the value first.
+        let Some(value) = take_union_value() else {
+            return Err(A::Error::invalid_type(Unexpected::Seq, &self));
+        };
+        match self.recorded(value) {
+            Some(position) => self.read_recorded(&mut given, value.address, position),
+            None => read_given(&mut given, BufferedSeed(self)),
+        }
     }
 }
 
@@ -359,44 +498,20 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
 /// module docs, *In-place loops*).
 struct InPlaceUnionVisitor<'v, 'a, T>(UnionVisitor<'v, 'a, T>);
 
-impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
-    type Value = T;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.expecting(f)
+impl<T: UnionVariants> InPlaceUnionVisitor<'_, '_, T> {
+    /// The union, as [`Reading`] names it.
+    fn union(&self) -> (usize, &'static str) {
+        (std::ptr::from_ref(self.0.validators).addr(), self.0.name)
     }
 
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        let this: UnionVisitor<'_, '_, T> = self.0;
-        let union: (usize, &'static str) = (std::ptr::from_ref(this.validators).addr(), this.name);
-        let given: Option<UnionValue> = take_any_union_value();
-        let mut same: Option<usize> = None;
-        if let Some(given) = given {
-            let (value, again): (usize, bool) = Reading::start(union, given.address);
-            if again {
-                return Err(D::Error::custom(format!(
-                    "the {} union reads its own value again: an in-place loop",
-                    this.name
-                )));
-            }
-            same = Some(value);
-            if given.container
-                && let Some(index) = this.union
-                && let Some(position) = this.validators.recorded_variant(
-                    given.address,
-                    index,
-                    this.variants,
-                    T::NULLABLE,
-                )
-            {
-                let reading: Reading = Reading {
-                    union,
-                    value,
-                    read: given.address,
-                };
-                return reading.enter(|| T::read_variant(position, deserializer));
-            }
-        }
+    /// Reads a value without a recorded choice from any deserializer. `same` is the value it
+    /// stands for, when a union around this one reads that value too.
+    fn read_buffered<'de, D: Deserializer<'de>>(
+        self,
+        same: Option<usize>,
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let union: (usize, &'static str) = self.union();
         let value: Value = Value::deserialize(deserializer)?;
         let read: usize = std::ptr::from_ref(&value).addr();
         let reading: Reading = Reading {
@@ -406,22 +521,77 @@ impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
         };
         reading
             .enter(|| {
-                this.validators.read_union(
-                    this.kind,
-                    this.union,
-                    this.variants,
+                self.0.validators.read_union(
+                    self.0.kind,
+                    self.0.union,
+                    self.0.variants,
                     T::NULLABLE,
                     &value,
                     |position, value| T::read_variant(position, ValueRef(value)),
                 )
             })
-            .map_err(|error: Option<TypeValidationError>| match error {
-                Some(error) => D::Error::custom(error),
-                None => D::Error::custom(format!(
-                    "{value} does not deserialize into a {} variant whose schema it satisfies",
-                    this.name
-                )),
-            })
+            .map_err(|error: UnreadUnion| D::Error::custom(error.message(self.0.name)))
+    }
+}
+
+/// Reads a union's value on its buffered path.
+struct BufferedSeed<'v, 'a, T>(UnionVisitor<'v, 'a, T>);
+
+impl<'de, T: UnionVariants> DeserializeSeed<'de> for BufferedSeed<'_, '_, T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        self.0.read_buffered(deserializer)
+    }
+}
+
+/// Reads the value at an address on the buffered path of a union on an in-place loop.
+struct InPlaceBufferedSeed<'v, 'a, T>(InPlaceUnionVisitor<'v, 'a, T>, usize);
+
+impl<'de, T: UnionVariants> DeserializeSeed<'de> for InPlaceBufferedSeed<'_, '_, T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        self.0.read_buffered(Some(self.1), deserializer)
+    }
+}
+
+impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        self.read_buffered(None, deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut given: A) -> Result<T, A::Error> {
+        let Some(value) = take_union_value() else {
+            return Err(A::Error::invalid_type(Unexpected::Seq, &self));
+        };
+        let union: (usize, &'static str) = self.union();
+        let (same, again): (usize, bool) = Reading::start(union, value.address);
+        if again {
+            // The union outside this one goes on to its next variant.
+            note_misfit(value.address);
+            return Err(A::Error::custom(format!(
+                "the {} union reads its own value again: an in-place loop",
+                self.0.name
+            )));
+        }
+        match self.0.recorded(value) {
+            Some(position) => {
+                let reading: Reading = Reading {
+                    union,
+                    value: same,
+                    read: value.address,
+                };
+                reading.enter(|| self.0.read_recorded(&mut given, value.address, position))
+            }
+            None => read_given(&mut given, InPlaceBufferedSeed(self, same)),
+        }
     }
 }
 
@@ -911,8 +1081,10 @@ impl<'a> TypeValidators<'a> {
     ///   one) and type `union` (the union's own schema) rejects the value, its errors, or
     ///   [`TypeValidationError::UnionMismatch`] when `union` is `None`;
     /// - [`TypeValidationError::Schema`] when the embedded schemas cannot be used;
-    /// - `<value> does not deserialize into a <name> variant whose schema it satisfies` when
-    ///   variants match but none deserializes.
+    /// - `no variant of <name> can hold this value, which its schema accepts: <error>` when no
+    ///   variant deserializes, with the error of the first one whose schema matches. A variant
+    ///   whose schema has `properties` but no `type` is a struct, so it cannot hold the string
+    ///   that schema accepts.
     ///
     /// The errors of `deserializer`, and of reading a recorded variant, are returned as they
     /// are.
@@ -1066,8 +1238,7 @@ impl<'a> TypeValidators<'a> {
             || schema.is_valid_at(&types[variants[position]], value)
     }
 
-    /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: the value is
-    /// the union's but no variant reads it.
+    /// [`TypeValidators::deserialize_union`] on the buffered value.
     fn read_union<T>(
         &self,
         kind: UnionMatch,
@@ -1076,28 +1247,31 @@ impl<'a> TypeValidators<'a> {
         nullable: &[usize],
         value: &Value,
         read: impl Fn(usize, &Value) -> Result<T, serde_json::Error>,
-    ) -> Result<T, Option<TypeValidationError>> {
-        let (schema, types) = self
-            .compiled()
-            .map_err(|error| Some(TypeValidationError::from(error)))?;
+    ) -> Result<T, UnreadUnion> {
+        let (schema, types) = self.compiled().map_err(TypeValidationError::from)?;
         // Of a union that answers itself, a value is any that satisfies the union, and the last
         // variant reads those no other takes.
         let answers_itself: bool = union.is_some() && union == variants.last().copied();
+        let mut unread: Option<serde_json::Error> = None;
+        // The value of the variant at `position`, keeping the first error.
+        let mut read_variant = |position: usize| -> Option<T> {
+            read_trusted(|| read(position, value))
+                .map_err(|error: serde_json::Error| unread.get_or_insert(error))
+                .ok()
+        };
         // The value is known to satisfy the union: it did where it was validated, or does here.
         let mut accepted: bool = trusted();
         if !accepted && answers_itself {
             schema
                 .validate_at(&types[variants[variants.len() - 1]], value)
-                .map_err(|errors| Some(TypeValidationError::Invalid(errors)))?;
+                .map_err(TypeValidationError::Invalid)?;
             accepted = true;
         } else if !accepted && kind == UnionMatch::OneOf {
             // Which variant is the one is only known once every variant is evaluated.
             match self.union_candidates(kind, union, variants, nullable, value) {
                 Ok(candidates) => {
-                    return candidates
-                        .into_iter()
-                        .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
-                        .ok_or(None);
+                    let variant: Option<T> = candidates.into_iter().find_map(read_variant);
+                    return variant.ok_or(UnreadUnion::Unheld(unread));
                 }
                 Err(error) => accepted = accept_mismatch(union, error)?,
             }
@@ -1107,7 +1281,7 @@ impl<'a> TypeValidators<'a> {
             let last: bool = answers_itself && position + 1 == variants.len();
             if last || Self::variant_matches(schema, types, variants, nullable, position, value) {
                 matched = true;
-                if let Ok(variant) = read_trusted(|| read(position, value)) {
+                if let Some(variant) = read_variant(position) {
                     return Ok(variant);
                 }
             }
@@ -1120,13 +1294,10 @@ impl<'a> TypeValidators<'a> {
                 .unwrap_or(TypeValidationError::UnionMismatch { kind, matched: 0 });
             accept_mismatch(union, error)?;
         }
-        if !matched
-            && let Some(variant) = (0..variants.len())
-                .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
-        {
+        if !matched && let Some(variant) = (0..variants.len()).find_map(read_variant) {
             return Ok(variant);
         }
-        Err(None)
+        Err(UnreadUnion::Unheld(unread))
     }
 
     /// For a generated `anyOf` / `oneOf` union: the positions in `variants` (type indexes) of
@@ -1757,6 +1928,7 @@ mod tests {
     use serde::de::Error as _;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     /// A [`TypeValidationError`] in a comparable form.
     #[derive(Debug, PartialEq)]
@@ -2657,7 +2829,7 @@ mod tests {
     #[test]
     fn deserialize_union_whose_matching_variants_do_not_read_says_so() {
         let expected: Result<NeverReads, String> = Err(
-            "1 does not deserialize into a Number variant whose schema it satisfies".to_string(),
+            "no variant of Number can hold this value, which its schema accepts: no".to_string(),
         );
         let actual: Result<NeverReads, String> = union_validators()
             .deserialize_union(&json!(1), "Number", UnionMatch::AnyOf, Some(0), &[2, 3, 4])
@@ -2705,6 +2877,125 @@ mod tests {
                 &[],
             )
         });
+        assert_eq!(expected, actual);
+    }
+
+    /// An `anyOf` (type 0) of object members (type 1), a list of numbers (type 2) and any list
+    /// (type 3), whose first branch also accepts a list, and a `oneOf` (type 4) of the first
+    /// alone.
+    static MEMBERS_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+        None,
+        &[EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"Any":{"anyOf":[{"required":["a"]},{"type":"array"},{"type":"array","items":true}]},"One":{"oneOf":[{"$ref":"#/$defs/Any/anyOf/0"}]}}}"##,
+            kind: EmbeddedDocumentKind::Parsed(None),
+        }],
+        &[
+            &["json-schema:///#/$defs/Any"],
+            &["json-schema:///#/$defs/Any/anyOf/0"],
+            &["json-schema:///#/$defs/Any/anyOf/1"],
+            &["json-schema:///#/$defs/Any/anyOf/2"],
+            &["json-schema:///#/$defs/One"],
+        ],
+    );
+
+    /// The union of [`MEMBERS_VALIDATORS`].
+    #[derive(Debug, PartialEq)]
+    enum Members {
+        Object(BTreeMap<String, Value>),
+        Numbers(Vec<f64>),
+        List(Vec<Value>),
+    }
+
+    impl UnionVariants for Members {
+        fn read_variant<'de, D: Deserializer<'de>>(
+            position: usize,
+            deserializer: D,
+        ) -> Result<Self, D::Error> {
+            match position {
+                0 => BTreeMap::deserialize(deserializer).map(Self::Object),
+                1 => Vec::deserialize(deserializer).map(Self::Numbers),
+                _ => Vec::deserialize(deserializer).map(Self::List),
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Members {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            MEMBERS_VALIDATORS.deserialize_union(
+                deserializer,
+                "Members",
+                UnionMatch::AnyOf,
+                Some(0),
+                &[1, 2, 3],
+            )
+        }
+    }
+
+    /// The `oneOf` of [`MEMBERS_VALIDATORS`].
+    #[derive(Debug, PartialEq)]
+    struct OneMembers(Members);
+
+    impl UnionVariants for OneMembers {
+        fn read_variant<'de, D: Deserializer<'de>>(
+            position: usize,
+            deserializer: D,
+        ) -> Result<Self, D::Error> {
+            Members::read_variant(position, deserializer).map(Self)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for OneMembers {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            MEMBERS_VALIDATORS.deserialize_union(
+                deserializer,
+                "OneMembers",
+                UnionMatch::OneOf,
+                Some(4),
+                &[1],
+            )
+        }
+    }
+
+    #[test]
+    fn deserialize_reads_the_next_variant_when_the_recorded_one_cannot_hold_the_value() {
+        let expected: [Result<Members, String>; 3] = [
+            Ok(Members::Object(BTreeMap::from([(
+                "a".to_string(),
+                json!(1),
+            )]))),
+            Ok(Members::Numbers(vec![])),
+            Ok(Members::Numbers(vec![1.0])),
+        ];
+        let actual: [Result<Members, String>; 3] =
+            [json!({"a": 1}), json!([]), json!([1])].map(|instance: Value| {
+                MEMBERS_VALIDATORS
+                    .deserialize(0, instance)
+                    .map_err(|error: TypeValidationError| error.to_string())
+            });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_gives_the_error_of_a_variant_that_fails_below_the_value() {
+        let expected: Result<Members, String> =
+            Err("invalid type: string \"s\", expected f64".to_string());
+        let actual: Result<Members, String> = MEMBERS_VALIDATORS
+            .deserialize(0, json!(["s"]))
+            .map_err(|error: TypeValidationError| error.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_says_no_variant_holds_a_value_the_only_accepting_one_cannot() {
+        let expected: Result<OneMembers, String> = Err(
+            "no variant of OneMembers can hold this value, which its schema accepts: \
+             invalid type: sequence, expected a map"
+                .to_string(),
+        );
+        let actual: Result<OneMembers, String> = MEMBERS_VALIDATORS
+            .deserialize(4, json!([1]))
+            .map_err(|error: TypeValidationError| error.to_string());
         assert_eq!(expected, actual);
     }
 

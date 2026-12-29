@@ -1818,6 +1818,7 @@ const SCENARIOS: &[&str] = &[
     "changed_before_validating",
     "denied_keys_beside_typed_keys",
     "root_dynamic_scope",
+    "types_inferred_without_type",
     "ignored_keywords",
     "vocabularies_not_evaluated",
     "schemas_below_an_unknown_keyword",
@@ -2560,6 +2561,67 @@ fn main() {
     assert_eq!(expected, actual);
 }
 "#;
+    (lib_rs, files, main_rs)
+}
+
+/// Schemas without `type` accept values of other types, which the Rust type inferred from their
+/// keywords refuses, a union as a struct and an array do.
+fn types_inferred_without_type(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "object",
+            r#"{"properties":{"p1":{"type":"string"}}}"#,
+            default_code_gen,
+        ),
+        (
+            "array",
+            r#"{"type":"object","properties":{"v":{"items":{"type":"string"}}}}"#,
+            default_code_gen,
+        ),
+        (
+            "any_of",
+            r#"{"properties":{"p1":{"type":"string"}},"anyOf":[{"required":["p3"]},{"type":"object","properties":{"leaf":{"type":"integer"}},"required":["leaf"]}]}"#,
+            default_code_gen,
+        ),
+        (
+            "nested",
+            r#"{"type":"object","properties":{"v":{"anyOf":[{"required":["w"]},{"anyOf":[{"required":["x"]},{"type":"array","items":{"anyOf":[{"required":["y"]},{"type":"array"},{"type":"integer"}]}}]}]}}}"#,
+            default_code_gen,
+        ),
+    ]);
+    let main_rs = r##"use serde_json::json;
+
+fn main() {
+    let expected: Vec<String> = [
+        r#"invalid type: string "s", expected struct Root"#,
+        r#"invalid type: string "s", expected a sequence"#,
+        r#"no variant of Root can hold this value, which its schema accepts: invalid type: string "s", expected struct RootP3"#,
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let actual: Vec<String> = vec![
+        compile_test::object::Root::try_from(json!("s")).unwrap_err().to_string(),
+        compile_test::array::Root::try_from(json!({"v": "s"})).unwrap_err().to_string(),
+        compile_test::any_of::Root::try_from(json!("s")).unwrap_err().to_string(),
+    ];
+    assert_eq!(expected, actual);
+
+    let expected: [bool; 3] = [true, true, false];
+    let actual: [bool; 3] = [json!({"p1": "a", "p3": 1}), json!({"leaf": 1}), json!({"p1": "a"})]
+        .map(|instance| compile_test::any_of::Root::try_from(instance).is_ok());
+    assert_eq!(expected, actual);
+
+    // The first branch that accepts an array is a struct, which cannot hold it; a later one can.
+    for instance in [json!({"v": []}), json!({"v": [1, [], {"y": 1}]}), json!({"v": {"x": 1}})] {
+        let tried = compile_test::nested::Root::try_from(instance.clone()).unwrap();
+        let read: compile_test::nested::Root = serde_json::from_str(&instance.to_string()).unwrap();
+        let expected: [serde_json::Value; 2] = [instance.clone(), instance];
+        let actual: [serde_json::Value; 2] =
+            [tried, read].map(|root| serde_json::to_value(&root).unwrap());
+        assert_eq!(expected, actual);
+    }
+}
+"##;
     (lib_rs, files, main_rs)
 }
 
@@ -6756,6 +6818,7 @@ fn main() {
         "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
         "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
         "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
+        "types_inferred_without_type" => types_inferred_without_type(default_code_gen),
         "schemas_below_an_unknown_keyword" => schemas_below_an_unknown_keyword(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };

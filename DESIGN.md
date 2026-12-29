@@ -1364,7 +1364,8 @@ General rules for every applicator: the validator compiles each subschema once a
 (see [Validator](#validator)); codegen builds one type per *conjunction* of schemas (see
 [Codegen intermediate representation](#codegen-intermediate-representation)). A keyword codegen does not
 model adds no shape: the type accepts a superset of the valid instances, never rejects a valid one, and
-[Self-validating types](#self-validating-types) enforce the rest.
+[Self-validating types](#self-validating-types) enforce the rest. The one exception is a schema without `type`,
+whose type is inferred from its keywords (see [type](#type)).
 
 #### allOf
 
@@ -1765,6 +1766,14 @@ Spec: [2020-12 validation §6.1.1](https://json-schema.org/draft/2020-12/draft-b
     `integer`). Without `type` it is inferred from the keywords present (object, array, string or number
     keywords; a lone `format` means string); with no type information at all the type is
     `serde_json::Value`.
+  - **Inferring the type is narrower than the schema, on purpose.** `{"properties": {...}}` accepts `"s"`: the
+    object keywords ask nothing of a string. Its struct refuses it, as the `Vec` of a lone `items` does, and as
+    every variant of a union does whose branches or siblings have only object keywords
+    (`{"properties": {...}, "anyOf": [{"required": ["p"]}, ...]}`). Authors leave `type` out of schemas they mean
+    for objects all the time, and the exact type would be `serde_json::Value` for each of them, or a union with a
+    variant for "anything else" at every such place. The value is refused with an error that names the Rust type
+    (`invalid type: string "s", expected struct Root`), not as invalid, and `validate` still accepts it. Writing
+    the other types in `type` gives a type that holds them.
   - `[T, "null"]` (either order) is nullable: `Option<T>`.
   - Two or more non-null types are an untagged union with one variant per type, integer before number.
   - `[]`, or an empty intersection, is an enum with no variants (no value is valid).
@@ -3699,7 +3708,8 @@ the competitor survey: `research/synthesis.md` §12–§18.
   unconditionally, so a key only `then` or `else` defines, the unnamed keys under several `patternProperties`,
   and the elements after a 2020-12 `prefixItems` take a wider type (see [Applicators](#applicators)). What the
   wider type does not check, a self-validating parent does. It follows that a child is valid whenever its parent
-  is, which [trusted deserialization](#self-validating-types) relies on.
+  is, which [trusted deserialization](#self-validating-types) relies on. An [inferred type](#type) is the exception
+  at every level alike: a value it cannot hold is refused, never read wrongly.
 
 #### Unions that lead back to each other
 
@@ -4129,7 +4139,9 @@ from it.
   `{"leaf": 1, "p2": "s", "p3": "s"}` is a valid `D1`, but two variants of a `oneOf` inside it match. So the variants
   only choose how the value is read: when they disagree with the union's own schema, or the value was already
   accepted as part of its parent, the first variant that matches and reads is taken, else the first that reads. The
-  validator's verdict is the only one that refuses a value.
+  validator's verdict is the only one that refuses a value, unless no variant can hold it because its type was
+  [inferred](#type): the error then says so and gives the first matching variant's own error, since the schema has
+  nothing to report.
 - **On a loop, a target starts where the value enters.** On an in-place loop the
   [loop guard](#recursion-and-in-place-loops) cuts at a schema that depends on where evaluation starts, so starting
   elsewhere can reject a valid value. A type that is one definition's conjunction validates at that definition: `Cat`,
@@ -4188,8 +4200,11 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
   entry; choices are pushed, sorted once and binary-searched.
 - **Borrowing copies each string** (moving is free), small next to the evaluation saved. An instance with no
   recorded choice is still moved.
-- **A recorded variant that does not read is an error**, where the buffered path would try the next matching
-  variant. They differ only when a generated type rejects a schema-valid instance, which is a codegen bug anyway.
+- **A recorded variant that cannot hold the value gives way to the next one.** The first branch that accepts a
+  value may be one whose type is narrower than its schema (`{"required": ["a"]}` accepts an array and is a
+  struct), so an `anyOf` then reads the next matching variant, as the buffered path does. Only a mismatch at the
+  value itself counts, noted by the borrowing deserializer when a type refuses the value before it reads any of
+  it: trying the next variant after an error further down would read a deep value once per variant at every level.
 
 #### Changing what a generated type reads
 
