@@ -4156,6 +4156,14 @@ from it.
   matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
   union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
   has the validator's verdict.
+- **A plain read of a type inside another resource does not refuse what only the outer scope can judge.**
+  `serde_json::from_str` of a struct reads its fields on their own, where a `$dynamicRef` below a union or a constrained
+  newtype [resolves](#dynamic-references) without the resources around the struct. So a union is first
+  validated as a whole, and its variants are read by the choices recorded there; when it or a newtype refuses the value
+  and a resource that leads to it redirects one of its references, the value is read by its shape. This makes the plain
+  read lenient there, as it is for the struct around it: refusing a valid value is worse than leaving an invalid one to
+  `TryFrom`, which validates in the full scope. Whether a type is redirected is found once per type, when it first
+  refuses a value, and a schema without dynamic references skips all of this.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
@@ -4189,17 +4197,16 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 
 - **Objects and arrays only.** Scalar unions are decided by JSON type, and their variant order (integers before
   numbers) is not their branch order.
-- **No dynamic scope.** With `$dynamicRef` / `$recursiveRef`, the same union at the same value can decide
-  differently in different scopes, so nothing is recorded. Limit: such a union then tries its variants each from
-  its own resource, so where an outer resource redirects a dynamic reference inside a variant, deserializing can
-  reject a value the schema accepts. An entry point never accepts one the schema rejects: it validates the
-  whole value first.
+- **In the dynamic scope of the entry point.** With `$dynamicRef` / `$recursiveRef`, a union below another resource can
+  decide otherwise there than on its own. The recorded choice is the one made inside the value being read, which is
+  the one that counts.
 - **Any recorded choice is true.** It is the union's own verdict at that value wherever it was evaluated (inside a
   failing branch, `not`, `if`).
-- **A union that chose differently at the same value records nothing.** Only an
+- **A union that chose differently at the same value records nothing.** An
   [in-place loop](#recursion-and-in-place-loops) evaluates a union again inside itself at the same value, and the
   guard that cuts the loop makes the inner verdict depend on the depth, which the key cannot tell. Reading either
-  choice back can lead into the loop, so that union takes the buffered path.
+  choice back can lead into the loop, so that union takes the buffered path. So does one reached at the same value
+  through two dynamic scopes.
 - **Branch to variant by node.** A branch's compiled node (or a `$ref`-only branch's target) must be in exactly
   one variant's entries; otherwise the union takes the buffered path.
 - **Only schemas with unions record**; others validate and move the instance.

@@ -286,9 +286,10 @@ impl UnionChoices {
 
     /// Sorts the entries by key for [`UnionChoices::get`], keeping one entry per key whose
     /// entries all agree. A union that chose different branches at the same value was evaluated
-    /// again inside itself, through an in-place loop the loop guard cut: which branch it takes
-    /// depends on how deep it sits, which the key cannot tell, so it keeps none and its generated
-    /// type takes the buffered path (see `generated`, *In-place loops*).
+    /// again inside itself, through an in-place loop the loop guard cut (see `generated`,
+    /// *In-place loops*), or in two dynamic scopes: which branch it takes depends on where it was
+    /// reached from, which the key cannot tell, so it keeps none and its generated type takes the
+    /// buffered path.
     fn finish(&mut self) {
         self.0.sort_unstable();
         let mut kept: usize = 0;
@@ -1073,15 +1074,14 @@ impl CompiledSchema {
     }
 
     /// [`CompiledSchema::validate_at`], also giving the branch each `anyOf` / `oneOf` chose for
-    /// each value it was evaluated on. Nothing is recorded when a dynamic reference is in play:
-    /// the same union at the same value can then decide differently in different scopes.
+    /// each value it was evaluated on, in the dynamic scope it was evaluated in.
     pub(crate) fn validate_recording_at<I: Instance>(
         &self,
         nodes: &[NodeId],
         instance: &I,
     ) -> (ValidationResult, UnionChoices) {
         let mut cx: Context = Context {
-            choices: (!self.uses_dynamic_scope).then(UnionChoices::default),
+            choices: Some(UnionChoices::default()),
             ..self.context()
         };
         let mut valid: bool = true;

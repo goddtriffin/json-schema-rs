@@ -39,6 +39,17 @@
 //! variant that fails at the value itself is passed over ([`ValueRef`] tells): one that fails
 //! below it is the error, so no value is read once for each variant of every union around it.
 //!
+//! # Dynamic scope
+//!
+//! Below a `$dynamicRef` / `$recursiveRef` a schema's verdict can depend on the resources it was
+//! reached through. [`TypeValidators::deserialize`] validates and records in the scope of the type
+//! it reads, so every union below reads the branch it chose there. A plain read
+//! (`serde_json::from_str`) of a union validates it at the union, and so do the reads of its
+//! variants. When the union, or a constrained newtype, refuses the value but a resource that leads
+//! to it can redirect one of its references, the value may be valid inside the type being read,
+//! which only that type's validator knows. It is then read by its shape, as a plain read reads the
+//! structs around it.
+//!
 //! # In-place loops
 //!
 //! A union whose variant leads back to the union itself at the same value (`{"anyOf": [{"anyOf":
@@ -69,6 +80,7 @@ use super::compiled::LocatedEntries;
 use super::compiled::{CompiledEntries, Keyword, NodeId, Union};
 use super::eval::{UnionChoices, union_address};
 use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
+use super::recursion::depends_on_outer_scope;
 use super::value_ref::{
     UNION_TOKEN, UnionValue, ValueRef, note_misfit, take_misfit, take_union_value,
 };
@@ -457,6 +469,17 @@ impl<T: UnionVariants> UnionVisitor<'_, '_, T> {
     /// Reads a value without a recorded choice from any deserializer.
     fn read_buffered<'de, D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
         let value: Value = Value::deserialize(deserializer)?;
+        if let Some(read) = self.validators.read_in_scope(self.union, &value, |value| {
+            self.validators.deserialize_union(
+                value,
+                self.name,
+                self.kind,
+                self.union,
+                self.variants,
+            )
+        }) {
+            return read.map_err(D::Error::custom);
+        }
         self.validators
             .read_union(
                 self.kind,
@@ -513,6 +536,21 @@ impl<T: UnionVariants> InPlaceUnionVisitor<'_, '_, T> {
     ) -> Result<T, D::Error> {
         let union: (usize, &'static str) = self.union();
         let value: Value = Value::deserialize(deserializer)?;
+        if let Some(read) = self
+            .0
+            .validators
+            .read_in_scope(self.0.union, &value, |value| {
+                self.0.validators.deserialize_union_in_place(
+                    value,
+                    self.0.name,
+                    self.0.kind,
+                    self.0.union,
+                    self.0.variants,
+                )
+            })
+        {
+            return read.map_err(D::Error::custom);
+        }
         let read: usize = std::ptr::from_ref(&value).addr();
         let reading: Reading = Reading {
             union,
@@ -801,6 +839,8 @@ pub struct TypeValidators<'a> {
     types: &'a [&'a [&'a str]],
     mutations: Mutations,
     compiled: OnceLock<Compiled>,
+    /// Per type, whether it depends on the scope outside it, once asked.
+    outer_scope: OnceLock<Box<[OnceLock<bool>]>>,
 }
 
 impl fmt::Debug for TypeValidators<'_> {
@@ -836,6 +876,7 @@ impl<'a> TypeValidators<'a> {
                 apply_defaults: false,
             },
             compiled: OnceLock::new(),
+            outer_scope: OnceLock::new(),
         }
     }
 
@@ -1051,7 +1092,12 @@ impl<'a> TypeValidators<'a> {
         if trusted() {
             return Ok(value);
         }
-        self.validate_newtype(index, value)
+        let instance: Value = value.into_instance()?;
+        match self.validate(index, &instance) {
+            Err(TypeValidationError::Invalid(_)) if self.depends_on_outer_scope(index) => {}
+            result => result?,
+        }
+        T::from_instance(instance)
     }
 
     /// The `Deserialize` of a generated `anyOf` / `oneOf` union: reads the variant the
@@ -1236,6 +1282,48 @@ impl<'a> TypeValidators<'a> {
     ) -> bool {
         (value.is_null() && nullable.contains(&position))
             || schema.is_valid_at(&types[variants[position]], value)
+    }
+
+    /// The untrusted read of type `union` when the schemas track the dynamic scope, `None`
+    /// otherwise: validates `value` at the union, so that its variants are chosen in its scope and
+    /// not each in its own, then `read`s the union again, trusted. A refused value may still be
+    /// valid where the union is read (see the module docs, *Dynamic scope*).
+    fn read_in_scope<T>(
+        &self,
+        union: Option<usize>,
+        value: &Value,
+        read: impl FnOnce(ValueRef<'_>) -> Result<T, serde_json::Error>,
+    ) -> Option<Result<T, TypeValidationError>> {
+        let union: usize = union?;
+        let (schema, types) = self.compiled().ok()?;
+        if !schema.uses_dynamic_scope || trusted() {
+            return None;
+        }
+        let (result, choices) = schema.validate_recording_at(&types[union], value);
+        // The choices of a refused value were made in a scope that is not the value's.
+        let choices: UnionChoices = match result {
+            Ok(()) => choices,
+            Err(_) if self.depends_on_outer_scope(union) => UnionChoices::default(),
+            Err(errors) => return Some(Err(TypeValidationError::Invalid(errors))),
+        };
+        let read: Result<T, serde_json::Error> =
+            with_choices(choices, || read_trusted(|| read(ValueRef(value))));
+        Some(read.map_err(|error: serde_json::Error| match result {
+            Ok(()) => TypeValidationError::Json(error),
+            Err(errors) => TypeValidationError::Invalid(errors),
+        }))
+    }
+
+    /// Whether type `index` can accept another value inside another type than on its own (see the
+    /// module docs, *Dynamic scope*). Found once per type, at the first value it refuses.
+    fn depends_on_outer_scope(&self, index: usize) -> bool {
+        let Ok((schema, types)) = self.compiled() else {
+            return false;
+        };
+        let known: &[OnceLock<bool>] = self
+            .outer_scope
+            .get_or_init(|| types.iter().map(|_| OnceLock::new()).collect());
+        *known[index].get_or_init(|| depends_on_outer_scope(schema, &types[index]))
     }
 
     /// [`TypeValidators::deserialize_union`] on the buffered value.
