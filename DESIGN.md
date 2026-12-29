@@ -1441,6 +1441,8 @@ Spec: [2020-12 core §10.2.1.2](https://json-schema.org/draft/2020-12/draft-bhut
    [allOf](#allof)). A carried
    `type` the branch already implies is dropped, so `{"type": "object", "oneOf": [{"$ref": "#/$defs/A"}]}`
    reuses `A`.
+   A union the conjunction already answers is not distributed again (see
+   [unions that lead back](#unions-that-lead-back-to-each-other)).
 2. **String enums.** When every branch is a string `enum` / `const`, the union is one string enum of all the
    values: distinct strings never overlap, so this is exact for `oneOf` too. When two or more (not all)
    branches are, they share one string-enum variant; a self-validating union still validates each merged
@@ -3699,6 +3701,60 @@ the competitor survey: `research/synthesis.md` §12–§18.
   wider type does not check, a self-validating parent does. It follows that a child is valid whenever its parent
   is, which [trusted deserialization](#self-validating-types) relies on.
 
+#### Unions that lead back to each other
+
+A union's branch can lead back to the union at the same value: a base whose `oneOf` names children that are each
+an `allOf` of the base, or definitions whose `anyOf` name each other. Each step round such a loop adds a schema to
+the conjunction, so distributing every union gives a type for each *set* of schemas the loop can gather, 2^n for n
+of them. The builder finds the loops as the strongly connected components of the schemas applied in place through
+`$ref`, `allOf`, `anyOf` and `oneOf` (`type_graph/loops.rs`; a property, an item, `not`, `if` or `dependentSchemas`
+is not a step, since a union there shapes another type or none).
+
+**Rule.** The branches of a union with a branch that leads back to its owner are first read through the unions
+inside them: a branch on the loop that is only a union (besides a `type` and annotations), written in place or
+named by a `$ref`, stands for its own branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as
+`{"$ref": X}` is; left whole, the wrapper is a schema of its own that no conjunction holds, and every set of
+wrappers gets a type.
+
+The union is *answered* when one of these branches is in the conjunction, or the same union was distributed into it
+before. An answered union adds only the branches that add something to the type:
+
+- a branch that leaves the loop;
+- a branch on the loop through which a value can be valid without returning to a schema of the conjunction, and that
+  no union distributed before offered (that union has a variant for it);
+- when the conjunction holds no branch that leaves the loop yet, those by which the loop's other schemas leave it
+  (the schemas in the conjunction, and those with a way out). The last variant takes the values that leave there,
+  before a union further out is asked, and would leave their properties untyped.
+
+With none to add, the conjunction is one struct: a child holds the base's properties and its own. Otherwise the
+variants are those branches, then the conjunction without the union, which reads every value the others do not take.
+
+| Loop | Types |
+|------|-------|
+| a base and n children that name it | n + 1, and one per child definition when self-validating |
+| n definitions that each name all the others | one struct per pair, one union per definition |
+| the same, each reference inside a union with `null` | the same |
+| the same, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
+
+- **Sound for `anyOf` and `oneOf` alike.** A type may read more than its schema accepts, never less, and the verdict
+  is the validator's, which still applies the whole keyword (`oneOf`'s exactly one included). Leaving out a branch
+  only leaves out properties: a value that has them keeps them as unknown keys, as a value of two `anyOf` branches
+  keeps those of the branch not taken. The last variant also accepts what the others do, and branches read through a
+  union inside a `oneOf` can overlap, so such a union is written as an `anyOf`, and it has no discriminator tags;
+  the tags on the union that is distributed first are unaffected.
+- **Independent of order.** A union is answered by what the conjunction holds, and all unions of a conjunction are
+  decided at once, round by round. The branches kept stay in schema order, those of other schemas after them, then
+  what adds nothing: the conjunction without the union, or a branch that is the union's owner again.
+- **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown,
+  and a value that holds through several branches keeps the properties of the first variant that takes it, as in any
+  `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like any
+  other of the loop. The number of types stays exponential where the combinations are real: a loop with
+  exponentially many paths on which no schema names an earlier one, and definitions that name only later ones (no
+  loop). Every combination is then a set of typed properties that a value can have.
+- Rejected: `serde_json::Value` for a branch that leads back (small loops lose their typed variants); a limit on
+  the number of types; answering a union by any branch in the conjunction without a loop, which changes types that
+  are small and exact.
+
 #### Passes
 
 Run in this order, each for a reason the next one needs:
@@ -4060,6 +4116,27 @@ from it.
   Rejected: depth-counting re-entries to mirror the validator's path, which reads the same JSON as a deeper
   nesting of the same variants, and picks a variant the validator never chose; guarding every union, which costs
   union-heavy fixtures with no loop (k8s-deployment deserialize +13%).
+- **A union that answers itself is validated as a whole.** The last variant of an
+  [answered union](#unions-that-lead-back-to-each-other) is the conjunction without the union, so its target is the
+  union's own, which `deserialize_union` sees as the last variant's type being the union's. The value is validated
+  against it once (not when trusted), each other variant asks only whether its branch holds too, and the last one
+  reads whatever the others do not take.
+- **A union reads every value its schema accepts.** Each variant is asked alone, starting inside the loop, and there a
+  `oneOf` can give another verdict than from the union: its [loop guard](#recursion-and-in-place-loops) cuts at a
+  different schema. With `D0: oneOf [D3, D2]`, `D1: {p1, anyOf: [D0, D3]}`,
+  `D2: {p2 required, anyOf: [Leaf, D1]}` and
+  `D3: {p3 required, oneOf: [oneOf [D1, Leaf], D2, oneOf [D2, Leaf]]}`, the value
+  `{"leaf": 1, "p2": "s", "p3": "s"}` is a valid `D1`, but two variants of a `oneOf` inside it match. So the variants
+  only choose how the value is read: when they disagree with the union's own schema, or the value was already
+  accepted as part of its parent, the first variant that matches and reads is taken, else the first that reads. The
+  validator's verdict is the only one that refuses a value.
+- **On a loop, a target starts where the value enters.** On an in-place loop the
+  [loop guard](#recursion-and-in-place-loops) cuts at a schema that depends on where evaluation starts, so starting
+  elsewhere can reject a valid value. A type that is one definition's conjunction validates at that definition: `Cat`,
+  an `allOf` of `Pet` whose `oneOf` names `Cat`, starts at `Cat`; started at `Pet`, `Cat` would count as one more
+  matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
+  union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
+  has the validator's verdict.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
