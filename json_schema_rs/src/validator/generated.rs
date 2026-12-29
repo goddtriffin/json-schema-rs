@@ -168,6 +168,18 @@ fn trusted() -> bool {
     TRUSTED.with(Cell::get) > 0
 }
 
+/// Whether the schema of `union` accepted the value whose variants gave `error`: `Ok(true)` when
+/// it was asked and did, else the error.
+fn accept_mismatch(
+    union: Option<usize>,
+    error: TypeValidationError,
+) -> Result<bool, Option<TypeValidationError>> {
+    match error {
+        TypeValidationError::UnionMismatch { .. } if union.is_some() => Ok(true),
+        error => Err(Some(error)),
+    }
+}
+
 /// Runs `read` inside a trusted scope: the deserialization of a value that passed validation.
 fn read_trusted<R>(read: impl FnOnce() -> R) -> R {
     /// Leaves the scope when dropped, also when `read` panics.
@@ -887,12 +899,17 @@ impl<'a> TypeValidators<'a> {
     /// every value of the union that the others do not take. Such a union validates the value as
     /// type `union` once, unless it is trusted, and never asks the last variant's schema again.
     ///
+    /// A value the union accepts is always read. On a loop of unions, the variants, each asked
+    /// alone, can disagree with the union (a `oneOf` counts a branch differently when evaluation
+    /// starts inside it): when the union's schema accepts the value, or the value is trusted, the
+    /// first variant that matches and reads is taken, else the first that reads.
+    ///
     /// # Errors
     ///
     /// A `D::Error` made with [`de::Error::custom`](serde::de::Error::custom) from:
     /// - when the variants do not match as the keyword requires (none, or for `oneOf` more than
-    ///   one), the errors of validating the value as type `union` (the union's own schema, which
-    ///   reports why), or [`TypeValidationError::UnionMismatch`] when `union` is `None`;
+    ///   one) and type `union` (the union's own schema) rejects the value, its errors, or
+    ///   [`TypeValidationError::UnionMismatch`] when `union` is `None`;
     /// - [`TypeValidationError::Schema`] when the embedded schemas cannot be used;
     /// - `<value> does not deserialize into a <name> variant whose schema it satisfies` when
     ///   variants match but none deserializes.
@@ -1049,8 +1066,8 @@ impl<'a> TypeValidators<'a> {
             || schema.is_valid_at(&types[variants[position]], value)
     }
 
-    /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: variants match
-    /// but none reads.
+    /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: the value is
+    /// the union's but no variant reads it.
     fn read_union<T>(
         &self,
         kind: UnionMatch,
@@ -1060,27 +1077,30 @@ impl<'a> TypeValidators<'a> {
         value: &Value,
         read: impl Fn(usize, &Value) -> Result<T, serde_json::Error>,
     ) -> Result<T, Option<TypeValidationError>> {
-        if kind == UnionMatch::OneOf && !trusted() {
-            // Which variant is the one is only known once every variant is evaluated.
-            let candidates: Vec<usize> = self
-                .union_candidates(kind, union, variants, nullable, value)
-                .map_err(Some)?;
-            return candidates
-                .into_iter()
-                .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
-                .ok_or(None);
-        }
         let (schema, types) = self
             .compiled()
             .map_err(|error| Some(TypeValidationError::from(error)))?;
         // Of a union that answers itself, a value is any that satisfies the union, and the last
-        // variant reads those no other takes. A trusted value satisfied it where it was
-        // validated; on an in-place loop, asking again from here can give another verdict.
+        // variant reads those no other takes.
         let answers_itself: bool = union.is_some() && union == variants.last().copied();
-        if answers_itself && !trusted() {
+        // The value is known to satisfy the union: it did where it was validated, or does here.
+        let mut accepted: bool = trusted();
+        if !accepted && answers_itself {
             schema
                 .validate_at(&types[variants[variants.len() - 1]], value)
                 .map_err(|errors| Some(TypeValidationError::Invalid(errors)))?;
+            accepted = true;
+        } else if !accepted && kind == UnionMatch::OneOf {
+            // Which variant is the one is only known once every variant is evaluated.
+            match self.union_candidates(kind, union, variants, nullable, value) {
+                Ok(candidates) => {
+                    return candidates
+                        .into_iter()
+                        .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
+                        .ok_or(None);
+                }
+                Err(error) => accepted = accept_mismatch(union, error)?,
+            }
         }
         let mut matched: bool = false;
         for position in 0..variants.len() {
@@ -1092,15 +1112,21 @@ impl<'a> TypeValidators<'a> {
                 }
             }
         }
-        if matched {
-            return Err(None);
-        }
-        // No variant matched: explain why as the union's schema does.
-        Err(Some(
-            self.union_candidates(kind, union, variants, nullable, value)
+        if !matched && !accepted {
+            // Explain why as the union's schema does.
+            let error: TypeValidationError = self
+                .union_candidates(kind, union, variants, nullable, value)
                 .err()
-                .unwrap_or(TypeValidationError::UnionMismatch { kind, matched: 0 }),
-        ))
+                .unwrap_or(TypeValidationError::UnionMismatch { kind, matched: 0 });
+            accept_mismatch(union, error)?;
+        }
+        if !matched
+            && let Some(variant) = (0..variants.len())
+                .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
+        {
+            return Ok(variant);
+        }
+        Err(None)
     }
 
     /// For a generated `anyOf` / `oneOf` union: the positions in `variants` (type indexes) of
@@ -2544,6 +2570,34 @@ mod tests {
         let expected: Result<usize, String> = Ok(0);
         let actual: Result<usize, String> =
             read_trusted(|| union_position(UnionMatch::OneOf, &json!(1)));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_union_one_of_reads_a_value_its_own_schema_accepts_whatever_the_variants_say() {
+        // Two variants match, and the union's schema (`Any`) accepts the value.
+        let expected: Result<usize, String> = Ok(0);
+        let actual: Result<usize, String> = union_validators()
+            .deserialize_union::<_, Position>(
+                &json!(1),
+                "Number",
+                UnionMatch::OneOf,
+                Some(0),
+                &[2, 3, 4],
+            )
+            .map(|Position(position)| position)
+            .map_err(|error: serde_json::Error| error.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_union_reads_a_trusted_value_no_variant_matches_as_the_first_that_reads() {
+        let expected: Result<NotFirst, String> = Ok(NotFirst(1));
+        let actual: Result<NotFirst, String> = read_trusted(|| {
+            union_validators()
+                .deserialize_union(&json!(1), "Number", UnionMatch::AnyOf, Some(0), &[4, 4])
+                .map_err(|error: serde_json::Error| error.to_string())
+        });
         assert_eq!(expected, actual);
     }
 

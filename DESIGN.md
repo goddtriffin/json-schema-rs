@@ -4108,14 +4108,22 @@ from it.
   union's own, which `deserialize_union` sees as the last variant's type being the union's. The value is validated
   against it once (not when trusted), each other variant asks only whether its branch holds too, and the last one
   reads whatever the others do not take.
+- **A union reads every value its schema accepts.** Each variant is asked alone, starting inside the loop, and there a
+  `oneOf` can give another verdict than from the union: its [loop guard](#recursion-and-in-place-loops) cuts at a
+  different schema. With `D0: oneOf [D3, D2]`, `D1: {p1, anyOf: [D0, D3]}`,
+  `D2: {p2 required, anyOf: [Leaf, D1]}` and
+  `D3: {p3 required, oneOf: [oneOf [D1, Leaf], D2, oneOf [D2, Leaf]]}`, the value
+  `{"leaf": 1, "p2": "s", "p3": "s"}` is a valid `D1`, but two variants of a `oneOf` inside it match. So the variants
+  only choose how the value is read: when they disagree with the union's own schema, or the value was already
+  accepted as part of its parent, the first variant that matches and reads is taken, else the first that reads. The
+  validator's verdict is the only one that refuses a value.
 - **On a loop, a target starts where the value enters.** On an in-place loop the
   [loop guard](#recursion-and-in-place-loops) cuts at a schema that depends on where evaluation starts, so starting
   elsewhere can reject a valid value. A type that is one definition's conjunction validates at that definition: `Cat`,
   an `allOf` of `Pet` whose `oneOf` names `Cat`, starts at `Cat`; started at `Pet`, `Cat` would count as one more
-  matching branch. As a variant of another union, the target instead leaves out the schemas that are in the
-  conjunction only because the loop passed them. A field read by plain `Deserialize` can still differ from the whole
-  document's verdict there: a union that names itself (`oneOf: [itself, true]`) counts itself once more when
-  evaluation starts at it. `TryFrom` has the validator's verdict.
+  matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
+  union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
+  has the validator's verdict.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
