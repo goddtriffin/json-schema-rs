@@ -308,16 +308,31 @@ pub(crate) const DISPLAY_LIMIT: usize = 128;
 /// [`DISPLAY_LIMIT`] characters and marked with `...` when cut. Reads only what it writes, so
 /// the cost is bounded whatever the size of `instance`; iterative, so a deep instance cannot
 /// overflow the stack.
+#[cfg(test)]
 pub(crate) fn display_value<I: Instance>(instance: &I) -> String {
-    let mut out: Bounded = Bounded {
-        // Room for the limit and the `...`, in one allocation unless the text is not ASCII.
-        text: String::with_capacity(DISPLAY_LIMIT + 3),
+    let mut out: String = String::new();
+    push_display_value(instance, &mut out);
+    out
+}
+
+/// Appends `instance` to `out` as [`display_value`] writes it.
+pub(crate) fn push_display_value<I: Instance>(instance: &I, out: &mut String) {
+    let mut bounded: Bounded = Bounded {
+        text: std::mem::take(out),
         left: DISPLAY_LIMIT,
     };
-    if write_value(instance, &mut out).is_err() {
-        out.text.push_str("...");
+    if write_value(instance, &mut bounded).is_err() {
+        bounded.text.push_str("...");
     }
-    out.text
+    *out = bounded.text;
+}
+
+/// About how many bytes [`push_display_value`] appends for `instance`, without visiting it.
+pub(super) fn display_len<I: Instance>(instance: &I) -> usize {
+    match instance.view() {
+        InstanceRef::String(s) => (s.len() + 2).min(DISPLAY_LIMIT + 3),
+        _ => 8,
+    }
 }
 
 /// Text that takes at most `left` more characters; writing past that fails.

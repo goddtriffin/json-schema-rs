@@ -1,7 +1,7 @@
 //! The most relevant error of a failed validation ([`best_match`]).
 
-use super::{ValidationError, ValidationErrorKind};
-use crate::json_pointer::JsonPointer;
+use super::ValidationError;
+use super::packed::{KindTest, Paths};
 use std::cmp::{Ordering, Reverse};
 
 /// The one error of `errors` most likely to say what is wrong with the instance, for a CLI or an
@@ -53,7 +53,7 @@ use std::cmp::{Ordering, Reverse};
 pub fn best_match(errors: &[ValidationError]) -> Option<&ValidationError> {
     let mut best: &ValidationError = most_relevant(errors)?;
     // One step per nested `anyOf` / `oneOf`: bounded by the errors' own nesting.
-    while let ValidationErrorKind::NoSubschemaMatched { causes, .. } = &best.kind {
+    while let Some(causes) = best.causes() {
         let Some(branch) = closest_branch(best, causes) else {
             break;
         };
@@ -70,12 +70,8 @@ pub fn best_match(errors: &[ValidationError]) -> Option<&ValidationError> {
 fn most_relevant(errors: &[ValidationError]) -> Option<&ValidationError> {
     let key = |error: &ValidationError| -> (Reverse<usize>, bool) {
         (
-            Reverse(error.instance_location.len()),
-            !matches!(
-                error.kind,
-                ValidationErrorKind::NoSubschemaMatched { .. }
-                    | ValidationErrorKind::MultipleSubschemasMatched { .. }
-            ),
+            Reverse(error.paths().instance.as_slice().len()),
+            !error.is_combinator(),
         )
     };
     let mut iter = errors.iter();
@@ -97,29 +93,51 @@ fn closest_branch<'e>(
     combinator: &ValidationError,
     causes: &'e [ValidationError],
 ) -> Option<&'e [ValidationError]> {
-    // A cause's keyword location continues the combinator's with its branch index, and the
-    // causes come in branch order, so each branch is one run.
-    let index_at: usize = combinator.keyword_location.len();
+    let at: Paths<'_> = combinator.paths();
+    let index_at: usize = at.schema.as_slice().len();
     let mut best: Option<(&'e [ValidationError], BranchRank)> = None;
     let mut tied: bool = false;
-    let mut start: usize = 0;
-    while start < causes.len() {
-        let index: Option<&str> = causes[start].keyword_location.segment_at(index_at);
-        let len: usize = causes[start..]
-            .iter()
-            .take_while(|cause| cause.keyword_location.segment_at(index_at) == index)
-            .count();
-        let branch: &'e [ValidationError] = &causes[start..start + len];
-        start += len;
-        let rank: BranchRank = BranchRank::of(branch, &combinator.instance_location);
-        match best.as_ref().map(|(_, best_rank)| rank.cmp(best_rank)) {
-            None | Some(Ordering::Greater) => {
-                best = Some((branch, rank));
-                tied = false;
-            }
-            Some(Ordering::Equal) => tied = true,
-            Some(Ordering::Less) => {}
+    let mut close = |branch: &'e [ValidationError], rank: BranchRank| match best
+        .as_ref()
+        .map(|(_, best_rank)| rank.cmp(best_rank))
+    {
+        None | Some(Ordering::Greater) => {
+            best = Some((branch, rank));
+            tied = false;
         }
+        Some(Ordering::Equal) => tied = true,
+        Some(Ordering::Less) => {}
+    };
+    // A cause's keyword location continues the combinator's with its branch index, and the
+    // causes come in branch order, so each branch is one run.
+    let mut start: usize = 0;
+    let mut open: Option<(Option<&str>, BranchRank)> = None;
+    for (i, cause) in causes.iter().enumerate() {
+        let paths: Paths<'e> = cause.paths();
+        let index: Option<&'e str> = paths.schema.as_slice().iter().rev().nth(index_at).copied();
+        let same_kind: bool = !rejects_kind(cause, &paths, &at);
+        let depth: usize = paths.instance.as_slice().len();
+        match &mut open {
+            Some((open_index, rank)) if *open_index == index => {
+                rank.same_kind &= same_kind;
+                rank.depth = rank.depth.max(depth);
+                rank.count.0 += 1;
+            }
+            _ => {
+                let rank: BranchRank = BranchRank {
+                    same_kind,
+                    depth,
+                    count: Reverse(1),
+                };
+                if let Some((_, closed)) = open.replace((index, rank)) {
+                    close(&causes[start..i], closed);
+                }
+                start = i;
+            }
+        }
+    }
+    if let Some((_, rank)) = open {
+        close(&causes[start..], rank);
     }
     if tied {
         None
@@ -139,44 +157,17 @@ struct BranchRank {
     count: Reverse<usize>,
 }
 
-impl BranchRank {
-    /// The rank of `branch`, the errors of one branch of a combinator evaluated at `at`.
-    fn of(branch: &[ValidationError], at: &JsonPointer) -> BranchRank {
-        BranchRank {
-            same_kind: !branch.iter().any(|error| rejects_kind(error, at)),
-            depth: branch
-                .iter()
-                .map(|error| error.instance_location.len())
-                .max()
-                .unwrap_or(0),
-            count: Reverse(branch.len()),
-        }
-    }
-}
-
-/// Whether `error`, in a branch of a combinator evaluated at `at`, says the instance is not the
-/// kind of value the branch describes: the value's type rejected, the schema `false`, or a tag
-/// (a `const` or a single-value `enum`) failing on the value or on one of its members.
-fn rejects_kind(error: &ValidationError, at: &JsonPointer) -> bool {
-    let location: &JsonPointer = &error.instance_location;
-    match &error.kind {
-        ValidationErrorKind::ExpectedObject { .. }
-        | ValidationErrorKind::ExpectedString { .. }
-        | ValidationErrorKind::ExpectedInteger { .. }
-        | ValidationErrorKind::ExpectedNumber { .. }
-        | ValidationErrorKind::ExpectedArray { .. }
-        | ValidationErrorKind::ExpectedBoolean { .. }
-        | ValidationErrorKind::ExpectedNull { .. }
-        | ValidationErrorKind::ExpectedType { .. }
-        | ValidationErrorKind::FalseSchema => location == at,
-        ValidationErrorKind::NotInEnum { allowed, .. } if allowed.len() != 1 => false,
-        ValidationErrorKind::NotConst { .. } | ValidationErrorKind::NotInEnum { .. } => {
-            location == at
-                || (location.len() == at.len() + 1
-                    && location.segments().take(at.len()).eq(at.segments()))
-        }
-        _ => false,
-    }
+/// Whether `error` at `paths`, in a branch of a combinator evaluated at `at`, says the instance is
+/// not the kind of value the branch describes: the value's type rejected, the schema `false`, or
+/// a tag (a `const` or a single-value `enum`) failing on the value or on one of its members.
+fn rejects_kind(error: &ValidationError, paths: &Paths<'_>, at: &Paths<'_>) -> bool {
+    let below: usize = match error.kind_test() {
+        KindTest::None => return false,
+        KindTest::Type => 0,
+        KindTest::Tag => 1,
+    };
+    let (location, at): (&[&str], &[&str]) = (paths.instance.as_slice(), at.instance.as_slice());
+    location.len() <= at.len() + below && location.ends_with(at)
 }
 
 #[cfg(test)]
@@ -206,7 +197,7 @@ mod tests {
     }
 
     fn described(error: Option<&ValidationError>) -> Option<String> {
-        error.map(|error| format!("{} {}", error.keyword_location, error))
+        error.map(|error| format!("{} {}", error.keyword_location(), error))
     }
 
     fn ptr(pointer: &str) -> JsonPointer {

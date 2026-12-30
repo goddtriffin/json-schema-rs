@@ -37,7 +37,7 @@ fn without_keyword_locations(outcome: &Outcome) -> Result<&Value, Vec<String>> {
     outcome.as_ref().map_err(|errors| {
         let mut problems: Vec<String> = errors
             .iter()
-            .map(|error| format!("{} {:?}", error.instance_location, error.kind))
+            .map(|error| format!("{} {:?}", error.instance_location(), error.kind()))
             .collect();
         problems.sort();
         problems.dedup();

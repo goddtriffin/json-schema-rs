@@ -4820,7 +4820,7 @@ fn array_leaf_matches_general_path_at_the_depth_limit() {
             ValidationErrorKind::DepthLimitExceeded { limit: DEPTH_LIMIT };
         result
             .as_ref()
-            .is_err_and(|errors| errors.iter().any(|error| error.kind == depth))
+            .is_err_and(|errors| errors.iter().any(|error| *error.kind() == depth))
     };
     let lists: [Value; 3] = [json!([1]), json!([]), json!(["x"])];
     for root in ["a", "b"] {
@@ -5091,7 +5091,7 @@ fn shared_enum_list_reports_each_schema_alike() {
 fn allowed_lists(errors: &[ValidationError]) -> Vec<*const String> {
     errors
         .iter()
-        .filter_map(|error| match &error.kind {
+        .filter_map(|error| match error.kind() {
             ValidationErrorKind::NotInEnum { allowed, .. } => Some(allowed.as_ptr()),
             _ => None,
         })
@@ -5169,7 +5169,7 @@ fn different_enum_lists_keep_separate_allowed_lists() {
 fn const_strings(errors: &[ValidationError]) -> Vec<*const u8> {
     errors
         .iter()
-        .filter_map(|error| match &error.kind {
+        .filter_map(|error| match error.kind() {
             ValidationErrorKind::NotConst { expected, .. } => Some(expected.as_ptr()),
             _ => None,
         })
@@ -5238,7 +5238,7 @@ fn const_errors_share_one_expected_string_in_every_draft() {
             pointers,
             errors
                 .iter()
-                .filter_map(|error| match &error.kind {
+                .filter_map(|error| match error.kind() {
                     ValidationErrorKind::NotConst { expected, .. } => Some(&**expected),
                     _ => None,
                 })
@@ -5259,7 +5259,7 @@ fn const_errors_under_a_failing_any_of_share_one_expected_string() {
         .expect_err("no item is a string");
     let actual: Vec<*const u8> = errors
         .iter()
-        .flat_map(|error| match &error.kind {
+        .flat_map(|error| match error.kind() {
             ValidationErrorKind::NoSubschemaMatched { causes, .. } => const_strings(causes),
             _ => Vec::new(),
         })
@@ -5302,7 +5302,7 @@ fn const_error_reports_the_serialized_value() {
 fn pattern_strings(errors: &[ValidationError]) -> Vec<*const u8> {
     errors
         .iter()
-        .filter_map(|error| match &error.kind {
+        .filter_map(|error| match error.kind() {
             ValidationErrorKind::PatternMismatch { pattern, .. } => Some(pattern.as_ptr()),
             _ => None,
         })

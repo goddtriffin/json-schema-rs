@@ -42,6 +42,11 @@ fn needs_escape(segment: &str) -> bool {
     segment.bytes().any(|b| b == b'~' || b == b'/')
 }
 
+/// How many characters of `segment` RFC 6901 escapes: each takes one byte more encoded.
+fn count_escaped(segment: &str) -> usize {
+    segment.bytes().filter(|b| matches!(b, b'~' | b'/')).count()
+}
+
 /// Appends one segment to `out`, encoded for RFC 6901: `~` → `~0`, `/` → `~1`.
 fn encode_segment(segment: &str, out: &mut String) {
     if !needs_escape(segment) {
@@ -190,20 +195,52 @@ pub(crate) fn decode_token(token: &str) -> Result<String, JsonPointerError> {
 
 /// A JSON Pointer (RFC 6901): identifies a value within a JSON document.
 ///
-/// Stored as one buffer, the encoded pointer string followed (only when some segment needs
-/// escaping, `~` or `/`) by the decoded segments one after another, and where each segment
-/// ends. Two allocations whatever the depth. Root has zero segments.
+/// Stored as its RFC 6901 string, split at each `/` when segments are read, so a pointer is one
+/// allocation whatever its depth (none for the root), and [`len`](Self::len) and
+/// [`segment_at`](Self::segment_at) take time linear in its length: to visit every segment, use
+/// [`segments`](Self::segments).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonPointer {
-    /// The RFC 6901 string ("" or "/seg1/seg2/..."), then the decoded segments when they differ
-    /// from the encoded ones.
+    /// The RFC 6901 string ("" or "/seg1/seg2/..."), then the decoded form of each segment that
+    /// holds an escape, one after another.
     buffer: String,
     /// The length of the RFC 6901 string at the start of `buffer`.
     encoded_len: usize,
-    /// Where each segment ends in `buffer`: in the decoded part when there is one, else in the
-    /// encoded string (each segment there starts one byte after the previous end, past its
-    /// `/`). Empty = root.
-    ends: Box<[usize]>,
+}
+
+/// The decoded segments of a [`JsonPointer`].
+#[derive(Clone)]
+struct Segments<'a> {
+    /// The RFC 6901 string from the next segment's `/` on.
+    encoded: &'a str,
+    /// The decoded forms of the escaped segments in `encoded`.
+    decoded: &'a str,
+}
+
+impl<'a> Iterator for Segments<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let rest: &'a str = self.encoded.get(1..)?;
+        let end: usize = rest.bytes().position(|b| b == b'/').unwrap_or(rest.len());
+        let token: &'a str;
+        (token, self.encoded) = rest.split_at(end);
+        if self.decoded.is_empty() {
+            return Some(token);
+        }
+        let escapes: usize = count_escapes(token);
+        if escapes == 0 {
+            return Some(token);
+        }
+        let segment: &'a str;
+        (segment, self.decoded) = self.decoded.split_at(token.len() - escapes);
+        Some(segment)
+    }
+}
+
+/// How many escapes (`~0`, `~1`) `token` holds: each is one byte longer than what it stands for.
+fn count_escapes(token: &str) -> usize {
+    token.bytes().filter(|b| *b == b'~').count()
 }
 
 impl JsonPointer {
@@ -213,14 +250,12 @@ impl JsonPointer {
         Self {
             buffer: String::new(),
             encoded_len: 0,
-            ends: Box::new([]),
         }
     }
 
-    /// Whether the decoded segments are kept apart, after the encoded string.
-    fn has_decoded(&self) -> bool {
-        // An escaped segment holds `~` or `/`, so the decoded part is never empty.
-        self.buffer.len() > self.encoded_len
+    /// The decoded forms of the segments that hold an escape.
+    fn decoded(&self) -> &str {
+        &self.buffer[self.encoded_len..]
     }
 
     /// The pointer of `segments` (decoded).
@@ -230,127 +265,141 @@ impl JsonPointer {
         I::IntoIter: Clone,
     {
         let segments = segments.into_iter();
-        let (count, bytes, escaped): (usize, usize, bool) =
-            segments
-                .clone()
-                .fold((0, 0, false), |(count, bytes, escaped), segment| {
-                    (
-                        count + 1,
-                        bytes + segment.len(),
-                        escaped || needs_escape(segment),
-                    )
-                });
-        let mut buffer: String = String::with_capacity(if escaped {
-            2 * bytes + 2 * count
-        } else {
-            bytes + count
-        });
-        let mut ends: Vec<usize> = Vec::with_capacity(count);
+        let mut bytes: usize = 0;
+        let mut any_escape: bool = false;
+        for segment in segments.clone() {
+            bytes += 1 + segment.len();
+            let escapes: usize = count_escaped(segment);
+            if escapes > 0 {
+                any_escape = true;
+                bytes += escapes + segment.len();
+            }
+        }
+        let mut buffer: String = String::with_capacity(bytes);
         for segment in segments.clone() {
             buffer.push('/');
-            encode_segment(segment, &mut buffer);
-            if !escaped {
-                ends.push(buffer.len());
+            if any_escape {
+                encode_segment(segment, &mut buffer);
+            } else {
+                buffer.push_str(segment);
             }
         }
         let encoded_len: usize = buffer.len();
-        if escaped {
-            for segment in segments {
-                buffer.push_str(segment);
-                ends.push(buffer.len());
-            }
+        if any_escape {
+            buffer.extend(segments.filter(|segment| needs_escape(segment)));
         }
         Self {
             buffer,
             encoded_len,
-            ends: ends.into_boxed_slice(),
         }
-    }
-
-    /// Appends `segment` (decoded) in place.
-    fn push_segment(&mut self, segment: &str) {
-        if !self.has_decoded() && !needs_escape(segment) {
-            self.buffer.push('/');
-            encode_segment(segment, &mut self.buffer);
-            self.encoded_len = self.buffer.len();
-            let mut ends: Vec<usize> = std::mem::take(&mut self.ends).into_vec();
-            ends.push(self.encoded_len);
-            self.ends = ends.into_boxed_slice();
-            return;
-        }
-        let segments: Vec<&str> = self.segments().chain(std::iter::once(segment)).collect();
-        *self = Self::from_segments(segments);
     }
 
     /// Returns a new pointer with `segment` (decoded) appended.
     #[must_use]
     pub fn push(&self, segment: &str) -> Self {
-        let mut pointer: JsonPointer = self.clone();
-        pointer.push_segment(segment);
-        pointer
+        let escapes: usize = count_escaped(segment);
+        let mut bytes: usize = self.buffer.len() + 1 + segment.len();
+        if escapes > 0 {
+            bytes += escapes + segment.len();
+        }
+        let mut buffer: String = String::with_capacity(bytes);
+        buffer.push_str(self.as_str());
+        buffer.push('/');
+        encode_segment(segment, &mut buffer);
+        let encoded_len: usize = buffer.len();
+        buffer.push_str(self.decoded());
+        if escapes > 0 {
+            buffer.push_str(segment);
+        }
+        Self {
+            buffer,
+            encoded_len,
+        }
     }
 
     /// Returns a new pointer with the last segment removed. Root unchanged.
     #[must_use]
     pub fn pop(&self) -> Self {
-        self.truncate(self.len().saturating_sub(1))
+        self.start(self.as_str().rfind('/').unwrap_or(0))
     }
 
     /// Returns a new pointer with only the first `len` segments (unchanged when it has no more).
     #[must_use]
     pub fn truncate(&self, len: usize) -> Self {
-        if len >= self.len() {
-            return self.clone();
-        }
-        let segments: Vec<&str> = self.segments().take(len).collect();
-        Self::from_segments(segments)
+        self.start(self.prefix(len).len())
     }
 
-    /// Number of segments (0 for root).
+    /// The pointer of the segments in the first `encoded_len` bytes of the RFC 6901 string.
+    fn start(&self, encoded_len: usize) -> Self {
+        let (kept, removed): (&str, &str) = self.as_str().split_at(encoded_len);
+        let removed: usize = Segments {
+            encoded: removed,
+            decoded: "",
+        }
+        .map(|token: &str| match count_escapes(token) {
+            0 => 0,
+            escapes => token.len() - escapes,
+        })
+        .sum();
+        let decoded: &str = self.decoded();
+        Self {
+            buffer: [kept, &decoded[..decoded.len() - removed]].concat(),
+            encoded_len,
+        }
+    }
+
+    /// The RFC 6901 string of the first `len` segments (of all when it has no more).
+    pub(crate) fn prefix(&self, len: usize) -> &str {
+        let encoded: &str = self.as_str();
+        let end: usize = encoded
+            .match_indices('/')
+            .nth(len)
+            .map_or(encoded.len(), |(at, _)| at);
+        &encoded[..end]
+    }
+
+    /// Number of segments (0 for root). Linear in the pointer's length.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.as_str().bytes().filter(|b| *b == b'/').count()
     }
 
     /// Returns true if this pointer has no segments (root).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.encoded_len == 0
     }
 
     /// Returns an iterator over the decoded segments.
     pub fn segments(&self) -> impl Iterator<Item = &str> + Clone {
-        (0..self.ends.len()).map(|i| self.segment(i))
-    }
-
-    /// The segment at `index`, which is in bounds.
-    fn segment(&self, index: usize) -> &str {
-        if self.has_decoded() {
-            let start: usize = if index == 0 {
-                self.encoded_len
-            } else {
-                self.ends[index - 1]
-            };
-            &self.buffer[start..self.ends[index]]
-        } else {
-            let previous: usize = if index == 0 { 0 } else { self.ends[index - 1] };
-            // Past the segment's `/`.
-            &self.buffer[previous + 1..self.ends[index]]
+        Segments {
+            encoded: self.as_str(),
+            decoded: self.decoded(),
         }
     }
 
-    /// Returns the segment at `index`, or `None` if out of bounds.
+    /// Returns the segment at `index`, or `None` if out of bounds. Linear in the pointer's length.
     #[must_use]
     pub fn segment_at(&self, index: usize) -> Option<&str> {
-        (index < self.len()).then(|| self.segment(index))
+        self.segments().nth(index)
+    }
+
+    /// Returns the last segment, or `None` for the root. It costs that segment's length, not the
+    /// pointer's.
+    #[must_use]
+    pub fn last_segment(&self) -> Option<&str> {
+        let (_, token): (&str, &str) = self.as_str().rsplit_once('/')?;
+        let escapes: usize = count_escapes(token);
+        if escapes == 0 {
+            return Some(token);
+        }
+        // The last segment's decoded form ends the buffer.
+        Some(&self.buffer[self.buffer.len() - (token.len() - escapes)..])
     }
 
     /// Returns a new pointer with the segment at `index` removed (unchanged when out of bounds).
     #[must_use]
     pub fn remove(&self, index: usize) -> Self {
-        if index >= self.len() {
-            return self.clone();
-        }
         let segments: Vec<&str> = self
             .segments()
             .enumerate()
@@ -387,28 +436,30 @@ impl fmt::Display for JsonPointer {
 
 /// Parses a pointer string: empty is the root; otherwise it starts with `/`, and each token after
 /// a `/` is decoded.
-fn try_parse(s: &str) -> Result<JsonPointer, JsonPointerError> {
-    if s.is_empty() {
-        return Ok(JsonPointer::root());
-    }
-    if !s.starts_with('/') {
+fn try_parse(mut s: String) -> Result<JsonPointer, JsonPointerError> {
+    let encoded_len: usize = s.len();
+    if !s.is_empty() && !s.starts_with('/') {
         return Err(JsonPointerError::MissingLeadingSlash);
     }
-    let segments: Vec<String> = s
-        .split('/')
-        .skip(1)
-        .map(decode_token)
-        .collect::<Result<_, _>>()?;
-    Ok(JsonPointer::from_segments(
-        segments.iter().map(String::as_str),
-    ))
+    if s.contains('~') {
+        let decoded: Vec<String> = s
+            .split('/')
+            .filter(|token| token.contains('~'))
+            .map(decode_token)
+            .collect::<Result<_, _>>()?;
+        s.extend(decoded);
+    }
+    Ok(JsonPointer {
+        buffer: s,
+        encoded_len,
+    })
 }
 
 impl TryFrom<&str> for JsonPointer {
     type Error = JsonPointerError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        try_parse(s)
+        try_parse(s.to_string())
     }
 }
 
@@ -416,7 +467,7 @@ impl TryFrom<String> for JsonPointer {
     type Error = JsonPointerError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        try_parse(&s)
+        try_parse(s)
     }
 }
 
@@ -425,7 +476,7 @@ impl TryFrom<&[u8]> for JsonPointer {
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let s = std::str::from_utf8(bytes).map_err(|_| JsonPointerError::InvalidUtf8)?;
-        try_parse(s)
+        try_parse(s.to_string())
     }
 }
 
@@ -434,7 +485,7 @@ impl TryFrom<Vec<u8>> for JsonPointer {
 
     fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
         let s = String::from_utf8(bytes).map_err(|_| JsonPointerError::InvalidUtf8)?;
-        try_parse(&s)
+        try_parse(s)
     }
 }
 
@@ -884,6 +935,107 @@ mod tests {
         assert_eq!(one.len(), 1);
         let three = one.push("b").push("c");
         assert_eq!(three.len(), 3);
+    }
+
+    /// Segments that differ in what storing them takes: plain, empty, non-ASCII, escaped.
+    const STORED_SEGMENTS: [&str; 8] = ["a", "", "é", "~", "/", "~1", "a/b~é", "0"];
+
+    /// Every list of up to three of [`STORED_SEGMENTS`].
+    fn stored_lists() -> Vec<Vec<&'static str>> {
+        let mut lists: Vec<Vec<&str>> = vec![Vec::new()];
+        let mut start: usize = 0;
+        for _ in 0..3 {
+            let end: usize = lists.len();
+            for list in start..end {
+                for segment in STORED_SEGMENTS {
+                    let mut longer: Vec<&str> = lists[list].clone();
+                    longer.push(segment);
+                    lists.push(longer);
+                }
+            }
+            start = end;
+        }
+        lists
+    }
+
+    #[test]
+    fn a_pointer_is_the_same_however_it_was_built() {
+        for list in stored_lists() {
+            let from_segments: JsonPointer = JsonPointer::from_segments(list.iter().copied());
+            let pushed: JsonPointer = list.iter().fold(JsonPointer::root(), |pointer, segment| {
+                pointer.push(segment)
+            });
+            let longer: JsonPointer = pushed.push("~x/").push("y");
+            let expected: Vec<JsonPointer> = vec![from_segments; 6];
+            let actual: Vec<JsonPointer> = vec![
+                JsonPointer::try_from(pushed.as_str()).expect("valid JSON Pointer"),
+                JsonPointer::try_from(pushed.to_string()).expect("valid JSON Pointer"),
+                longer.pop().pop(),
+                longer.truncate(list.len()),
+                longer.remove(list.len() + 1).remove(list.len()),
+                pushed,
+            ];
+            assert_eq!(expected, actual, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn push_reserves_what_it_writes() {
+        for list in stored_lists() {
+            let pointer: JsonPointer = JsonPointer::from_segments(list.iter().copied());
+            for segment in STORED_SEGMENTS {
+                let pushed: JsonPointer = pointer.push(segment);
+                let expected: usize = pushed.buffer.len();
+                let actual: usize = pushed.buffer.capacity();
+                assert_eq!(expected, actual, "{list:?} {segment:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_reads_back_its_segments() {
+        for list in stored_lists() {
+            let pointer: JsonPointer = JsonPointer::from_segments(list.iter().copied());
+            let at: Vec<&str> = (0..=list.len())
+                .filter_map(|index| pointer.segment_at(index))
+                .collect();
+            let expected: (Vec<&str>, Vec<&str>, usize, Option<&str>, bool) = (
+                list.clone(),
+                list.clone(),
+                list.len(),
+                list.last().copied(),
+                list.is_empty(),
+            );
+            let actual: (Vec<&str>, Vec<&str>, usize, Option<&str>, bool) = (
+                pointer.segments().collect(),
+                at,
+                pointer.len(),
+                pointer.last_segment(),
+                pointer.is_empty(),
+            );
+            assert_eq!(expected, actual, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn pointers_of_different_segments_differ() {
+        let mut pointers: Vec<String> = stored_lists()
+            .into_iter()
+            .map(|list| JsonPointer::from_segments(list).to_string())
+            .collect();
+        let expected: usize = pointers.len();
+        pointers.sort_unstable();
+        pointers.dedup();
+        let actual: usize = pointers.len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn prefix_is_the_string_of_the_first_segments() {
+        let pointer: JsonPointer = JsonPointer::from_segments(["a", "", "b/c", "é"]);
+        let expected: Vec<&str> = vec!["", "/a", "/a/", "/a//b~1c", "/a//b~1c/é", "/a//b~1c/é"];
+        let actual: Vec<&str> = (0..6).map(|len| pointer.prefix(len)).collect();
+        assert_eq!(expected, actual);
     }
 
     #[test]

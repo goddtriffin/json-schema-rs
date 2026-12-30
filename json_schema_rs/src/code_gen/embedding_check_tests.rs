@@ -106,8 +106,8 @@ fn failures(result: ValidationResult) -> BTreeSet<(String, String)> {
         .flatten()
         .map(|error| {
             (
-                error.instance_location.to_string(),
-                format!("{:?}", error.kind),
+                error.instance_location().to_string(),
+                format!("{:?}", error.kind()),
             )
         })
         .collect()

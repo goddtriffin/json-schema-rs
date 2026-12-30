@@ -169,7 +169,9 @@ mod tests {
             (json!({"dependentRequired": {&key: ["b"]}}), &instance),
         ]
         .iter()
-        .map(|(schema, instance): &(Value, &Value)| first_error(schema, instance).kind.to_string())
+        .map(|(schema, instance): &(Value, &Value)| {
+            first_error(schema, instance).kind().to_string()
+        })
         .collect();
         assert_eq!(expected, actual);
     }
@@ -185,7 +187,7 @@ mod tests {
             &json!({"\u{1b}": 1}),
         );
         let expected: String = r"no \u001b".to_owned();
-        let actual: String = error.kind.with_messages(&messages).to_string();
+        let actual: String = error.kind().with_messages(&messages).to_string();
         assert_eq!(expected, actual);
     }
 

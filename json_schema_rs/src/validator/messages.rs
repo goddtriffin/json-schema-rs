@@ -252,11 +252,12 @@ impl ValidationErrorKind {
 
 impl fmt::Display for WithMessages<'_, ValidationError> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (location, kind) = self.item.peek();
         write!(
             f,
             "{}: {}",
-            self.item.instance_location.display_root_or_path(),
-            self.item.kind.with_messages(self.messages)
+            location.display_root_or_path(),
+            kind.with_messages(self.messages)
         )
     }
 }

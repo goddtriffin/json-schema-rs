@@ -112,8 +112,8 @@ pub use validator::{
     InstanceSettings, InstanceSettingsBuilder, MaskedValidationError, MaskedValidationErrorKind,
     NewtypeValue, Output, OutputFormat, OutputUnit, RemoveAdditional, SchemaError,
     TypeValidationError, TypeValidators, UnionMatch, UnionVariants, ValidateError, ValidationError,
-    ValidationErrorKind, ValidationResult, WithMessages, best_match, instance_value_from_slice,
-    instance_value_from_str, validate,
+    ValidationErrorKind, ValidationErrorParts, ValidationResult, WithMessages, best_match,
+    instance_value_from_slice, instance_value_from_str, validate,
 };
 
 /// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each

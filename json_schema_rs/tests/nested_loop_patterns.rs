@@ -161,10 +161,12 @@ mod bounded {
                     format!("(?:(?:ab)+{}.*{})+(?=y)", "(".repeat(64), ")".repeat(64));
                 let text: String = format!("ab{}", "x".repeat(5 << 20));
                 let kinds = |compiled: &CompiledSchema, instance: &Value| {
-                    compiled
-                        .validate(instance)
-                        .err()
-                        .map(|errors| errors.into_iter().map(|e| e.kind).collect::<Vec<_>>())
+                    compiled.validate(instance).err().map(|errors| {
+                        errors
+                            .into_iter()
+                            .map(|e| e.kind().clone())
+                            .collect::<Vec<_>>()
+                    })
                 };
                 let over_limit: ValidationErrorKind =
                     ValidationErrorKind::PatternMemoryLimitExceeded {

@@ -7000,7 +7000,7 @@ mod tests {
                 .err()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|error| error.absolute_keyword_location)
+                .map(|error| error.absolute_keyword_location().map(str::to_string))
                 .collect();
         assert_eq!(expected, actual);
     }
@@ -7029,7 +7029,7 @@ mod tests {
         validate_compiled(&registry, instance).map_err(|errors| {
             errors
                 .into_iter()
-                .map(|error| error.absolute_keyword_location)
+                .map(|error| error.absolute_keyword_location().map(str::to_string))
                 .collect()
         })
     }
@@ -7432,7 +7432,7 @@ mod tests {
             .err()
             .unwrap_or_default()
             .into_iter()
-            .map(|error| error.absolute_keyword_location)
+            .map(|error| error.absolute_keyword_location().map(str::to_string))
             .collect()
     }
 
