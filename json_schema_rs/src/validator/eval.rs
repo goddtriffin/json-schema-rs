@@ -867,7 +867,7 @@ fn names_at<I: Instance>(object: &I::Object, at: impl Fn(usize) -> bool) -> Valu
 const UNIQUE_ITEMS_PAIRWISE_MAX: usize = 15;
 
 /// The first element of `items` equal (by [`number::json_equal`]) to an earlier one.
-fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
+pub(super) fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
     if items.len() <= UNIQUE_ITEMS_PAIRWISE_MAX {
         return items.iter().enumerate().find_map(|(j, later)| {
             items[..j]
@@ -970,9 +970,40 @@ impl CompiledSchema {
     /// `self.validate(instance).is_ok()`.
     #[must_use]
     pub fn is_valid<I: Instance>(&self, instance: &I) -> bool {
+        if let Some(valid) = self.plan_verdict(instance) {
+            return valid;
+        }
         let mut cx: Context = self.context();
         self.eval::<Verdict, _>(self.root, instance, &Location::ROOT, &mut cx, None)
             && cx.guard.is_none()
+    }
+
+    /// Whether `instance` passes the leaf keywords of `node`, for the plan.
+    pub(super) fn own_keywords<I: Instance>(&self, node: NodeId, instance: &I) -> bool {
+        let cx: Context = self.context();
+        self.node(node)
+            .keywords
+            .iter()
+            .filter(|keyword| keyword.is_leaf())
+            .all(|keyword| self.leaf_valid(std::slice::from_ref(keyword), instance, &cx))
+    }
+
+    /// The evaluator's verdict on `node`, entered `levels` deep, for the plan; `None` when a
+    /// crash guard fired.
+    #[inline(never)]
+    pub(super) fn verdict_below<I: Instance>(
+        &self,
+        node: NodeId,
+        instance: &I,
+        levels: usize,
+        work: &mut u64,
+    ) -> Option<bool> {
+        let mut cx: Context = self.context();
+        cx.depth += levels;
+        let valid: bool =
+            self.eval::<Verdict, _>(node, instance, &Location::ROOT, &mut cx, None);
+        *work = work.saturating_add(cx.work.get());
+        cx.guard.is_none().then_some(valid)
     }
 
     /// Whether `instance` is valid against every node of `nodes` (entry points from
@@ -1099,6 +1130,9 @@ impl CompiledSchema {
     ///
     /// Returns `Err(errors)` when the instance does not conform to the schema.
     pub fn validate<I: Instance>(&self, instance: &I) -> ValidationResult {
+        if self.plan_verdict(instance) == Some(true) {
+            return Ok(());
+        }
         if let Some(limit) = self.max_errors {
             return self.validate_limited(instance, limit.get());
         }

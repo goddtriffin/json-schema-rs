@@ -24,6 +24,7 @@ mod name_index;
 mod outer_scope;
 mod output;
 mod packed;
+mod plan;
 mod recursion;
 mod simple_pattern;
 #[cfg(test)]

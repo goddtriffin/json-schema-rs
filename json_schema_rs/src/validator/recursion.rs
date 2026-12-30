@@ -362,6 +362,26 @@ fn push_edges(
     }
 }
 
+/// The subschemas each node applies, and whether to a member or an item, for the plan of a schema
+/// without dynamic references.
+pub(super) fn plan_edges(schema: &CompiledSchema) -> Vec<Vec<(usize, bool)>> {
+    let mut all: Vec<Vec<(usize, bool)>> = Vec::with_capacity(schema.nodes.len());
+    let mut edges: Vec<Edge> = Vec::new();
+    for node in &schema.nodes {
+        edges.clear();
+        push_edges(schema, node, None, &mut edges);
+        let mut targets: Vec<(usize, bool)> =
+            edges.iter().map(|edge| (edge.target, edge.child)).collect();
+        for keyword in &node.keywords {
+            if let Keyword::PropertyNames(names) = keyword {
+                targets.push((names.index(), true));
+            }
+        }
+        all.push(targets);
+    }
+    all
+}
+
 /// Stand-ins for the targets a dynamic reference can resolve to, numbered after the schema's nodes:
 /// one per `$dynamicAnchor` name and one for every `$recursiveAnchor`. Each reference has one
 /// edge to its hub, which has one to each target, so the graph grows with their sum and not their

@@ -184,6 +184,26 @@ impl NameIndex {
         (slots, cost)
     }
 
+    /// [`NameIndex::find`], trying the position `near` first.
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "as `find`")]
+    pub(crate) fn find_near<'n>(
+        &self,
+        name: &str,
+        near: usize,
+        name_at: impl Fn(usize) -> &'n str,
+    ) -> Option<usize> {
+        let bytes: &[u8] = name.as_bytes();
+        let head: Head = Head::of(bytes);
+        if self.heads.get(near) == Some(&head)
+            && (head.len <= INLINE_BYTES
+                || name_at(near).as_bytes()[8..head.len - 8] == bytes[8..head.len - 8])
+        {
+            return Some(near);
+        }
+        self.find(name, name_at)
+    }
+
     /// The position of `name`, if the index has it; `name_at` gives the indexed name at a
     /// position.
     #[inline(always)]

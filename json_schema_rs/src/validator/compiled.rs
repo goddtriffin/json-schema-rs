@@ -162,7 +162,6 @@ impl NodeId {
         self.0 as usize
     }
 
-    #[cfg(test)]
     pub(crate) fn from_index(index: usize) -> NodeId {
         NodeId(u32::try_from(index).unwrap_or(u32::MAX))
     }
@@ -180,6 +179,12 @@ pub(crate) struct EnumId(u32);
 /// `additionalProperties`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PropertiesId(u32);
+
+impl PropertiesId {
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// The index of a user-defined format in a [`CompiledSchema`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -908,7 +913,7 @@ pub(crate) enum Keyword {
 impl Keyword {
     /// Whether the keyword asserts on the instance alone, without applying a subschema,
     /// collecting annotations or reading anything but the instance and its own payload.
-    fn is_leaf(&self) -> bool {
+    pub(super) fn is_leaf(&self) -> bool {
         matches!(
             self,
             Keyword::False
@@ -1142,6 +1147,7 @@ pub struct CompiledSchema {
     pub(crate) defaults: IntMap<NodeId, Value>,
     /// The changes [`CompiledSchema::validate_mut`] makes. Cold: read only by it.
     pub(crate) mutations: Mutations,
+    pub(crate) plan: Option<Box<super::plan::Plan>>,
 }
 
 /// The annotations a schema object produces when it passes.
@@ -2608,6 +2614,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             annotations: self.annotations,
             defaults: self.defaults,
             mutations: Mutations::default(),
+            plan: None,
         };
         compiled.add_discriminators(&unions);
         let nodes: &mut [Node] = &mut compiled.nodes;
@@ -2618,6 +2625,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
+        compiled.plan = super::plan::Plan::build(&compiled);
         Ok(compiled)
     }
 
