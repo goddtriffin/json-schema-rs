@@ -1,0 +1,432 @@
+//! Compares the plan with the evaluator: every result must be the one the evaluator gives when it
+//! asks the plan nothing.
+
+use super::compiled::NodeId;
+use super::eval::NODES;
+use super::{
+    CompiledSchema, CompiledSchemaBuilder, CustomKeyword, Output, OutputFormat, ValidationError,
+};
+use crate::json_schema::{FormatMode, JsonSchemaSettings, Registry, Schema};
+use serde_json::{Map, Value, json};
+use std::num::NonZeroUsize;
+
+/// A deterministic xorshift generator, so a failure is reproducible.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from((self.0 >> 11) % n as u64).expect("less than n")
+    }
+
+    fn pick<T: Copy>(&mut self, options: &[T]) -> T {
+        options[self.below(options.len())]
+    }
+}
+
+const DRAFTS: [&str; 10] = [
+    "http://json-schema.org/draft-00/hyper-schema#",
+    "http://json-schema.org/draft-01/hyper-schema#",
+    "http://json-schema.org/draft-02/hyper-schema#",
+    "http://json-schema.org/draft-03/schema#",
+    "http://json-schema.org/draft-04/schema#",
+    "http://json-schema.org/draft-05/schema#",
+    "http://json-schema.org/draft-06/schema#",
+    "http://json-schema.org/draft-07/schema#",
+    "https://json-schema.org/draft/2019-09/schema",
+    "https://json-schema.org/draft/2020-12/schema",
+];
+
+const NAMES: [&str; 8] = [
+    "a",
+    "b",
+    "kind",
+    "name",
+    "a_much_longer_member_name",
+    "a_much_longer_member_nbme",
+    "x-one",
+    "\u{e9}",
+];
+
+const WORDS: [&str; 7] = [
+    "a",
+    "b",
+    "red",
+    "a_much_longer_member_name",
+    "",
+    "\u{e9}\u{e9}\u{e9}",
+    "2020-01-31",
+];
+
+fn scalar(random: &mut Random) -> Value {
+    match random.below(9) {
+        0 => Value::Null,
+        1 => json!(true),
+        2 => json!(false),
+        3 => json!(random.pick(&[-1, 0, 1, 2, 3])),
+        4 => json!(random.pick(&[1.5, 2.0, 1e30])),
+        _ => json!(random.pick(&WORDS)),
+    }
+}
+
+fn value(random: &mut Random, depth: usize) -> Value {
+    if depth == 0 || random.below(4) == 0 {
+        return scalar(random);
+    }
+    if random.below(3) == 0 {
+        return (0..random.below(4))
+            .map(|_| value(random, depth - 1))
+            .collect();
+    }
+    let members: Map<String, Value> = (0..random.below(6))
+        .map(|_| (random.pick(&NAMES).to_owned(), value(random, depth - 1)))
+        .collect();
+    Value::Object(members)
+}
+
+fn a_type(random: &mut Random) -> Value {
+    const TYPES: [&str; 8] = [
+        "object", "object", "array", "string", "integer", "number", "boolean", "null",
+    ];
+    let (first, second): (&str, &str) = (random.pick(&TYPES), random.pick(&TYPES));
+    if first != second && random.below(3) == 0 {
+        return json!([first, second]);
+    }
+    json!(first)
+}
+
+/// Adds one keyword that applies no subschema.
+fn assertion(random: &mut Random, schema: &mut Map<String, Value>) {
+    let (keyword, value): (&str, Value) = match random.below(24) {
+        0..=2 => ("type", a_type(random)),
+        3 => ("enum", json!([value(random, 1), json!("other")])),
+        4 => ("enum", json!(["a", "red", "a_much_longer_member_name"])),
+        5 => ("const", value(random, 1)),
+        6 => (
+            "minimum",
+            random.pick(&[json!(1), json!(1.5)].each_ref()).clone(),
+        ),
+        7 => (
+            "maximum",
+            random.pick(&[json!(1), json!(2.5)].each_ref()).clone(),
+        ),
+        8 => ("exclusiveMinimum", json!(0)),
+        9 => (
+            "multipleOf",
+            random.pick(&[json!(2), json!(0.5)].each_ref()).clone(),
+        ),
+        10 => ("minLength", json!(random.below(5))),
+        11 => ("maxLength", json!(random.below(5))),
+        12 => (
+            "pattern",
+            json!(random.pick(&["^a", "^[a-z_]+$", "\u{e9}"])),
+        ),
+        13 => ("format", json!(random.pick(&["date", "short", "small"]))),
+        14 => {
+            schema.insert("contentMediaType".into(), json!("application/json"));
+            ("contentEncoding", json!("base64"))
+        }
+        15 => ("minProperties", json!(random.below(4))),
+        16 => ("maxProperties", json!(random.below(4))),
+        17 => ("minItems", json!(random.below(3))),
+        18 => ("maxItems", json!(random.below(3))),
+        19 => ("uniqueItems", json!(true)),
+        20 => ("disallow", a_type(random)),
+        21 => ("atMost", json!(random.below(4))),
+        22 => (
+            "dependentRequired",
+            json!({random.pick(&NAMES): [random.pick(&NAMES)]}),
+        ),
+        _ => ("required", {
+            let first: usize = random.below(4);
+            if random.below(2) == 0 {
+                json!([NAMES[first]])
+            } else {
+                json!([NAMES[first], NAMES[first + 1]])
+            }
+        }),
+    };
+    schema.insert(keyword.into(), value);
+}
+
+fn named(random: &mut Random, depth: usize) -> Value {
+    let members: Map<String, Value> = (0..=random.below(4))
+        .map(|_| (random.pick(&NAMES).to_owned(), schema(random, depth)))
+        .collect();
+    Value::Object(members)
+}
+
+fn list(random: &mut Random, depth: usize) -> Value {
+    (0..=random.below(3))
+        .map(|_| schema(random, depth))
+        .collect()
+}
+
+/// A union whose branches a member tells apart.
+fn tagged(random: &mut Random, depth: usize) -> Value {
+    (0..2 + random.below(2))
+        .map(|branch| {
+            let mut properties: Value = named(random, depth);
+            properties["kind"] = json!({"const": WORDS[branch]});
+            json!({"type": "object", "properties": properties, "required": ["kind"]})
+        })
+        .collect()
+}
+
+fn schema(random: &mut Random, depth: usize) -> Value {
+    if random.below(14) == 0 {
+        return json!(random.below(4) != 0);
+    }
+    let mut schema: Map<String, Value> = Map::new();
+    for _ in 0..=random.below(4) {
+        if depth == 0 {
+            assertion(random, &mut schema);
+            continue;
+        }
+        let below: usize = depth - 1;
+        let (keyword, value): (&str, Value) = match random.below(28) {
+            0..=3 => ("properties", named(random, below)),
+            4 => ("additionalProperties", json!(false)),
+            5 => ("additionalProperties", self::schema(random, below)),
+            6 => {
+                let pattern: &str = random.pick(&["^a", "^x-", "e", "^.$"]);
+                (
+                    "patternProperties",
+                    json!({pattern: self::schema(random, below)}),
+                )
+            }
+            7 => ("items", self::schema(random, below)),
+            8 => (random.pick(&["prefixItems", "items"]), list(random, below)),
+            9 | 10 => (
+                random.pick(&["anyOf", "oneOf", "allOf"]),
+                list(random, below),
+            ),
+            11 => (random.pick(&["anyOf", "oneOf"]), tagged(random, below)),
+            12 => {
+                for keyword in ["then", "else"] {
+                    schema.insert(keyword.into(), self::schema(random, below));
+                }
+                ("if", self::schema(random, below))
+            }
+            13 => ("not", self::schema(random, below)),
+            14 | 15 => {
+                let target: &str = random.pick(&["#", "#/$defs/a", "#/$defs/b"]);
+                ("$ref", json!(target))
+            }
+            16 => ("propertyNames", self::schema(random, 0)),
+            17 => {
+                if random.below(2) == 0 {
+                    schema.insert("minContains".into(), json!(random.below(3)));
+                }
+                ("contains", self::schema(random, below))
+            }
+            18 => ("dependentSchemas", named(random, below)),
+            19 => ("dependencies", named(random, below)),
+            20 => ("unevaluatedProperties", self::schema(random, 0)),
+            21 => ("unevaluatedItems", self::schema(random, 0)),
+            22 => ("$dynamicRef", json!("#node")),
+            23 => ("extends", self::schema(random, below)),
+            _ => {
+                assertion(random, &mut schema);
+                continue;
+            }
+        };
+        schema.insert(keyword.into(), value);
+    }
+    Value::Object(schema)
+}
+
+/// A document of `draft` whose definitions recurse, one of them by a dynamic reference.
+fn document(random: &mut Random, draft: &str) -> Value {
+    let Value::Object(mut root) = schema(random, 2) else {
+        return json!({"$schema": draft});
+    };
+    let mut a: Value = schema(random, 1);
+    if let Value::Object(a) = &mut a
+        && random.below(3) == 0
+    {
+        a.insert("$dynamicAnchor".into(), json!("node"));
+    }
+    root.insert("$schema".into(), json!(draft));
+    root.insert("$defs".into(), json!({"a": a, "b": schema(random, 1)}));
+    Value::Object(root)
+}
+
+/// Allows at most as many members, items or characters as its value.
+struct AtMost(usize);
+
+impl CustomKeyword for AtMost {
+    fn validate(&self, instance: &Value) -> Result<(), String> {
+        let size: usize = match instance {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.len(),
+            Value::Object(object) => object.len(),
+            _ => 0,
+        };
+        if size <= self.0 {
+            Ok(())
+        } else {
+            Err(format!("{size} is more than {}", self.0))
+        }
+    }
+}
+
+fn builder() -> CompiledSchemaBuilder {
+    CompiledSchema::builder()
+        .format("short", |text: &str| text.len() < 3)
+        .value_format("small", |value: &Value| {
+            value.as_f64().is_none_or(|n| n < 2.0)
+        })
+        .keyword(
+            "atMost",
+            |value: &Value| -> Result<Box<dyn CustomKeyword>, String> {
+                let most: u64 = value.as_u64().ok_or("expected a count")?;
+                let most: usize = usize::try_from(most).map_err(|e| e.to_string())?;
+                Ok(Box::new(AtMost(most)))
+            },
+        )
+}
+
+fn compile(schema: &Value, builder: &CompiledSchemaBuilder) -> Option<CompiledSchema> {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .format_mode(FormatMode::Assertion)
+        .build();
+    let schema: Schema = Schema::new_from_serde_value(schema, &settings).ok()?;
+    let registry: Registry<'_> = Registry::new(&schema).ok()?;
+    builder.build(&registry).ok()
+}
+
+/// What `schema` says about `instance`, in every way there is to ask.
+#[derive(Debug, PartialEq)]
+struct Answers {
+    valid: bool,
+    all: Vec<ValidationError>,
+    /// Of two nodes, as the generated types ask.
+    at: Vec<ValidationError>,
+    first: Vec<ValidationError>,
+    limited: Vec<ValidationError>,
+    iterated: Vec<ValidationError>,
+    outputs: [Output; 3],
+    changed: (Vec<ValidationError>, Value),
+}
+
+fn answers(schema: &mut CompiledSchema, instance: &Value) -> Answers {
+    let valid: bool = schema.is_valid(instance);
+    let all: Vec<ValidationError> = schema.validate(instance).err().unwrap_or_default();
+    let at: Vec<ValidationError> = schema
+        .validate_at(&[schema.root, NodeId::from_index(0)], instance)
+        .err()
+        .unwrap_or_default();
+    let mut limited = |limit: usize| {
+        let before: Option<NonZeroUsize> =
+            std::mem::replace(&mut schema.max_errors, NonZeroUsize::new(limit));
+        let errors: Vec<ValidationError> = schema.validate(instance).err().unwrap_or_default();
+        schema.max_errors = before;
+        errors
+    };
+    let (first, limited): (Vec<ValidationError>, Vec<ValidationError>) = (limited(1), limited(3));
+    let mut changed: Value = instance.clone();
+    let after: Vec<ValidationError> = schema.validate_mut(&mut changed).err().unwrap_or_default();
+    Answers {
+        valid,
+        all,
+        at,
+        first,
+        limited,
+        iterated: schema.iter_errors(instance).collect(),
+        outputs: [
+            OutputFormat::Basic,
+            OutputFormat::Detailed,
+            OutputFormat::Verbose,
+        ]
+        .map(|format| schema.evaluate(instance, format)),
+        changed: (after, changed),
+    }
+}
+
+/// How many schemas, those with a plan, instances, and valid ones a comparison covered.
+#[derive(Debug, Default)]
+struct Tally {
+    schemas: usize,
+    planned: usize,
+    instances: usize,
+    valid: usize,
+}
+
+/// Compares the answers of random schemas of every draft about random instances, with and without
+/// the plan, for the seeds of `seeds`.
+fn compare(seeds: std::ops::Range<u64>) -> Tally {
+    let mut tally: Tally = Tally::default();
+    for seed in seeds {
+        let random: &mut Random = &mut Random((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let draft: &str = random.pick(&DRAFTS);
+        let document: Value = document(random, draft);
+        let builder: CompiledSchemaBuilder = match random.below(6) {
+            0 => builder().max_depth(Some(1 + random.below(24))),
+            1 => builder().error_limit(NonZeroUsize::new(1 + random.below(5))),
+            _ => builder(),
+        };
+        let Some(mut with) = compile(&document, &builder) else {
+            continue;
+        };
+        let mut without: CompiledSchema = compile(&document, &builder).expect("compiles again");
+        without.plan = None;
+        // As when `serde_json`'s `preserve_order` keeps maps in insertion order.
+        let sorted: bool = random.below(4) != 0;
+        for schema in [&mut with, &mut without] {
+            schema.sorted_maps &= sorted;
+        }
+        tally.schemas += 1;
+        tally.planned += usize::from(with.plan.is_some());
+        for _ in 0..12 {
+            let instance: Value = value(random, 4);
+            let expected: Answers = answers(&mut without, &instance);
+            let actual: Answers = answers(&mut with, &instance);
+            assert_eq!(expected, actual, "seed {seed}: {document}\non {instance}");
+            tally.instances += 1;
+            tally.valid += usize::from(actual.valid);
+        }
+    }
+    tally
+}
+
+#[test]
+fn random_schemas_give_the_evaluators_answers() {
+    let tally: Tally = compare(0..4000);
+    // Most must reach the plan, and the instances must not all fail.
+    let expected: [bool; 3] = [true; 3];
+    let actual: [bool; 3] = [
+        tally.schemas > 2000,
+        tally.planned * 2 > tally.schemas,
+        tally.valid * 10 > tally.instances,
+    ];
+    assert_eq!(expected, actual, "{tally:?}");
+}
+
+#[test]
+#[ignore = "minutes: run it after a change to the plan"]
+fn many_random_schemas_give_the_evaluators_answers() {
+    println!("{:?}", compare(4000..400_000));
+}
+
+/// The missing name comes last, and the member before it holds many objects.
+#[test]
+fn an_object_that_lacks_a_name_is_rejected_before_its_members_are_read() {
+    let point: Value = json!({"type": "object", "properties": {"x": {"type": "integer"}}});
+    let schema: CompiledSchema = compile(
+        &json!({
+            "required": ["points", "zone"],
+            "properties": {"points": {"type": "array", "items": point}}
+        }),
+        &builder(),
+    )
+    .expect("compiles");
+    let instance: Value = json!({"points": vec![json!({"x": 1}); 1000], "other": 1});
+    let before: usize = NODES.with(std::cell::Cell::get);
+    let valid: bool = schema.is_valid(&instance);
+    let expected: (bool, usize) = (false, 1);
+    let actual: (bool, usize) = (valid, NODES.with(std::cell::Cell::get) - before);
+    assert_eq!(expected, actual);
+}
