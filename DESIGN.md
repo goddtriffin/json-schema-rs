@@ -3289,10 +3289,8 @@ the evaluations by nodes times locations times the dynamic scopes they are enter
   scopes evaluates a value once per scope.
 - **What still grows exponentially**, on an invalid instance whose failure sits deep in such a schema: the
   errors. A failing `anyOf` / `oneOf` lists each branch's errors as its `causes`, and those hold the nested
-  union's, so the list itself doubles per level (`allOf` branches repeat their errors likewise). `validate`,
-  `max_errors` and the first error of `iter_errors` build it; `is_valid` does not. Annotations and the output
-  formats also evaluate every branch in full, on valid instances too. For untrusted input to such a schema,
-  check `is_valid` first or lower `max_depth`.
+  union's, so the list itself doubles per level (`allOf` branches repeat their errors likewise). The error
+  limit (next section) bounds it. `is_valid` builds none of it.
 - Rejected: only moving the cheap failures (an unknown member, `const` on a later member) ahead of nested
   members. It costs the valid path a second look at each object, and cannot help when both branches must read
   the nested value to decide. Also rejected: remembering from the first evaluation, which made small
@@ -3313,6 +3311,25 @@ the evaluations by nodes times locations times the dynamic scopes they are enter
   - **Only `validate` (and `iter_errors`, `validate_mut`, which return its errors) is limited.**
     `evaluate`'s output formats and `annotations()` use the unlimited collect mode: the specification's
     output lists every error.
+- **`error_limit` (CLI `--error-limit`)** guards against a list of errors that uses up the memory: definitions
+  whose `oneOf`s refer to each other give a one-byte instance more errors than any machine holds. It is always
+  on, as users do not know that their schema does this.
+  - It counts every error recorded, causes included, because the causes are what multiplies. An `anyOf` /
+    `oneOf` error is counted before its causes, so they always have an error to hang from.
+  - The check sits where an error is recorded, so `is_valid` and valid instances do not pay for it.
+  - In the collect modes an error always means an invalid instance, so evaluation ends at the limit, as at the
+    depth guard. The errors found are kept and `ErrorLimitReached` ends the list. In the trace (annotations,
+    verbose output) an error may belong to a branch that does not matter, so evaluation goes on for the verdict
+    alone. Annotations of a valid instance are then taken again from the passing subschemas only, and are
+    complete.
+  - **The default is 1,000,000**, far above what anyone reads. A full list from `validate` takes about 150 MB
+    for a flat list of short paths, 450 MB for mutually referring definitions and 720 MB for paths of 400
+    bytes. The output formats build a tree of units with their locations as text: 0.4 to 1.2 GB for `basic`,
+    1.6 to 6.5 GB for `detailed` and `verbose`. Lower the limit for those on untrusted input.
+  - It bounds the number of errors, not their bytes: each error keeps its instance path, so a member name of
+    3 KB on the way to the errors takes a full list to 3.5 GB.
+  - `max_errors` does not count causes: it would return `anyOf` / `oneOf` errors explained in part, and the
+    error limit already bounds them.
 - **`iter_errors`** (jsonschema `iter_errors`, jsonschema-valid's lazy errors): the first `next()` runs the
   limited mode with a limit of 1, so the usual "is it valid, and why not" costs about one error; the second
   runs `validate` and skips the error already given. Rejected: a true generator, which would need the
@@ -3329,7 +3346,7 @@ the evaluations by nodes times locations times the dynamic scopes they are enter
   error with the values and messages the specification's output carries. `--messages` also conflicts
   with `--masked`, since a template may quote the value.
 - The macro takes no validator setting: generated types validate through their embedded schema with the
-  defaults.
+  defaults, the error limit's included.
 
 ### Best match
 
@@ -3344,7 +3361,8 @@ to say what is wrong, for a CLI line or an API response that shows a single erro
 - **The ranking, in order:**
   1. Among the list, the error nearest the instance's root wins: an error higher up means more is wrong
      (python-jsonschema's rule). At the same depth an `anyOf` / `oneOf` error loses to any other
-     (python-jsonschema's weak keywords), and the first in the list wins a tie.
+     (python-jsonschema's weak keywords), and the first in the list wins a tie. The error that
+     says the list is incomplete is picked only when it is alone.
   2. A failed `anyOf` / `oneOf` is entered through its `causes`, at the branch that came closest: first the
      branch whose kind of value the instance is (none of its errors is a type mismatch or a `false` schema
      at the combinator's value, or a tag failing on that value or one of its members), then the

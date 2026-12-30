@@ -130,6 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `json_schema_rs::validate(&schema, &instance)` does all three steps in one call.
 `json_schema_rs::best_match(&errors)` picks the one error most likely to say what is wrong
 (python-jsonschema's `best_match`), for a CLI or an API response that shows a single error.
+A validation records at most 1,000,000 errors, those inside `anyOf` / `oneOf` errors included; past that the
+list ends with `ErrorLimitReached` and the verdict stays right. `CompiledSchema::builder().error_limit(...)`
+(CLI `--error-limit`) changes the limit, `None` (`0`) removes it.
 `ErrorMessages` replaces chosen kinds' messages with templates for custom wording or another language:
 with `{"AboveMaximum": "Wert {actual} ist größer als das Maximum {maximum}"}`,
 `error.with_messages(&messages)` displays `/age: Wert 15 ist größer als das Maximum 10`.

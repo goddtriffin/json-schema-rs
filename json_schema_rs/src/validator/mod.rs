@@ -27,6 +27,8 @@ mod packed;
 mod recursion;
 mod simple_pattern;
 #[cfg(test)]
+mod tests_error_limit;
+#[cfg(test)]
 mod tests_errors;
 #[cfg(test)]
 mod tests_instance;

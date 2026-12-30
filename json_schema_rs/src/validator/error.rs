@@ -245,6 +245,14 @@ impl ValidationError {
             .map_or_else(|| self.packed.paths(), Paths::from)
     }
 
+    /// Whether the error says that its list is incomplete.
+    pub(super) fn is_error_limit(&self) -> bool {
+        matches!(
+            &self.details,
+            Details::Kind(kind, _) if matches!(**kind, ValidationErrorKind::ErrorLimitReached { .. })
+        )
+    }
+
     /// Whether the error is an `anyOf`'s or `oneOf`'s: its kind is always built with it.
     pub(super) fn is_combinator(&self) -> bool {
         matches!(
@@ -746,6 +754,13 @@ pub enum ValidationErrorKind {
         /// The memory limit, in bytes.
         limit: usize,
     },
+    /// The instance has more errors than the validator records
+    /// ([`CompiledSchemaBuilder::error_limit`](super::CompiledSchemaBuilder::error_limit)), so
+    /// the list this error ends is incomplete. Its locations are the root's.
+    ErrorLimitReached {
+        /// The error limit.
+        limit: usize,
+    },
     /// Schema had `anyOf` or `oneOf` (the keyword location says which) but the instance did not
     /// validate against any of the subschemas.
     NoSubschemaMatched {
@@ -1002,6 +1017,10 @@ impl fmt::Display for ValidationErrorKind {
                 f,
                 "a {length}-byte string is too long to match against pattern \"{pattern}\" within {limit} bytes of memory"
             ),
+            ValidationErrorKind::ErrorLimitReached { limit } => write!(
+                f,
+                "the error list is incomplete: more than {limit} error(s) found"
+            ),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count, ..
             } => {
@@ -1138,6 +1157,7 @@ impl ValidationErrorKind {
             ValidationErrorKind::PatternMemoryLimitExceeded { .. } => {
                 crate::diagnostics::PATTERN_MEMORY_LIMIT
             }
+            ValidationErrorKind::ErrorLimitReached { .. } => crate::diagnostics::ERROR_LIMIT,
             ValidationErrorKind::NoSubschemaMatched { .. } if is_last("oneOf") => {
                 crate::diagnostics::ONE_OF
             }
