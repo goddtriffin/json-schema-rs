@@ -4698,6 +4698,55 @@ fn cli_validate_max_errors_rejects_zero() {
 }
 
 #[test]
+fn cli_validate_error_limit_ends_the_list() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"items":{"type":"string"}}"#,
+        "[1, 2, 3]",
+        &["--error-limit", "1"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "error[JSRS04001] type: /0: expected string, got number\nerror[JSRS04046] error-limit: root: the error list is incomplete: more than 1 error(s) found\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS04046, see https://jsonschemars.com/diagnostics/jsrs04046-error-limit\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_error_limit_zero_reports_every_error() {
+    let (_path, (_code, stderr)): (String, (i32, String)) = run_cli_validate(
+        r#"{"items":{"type":"string"}}"#,
+        "[1, 2, 3]",
+        &["--error-limit", "0"],
+    );
+    let expected: bool = true;
+    let actual: bool = stderr.contains("/2: expected string, got number")
+        && stderr.contains("validation failed with 3 error(s)");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_error_limit_applies_to_output() {
+    let (_code, stdout, _stderr): (i32, String, String) = run_cli_validate_streams(
+        r#"{"items":{"type":"string"}}"#,
+        "[1, 2, 3]",
+        &["--error-limit", "1", "--output", "basic"],
+    );
+    let output: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
+    let expected: serde_json::Value = serde_json::json!([
+        "expected string, got number",
+        "the error list is incomplete: more than 1 error(s) found"
+    ]);
+    let actual: serde_json::Value = output["errors"]
+        .as_array()
+        .expect("errors")
+        .iter()
+        .map(|unit| unit["error"].clone())
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_validate_masked_leaves_out_payload_values() {
     let (_path, actual): (String, (i32, String)) = run_cli_validate(
         r#"{"properties":{"age":{"maximum":10},"name":{"pattern":"^a"}}}"#,

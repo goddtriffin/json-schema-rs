@@ -661,6 +661,13 @@ fn validate_args(command: Command) -> Command {
                 .help("Report at most this many errors, ending evaluation at the last one (default: every error)"),
         )
         .arg(
+            Arg::new("error-limit")
+                .long("error-limit")
+                .value_name("COUNT")
+                .value_parser(clap::value_parser!(usize))
+                .help("The most errors to record, those of failed anyOf and oneOf branches included, before the list ends with an error saying it is incomplete; 0 removes the limit (default: 1000000)"),
+        )
+        .arg(
             Arg::new("masked")
                 .long("masked")
                 .action(clap::ArgAction::SetTrue)
