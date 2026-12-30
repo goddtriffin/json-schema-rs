@@ -4,7 +4,10 @@
 
 use proc_macro2::TokenStream;
 use std::ops::Deref;
-use syn::{Expr, ExprPath, Generics, Ident, LitBool, LitStr, Path, Type, WherePredicate};
+use syn::{
+    Expr, ExprPath, Generics, Ident, LitBool, LitStr, Path, Result as SynResult, Type, Variant,
+    WherePredicate,
+};
 
 /// A derived type: its name, generics, library path, bounds and schema body.
 pub struct TypeModel<'a> {
@@ -18,6 +21,10 @@ pub struct TypeModel<'a> {
     pub bound: Bound<'a>,
     /// How the type's schema is built.
     pub body: Body<'a>,
+    /// The type as serde writes it, its [`TypeModel::body`] one that describes a written value.
+    /// `None` when `body` describes that too; an error when only the written type has one, which
+    /// matters only to a schema of what serde writes.
+    pub written: Option<SynResult<Box<TypeModel<'a>>>>,
 }
 
 /// The predicates the impls of a generic type add.
@@ -30,7 +37,8 @@ pub enum Bound<'a> {
 
 /// The shape of a derived type's schema.
 pub enum Body<'a> {
-    /// `#[serde(from = "...")]` / `#[serde(try_from = "...")]`: the type serde reads instead.
+    /// `#[serde(from = "...")]` / `#[serde(try_from = "...")]`: the type serde reads instead
+    /// (`#[serde(into = "...")]` in [`TypeModel::written`]).
     Forwarded(Box<Type>),
     /// A newtype struct, or a `#[serde(transparent)]` struct read as its one field.
     Newtype(NewtypeModel<'a>),
@@ -52,11 +60,20 @@ pub enum Body<'a> {
         items: Vec<&'a Type>,
         /// How many leading items serde requires.
         required: usize,
+        /// See [`VariantShape::Tuple`]'s.
+        omitted: Vec<bool>,
     },
     /// A unit struct.
     Unit {
         /// The container's annotations.
         container: Container<'a>,
+    },
+    /// An enum with `#[json_schema(repr)]`: its values are its discriminants.
+    Repr {
+        /// The container's annotations.
+        container: Container<'a>,
+        /// The variants, in order.
+        variants: Vec<&'a Variant>,
     },
     /// An externally tagged enum whose variants serde reads are all unit variants.
     ValueEnum {
@@ -95,8 +112,63 @@ pub struct Container<'a> {
     pub comment: Option<String>,
     /// `id`.
     pub id: Option<String>,
+    /// `rename`: the type's name in `$defs`, in place of its Rust name.
+    pub rename: Option<String>,
+    /// `inline`: the type's schema is written in place where it is used.
+    pub inline: bool,
+    /// `deprecated` (or Rust's `#[deprecated]`), `example` and `extend`.
+    pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the finished schema.
     pub transform: Option<Expr>,
+    /// Whether serde may write the type in a shape the schema does not know: as another type
+    /// (`#[serde(into = "...")]`), or as a variant it does not read, or reads by another name.
+    pub written_as_other: bool,
+}
+
+impl Body<'_> {
+    /// The container's annotations; `None` for a type serde reads as another.
+    #[inline]
+    #[must_use]
+    pub fn container(&self) -> Option<&Container<'_>> {
+        match self {
+            Body::Forwarded(_) => None,
+            Body::Newtype(newtype) => Some(&newtype.container),
+            Body::Object { container, .. }
+            | Body::Tuple { container, .. }
+            | Body::Unit { container }
+            | Body::Repr { container, .. }
+            | Body::ValueEnum { container, .. }
+            | Body::Enum { container, .. } => Some(container),
+        }
+    }
+}
+
+/// The keywords attributes add as JSON, on a container or a field: set after every other
+/// attribute, before `transform`.
+pub struct ExtraKeywords {
+    /// The container is deprecated (a field's is [`FieldModel::deprecated`]).
+    pub deprecated: bool,
+    /// Each `example`'s JSON literal, in order.
+    pub examples: Vec<TokenStream>,
+    /// The keywords of `extend(...)` with their JSON literals, in order.
+    pub extend: Vec<(LitStr, TokenStream)>,
+}
+
+impl ExtraKeywords {
+    /// Whether no attribute adds a keyword.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.deprecated && self.examples.is_empty() && self.extend.is_empty()
+    }
+
+    /// Whether a type with these has the same keywords under `#[serde(flatten)]`: `deprecated`
+    /// and `example` describe the type as a value of its own, so a flattened one leaves them out.
+    #[inline]
+    #[must_use]
+    pub fn flattens_alike(&self) -> bool {
+        !self.deprecated && self.examples.is_empty()
+    }
 }
 
 /// A container's description.
@@ -117,7 +189,7 @@ pub enum Doc<'a> {
 }
 
 /// A numeric attribute value, kept exactly as written: integers stay integers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumericLiteral {
     /// A non-negative integer.
     Unsigned(u64),
@@ -125,6 +197,46 @@ pub enum NumericLiteral {
     Signed(i64),
     /// A float.
     Float(f64),
+}
+
+/// What the `#[validate(...)]` and `#[garde(...)]` rules of a field say of its JSON.
+#[derive(Debug)]
+pub struct Validation {
+    /// The field is written `Option` and must be `Some`.
+    pub required: bool,
+    /// The constraints on the value, then on its items, then on theirs, as deep as there are any.
+    pub levels: Vec<Constraints>,
+}
+
+/// The constraints `validator` and `garde` rules put on one value.
+#[derive(Debug, Default, PartialEq)]
+pub struct Constraints {
+    /// `minimum`.
+    pub minimum: Option<NumericLiteral>,
+    /// `maximum`.
+    pub maximum: Option<NumericLiteral>,
+    /// `exclusiveMinimum`.
+    pub exclusive_minimum: Option<NumericLiteral>,
+    /// `exclusiveMaximum`.
+    pub exclusive_maximum: Option<NumericLiteral>,
+    /// `minLength`.
+    pub min_length: Option<u64>,
+    /// `maxLength`.
+    pub max_length: Option<u64>,
+    /// `minItems`.
+    pub min_items: Option<u64>,
+    /// `maxItems`.
+    pub max_items: Option<u64>,
+    /// `minProperties`.
+    pub min_properties: Option<u64>,
+    /// `maxProperties`.
+    pub max_properties: Option<u64>,
+    /// The patterns the string matches, all of them.
+    pub patterns: Vec<String>,
+    /// The pattern no string matches.
+    pub excluded: Option<String>,
+    /// The formats the string has one of: its `format`, when there is one.
+    pub formats: &'static [&'static str],
 }
 
 /// A field's `#[json_schema(default = <literal>)]`.
@@ -161,6 +273,8 @@ pub struct NewtypeModel<'a> {
     pub max_length: Option<u64>,
     /// `pattern`.
     pub pattern: Option<String>,
+    /// The rules of `validator` and `garde` on its field.
+    pub validation: Option<Validation>,
 }
 
 /// The named fields of a struct or struct variant.
@@ -173,6 +287,37 @@ pub struct ObjectModel<'a> {
     pub flattens: Vec<FlattenModel<'a>>,
     /// `#[serde(deny_unknown_fields)]`.
     pub denies: bool,
+    /// What serde writes beside the keys of the fields it reads.
+    pub written: Vec<WrittenOnly>,
+    /// In [`TypeModel::written`]: a struct's `#[serde(tag = "...")]`.
+    pub tag: Option<StructTag>,
+}
+
+/// The key of a struct's `#[serde(tag = "...")]`, which serde writes first.
+pub struct StructTag {
+    /// The key.
+    pub key: LitStr,
+    /// Its value: the struct's serde name.
+    pub name: LitStr,
+}
+
+/// Whether serde leaves a field out of the object it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Omitted {
+    /// Never.
+    Never,
+    /// `#[serde(skip_serializing_if = "...")]`.
+    Sometimes,
+    /// `#[serde(skip_serializing_if = "Option::is_none")]`: whenever it is `None`.
+    WhenNone,
+}
+
+/// What serde writes in an object and does not read back.
+pub enum WrittenOnly {
+    /// A key: a `skip_deserializing` field's, a `rename(serialize = "...")`, or a struct's `tag`.
+    Key(LitStr),
+    /// Keys the attributes do not name (a flattened `skip_deserializing` field's).
+    Unknown,
 }
 
 /// A `#[serde(flatten)]` field.
@@ -181,6 +326,8 @@ pub struct FlattenModel<'a> {
     pub field: String,
     /// The type whose flattened schema and keys it has.
     pub ty: TypeRef<'a>,
+    /// Whether serde may write nothing for it (`#[serde(skip_serializing_if = "...")]`).
+    pub omitted: bool,
 }
 
 /// A (non-flattened) named field.
@@ -195,6 +342,10 @@ pub struct FieldModel<'a> {
     pub required: Required<'a>,
     /// How serde reads it as an element of a struct variant's sequence.
     pub positional: Positional,
+    /// Whether serde leaves it out when it writes.
+    pub omitted: Omitted,
+    /// Whether it is an `Option` that serde itself writes, with the schema of an attribute.
+    pub explicit_option: bool,
     /// Its description lines.
     pub doc: Vec<Doc<'a>>,
     /// `minimum`.
@@ -219,12 +370,16 @@ pub struct FieldModel<'a> {
     pub max_length: Option<u64>,
     /// `pattern`.
     pub pattern: Option<LitStr>,
-    /// `deprecated`.
+    /// `deprecated`, else Rust's `#[deprecated]`.
     pub deprecated: bool,
     /// `default`.
     pub default: Option<DefaultValue>,
+    /// `example` and `extend`.
+    pub extras: ExtraKeywords,
     /// `transform`: an expression whose value rewrites the field's finished schema.
     pub transform: Option<Expr>,
+    /// The rules of `validator` and `garde`.
+    pub validation: Option<Validation>,
 }
 
 /// Where a field's schema comes from.
@@ -333,6 +488,9 @@ pub enum VariantShape<'a> {
         items: Vec<TypeRef<'a>>,
         /// How many leading items serde requires.
         required: usize,
+        /// In [`TypeModel::written`]: whether serde may leave out each of `items`
+        /// (`#[serde(skip_serializing_if = "...")]`). Empty when it writes them all.
+        omitted: Vec<bool>,
     },
     /// A struct variant.
     Struct(ObjectModel<'a>),

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 json_schema_to_rust!(
     r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
     r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":{"type":"integer"}}"#,
-    r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#
+    r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+    r#"{"type":"object","allOf":[{"additionalProperties":{"type":"integer"}},{"properties":{"id":{"type":"integer"}},"additionalProperties":false}]}"#
 );
 
 #[test]
@@ -48,6 +49,16 @@ fn additional_properties_false_rejects_unknown_keys() {
     let actual: (bool, bool) = (
         serde_json::from_str::<schema_2::Root>(r#"{"id":"x"}"#).is_ok(),
         serde_json::from_str::<schema_2::Root>(r#"{"id":"x","extra":1}"#).is_err(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn keys_one_all_of_branch_types_and_another_denies_are_denied() {
+    let expected: (bool, bool) = (true, true);
+    let actual: (bool, bool) = (
+        serde_json::from_str::<schema_3::Root>(r#"{"id":1}"#).is_ok(),
+        serde_json::from_str::<schema_3::Root>(r#"{"id":1,"extra":1}"#).is_err(),
     );
     assert_eq!(expected, actual);
 }

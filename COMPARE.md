@@ -212,7 +212,6 @@ benchmark.
 
 - Integrations: it implements its trait for many third-party types (chrono, uuid, url, jiff,
   bigdecimal and more) behind features.
-- Reads `validator` and `garde` attributes for validation keywords.
 - `no_std`, and builds on older compilers (MSRV 1.74; ours is 1.100).
 - Faster on all 11 shared fixtures, in-process and in the CLI tier.
 - Lower peak heap in-process on 5 of 11 shared fixtures and lower peak RSS in the CLI tier on all
@@ -230,5 +229,4 @@ benchmark.
 
 **Compliance**: not measured; schema generation has no suite in Bowtie.
 
-**When to pick it**: you need its third-party trait implementations, `validator` or `garde`
-attributes, or `no_std`.
+**When to pick it**: you need its third-party trait implementations or `no_std`.

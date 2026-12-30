@@ -242,12 +242,18 @@ struct Edge {
 const CHILDREN: u32 = 0;
 
 /// Pushes every subschema `node` applies to `edges`. `propertyNames` is left out: it applies to
-/// strings, where no recursion can go further into the instance.
+/// strings, where no recursion can go further into the instance. Without `hubs`, so are the targets
+/// of dynamic references.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per keyword, so a new applicator cannot be forgotten"
 )]
-fn push_edges(schema: &CompiledSchema, node: &Node, hubs: &Hubs<'_>, edges: &mut Vec<Edge>) {
+fn push_edges(
+    schema: &CompiledSchema,
+    node: &Node,
+    hubs: Option<&Hubs<'_>>,
+    edges: &mut Vec<Edge>,
+) {
     let mut group: u32 = CHILDREN;
     let mut push = |target: usize, group: u32, child: bool| {
         edges.push(Edge {
@@ -261,14 +267,18 @@ fn push_edges(schema: &CompiledSchema, node: &Node, hubs: &Hubs<'_>, edges: &mut
         match keyword {
             Keyword::Ref { target, .. } => push(target.index(), group, false),
             Keyword::DynamicRef(reference) => {
-                push(reference.fallback.index(), group, false);
-                if let Some(hub) = hubs.dynamic.get(&*reference.anchor) {
-                    push(*hub, group, false);
+                if let Some(hubs) = hubs {
+                    push(reference.fallback.index(), group, false);
+                    if let Some(hub) = hubs.dynamic.get(&*reference.anchor) {
+                        push(*hub, group, false);
+                    }
                 }
             }
             Keyword::RecursiveRef { fallback, .. } => {
-                push(fallback.index(), group, false);
-                push(hubs.recursive, group, false);
+                if let Some(hubs) = hubs {
+                    push(fallback.index(), group, false);
+                    push(hubs.recursive, group, false);
+                }
             }
             Keyword::Properties(id) | Keyword::ClosedProperties(id) => {
                 for (_, target) in schema.property_table(*id).iter() {
@@ -404,7 +414,7 @@ impl Graph {
             Vec::with_capacity(schema.nodes.len() + hubs.targets.len() + 1);
         for node in &schema.nodes {
             starts.push(edges.len());
-            push_edges(schema, node, &hubs, &mut edges);
+            push_edges(schema, node, Some(&hubs), &mut edges);
         }
         for targets in &hubs.targets {
             starts.push(edges.len());
@@ -480,6 +490,31 @@ impl Graph {
         }
         component
     }
+}
+
+/// Per node, the subschemas it applies by itself: `propertyNames` included, and no target of a
+/// dynamic reference.
+pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
+    let mut edges: Vec<Edge> = Vec::new();
+    schema
+        .nodes
+        .iter()
+        .map(|node: &Node| {
+            push_edges(schema, node, None, &mut edges);
+            let names = node
+                .keywords
+                .iter()
+                .filter_map(|keyword: &Keyword| match keyword {
+                    Keyword::PropertyNames(names) => Some(names.index()),
+                    _ => None,
+                });
+            edges
+                .drain(..)
+                .map(|edge: Edge| edge.target)
+                .chain(names)
+                .collect()
+        })
+        .collect()
 }
 
 /// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and returns whether
@@ -1028,7 +1063,11 @@ mod tests {
         let expected: Vec<Option<u32>> = vec![Some(1); DEEP + 1];
         let mut actual: Vec<Option<u32>> = Vec::new();
         while let Some(at) = value {
-            actual.push(choices.get(choice_key(at, union)));
+            actual.push(
+                choices
+                    .get(choice_key(at, union))
+                    .map(|choice| choice.branch),
+            );
             value = at.get("child");
         }
         assert_eq!(expected, actual);

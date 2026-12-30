@@ -246,6 +246,29 @@ pub(crate) fn vocabulary_read(dialect: Dialect, vocabulary: VocabularyKind) -> b
                 .any(|v| VocabularyKind::from_uri(v.uri) == Some(VocabularyKind::Unevaluated)))
 }
 
+/// Whether the vocabulary that defines `keyword` (one of `dialect`'s) lets validation read it.
+/// Annotations, `format` and the content keywords count whatever vocabularies are in force: the
+/// validator's own settings say whether they assert. `dependencies` and `definitions` hold
+/// schemas, so they go with the applicators.
+#[cfg(feature = "codegen")]
+pub(crate) fn evaluated(keyword: &Keyword, dialect: Dialect) -> bool {
+    use VocabularyKind as V;
+    let Some((_, owner)) = keyword_value(keyword, dialect) else {
+        return false;
+    };
+    match owner {
+        Owner::Metaschema => vocabulary_read(dialect, V::Applicator),
+        Owner::Vocabulary(vocabulary @ (V::Applicator | V::Unevaluated | V::Validation)) => {
+            vocabulary_read(dialect, vocabulary)
+        }
+        Owner::Core
+        | Owner::Format
+        | Owner::Vocabulary(
+            V::Core | V::MetaData | V::FormatAnnotation | V::FormatAssertion | V::Content,
+        ) => true,
+    }
+}
+
 /// The shape the value of `keyword` (one of `dialect`'s) must have, or `None` when nothing checks
 /// it: `dialect` gives it no shape, or what defines it is not in force. With
 /// `vocabularies_known` false (a document whose metaschema is not known yet), only the core
@@ -270,4 +293,111 @@ pub(crate) fn checked_shape(
         Owner::Metaschema => dialect.active_vocabularies == VocabularySet::standard(),
     };
     checked.then_some(shape)
+}
+
+#[cfg(all(test, feature = "codegen"))]
+mod tests {
+    use super::*;
+    use crate::json_schema::SpecVersion;
+
+    const DRAFTS: [SpecVersion; 10] = [
+        SpecVersion::Draft00,
+        SpecVersion::Draft01,
+        SpecVersion::Draft02,
+        SpecVersion::Draft03,
+        SpecVersion::Draft04,
+        SpecVersion::Draft05,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+
+    /// The keywords of `dialect` that `chosen` picks.
+    fn names(dialect: Dialect, chosen: impl Fn(&Keyword) -> bool) -> Vec<&'static str> {
+        dialect
+            .keywords()
+            .iter()
+            .filter(|keyword| chosen(keyword))
+            .map(|keyword| keyword.name)
+            .collect()
+    }
+
+    #[test]
+    fn every_keyword_of_every_draft_has_an_owner() {
+        let expected: Vec<&str> = Vec::new();
+        let actual: Vec<&str> = DRAFTS
+            .into_iter()
+            .map(Dialect::for_spec_version)
+            .flat_map(|dialect| names(dialect, |k| keyword_value(k, dialect).is_none()))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The keywords of 2020-12 that validation does not read with only `kinds` in force.
+    fn not_evaluated_with(kinds: &[VocabularyKind]) -> Vec<&'static str> {
+        let mut dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+        dialect.active_vocabularies = kinds.iter().copied().collect();
+        names(dialect, |k| !evaluated(k, dialect))
+    }
+
+    #[test]
+    fn applicators_are_not_evaluated_without_their_vocabulary() {
+        let expected: Vec<&str> = vec![
+            "additionalProperties",
+            "allOf",
+            "anyOf",
+            "contains",
+            "definitions",
+            "dependencies",
+            "dependentSchemas",
+            "else",
+            "if",
+            "items",
+            "not",
+            "oneOf",
+            "patternProperties",
+            "prefixItems",
+            "properties",
+            "propertyNames",
+            "then",
+        ];
+        let actual: Vec<&str> = not_evaluated_with(&[
+            VocabularyKind::Core,
+            VocabularyKind::Validation,
+            VocabularyKind::Unevaluated,
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn assertions_are_not_evaluated_without_their_vocabulary() {
+        let expected: Vec<&str> = vec![
+            "const",
+            "dependentRequired",
+            "enum",
+            "exclusiveMaximum",
+            "exclusiveMinimum",
+            "maxContains",
+            "maxItems",
+            "maxLength",
+            "maxProperties",
+            "maximum",
+            "minContains",
+            "minItems",
+            "minLength",
+            "minProperties",
+            "minimum",
+            "multipleOf",
+            "pattern",
+            "required",
+            "type",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "uniqueItems",
+        ];
+        let actual: Vec<&str> =
+            not_evaluated_with(&[VocabularyKind::Core, VocabularyKind::Applicator]);
+        assert_eq!(expected, actual);
+    }
 }

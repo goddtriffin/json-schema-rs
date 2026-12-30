@@ -66,8 +66,8 @@ setting. Each draft's keyword table is the single answer to "does this draft def
 | `exclusive_bounds` | `BooleanModifier` | `Numeric` | `Numeric` | `Numeric` | `Numeric` |
 | vocabularies | — | — | — | metaschema's six (`format` optional) | metaschema's seven (all required) |
 
-- Draft 3 has draft 4's rules and keywords plus its own forms, rewritten at parse time into draft 4's
-  ([Draft 3](#draft-3)). Drafts 00 to 02 use draft 4's rules with a `DialectWarning::UnsupportedDraft`;
+- Draft 3 has draft 4's rules and a keyword table of its own, and its forms are given one shape at parse
+  time ([Draft 3](#draft-3)). Drafts 00 to 02 use draft 4's rules with a `DialectWarning::UnsupportedDraft`;
   draft 5 is draft 4 (editorial changes only).
 - Draft 7 asserts the content keywords because its validation spec allows it and its optional suite
   expects it; 2019-09 and later must not decode by default
@@ -144,7 +144,8 @@ the retriever). When found:
   default has said which draft unknown dialects should follow; a fixed 2020-12 would ignore that.
 
 Only when the metaschema cannot be loaded does the fallback apply (logged at `debug`). The validator skips
-the `validation` and `applicator` keywords when their vocabulary is not in force. A loaded custom
+the `validation` and `applicator` keywords when their vocabulary is not in force, and codegen
+[builds no type from them](#codegen-intermediate-representation). A loaded custom
 metaschema is embedded in generated types (pruned to `$schema`, `$id` and `$vocabulary`) so they validate
 with the same vocabularies as the library ([Self-validating types](#self-validating-types)).
 `UnknownSchemaUri::Reject` refuses before any registry exists, so custom metaschemas need `Fallback`.
@@ -228,10 +229,9 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   does. Anything else that may reject null (`not`, a `oneOf` with two branches that match it) counts as
   unsure, so it is not reported. Nor is a `$ref` that ends at no schema here: lint does not read other
   documents, whose schema may allow null, a circle of `$ref`s names no schema, and a missing target has its
-  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, which allows null whatever
-  the target is; `nullable` on the target would not (no `type` beside it, an `enum` without null, an
-  `allOf`). It names `openapi_nullable_ref` only where that surely helps: the setting skips a target whose
-  own `type` and `enum` allow null, though its `allOf` may not. The rule is silent under that setting, and
+  own error. The message advises an `anyOf` of the `$ref` and `{"enum": [null]}`, or `openapi_nullable_ref`,
+  which both allow null whatever the target is; `nullable` on the target would not (no `type` beside it, an
+  `enum` without null, an `allOf`). The rule is silent under that setting, and
   when `ref_siblings` evaluates the siblings: the author chose how to read them, though `nullable` still has
   no effect without a `type` beside it. `nullable: false` is the default, so nothing is lost.
 - **`required-unevaluated`** reports a `required` name beside `unevaluatedProperties: false` that nothing can
@@ -258,7 +258,7 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   of the schema has no effect. The CLI exits 1 on either, so lint fails a CI step by default.
 - **Draft** follows [Choosing the draft](#choosing-the-draft) and switches at an embedded resource
   with its own `$schema`, as parsing does. Where the draft is not known (an unrecognised `$schema`, a
-  custom metaschema's own keywords, drafts 0 to 3), the keyword rules (`unknown-keyword`,
+  custom metaschema's own keywords, drafts 0 to 2, and draft 3 under `lenient_draft3_keywords`), the keyword rules (`unknown-keyword`,
   `other-draft-keyword`, `items-array`), `ignored-ref-sibling`, `required-unevaluated` and
   `unreachable-definition` do not run, so a custom vocabulary never reads as typos. Drafts 0 to 3
   have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
@@ -318,7 +318,9 @@ keywords.
   of some draft, or (in draft 4) where a typed field holds a boolean schema. The read marks each schema
   object whose subtree holds one, by address; a document with no mark skips the walk, and the walk
   descends only into marked typed subschemas (raw ones are always walked). A stale address of an object
-  freed during the read can only add a visit, never skip one.
+  freed during the read can only add a visit, never skip one. The three keywords only draft 3 defines
+  (`divisibleBy`, `extends`, `disallow`) have a mark of their own, which counts only when the document
+  holds a draft-3 schema ([Draft 3](#draft-3)); elsewhere it is an unknown key that must not cost a walk.
   Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
   entry, then kept whole as written, so the usual case costs no extra copy.
 - **Draft 4 has no boolean schemas.** Only `additionalProperties` and `additionalItems` take a boolean
@@ -358,10 +360,17 @@ keywords.
 - **An array `items` is left to the compiler**, in 2020-12 too, where it is not a schema: reverse codegen
   reads draft-less standalone documents, whose tuple `items` a 2020-12 default would otherwise refuse.
 - **A model read straight through serde** (`serde_json::from_str::<Schema>`) or built in code skips the
-  walk. Codegen runs it on each such input (in the draft its `$schema` and `dialect_settings` give) and
-  returns `CodeGenError::InvalidSchema` in the input's `Batch` error; a quick scan of the typed tree
-  skips the copy and the walk when nothing could be wrong. The compiler checks the same table when it
-  compiles it.
+  walk. Codegen reads each input as parsing would (`read_unparsed_model`, in the draft its `$schema` and
+  `dialect_settings` give) and returns `CodeGenError::InvalidSchema` in the input's `Batch` error. The
+  registry does the same for a document with a draft-3 resource (`RegistryError::InvalidKeywordValue`),
+  whose forms must be rewritten before it is compiled ([Draft 3](#draft-3)), in the draft it resolved: a
+  document without `$schema` is read in that of the resource that refers to it.
+  - *Only a model that needs it is copied.* A read-only pass first looks for a value the walk would refuse
+    or rewrite, with the walk's own tables. A parsed model has none, so it costs that pass. Rejected: a mark
+    on parsed models, which a model changed after parsing would still carry.
+  - *In the other drafts the validator relies on the compiler*, which checks the same table for the types of
+    the values and only in the schemas it reaches: a `multipleOf` of 0, or a wrong value in an unused
+    definition, is refused by parsing and codegen but not by the validator.
 
 #### Nesting limit
 
@@ -450,40 +459,85 @@ with no scan of the text. Lenient parsing goes straight from text to the model a
 goes through a `Value`, because the dialect must be known before unknown keys are rejected.
 - **A model the parser never saw** (read straight through serde, or built in code) keeps a boolean bound in
   `extensions`; the compiler reads it there under `BooleanModifier` with the same rules, so
-  `{"minimum": 100, "exclusiveMinimum": true}` rejects 100 whichever way the model was made.
+  `{"minimum": 100, "exclusiveMinimum": true}` rejects 100 whichever way the model was made. Codegen
+  rewrites it first ([Keyword values](#keyword-values)), one without its bound included, so the types are
+  the parsed schema's.
 
 #### Draft 3
 
-Draft 3 (`Draft::Draft3`) has draft 4's flags and keyword table plus `extends`, `disallow` and
-`divisibleBy`, with `type` holding subschemas. Draft 4's other keywords (`allOf`, `definitions`, ...)
-stay defined in draft 3 too: a draft-3 document that uses them parses as before. Draft 3's own forms
-are rewritten once on the `Value` (`json_schema/draft3.rs`, explicit stack, pre-order) into forms the
-model holds, so the validator and codegen see draft 4:
+Draft 3 (`Draft::Draft3`) has draft 4's flags and a keyword table of its own: draft 4's without the
+keywords draft 4 added (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`,
+`definitions`), with `extends`, `disallow` and `divisibleBy`, and with `type` holding subschemas. A
+draft-3 schema that writes one of draft 4's gets what any draft does with a keyword it does not define:
+nothing is asserted, its value may be anything, strict parsing refuses it, and lint reports it
+(`other-draft-keyword`). A `$ref` into `#/definitions/X` still resolves, as `#/$defs/X` does in draft 4,
+and what it names is checked when it is used. Draft 3's own forms are rewritten there, and in `$defs`, with
+or without the setting below.
 
-| Draft 3 ([draft-03](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-03)) | Becomes |
-|---|---|
-| `"required": true` on a property schema (§5.7) | the name joins the parent's `required` array; `false`, or a boolean elsewhere, is dropped |
-| `"any"` in `type` (§5.1) | `type` dropped |
-| a type name draft 3 does not define (§5.1: a validator may allow any value) | as `type`, any value; in `disallow`, no value |
-| `type` holding schemas | `anyOf` of one branch per entry (`{"type": name}` or the schema) |
-| a string `dependencies` value (§5.8) | a one-name array |
-| `extends` (§5.26), one schema or an array | joins `allOf` |
-| `disallow` (§5.25) | `not` of what the same value allows as `type` |
-| `divisibleBy` (§5.24) | `multipleOf` |
+Draft 3's own forms are given one shape each, once, on the `Value` (`json_schema/draft3.rs`, explicit
+stack, pre-order):
 
-- **A keyword already there.** When the keyword a form becomes is in the object already (`anyOf`, `not`,
-  `multipleOf`), the form joins `allOf` as a schema of its own, so both apply.
+| Draft 3 ([draft-03](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-03)) | Becomes | Field of the model |
+|---|---|---|
+| `"required": true` on a property schema (§5.7) | the name joins the parent's `required` array; `false`, or a boolean elsewhere, is dropped | `required` |
+| `"any"` in `type` (§5.1) | `type` dropped | |
+| a type name draft 3 does not define (§5.1: a validator may allow any value) | as `type`, any value; in `disallow`, no value | |
+| `type` holding schemas | a `type` of one schema per entry (`{"type": name}` or the schema) | `any_of` |
+| a string `dependencies` value (§5.8) | a one-name array | `extensions` |
+| `extends` (§5.26), one schema or an array | an array | `all_of` |
+| `disallow` (§5.25) | an array of schemas, each forbidden | `extensions` |
+| `divisibleBy` (§5.24) | as written | `multiple_of` |
+
+- **The fields hold what a form means, the mark says how it is written.** The validator and codegen read
+  `all_of`, `any_of` and `multiple_of` and need no draft-3 case. An object whose fields came from draft 3's
+  forms is marked (`JsonSchema::draft3_forms`), and serialising it writes `extends`, `type` and
+  `divisibleBy` again, so a parsed schema written out means the same when it is read. A draft 4 keyword the
+  document wrote is an unknown one and stays in `extensions` as written; that is how it is told from ours,
+  also in a model read through serde and in a schema already rewritten. Rejected: rewriting into draft 4's
+  keywords and renaming the user's (the written schema would then have names nobody wrote), and rewriting
+  in place without a mark (a model could not say which `allOf` counts).
+- **The setting `lenient_draft3_keywords` (opt-in)** makes draft 3 a superset: draft 4's keywords apply as
+  well, and `definitions` is a keyword. The forms then become draft 4's keywords themselves (`anyOf`,
+  `allOf`, `not`, `multipleOf`), and one whose keyword is there already joins `allOf` as a schema of its
+  own, so both apply. Schemas that name draft 3 but were written for draft 4 need it. It is a dialect
+  setting, so documents a `$ref` loads inherit it. Lint judges no draft-3 keyword under it.
+- **Drafts mix by resource.** A draft-3 resource in a newer root, or a document reached by `$ref` without
+  `$schema`, ignores what draft 3 lacks; a newer resource in a draft-3 root keeps its keywords. A pointer
+  that crosses from one into the other takes each step in the draft of the schema it is in.
 - **Wrong shapes stay.** A value without its keyword's draft-3 shape is left as written, and the
   [keyword-value check](#keyword-values) reports it ("a boolean or an array of strings" for `required`).
+  Under `lenient_booleans`, a boolean as a schema in `extends` or `disallow` is still wrong.
 - **When it runs.** After the keyword checks (which read the forms as written) and before the model is
   built. Lenient parsing takes the `Value` path for a draft-3 root, or when the text names draft 3; a
   borrowed `Value` is copied only when a draft-3 object is in it. Documents the registry loads go through
   the same parse.
-- **What it costs.** Error and keyword locations point at the rewritten keywords (`/allOf/0`, `/anyOf/1`,
-  `/not`); serialising the model writes draft 4's forms; a JSON Pointer `$ref` into `/extends`, `/type/1`
-  or `/disallow` no longer resolves; a boolean `required` beside `$ref` is lifted anyway (as
-  python-jsonschema does). A model read straight through serde or built in code keeps draft 3's forms as
-  unknown keywords.
+- **What it costs.** The errors of an invalid instance name the draft 4 counterpart (`/allOf/0`, `/anyOf`,
+  `/not`), with one `not` for each `disallow` entry that matches. A JSON Pointer `$ref` into a form that was
+  one schema (`#/extends`, `#/disallow`) does not resolve, since the form is an array now; one into an array
+  of schemas (`#/extends/0`, `#/type/1`, `#/disallow/0`) does, unless a name beside them in a `type` allows any
+  value (`"any"` or an unknown name): that `type` is dropped. Rejected: keeping an empty schema in the name's
+  place, since codegen would then write an enum of `Value` and each schema's type for a field that holds any
+  value. A `disallow` does keep one (`"any"` forbids everything), as codegen reads no type from it. Under the
+  lenient setting neither kind resolves. A boolean `required` beside `$ref` is lifted anyway (as
+  python-jsonschema does).
+- **Dereferencing** rewrites a target that parsing left as written (below an unknown keyword) before it takes
+  the reference's place, where its boolean `required` would name the property that refers to it.
+- **Codegen names a schema where its document writes it.** The forms a `$ref` finds below an unknown keyword
+  are rewritten in the parsed target only; the document, and the copy generated code embeds, keeps them as
+  written. So a schema the parsed target holds at `extends/0` may be written at `extends`.
+  `draft3::rewritten_places` maps the two by running the rewriting itself on numbered stand-ins: one rule for
+  every form, which cannot fall behind the rewriting. Entry URIs (`Registry::written_location_uri`) and
+  [pruning](#self-validating-types) use it. The names of a `type` list that also holds schemas are the one form
+  with nothing to point at: the embedded copy writes each as the schema it stands for (`{"type": "integer"}`),
+  so a union variant made from one has a schema to validate against.
+- **A model read straight through serde or built in code** holds draft 3's forms as unknown keywords and
+  draft 4's in their fields, without the mark. The registry and codegen rewrite and check a copy of it
+  ([Keyword values](#keyword-values)), so it means and is refused what the parsed document is. The copy is
+  written with its empty lists and maps, which serialising a schema otherwise leaves out: an `anyOf` of `[]`
+  allows nothing. The registry looks for the forms only in a document with a draft-3 resource, so other
+  documents pay one look at each resource's flags. A count written `2.0` in a typed field is lost before
+  that: the model holds 2. In a model read with lenient booleans, a `type` holding `{}` or `{"not": {}}` is
+  left as it is: the parser may have written it for a boolean.
 - **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
   field is `serde_json::Value`.
 
@@ -503,9 +557,12 @@ validation and codegen then see only JSON Schema.
   loudly instead of silently becoming a schema that accepts everything. The default parse path skips the
   rewrite entirely.
 - **Which schemas become types.** Every entry of `components/schemas` moves to the draft's container
-  (`definitions` for 3.0, `$defs` for 3.1+), so each becomes a type named by its key, the same as a
-  definitions bundle. A `#/components/schemas/...` `$ref` is rewritten to the container; other refs are
-  kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
+  (`definitions` for 3.0, `$defs` for 3.1+, or `definitions` when the dialect is a draft before 2019-09,
+  where a schema under `$defs` would be the value of an unknown keyword: neither checked nor normalised),
+  so each becomes a type named by its key, the same as a definitions bundle. A
+  `#/components/schemas/...` `$ref` is rewritten to the container; other refs are kept. The rewrite walks
+  only the subschema positions of the Schema Object's draft and of the dialect's (an array `items`,
+  `extends`), so a `const`, `enum` or `example` holding
   a `$ref`-shaped value is untouched: data stays exactly as written, since an `enum` compares against it. A
   `$ref` may name such a value (`#/components/schemas/E/enum/0`), and the registry reads a ref's target as a
   schema. When rewriting it as one would change it (a ref inside follows the container, or its `nullable`
@@ -552,12 +609,16 @@ validation and codegen then see only JSON Schema.
   `openapi_nullable_ref = AllowsNull` (`--jss-openapi-nullable-ref allows-null`, macro
   `openapi_nullable_ref = AllowsNull`) such a schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`, as
   many generators read it; codegen then types it `Option<T>`. An `allOf` with more than one entry is not
-  wrapped, and neither is a ref to a component that already allows null (its `type` includes null, it
-  has `nullable: true` and an `enum`, if any, that lists `null`, or it is itself such a nullable ref or a ref
-  to one), so codegen gives `Option<T>`,
-  never `Option<Option<T>>`. 3.1+ has no `nullable`, so the setting there is
-  `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
-  `OpenApiError::NullableRefWithoutOpenApi`.
+  wrapped, and neither is a ref to a component known to allow null already: its `type` shows it (the `type`
+  includes null or has `nullable: true` beside it, or the component is itself such a nullable ref or a ref to
+  one) and nothing that applies in place (its `enum`, `allOf`, `anyOf`, `oneOf` and `not`, followed through
+  refs) rejects null. Where that is not sure (a ref out of `components/schemas`, a circle of refs) the ref is
+  wrapped: a spare null branch changes nothing, since codegen gives one `Option` either way (`flatten_options`
+  in [Passes](#passes)), while a missing one rejects null. A forced draft 3 has no `anyOf`, so there the wrapper
+  is its union, `{"type": [<schema>, {"type": "null"}]}` (unless `lenient_draft3_keywords`), and every such ref
+  is wrapped: `extends` and `disallow` can reject null too, and judging them would only save a spare branch.
+  3.1+ has no `nullable`, so the setting there is `OpenApiError::NullableRefOutsideOpenApi30`; under JSON
+  Schema input it is `OpenApiError::NullableRefWithoutOpenApi`.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
   registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error
   (exit 2) rather than a confusing parse error.
@@ -670,8 +731,8 @@ validation and codegen then see only JSON Schema.
   document, and the parsed model is cloned under the others, so the output is the same as reading each use. The
   model still holds one copy per use, so memory grows with uses times schema size. A document with an
   error in a schema is parsed again with every copy in place, so that each use reports it. So is one whose
-  definitions stay raw JSON, with no parsed model to clone: in a draft where `$defs` (or `definitions`) is
-  not a keyword, one definition that is no schema (`null`) leaves them all unparsed.
+  definitions stay raw JSON, with no parsed model to clone: under an unknown `$schema`, whose keywords are
+  not checked at parse time, one definition that is no schema (`null`) leaves them all unparsed.
 
   A `paths` that is not an object is `OpenApiError::InvalidPaths`, a `webhooks` that is not an object
   `OpenApiError::InvalidWebhooks`; naming the setting under JSON Schema input is
@@ -731,7 +792,8 @@ though the model keeps it in its field.
   registry opens it. Codegen's `id` annotation on a resource root is the identifier the registry opened it
   with, so a draft-4 resource inside a 2020-12 document is named by its `$id`.
 - Schema generation's model is 2020-12: a draft-4 resource it keeps as written has its `id` moved into the
-  `$id` field, and the converter writes it back as `id` for a draft-4 target.
+  `$id` field, and the converter writes it back as `id` for a draft-4 target. A `$id` that draft 4 ignores is
+  held inert there (see Schema generation), so the two stay apart.
 
 ### $anchor and $dynamicAnchor
 
@@ -816,7 +878,7 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
   becomes "rerun with --jss-lenient-refs" in the CLI, "add `lenient_refs = true`" in the macro, and the
   toggle in the playgrounds (`diagnostics::spell_fixes`); likewise for `lenient_booleans`. The home page's demo
   has no Settings panel, so its message sends the reader to the full playground.
-- **`lint` takes both flags** so a schema's flags work on every command that reads it, but they change no
+- **`lint` takes these flags** so a schema's flags work on every command that reads it, but they change no
   finding: lint reads a `$ref` leniently as it is and refuses no value.
 
 **Siblings.** The registry follows the draft: in drafts 4–7 a sibling `$id` does not move the base URI. The
@@ -940,7 +1002,21 @@ there and reach them by `$ref`.
 - any other object, and any array, is a container whose values are classified;
 - `const` and `examples` in draft 4, which defines neither, are unknown keywords like any other, but a `$ref`
   into an `examples` list reads only the item it enters (a `const` list is read whole);
-- the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target.
+- the target of a `$ref` is always a schema whatever its content, so `{}` is a usable target;
+- a value of the wrong kind for its keyword (`"allOf": {"title": …}`) holds no schemas but the entries a
+  `$ref` leads into. The first `$ref` that names one or passes through it discovers it, so its `$id` is the
+  base of the `$ref`s below it whichever `$ref` comes first;
+- in data (the value of `title` or `type`, or a map entry with such a name) an object with an id is a schema
+  once a `$ref` names it or passes through it, for the same reason: otherwise a `$ref` to it and one below it
+  (`#/x/type` and `#/x/type/allOf/0`) read the same inner `$ref` against two bases, which one bundle cannot
+  hold. This holds outside unknown keywords too. Data without an id stays data on the way to a target.
+  Rejected: reading data by content like an unknown keyword, which makes `default/properties` a map of schemas
+  and breaks a `$ref` that names it;
+- below `enum`, `const`, `default` and `examples` an id counts only in the object a `$ref` names itself. Their
+  content is instances, where an `$id` is an ordinary property: two examples may share one, or repeat the
+  root's. The limit goes by name, so it also covers a map entry with one of these names, at any depth in data:
+  a `$ref` to `#/x/default` reads the entry against its own id, and one to `#/x/default/allOf/0` against the
+  base around it.
 
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).
@@ -1128,20 +1204,23 @@ its root URI. It reads the built registry instead of re-resolving, so the bundle
 documents the validator uses.
 
 - **References stay as written** (§9.3.1), except a lenient one (see *Lenient `$ref` spelling*), one from a
-  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*) and one rewrite: a
-  reference by retrieval URI to a document whose root `$id` names it otherwise becomes that `$id`, since the
-  bundle has no resource at the retrieval URI. The rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
-  touches only the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09,
-  `$dynamicRef` in 2020-12).
+  loaded OpenAPI document back into the root (see *Loaded OpenAPI documents*), one to a keyword beside a draft
+  3–7 root `$ref` (below) and one by a stale URI: a reference by retrieval URI to a document whose root `$id`
+  names it otherwise becomes that `$id`, since the bundle has no resource at the retrieval URI. The rewrite
+  resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It touches only
+  the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in
+  2020-12).
 - **Only what the registry read as a reference is one.** Outside the schema positions an object with a `$ref`
   may be plain data, even with the text of a reference elsewhere, so its position decides: the registry keeps
   the pointer of each unknown keyword a `$ref` entered (outermost only, since entering one discovers all of
-  it) and of each value of a data keyword a `$ref` names, and only there are references rewritten. The walk
-  follows those pointers as a tree, so it stays linear, and skips every other unknown keyword. A schema's `enum`,
-  `const`, `default` and `examples` values are kept even where a `$ref` names one: they are instances, and
-  rewriting one would change what it accepts or documents. The cost is that such a `$ref` may not resolve in the
-  bundle. Rejected: keeping the pointer of every reference found, which grows with each schema in a large
-  `components/schemas`.
+  it), of each schema a `$ref` leads to in a data keyword (the value it names, and an object with an id it
+  passes through), and of each entry one leads into in a value of the wrong kind for its keyword (`{"allOf": {...}}`),
+  and only there are references rewritten. The walk follows those pointers as a tree, so it stays linear, and
+  skips every other unknown keyword. A schema's `enum`, `const`, `default` and `examples` values are kept even
+  where a `$ref` names one: they are instances, and rewriting one would change what it accepts or documents.
+  So no object a `$ref` only passes through there is a schema: the bundle could not carry its base. The cost
+  is that a `$ref` into one may not resolve in the bundle. Rejected: keeping the pointer of every reference
+  found, which grows with each schema in a large `components/schemas`.
 - **A map whose entries have keyword names holds no instances.** Under an unknown keyword the content rule reads
   `{"default": {"$ref": ...}, "enum": {"$ref": ...}}` as a schema, but it is as likely a map of schemas (an
   OpenAPI `responses` has a `default` entry). It is taken for a map when no `$ref` names the object itself and
@@ -1170,9 +1249,28 @@ documents the validator uses.
   alike, so `#ä` and `#%C3%A4` name one anchor. A fragment that declares no anchor (2019-09+ `$id`, an id
   ignored beside a draft 4–7 `$ref`, one not decoding to UTF-8 such as `#%FF`) is dropped. `#%FF` declares
   none because no `$ref` can name it, and keeping it would collide with `#%25FF`.
-- **Draft 4–7 root with `$ref`.** It ignores the `$id` beside it, so the `$ref` moves into `allOf`: same
-  verdict, error locations gain `/allOf/0`. A boolean document becomes `{"$id": …}` or `{"$id": …, "not":
-  {}}`.
+- **Draft 3–7 root with `$ref`.** It ignores what is beside it, the `$id` and the `definitions` that hold the
+  embedded documents included, so the `$ref` moves into `allOf` (`extends` in draft 3): same verdict, error
+  locations gain `/allOf/0`. The other siblings must stay ignored: they are dropped, or, when needed, become
+  a schema of their own in `definitions`, which applies to nothing yet reads as before (same base URI, anchors
+  and nested ids; their ignored `$id` goes), and a JSON Pointer into them gains its place:
+
+  ```
+  {"$ref": "#/allOf/0", "allOf": [{"type": "string"}]}
+  {"allOf": [{"$ref": "#/definitions/ref-siblings/allOf/0"}],
+   "definitions": {"ref-siblings": {"allOf": [{"type": "string"}]}, …}}
+  ```
+
+  They are needed when a reference in use leads into one, or when one of theirs leads into an unknown keyword
+  (or another value only a `$ref` makes a schema): `"$ref": "#foo"` finds `foo` in `definitions/b/x-u` only
+  because `properties` holds a pointer into `x-u`. The second rule does not ask whether another reference
+  enters the same value, or whether its ids are used: that may keep siblings nothing needs, which costs size.
+  A reference is in use unless it is beside a root `$ref` whose siblings are not needed. A document keeps all
+  of them or none: which nested ids and anchors the registry knows can depend on the references in any of them
+  (*Schemas inside unknown keywords*).
+  `definitions` stays where it is, and so do the references into it. Rejected: leaving the root document as it
+  is, since a reader that ignores every sibling of `$ref` does not see the embedded documents.
+- **Boolean documents** become `{"$id": …}` or `{"$id": …, "not": {}}`.
 - **2019-09+ document with root `$ref` in a draft 4–7 root.** The root's draft reads the embedded object
   first and ignores every sibling of its `$ref`, the `$id` and `$schema` that make it a resource included, so
   the `$ref` is appended to `allOf` and the siblings stay. In the document's own draft `$ref` applies in place
@@ -1208,7 +1306,9 @@ suite gate dereferences every group's schema and fails any case whose verdict ch
   per distinct scope and recursion is detected per scope; the scope is bounded by the number of
   anchor-declaring resources, so the walk terminates. jsonschema-rs leaves dynamic references in place.
 - **Dropped:** `$defs` / `definitions`, every anchor keyword, and the `$id` and `$schema` of every schema but
-  the root.
+  the root. Both definitions keywords go in every draft, also where it lacks one (draft 3 `definitions`,
+  draft 7 `$defs`): the model reads the schemas there, and their references would name places the output does
+  not have.
 - **Mixed dialects are an error** (`DereferenceError::MixedDialects`): an inlined schema would be read in the
   root's dialect. Bundling keeps each document's dialect.
 
@@ -1264,7 +1364,8 @@ General rules for every applicator: the validator compiles each subschema once a
 (see [Validator](#validator)); codegen builds one type per *conjunction* of schemas (see
 [Codegen intermediate representation](#codegen-intermediate-representation)). A keyword codegen does not
 model adds no shape: the type accepts a superset of the valid instances, never rejects a valid one, and
-[Self-validating types](#self-validating-types) enforce the rest.
+[Self-validating types](#self-validating-types) enforce the rest. The one exception is a schema without `type`,
+whose type is inferred from its keywords (see [type](#type)).
 
 #### allOf
 
@@ -1301,7 +1402,7 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
 - **Schema generation:** no Rust construct emits `allOf`, so an `allOf` does not survive a codegen →
   derive round trip (see [Schema generation (reverse codegen)](#schema-generation-reverse-codegen)).
 
-Draft differences: none from draft 4. Draft 3's `extends` joins `allOf` ([Draft 3](#draft-3)); drafts
+Draft differences: none from draft 4. Draft 3 has no `allOf`; its `extends` means the same ([Draft 3](#draft-3)); drafts
 00–02 take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)).
 
 #### anyOf
@@ -1341,6 +1442,8 @@ Spec: [2020-12 core §10.2.1.2](https://json-schema.org/draft/2020-12/draft-bhut
    [allOf](#allof)). A carried
    `type` the branch already implies is dropped, so `{"type": "object", "oneOf": [{"$ref": "#/$defs/A"}]}`
    reuses `A`.
+   A union the conjunction already answers is not distributed again (see
+   [unions that lead back](#unions-that-lead-back-to-each-other)).
 2. **String enums.** When every branch is a string `enum` / `const`, the union is one string enum of all the
    values: distinct strings never overlap, so this is exact for `oneOf` too. When two or more (not all)
    branches are, they share one string-enum variant; a self-validating union still validates each merged
@@ -1448,7 +1551,8 @@ Spec: [2020-12 core §10.2.2.1–3](https://json-schema.org/draft/2020-12/draft-
     the base gives keys it does not name (its `additionalProperties`, else any value), and under
     `additionalProperties: false` it is no field. Typing it by its branch would reject valid instances
     (`{"kind": "b", "x": 5}` when `then` makes `x` a string and `if` fails).
-  - The raw `then` / `else` are parsed once before the walk, each in its resource's draft.
+  - The raw `then` / `else` are parsed once before the walk, each in its resource's draft (a resource
+    embedded in one in its own), with the settings the document was parsed with.
 
 Draft differences: from draft 7; in drafts 4 and 6 they are unknown keywords and ignored by both the
 validator and codegen.
@@ -1552,8 +1656,8 @@ Spec: [2020-12 core §10.3.2.2](https://json-schema.org/draft/2020-12/draft-bhut
     pattern, or an absent / `true` `additionalProperties`, allows any value (`serde_json::Value`).
   - Every pattern `false` and `additionalProperties: false`: no unnamed key is valid, so the struct denies
     unknown fields.
-  - A pattern's schema is parsed in its resource's draft, and a pattern makes the schema an object type as
-    `properties` does.
+  - A pattern's schema is parsed as a raw `then` is (see [if / then / else](#if--then--else)), and a
+    pattern makes the schema an object type as `properties` does.
 
 Draft differences: none from draft 4.
 
@@ -1577,6 +1681,8 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   | schema | the same field typed `BTreeMap<String, T>` |
   | `false` | `#[serde(deny_unknown_fields)]`, no field |
 
+  When `allOf` or `$ref` puts `false` beside a schema, `false` wins: no unnamed key is valid under both, so
+  the struct denies them and has no map.
   An object with no properties is the map itself. With `patternProperties`, the two type unnamed keys
   together (see [patternProperties](#patternproperties)).
 - **`UnknownProperties` setting overrides the schema:** `Capture` puts the map on every struct, `Drop`
@@ -1660,6 +1766,14 @@ Spec: [2020-12 validation §6.1.1](https://json-schema.org/draft/2020-12/draft-b
     `integer`). Without `type` it is inferred from the keywords present (object, array, string or number
     keywords; a lone `format` means string); with no type information at all the type is
     `serde_json::Value`.
+  - **Inferring the type is narrower than the schema, on purpose.** `{"properties": {...}}` accepts `"s"`: the
+    object keywords ask nothing of a string. Its struct refuses it, as the `Vec` of a lone `items` does, and as
+    every variant of a union does whose branches or siblings have only object keywords
+    (`{"properties": {...}, "anyOf": [{"required": ["p"]}, ...]}`). Authors leave `type` out of schemas they mean
+    for objects all the time, and the exact type would be `serde_json::Value` for each of them, or a union with a
+    variant for "anything else" at every such place. The value is refused with an error that names the Rust type
+    (`invalid type: string "s", expected struct Root`), not as invalid, and `validate` still accepts it. Writing
+    the other types in `type` gives a type that holds them.
   - `[T, "null"]` (either order) is nullable: `Option<T>`.
   - Two or more non-null types are an untagged union with one variant per type, integer before number.
   - `[]`, or an empty intersection, is an enum with no variants (no value is valid).
@@ -1669,7 +1783,7 @@ Draft differences:
 | Drafts | `type` |
 |---|---|
 | 00 – 02 | Allow schema objects and `"any"` in the array. Both are parse errors: these drafts take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)). |
-| 3 | Schema objects in the array become `anyOf`; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
+| 3 | Schema objects in the array work as `anyOf`'s; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
 | 4 | `integer` is lexical (no fraction or exponent written). |
 | 6 – 2020-12 | `integer` is any number with a zero fractional part. |
 
@@ -2027,8 +2141,8 @@ The test is exact, never an epsilon:
   strictly greater than 0"), so parsing rejects `0` and negatives in lenient and strict mode alike. A
   hand-built model that bypasses parsing still gets a defined answer: only `0` is a multiple of `0`, and
   signs are ignored.
-- **Draft differences:** drafts 2 and 3 call it `divisibleBy`; draft 3's becomes `multipleOf` at parse
-  time ([Draft 3](#draft-3)); draft 2's is not modelled (draft 2 uses draft 4's rules).
+- **Draft differences:** drafts 2 and 3 call it `divisibleBy`; draft 3's fills the
+  same field ([Draft 3](#draft-3)); draft 2's is not modelled (draft 2 uses draft 4's rules).
 - **Codegen.** `multipleOf` does not change the emitted type; the generated type checks it (see
   [Self-validating types](#self-validating-types)). A constrained newtype's `#[json_schema(...)]`
   attributes carry one value: across a conjunction, the least common multiple of its values, in the same
@@ -2523,6 +2637,14 @@ deserialize → serialize round trip writes back exactly the keys the instance h
   for it. `schema_defaults` adds an `impl Default` built from the defaults, to every struct, enum,
   union and newtype whose schema (or, for a struct, a property) has one, recursive array and map
   newtypes (`struct A(pub Vec<A>)`) included.
+- **Whether a default fits the Rust type is a graph search.** `Option`, `Box`, a union and a held type
+  read the same value as the types they lead to, so for one value each of those types is visited once,
+  however many union variants or cycles lead to it, and the answer for a nested value is kept. Following
+  every path instead doubles the work per level of a union whose variants name the union itself
+  (`{"default": 1, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]}`). A held type is asked about the whole object,
+  not about the keys the structs around it leave: it names none of theirs and takes any key it does not name
+  (see *allOf*), so the answer is the same. Asking per set of keys left would visit a type once per set, of
+  which there can be exponentially many.
 - **Rejected: materializing the default** (`#[serde(default = "fn")]`): every defaulted option would be
   written back out, so `{"tabWidth": 4}` would come back as a different instance, and a required field's
   absence (an invalid instance) would be accepted. typify, go-jsonschema, jsonschema2pojo, NJsonSchema,
@@ -2547,7 +2669,7 @@ The validator emits no deprecation warnings. Codegen puts `#[deprecated]` (with 
 line as its note, when there is one) on the field, struct or newtype.
 
 **Deprecated types in generated code.** rustc reports every mention of a deprecated item as the
-consumer's use, and generated code names its own types everywhere (derives, `self_validating!`,
+consumer's use, and generated code names its own types everywhere (derives, `self_validating_types!`,
 builders, fields, union variants, aliases), so `-D warnings` builds would fail. Only the consumer's own
 uses should warn:
 
@@ -2603,7 +2725,8 @@ validates it like `validate`. Three opt-in changes, each a divergence from the s
 never changes the instance) that users of ajv expect: `coerce_types` (ajv `coerceTypes`),
 `remove_additional` (ajv `removeAdditional`) and `apply_defaults` (ajv `useDefaults`, see
 [default](#default)). The CLI's `--coerce-types`, `--remove-additional` and `--apply-defaults` print the
-changed payload when it conforms.
+changed payload when it conforms. Generated types do the same with the settings of the same names
+([Changing what a generated type reads](#changing-what-a-generated-type-reads)).
 
 - **`validate` and `is_valid` are untouched:** a separate method keeps their `&Value` signature, and the
   settings and `default` values sit in cold fields only `validate_mut` reads.
@@ -3635,6 +3758,15 @@ the competitor survey: `research/synthesis.md` §12–§18.
 - **Ids are reserved before nodes are built**: the root and every `$defs` / `definitions` entry first, then each
   child as it is requested. A `$ref` back to a node under construction reaches its reserved id, so recursive
   schemas terminate and recursion is a cycle in the graph; `$defs` entries nobody references are still emitted.
+- **Only evaluated keywords shape a type.** The builder reads a schema only through `Keywords`
+  (`type_graph/keywords.rs`), which hides what the validator does not evaluate there: `$ref` siblings a draft
+  ignores, keywords the draft does not define, and the applicator or validation keywords of a dialect without
+  that vocabulary. Which vocabulary a keyword needs is the owner in its [keyword-value](#keyword-values) entry, so a
+  new keyword cannot be forgotten here. A type built from a hidden keyword would reject what the schema accepts:
+  without the applicator vocabulary `properties` and `allOf` give any value, not a struct. This holds the same for a
+  root and for a schema another names, since the dialect is read per schema. A `$defs` entry is still emitted, as any
+  value when no keyword of it counts. One view, not a check at each use: a forgotten check is invisible until a
+  schema with an unusual dialect meets it.
 - **Boolean schemas are conjunctions too.** A `true` root is the empty conjunction (any value); `false` is an
   unsatisfiable conjunction, an enum with no values.
 - **Constraints that do not change the Rust type** (`minLength`, `pattern`, `minItems`, ...) ride on the node for
@@ -3643,7 +3775,62 @@ the competitor survey: `research/synthesis.md` §12–§18.
   unconditionally, so a key only `then` or `else` defines, the unnamed keys under several `patternProperties`,
   and the elements after a 2020-12 `prefixItems` take a wider type (see [Applicators](#applicators)). What the
   wider type does not check, a self-validating parent does. It follows that a child is valid whenever its parent
-  is, which [trusted deserialization](#self-validating-types) relies on.
+  is, which [trusted deserialization](#self-validating-types) relies on. An [inferred type](#type) is the exception
+  at every level alike: a value it cannot hold is refused, never read wrongly.
+
+#### Unions that lead back to each other
+
+A union's branch can lead back to the union at the same value: a base whose `oneOf` names children that are each
+an `allOf` of the base, or definitions whose `anyOf` name each other. Each step round such a loop adds a schema to
+the conjunction, so distributing every union gives a type for each *set* of schemas the loop can gather, 2^n for n
+of them. The builder finds the loops as the strongly connected components of the schemas applied in place through
+`$ref`, `allOf`, `anyOf` and `oneOf` (`type_graph/loops.rs`; a property, an item, `not`, `if` or `dependentSchemas`
+is not a step, since a union there shapes another type or none).
+
+**Rule.** The branches of a union with a branch that leads back to its owner are first read through the unions
+inside them: a branch on the loop that is only a union (besides a `type` and annotations), written in place or
+named by a `$ref`, stands for its own branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as
+`{"$ref": X}` is; left whole, the wrapper is a schema of its own that no conjunction holds, and every set of
+wrappers gets a type.
+
+The union is *answered* when one of these branches is in the conjunction, or the same union was distributed into it
+before. An answered union adds only the branches that add something to the type:
+
+- a branch that leaves the loop;
+- a branch on the loop through which a value can be valid without returning to a schema of the conjunction, and that
+  no union distributed before offered (that union has a variant for it);
+- when the conjunction holds no branch that leaves the loop yet, those by which the loop's other schemas leave it
+  (the schemas in the conjunction, and those with a way out). The last variant takes the values that leave there,
+  before a union further out is asked, and would leave their properties untyped.
+
+With none to add, the conjunction is one struct: a child holds the base's properties and its own. Otherwise the
+variants are those branches, then the conjunction without the union, which reads every value the others do not take.
+
+| Loop | Types |
+|------|-------|
+| a base and n children that name it | n + 1, and one per child definition when self-validating |
+| n definitions that each name all the others | one struct per pair, one union per definition |
+| the same, each reference inside a union with `null` | the same |
+| the same, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
+
+- **Sound for `anyOf` and `oneOf` alike.** A type may read more than its schema accepts, never less, and the verdict
+  is the validator's, which still applies the whole keyword (`oneOf`'s exactly one included). Leaving out a branch
+  only leaves out properties: a value that has them keeps them as unknown keys, as a value of two `anyOf` branches
+  keeps those of the branch not taken. The last variant also accepts what the others do, and branches read through a
+  union inside a `oneOf` can overlap, so such a union is written as an `anyOf`, and it has no discriminator tags;
+  the tags on the union that is distributed first are unaffected.
+- **Independent of order.** A union is answered by what the conjunction holds, and all unions of a conjunction are
+  decided at once, round by round. The branches kept stay in schema order, those of other schemas after them, then
+  what adds nothing: the conjunction without the union, or a branch that is the union's owner again.
+- **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown,
+  and a value that holds through several branches keeps the properties of the first variant that takes it, as in any
+  `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like any
+  other of the loop. The number of types stays exponential where the combinations are real: a loop with
+  exponentially many paths on which no schema names an earlier one, and definitions that name only later ones (no
+  loop). Every combination is then a set of typed properties that a value can have.
+- Rejected: `serde_json::Value` for a branch that leads back (small loops lose their typed variants); a limit on
+  the number of types; answering a union by any branch in the conjunction without a loop, which changes types that
+  are small and exact.
 
 #### Passes
 
@@ -3654,27 +3841,32 @@ Run in this order, each for a reason the next one needs:
    can peel wrappers without looping.
 2. **`order_variants`.** Integers come before numbers in every union, since serde tries untagged variants in
    order.
-3. **`dedup`** (see *Deduplication*).
-4. **`name_option_inners`.** A nullable definition (`{"anyOf": [X, {"type": "null"}]}`) is an `Option` node
+3. **`record_variant_targets`.** Each union records the schemas it validates its variants against, before the
+   next two passes change what a variant's type holds.
+4. **`flatten_options`.** "`X` or null" for an `X` that allows null itself (a ref to a nullable definition) is
+   an `Option` of an `Option`, which becomes one. Both levels mean JSON `null`, and reading never gives
+   `Some(None)`. It is a pass because `X` may still be unbuilt when the union around it is.
+5. **`dedup`** (see *Deduplication*).
+6. **`name_option_inners`.** A nullable definition (`{"anyOf": [X, {"type": "null"}]}`) is an `Option` node
    holding the definition's key and title; the node for `X` comes from `X`'s own location, which proposes no
    name. When it has none of its own, it takes the `Option`'s proposals, so it is named after the key as
    `"type": ["object", "null"]` is, not `Unnamed`. A node that proposes a name keeps it, so a `$ref` branch
    keeps its target's name.
-5. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
+7. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
    `{"items": {"$ref": "#"}}`) has no Rust type, since `type A = Vec<A>` is not valid Rust. One node of each such
    cycle becomes a recursive newtype, `pub struct A(pub Vec<A>);` (`#[serde(transparent)]`, so the JSON is
    unchanged; with an entry, it validates itself like a root newtype). A depth-first walk over unnamed nodes names
    the node at each back-edge, below any `Option` / `Box` (a nullable definition is `Option<A>` with
    `A(Vec<Option<A>>)`), and gives it those wrappers' name proposals. Every cycle holds a back-edge, and each
    node is visited once. Every later step stops at named nodes, so this keeps them finite.
-6. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
+8. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
    through `Option`); `Vec`, maps and `Box` already give indirection. It starts from each root, then its
    definitions, so the same edges are boxed on every run.
-7. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
+9. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
    with a cycle, over the edges from a union to the unions its variants are (through `Option` and `Box`; a
    struct's fields and an array's items are other values). Only these unions guard their reads against an
    in-place loop (see *Self-validating types*).
-8. **`box_large_values`** (see *Large values are boxed*).
+10. **`box_large_values`** (see *Large values are boxed*).
 
 **Deduplication.** Structurally identical named types merge, within a schema and across schemas, unless
 `DedupeMode::Disabled`. The pass refines a partition (start with classes by own content, split by children's
@@ -3737,6 +3929,9 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
 - **A linear visitor.** One typed slot per field (left to inference, thousands of slots slow type checking), and
   per key one call to a shared generic `read_field`, so the visitor stays a flat list of calls. `read_field` is
   not `#[inline(never)]`: forcing it out of line made nested small structs read measurably slower.
+- **Above 32 fields each read is a call of its own** (`APART_STRUCT_FIELDS`, `read_field_apart`). When LLVM
+  inlines the reads of a struct with many fields, it keeps the slots in registers and stack copies that it moves
+  again at every key, which costs more than the calls.
 - **A newtype field reads its raw value.** A field whose type is a [constrained newtype](#constrained-newtypes),
   or an `Option` of one, reads the newtype's raw value (its inner type, its string, or `integer::Integer` of its
   integer) through the shared generic `read_raw`, then checks it into the newtype with `Newtype::check`, which
@@ -3868,6 +4063,15 @@ on traversal order.
   definition (`"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}`, or a branch of a union
   definition carrying the definition's properties) is another type: it is named by what holds it (`Owner`, or
   the branch label `XB`), not by its first `$ref`, and its own children are qualified by that name.
+- **A definition nothing refers to is still named after its key.** Such a conjunction
+  (`"B": {"allOf": [{"$ref": "#/$defs/A"}, {"required": ["b"]}]}`) has no holder to name it, so its key is a spare
+  proposal, taken only when no other tier has one (`NameTier::SpareDefinition`): referred to by a property `owner` it
+  stays `Owner`. Once taken, the key counts as any `$defs` key does, in clashes and as the prefix of its children, but it
+  gives way to a definition named after its own key and to a schema's root, titled or not (the spare one becomes
+  `Root0`): adding a definition nothing refers to must not rename the type of the document. The
+  items of an array definition get the singular of its key the same way (`Tags` → `Tag`,
+  `NameTier::SpareItem`), but yield to every key: beside a definition `Tag` they are `TagsTag`. Why spare tiers and
+  not the key's own tier: that would rename the type of every such definition that is referred to.
 - **A schema's root union takes the root's name without a suffix** (`Root`, the title, or `root_name`:
   `{"title": "Config", "oneOf": [...]}` is `Config`), unless another item wants that name (a `$defs/Root`, a
   property `config`): then it keeps the suffix (`RootOneOf`). Other unions not named by a `$defs` key take
@@ -3905,6 +4109,20 @@ from it.
   minus any an earlier conjunct already reaches (validating that one validates it). The type mask is not part of
   it: the Rust type already rejects other JSON types. A node with no single location (any value, or a property
   both `then` and `else` define) has no target and no methods; its parent's validator covers it.
+- **A root that only wraps `allOf` or `$ref` keeps its place in the dynamic scope.** Such a root shapes nothing,
+  so it shares the type of the schema it names and validates there. That leaves out the resources evaluation goes
+  through on the way, and a `$dynamicRef` / `$recursiveRef` below could resolve elsewhere, accepting what the root
+  rejects. So when one of those resources declares an anchor the root's compiled schema uses dynamically, the root
+  gets a type of its own that validates at the root (`Builder::scope_keeper`). Every other root stays shared, so
+  schemas without dynamic references generate the same code. Only roots need this: any other type read on its own
+  has no outer scope, and one read inside a root is judged by the root's validator. For the same reason, when a
+  resource of the registry declares such an anchor, no type lists a second target that it already reaches
+  through a wrapper. One question per document is enough: where no dynamic reference is below, that second
+  check only repeats the first, and looking below each conjunction makes codegen quadratic.
+- **Reached means evaluated.** A target counts as reached only through keywords the validator evaluates there:
+  not through `allOf` beside a `$ref` whose draft ignores its siblings, or in a dialect without the applicator
+  vocabulary. Otherwise a check the first target never makes would be dropped. Conjunctions follow the same
+  [evaluated keywords](#codegen-intermediate-representation), so nothing is reached that is not evaluated.
 - **Identity.** With the setting on, a schema object with an assertion or applicator the type graph does not
   model (`multipleOf`, `not`, `if`, `patternProperties`, `dependentRequired`, ...; every non-annotation dialect
   keyword in `extensions`) stays in its conjunction instead of being dropped as shapeless, so
@@ -3939,10 +4157,19 @@ from it.
     large ones faster since there is less to emit. Comparison keys are written by hand into one flat buffer
     (`Debug` text and `Vec` keys in a hash map are much slower). Two string `enum` / `const` branches of a union
     are not combined into one variant, since the combination has no single location.
-- **One macro line per type.** Every struct, enum and union with a target gets `validate(&self)` (serialize, then
-  validate) and `TryFrom<serde_json::Value>` (validate, then deserialize) from one
-  `json_schema_rs::self_validating!` line, so all types share one implementation. Its `try_from` names
+- **One row per type.** Every struct, enum and union with a target gets `validate(&self)` (serialize, then
+  validate) and `TryFrom<serde_json::Value>` (validate, then deserialize) from its row in one
+  `json_schema_rs::self_validating_types!` list per static, so all types share one implementation. A file has one
+  static per input schema its types validate through (`shared.rs` may have several). Each list sits just above the
+  static it indexes, so a row's number and the entry it names are read together and the types above are
+  only types; a macro line after each type repeated the macro's and the static's names. Its `try_from` names
   `TypeValidationError`, never `Self::Error`: an enum with a variant `Error` would make `Self::Error` ambiguous.
+- **Macros compile for every name codegen gives a type.** A schema may name a type `TryFrom`, `From` or `D`, and
+  `macro_rules!` paths resolve where the macro is called, so the macros generated code calls write absolute paths
+  (`::core::result::Result`), and `__`-prefixed generics where a type's name is in scope. The two row lists instead alias each type outside a block
+  that imports the names the impls use, since `self_validating!` and `constrained_newtype!` write them bare; rustdoc
+  shows the type, not the alias. The files themselves write `Option`, `Vec`, `String` and the other
+  `RESERVED_NAMES` bare, so a patch that renames a type to one of those may not compile.
 - **Root maps and arrays are newtypes.** A nested map or array is checked by the struct or union holding it, but a
   root has no parent, so an alias would accept `maxItems`, `maxProperties` or `patternProperties` violations.
   Every root map or array is a `#[serde(transparent)]` newtype, not only those missing a constraint, so the root's
@@ -3970,7 +4197,7 @@ from it.
   tries its next variant: `1` reads as the `integer` variant. The unions being read are a thread-local stack;
   a union's value is its address (through `ValueRef`, which a buffered union's variants read its buffer with too,
   the buffer standing for the value it was given), and only the unions reading the same value are checked.
-  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_union!` ends in `in_place_loop` and
+  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_validated!` ends in `in_place_loop` and
   reads through `deserialize_union_in_place`; every other union reads as before, with no stack. That is enough,
   since a union reached in place between two members of a loop is itself a member, and an unmarked union outside
   the loop is never on the stack: the first marked union under it starts the stack, buffering the value when it
@@ -3978,6 +4205,49 @@ from it.
   Rejected: depth-counting re-entries to mirror the validator's path, which reads the same JSON as a deeper
   nesting of the same variants, and picks a variant the validator never chose; guarding every union, which costs
   union-heavy fixtures with no loop (k8s-deployment deserialize +13%).
+- **A union that answers itself is validated as a whole.** The last variant of an
+  [answered union](#unions-that-lead-back-to-each-other) is the conjunction without the union, so its target is the
+  union's own, which `deserialize_union` sees as the last variant's type being the union's. The value is validated
+  against it once (not when trusted), each other variant asks only whether its branch holds too, and the last one
+  reads whatever the others do not take.
+- **A union reads every value its schema accepts.** Each variant is asked alone, starting inside the loop, and there a
+  `oneOf` can give another verdict than from the union: its [loop guard](#recursion-and-in-place-loops) cuts at a
+  different schema. With `D0: oneOf [D3, D2]`, `D1: {p1, anyOf: [D0, D3]}`,
+  `D2: {p2 required, anyOf: [Leaf, D1]}` and
+  `D3: {p3 required, oneOf: [oneOf [D1, Leaf], D2, oneOf [D2, Leaf]]}`, the value
+  `{"leaf": 1, "p2": "s", "p3": "s"}` is a valid `D1`, but two variants of a `oneOf` inside it match. So the variants
+  only choose how the value is read: when they disagree with the union's own schema, or the value was already
+  accepted as part of its parent, the first variant that matches and reads is taken, else the first that reads. The
+  validator's verdict is the only one that refuses a value, unless no variant can hold it because its type was
+  [inferred](#type): the error then says so and gives the first matching variant's own error, since the schema has
+  nothing to report.
+- **On a loop, a target starts where the value enters.** On an in-place loop the
+  [loop guard](#recursion-and-in-place-loops) cuts at a schema that depends on where evaluation starts, so starting
+  elsewhere can reject a valid value. A type that is one definition's conjunction validates at that definition: `Cat`,
+  an `allOf` of `Pet` whose `oneOf` names `Cat`, starts at `Cat`; started at `Pet`, `Cat` would count as one more
+  matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
+  union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
+  has the validator's verdict.
+- **A plain read of a type inside another resource refuses only what every known outer scope refuses.**
+  `serde_json::from_str` of a struct reads its fields on their own, where a `$dynamicRef` below a union or a constrained
+  newtype [resolves](#dynamic-references) without the resources around the struct. So when a union or a newtype refuses
+  a value, it is asked again in each dynamic scope its type can be read in below another generated type, and read when
+  one accepts it, by the union choices made there. Refusing a valid value is worse than leaving an invalid one to
+  `TryFrom`, which validates in the full scope; a check that no scope lifts (a `minimum` beside the reference) still
+  holds. Those scopes are a walk over the static references from every type (`validator/outer_scope.rs`), done once,
+  when a type first refuses a value. A schema without dynamic references skips all of this. Two limits:
+  - **Only types of one set of validators know of each other.** When several inputs share a type (separate files or
+    macro inputs), the shared module has validators of its own, which hold the types of that module alone. A scope that
+    only a type outside it gives is not asked, so a plain read can refuse a value inside such a type that its `TryFrom`
+    accepts. `TryFrom` is not affected: it validates in the full scope.
+  - **At most 32 scopes are asked.** A schema can give one type exponentially many. Past the limit only the checks that
+    no scope can change are made: a `minLength` beside the reference still holds, while the reference itself,
+    `unevaluatedProperties`, `unevaluatedItems` and an `if`, `not`, `contains` or `propertyNames` over a reference
+    count as satisfied, and a `oneOf` asks for one matching branch.
+- **A type can be narrower than what an outer resource makes of its schema.** Codegen types a branch by the keywords
+  beside its `$dynamicRef`, so the variant the document's scope chose may not hold the value. Such a value, already
+  accepted, is read a second time without the recorded choices, as any variant that holds it, since the validator's
+  verdict decides what is refused.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
@@ -4000,7 +4270,8 @@ Both are sound because a child type is never narrower than a valid parent allows
 [Codegen intermediate representation](#codegen-intermediate-representation)), so a valid parent implies every
 newtype below it is valid and exactly one `oneOf` variant matches. The scope is a thread-local depth, left on
 drop (so also on panic) and entered only around those reads, so a plain `serde_json::from_str` still checks
-everything and `TryFrom` still gives exactly the validator's errors.
+every newtype and union it reads (below a dynamic reference, against
+[every outer scope](#self-validating-types)) and `TryFrom` still gives exactly the validator's errors.
 
 **Union choices are recorded, not recomputed.** `TryFrom`'s validation records the branch each union chose for
 each value, keyed by the value's and the union's address, and the instance is read through `ValueRef`, a
@@ -4011,14 +4282,16 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 
 - **Objects and arrays only.** Scalar unions are decided by JSON type, and their variant order (integers before
   numbers) is not their branch order.
-- **No dynamic scope.** With `$dynamicRef` / `$recursiveRef`, the same union at the same value can decide
-  differently in different scopes, so nothing is recorded.
+- **In the dynamic scope of the entry point.** With `$dynamicRef` / `$recursiveRef`, a union below another resource can
+  decide otherwise there than on its own. The recorded choice is the one made inside the value being read, which is
+  the one that counts.
 - **Any recorded choice is true.** It is the union's own verdict at that value wherever it was evaluated (inside a
   failing branch, `not`, `if`).
-- **A union that chose differently at the same value records nothing.** Only an
+- **A union that chose differently at the same value records nothing.** An
   [in-place loop](#recursion-and-in-place-loops) evaluates a union again inside itself at the same value, and the
   guard that cuts the loop makes the inner verdict depend on the depth, which the key cannot tell. Reading either
-  choice back can lead into the loop, so that union takes the buffered path.
+  choice back can lead into the loop, so that union takes the buffered path. So does one reached at the same value
+  through two dynamic scopes.
 - **Branch to variant by node.** A branch's compiled node (or a `$ref`-only branch's target) must be in exactly
   one variant's entries; otherwise the union takes the buffered path.
 - **Only schemas with unions record**; others validate and move the instance.
@@ -4026,8 +4299,68 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
   entry; choices are pushed, sorted once and binary-searched.
 - **Borrowing copies each string** (moving is free), small next to the evaluation saved. An instance with no
   recorded choice is still moved.
-- **A recorded variant that does not read is an error**, where the buffered path would try the next matching
-  variant. They differ only when a generated type rejects a schema-valid instance, which is a codegen bug anyway.
+- **A recorded variant that cannot hold the value gives way to the next one.** The first branch that accepts a
+  value may be one whose type is narrower than its schema (`{"required": ["a"]}` accepts an array and is a
+  struct), so an `anyOf` then reads the next variant that matches in the dynamic scope the choice was made in, kept
+  beside it. Only a mismatch at the value itself counts, noted by the borrowing deserializer when a type refuses the
+  value before it reads any of it: trying the next variant after an error further down would read a deep value once
+  per variant at every level.
+
+#### Changing what a generated type reads
+
+`CodeGenSettings::coerce_types`, `remove_additional` and `apply_defaults` (macro arguments of the same
+names; `--cgs-coerce-types`, `--cgs-remove-additional`, `--cgs-apply-defaults`) make generated types change
+a value before they validate it, by the rules of
+[`validate_mut`](#changing-the-instance-validate_mut). All are off by default, and then the output is what
+it is without them. On, the static ends in `.changing(..)`, and `newtypes_from_json!` gives the constrained
+newtypes the `TryFrom<serde_json::Value>` that every other validated type has:
+
+```rust
+// coerce_types = Scalars
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(..)
+.changing(Some(json_schema_rs::CoerceTypes::Scalars), None, false);
+```
+
+- **Only `TryFrom<serde_json::Value>` and `Validated<T>` change a value**, for structs, enums, unions and
+  newtypes. A plain `Deserialize` never does: it checks exactly what it checks without the settings. A type's
+  `Deserialize` runs wherever the type is a field, a `$defs` type or a variant, and does not know what holds it.
+  Changing there would break the rules of `validate_mut`: a newtype in a branch of an `anyOf` would coerce `"5"`,
+  where nothing inside a branch may change; `""` for an optional `["integer", "null"]` property would meet the
+  newtype, which cannot hold the `null` it becomes. It would also buffer every newtype as a `Value`, which loses
+  line and column in errors and needs a self-describing format.
+- **Once, by the whole schema of the type being read.** The types inside read their values
+  [trusted](#each-value-validated-once-per-entry-point) and as they are. Changing again per level would coerce
+  and fill inserted defaults, which `validate_mut` leaves whole.
+- **`validate_mut`'s own walk.** The static's compiled schema changes the value at the entry of the type, then
+  validates it, then reads it. A root type that validates as its own schema gives `validate_mut`'s verdict, value
+  and errors. A root that only wraps `allOf` or `$ref` validates as the schemas it names, with these settings off
+  too, so it can report one error twice, or with a keyword location that starts at the named schema. (One that
+  redirects a dynamic reference below validates as its own schema, see
+  [Self-validating types](#self-validating-types).) Checked by
+  `code_gen/mutation_check_tests.rs` over the official test suite and the benchmark fixtures, and on compiled
+  types by `json_schema_rs_macro/tests/macro_changing_values.rs`.
+- **An alias gets no changes.** A nullable root (`pub type Root = Option<RootInner>;`) and a root that is a plain
+  scalar or `Value` (`pub type Root = String;`) have no `TryFrom` of their own to change a value in. The inner type
+  of a nullable root has one when it is a generated type, as `RootInner` is; `Option<Vec<i64>>` has none.
+- **Unions change as a whole, before a variant is chosen**, by the schema holding the `anyOf` / `oneOf`.
+  Nothing inside a branch changes a value, as in `validate_mut`. A one-entry `anyOf` / `oneOf` flattened
+  into its type (`flatten_single_entry_combinators`) therefore keeps the schema around it as target.
+- **`validate(&self)`, builders and `TryFrom` a newtype's inner type only validate.** They have a value to
+  judge, not one to read, and a Rust `u8` already has a type the schema takes.
+- **`schema_defaults` is separate.** `Default` is the schema's `default` as written; `<field>_or_default()` still
+  covers a value read without `apply_defaults`.
+- **Typed formats** change and validate as JSON strings, then parse. **`additionalProperties: false`**:
+  removed members never reach serde's `deny_unknown_fields`. **`readOnly` / `writeOnly`** play no part.
+- **What the Rust type cannot hold is a read error** (`TypeValidationError::Json`), as for the same value
+  written without coercion: `"99999999999999999999"` becomes an integer past `i64`. So is the `null` that
+  `""` becomes under `["integer", "null"]` when the property's newtype is read alone: the `Option` is its
+  field's.
+- **Two types whose nested `default`s differ stay apart** under `apply_defaults`, and the embedded documents
+  keep the `default`s of the positions validation reads; otherwise both ignore them.
+- **Without `self_validating` the settings are an error** (`JSRS03045`), also with constrained newtypes on:
+  only the newtypes could act, and the rest would be silently unchanged.
+- Rejected: a second, changing validator beside the static (it would compile every schema twice), and
+  changing in `Deserialize`, of every type or of the newtypes and unions alone (above).
 
 #### Embedded runtime
 
@@ -4055,24 +4388,33 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
   written, would resolve elsewhere after the move (an absolute `file:` URI or path, a `..` past the common
   directory) keeps its URIs as read; the registry checks every one against the moved URIs (`Registry::moves_with`).
 - **Pruning.** Each static embeds only what its types' validation reads (`code_gen/embedded_prune.rs`): at every
-  position a compiled node came from, every keyword some draft may assert stays; annotations, unknown keywords and
-  unreached `$defs` go; on the path from a document's root only `$schema` and `$vocabulary` stay (they decide
-  dialects), and `$id` / `id` where the registry found it opening a resource or naming a custom metaschema (it
-  decides scopes). Members are removed, never renumbered (an array element off the path becomes `{}`), so every JSON
-  Pointer, and every error location, is unchanged. A type that needs one field of a large schema embeds that field's
-  schema, not the document.
+  position a compiled node came from, every keyword its dialect defines and may assert stays; annotations (except
+  `default` under `apply_defaults`), keywords the dialect does not define (another draft's too) and unreached `$defs`
+  go; where the draft ignores what is beside a `$ref`, only the `$ref` and anchors stay (and draft 3's boolean
+  `required`, which the schema holding the property reads); a subschema no node came from (a `then` without an `if`)
+  becomes `{}`; on the path from a document's root only `$schema` and `$vocabulary` stay (they decide dialects), and
+  `$id` / `id` where the registry found it opening a resource or naming a custom metaschema (it decides scopes).
+  Members are removed, never renumbered (an array element off the path becomes `{}`), so every JSON Pointer, and every
+  error location, is unchanged. A type that needs one field of a large schema embeds that field's schema, not the
+  document. When a `$ref` leads into an `enum`, a `const` or an inserted `default`, all documents stay whole: the
+  value cannot be cut, and the registry resolves every reference in it.
 - **Pruning keeps validation, by construction.** Each entry compiles once, from the documents as read; that compile
-  reports the positions its nodes came from, and the pruner keeps everything a node there can read. What it drops
-  changes no compiled node: annotations and unknown keywords assert nothing, an unreached `$defs` entry compiles to
-  nothing, and an `$id` off the compiled positions opens no resource the registry did not find (the draft-7 case: an
-  `$id` beside a `$ref` is ignored, so it goes with the `$ref` rather than start counting). A dropped `$ref` cannot
-  hide a document either: the static reaches every embedded document by its URI, so the `$id`s in it stay known (an
-  entry may name one). Rebasing and fragment entries keep every resolution by the checks above. Equivalence is
-  tested, not re-proven per generation: the suite-wide tests (`code_gen/embedding_check_tests.rs`) embed every
-  target of every JSON-Schema-Test-Suite schema and benchmark fixture, together and alone (up to 16 per input), and
-  require the same compiled form (`CompiledSchema::same_validation`) and the same result on every instance, errors
-  included. Codegen does not compile the pruned text again: that compile would be about a fifth of generation on the
-  largest fixture.
+  reports the positions its nodes came from and how it read each (its dialect, and whether a `$ref` hid the rest),
+  and the pruner keeps what a node there can read and nothing it cannot. One rule decides what validation reads, so
+  no `$ref` can stay whose target went: the registry resolves every `$ref` it finds, also under keywords validation
+  ignores. What the pruner drops changes no compiled node: annotations and unknown keywords assert nothing, an
+  unreached `$defs` entry compiles to nothing, and an `$id` off the compiled positions opens no resource the
+  registry did not find (the draft-7 case: an `$id` beside a `$ref` is ignored, so it goes with the `$ref` rather
+  than start counting). A dropped `$ref` cannot hide a document either: the static reaches every embedded document
+  by its URI, so the `$id`s in it stay known (an entry may name one). An `$id` below an unknown keyword is known only
+  once a `$ref` leads there, so an entry in such a resource is a JSON Pointer from the document's root. Rebasing and
+  fragment entries keep every resolution by the checks above. Equivalence is tested, not re-proven per generation: the
+  suite-wide tests (`code_gen/embedding_check_tests.rs`) embed every target of every JSON-Schema-Test-Suite schema and
+  benchmark fixture, together and alone (up to 16 per input), and so for schemas that hold every schema keyword where
+  its dialect ignores or lacks it and for draft 3's forms below an unknown keyword, and require the same compiled form
+  (`CompiledSchema::same_validation`) and the same result on every instance, errors included; the root type must also
+  reject what the validator of the schema itself does, for the same reasons. Codegen does not compile the pruned text
+  again: that compile would be about a fifth of generation on the largest fixture.
 
 Competitors: Corvus generates types backed by its evaluator and chooses union branches by evaluation, stopping at
 the second `oneOf` match (the model followed here); wol-soft checks `oneOf` exclusivity at run time in generated
@@ -4101,10 +4443,10 @@ field.
   over a typed format validates the string before parsing it.
 - **API: typify's shape, plus what it lacks.** Accessors, `TryFrom`, `FromStr`, `Deref`, `Display` and
   conversions out; strings, integers, booleans and UUIDs are `Eq` / `Hash` / `Ord` so they can be set items. No
-  unchecked constructor. The impls come from one `json_schema_rs::constrained_newtype!` line, so every newtype
-  shares one implementation and output stays small on schemas with many constrained scalars. Its `Deserialize`
-  reads the raw value, then checks it with its `Newtype::check` (not generic over the input format); a struct
-  field reads the same way (see [Struct `Deserialize`](#struct-deserialize)).
+  unchecked constructor. The impls come from a row of a `json_schema_rs::constrained_newtypes!` list, so
+  every newtype shares one implementation and output stays small on schemas with many constrained scalars. Its
+  `Deserialize` reads the raw value, then checks it with its `Newtype::check` (not generic over the input format); a
+  struct field reads the same way (see [Struct `Deserialize`](#struct-deserialize)).
 - **Named and merged like structs.** A newtype is a named item (a `$defs` key, a property key or title, a root's
   title or `Root`; no alias). Newtypes need validation targets, so the graph records them when either setting is
   on; with self-validating types off, only newtype nodes keep theirs, so struct and union identity and output are
@@ -4145,20 +4487,30 @@ these lints includes it as is. The generated-code workspace test enforces it for
   (`option_option`, `wrong_self_convention`, ...) are checked too.
 - **One lint is allowed: `struct_field_names`** (`street_address` in `Address`). Field names are the schema's
   property keys; renaming them to please a naming lint would hide the key a field reads.
-- **Emitter rules this forces**, for example: `serde::Deserialize` is imported only where generated code names it
-  (a struct derives `json_schema_rs_macro::Deserialize` by path, whose expansion brings the trait into scope), and
-  `validate()` documents its errors under `# Errors`.
-- **The `ToJsonSchema` derive is imported once per file** (`use json_schema_rs_macro::ToJsonSchema;`, through the
-  set macro crate path) and named bare in every derive, which shortens every derive line. A buffer that
-  defines an item named `ToJsonSchema` keeps the full path, since the import would clash with it; renaming the
-  item instead would change a public type's name for a size gain. `Deserialize` stays by path: serde's
-  `Deserialize` is imported for the trait, and the derive of the same name would clash with it.
-- **What else was weighed for size and left as is.** `skip_serializing_if = "Option::is_none"` on every optional
-  field: serde has no container-level form, and a shorter one (`serde_with`, or a derive of our own) is a new
-  dependency or a second serializer to keep in step with serde. `#[json_schema(...)]` descriptions are the
-  schema's docs, which reverse codegen reads back. The embedded schema is per file because each file's
-  validators compile on their own; sharing it is a redesign of the runtime's documents. Structurally identical
-  types and derives a type may not need are public API: merging or dropping them changes the generated types.
+- **Emitter rules this forces**, for example: an import is written only where the file uses it, and `validate()`
+  documents its errors under `# Errors`.
+- **The macro crate's derives are imported once per file** (`use json_schema_rs_macro::{Deserialize, ToJsonSchema};`,
+  through the set macro crate path) and named bare in every derive, which shortens every derive line. The
+  bare `Deserialize` always means that derive: code that needs serde's trait or derive (a value enum's hand-written
+  impl, a root newtype) writes `serde::Deserialize`. Codegen names no item `Deserialize` itself
+  (`RESERVED_NAMES`), but a patch may rename one to it; that compiles, since the import brings in only a macro and
+  a type may share a macro's name. A buffer that defines an item named `ToJsonSchema` keeps that derive's full path,
+  since the import would clash with it; renaming the item instead would change a public type's name for a size gain.
+- **What else was weighed for size and left as is.** Shares are of each benchmark schema's generated bytes.
+  - **`skip_serializing_if = "Option::is_none"`** on every optional field (2 to 10% on nine of thirteen schemas,
+    most on `wide-object`): serde has no container-level form, and a shorter one (`serde_with`, or a derive of our
+    own) is a new dependency or a second serializer to keep in step with serde.
+  - **Descriptions written twice**, as `///` docs and in `#[json_schema(description = "...")]` where the docs do not
+    hold the exact text (22.6% on `k8s-deployment`, 11.2% on `package-json`, under 1% elsewhere): the attribute is
+    what reverse codegen reads back, so dropping it changes the derived schema. A shorter form needs a new
+    public derive attribute.
+  - **Sharing the embedded schema between files:** each file's validators compile on their own; sharing is a
+    redesign of the runtime's documents. Within a file it is already pruned to what the types reach.
+  - **Entry URIs** repeat no base URI: they are written as fragments of the first document.
+  - **Structurally identical types** are already merged where the settings allow it (`DedupeMode`);
+    derives a type may not need are public API. Merging or dropping more changes the generated types.
+  - **`deserialize_with` paths of integers** (at most 1.7%, `prettierrc`) and the **static's fixed text** (about 400
+    bytes a file, whatever the schema): too little to add a name the reader must look up.
 
 #### Enum variant names
 
@@ -4238,6 +4590,16 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   still being built and the full set of identities is known only at the end. `named_subschema` returns a
   provisional `#/$defs/#<index>` (a second `#` is not a valid URI character, so no hand-written `$ref` can
   match it), and `into_root_schema` rewrites them all.
+- **A raw identifier is named without its `r#`**, which only Rust syntax needs: `struct r#type` is
+  `$defs/type`, as a field `r#type` is the property `type` and as `type_name` prints it in a generic's
+  arguments. The identity keeps the `r#` that `module_path!()` keeps; it only orders entries.
+- **`#[json_schema(rename = "T")]` replaces the Rust name** in `$defs`. The identity stays, so two types
+  with one name still get two entries. A generic type keeps its arguments: `rename = "Paged"` on `Page<T>`
+  gives `Paged_for_User`, since a name without them would give every instantiation the same one. A `from` or
+  `try_from` type has no definition to name, so there it is an error.
+- **`#[json_schema(inline)]` writes one type in place at each use**, as `inline_subschemas` does for every
+  type, with the same limits: a recursive type keeps its definition. With `id` it is an error, since a
+  resource is always referred to by its URI.
 - **Collision rule.** A name used once stays bare; when several entries share it, **every** one is suffixed
   (`Config0`, `Config1`) in identity order, skipping a suffixed name already taken. Nothing is first-wins and
   no schema is dropped.
@@ -4347,7 +4709,9 @@ as a separate document.
   place, instead of copying its keys. Rejected: a `$ref` by URI from the second use (it dangles when the
   first use is dropped or sits in another resource) and always a definition (it changes the document of
   every single use). A fragment-only `$id` starts no resource and is hoisted like a schema without one;
-  `https://x/y#` (empty fragment) starts one.
+  `https://x/y#` (empty fragment) starts one. On a draft 4 target, an `$id` in a schema without `$schema`
+  starts none (an unknown keyword there, held inert), so a field's `minLength` replaces the type's, as for any
+  other type; a type that means a resource on every target names its `$schema`.
 - **Hand-written resources across scopes.** One resource can also reach the document through several
   standalones or scopes: on its own and nested in another standalone, nested in two standalones, or inlined
   in the document and in a derived resource. Once the document is laid out, one walk of it (body, then each
@@ -4432,13 +4796,13 @@ as a separate document.
   outside an embedded resource with its own `$schema`, so the walks that read the model's `$id` (embedding a
   resource whole, anchors, refs) see the resources and anchors draft 4 reads. It is the identifier part of
   `read_in_own_draft` alone: the rest of that conversion drops keywords draft 4 lacks, while the model of a
-  draft-04 target may hold them (`$id` too). A schema with both `$id` and `id` is left as written. Hand-written
-  schemas the document holds read their `id` the same way: `into_root_schema` spells the draft-04 `id` of the
-  root body, each resource body and every definition (where `schema_with` and hand-written `json_schema_with`
-  results land) as `$id` first, since the converter writes the model's `$id` as `id` and the draft-04 document
-  reads any `id` as the identifier; left an extension, `schema()` would ignore what `to_value()` reads. Rejected:
-  teaching each walk to read `id` (every walk would need it, and `schema()` would keep an `id` 2020-12
-  ignores).
+  draft-04 target may hold them. A `$id` in it is no identifier of draft 4 and is held inert first (next
+  bullets), so it never meets the `id`. Hand-written schemas the document holds read their `id` the same way:
+  `into_root_schema` spells the draft-04 `id` of the root body, each resource body and every definition (where
+  `schema_with` and hand-written `json_schema_with` results land) as `$id` first, since the converter writes
+  the model's `$id` as `id` and the draft-04 document reads any `id` as the identifier; left an extension,
+  `schema()` would ignore what `to_value()` reads. Rejected: teaching each walk to read `id` (every walk would
+  need it, and `schema()` would keep an `id` 2020-12 ignores).
 - **A standalone without `$schema` reads array `items` in the target's draft.** So does one under a `$schema`
   this crate does not know. On a draft 4-7 or 2019-09 target, the model holds such a standalone as written,
   and the converter writes it back in the target's draft, except array `items`: 2020-12 gives `items` one
@@ -4449,57 +4813,112 @@ as a separate document.
   (`#/items/0` becomes `#/prefixItems/0`). It runs the walk of `read_in_own_draft`, but renames only, so a
   standalone without an array `items` is untouched (a cheap scan skips the walk then).
 - **A keyword the target's draft does not define is held inert.** The standalone validator ignores
-  `prefixItems` below 2020-12, `dependentRequired` and `dependentSchemas` below 2019-09, and `const` in draft
-  4, as unknown keywords. The model is 2020-12 and would assert them, and the converter would write them in
-  the target's own form (array `items`, `dependencies`, `enum`), so `upgrade::hold_inert_keywords` runs first
-  in `inline_subschema`, before any walk that reads subschemas by the model's table (identifier reading, the
-  `$id`-beside-`$ref` drop, array `items`), and renames each such keyword (`upgrade::INERT_KEYWORDS`, where
-  the target's table lacks it) to its inert key: the printable, namespaced prefix `json-schema-rs:inert:`
-  before the keyword (`upgrade::inert_key`, read back by `upgrade::inert_original`). 2020-12 leaves that key
-  unknown, so no later walk enters it and what it holds stays word for word (a draft 4 `id`, an `$anchor`, an
-  `$id` beside a `$ref`). It reads identifiers in the target's own draft, so it names resources as the
-  standalone does (but for a draft 4 `$id`, see below). Refs into it follow it, so a `$ref` to
-  `#/prefixItems/0` still enters it as unknown-keyword content, as the target's draft does; a keyword nested
-  in one a ref enters is held inert too. The converter writes each inert key back under its keyword,
-  unconverted (a ref into it is the only way in, as for any unknown keyword), and `ref_tails` maps its pointer
-  token back. Both do so only on draft 4-7 and 2019-09 targets; on 2020-12 and OpenAPI 3.0 nothing is held
-  inert and a key with the prefix is an ordinary unknown keyword. The standalone, `schema()` and `to_value()`
-  thus agree, beside an array `items` or alone, and the document keeps what was written.
-  `GeneratedSchema::schema` documents the key. A standalone that already holds an inert key of its target,
-  anywhere (values included), is an `InvalidSchema` (`JSRS05004`) on those targets, with or without `$schema`:
-  the converter would write it back as a keyword. Any other key with the prefix (`json-schema-rs:inert:type`,
-  or `json-schema-rs:inert:const` on draft 7) is a plain unknown keyword, kept as written. Keywords the
-  converter reports instead of converting (`contains`, `if`, `unevaluated*`) are not held inert: they fail
-  loudly. A numeric `exclusiveMinimum` or `exclusiveMaximum` in draft 4 is not one either: the validator reads
-  it as the bound it states, as the model does. A hand-built Rust `JsonSchema` value holding the key is model
-  vocabulary and is written back by design. Strict ingestion (`disallow_unknown_fields`) still rejects a
-  `prefixItems` in a draft 4-7 or 2019-09 document as an unknown field: this happens at parse time, before any
-  of this. A standalone that means a 2020-12 tuple says so with `$schema`. Rejected: dropping it (the document
-  would lose what was written), holding it as written (the model and document asserted what the standalone
-  ignores), the whole `read_in_own_draft` conversion (it drops keywords the target's model may hold, as for
-  identifiers above), and a NUL-prefixed key for `prefixItems` alone (unprintable, and one constant per
-  keyword).
+  `prefixItems` below 2020-12, `dependentRequired` and `dependentSchemas` below 2019-09, and `const` and `$id`
+  in draft 4, as unknown keywords. The model is 2020-12 and would read them, and the converter would write
+  them in the target's own form (array `items`, `dependencies`, `enum`, an `id` that moves the base of the
+  refs below it), so `upgrade::hold_inert_keywords` runs first in `inline_subschema`, before any walk that
+  reads subschemas by the model's table (identifier reading, the `$id`-beside-`$ref` drop, array `items`), and
+  renames each such keyword (`upgrade::INERT_KEYWORDS`, where the target's table lacks it) to its inert key:
+  the printable, namespaced prefix `json-schema-rs:inert:` before the keyword (`upgrade::inert_key`, read back
+  by `upgrade::inert_original`). 2020-12 leaves that key unknown, so no later walk enters it and what it holds
+  stays word for word (a draft 4 `id`, an `$anchor`, an `$id` beside a `$ref`). It reads identifiers in the
+  target's own draft, so it names resources as the standalone does. Of a resource with a `$schema` of its own,
+  whose content stays as written, it holds only a `$id` beside the draft 4 `id` that names it. Refs into it
+  follow it, so a `$ref` to `#/prefixItems/0` still enters it as unknown-keyword content, as the target's
+  draft does; a keyword nested in one a ref enters is held inert too. The converter writes each inert key back
+  under its keyword, unconverted (a ref into it is the only way in, as for any unknown keyword), and
+  `ref_tails` maps its pointer token back. Both do so only on draft 4-7 and 2019-09 targets; on 2020-12 and
+  OpenAPI 3.0 nothing is held inert and a key with the prefix is an ordinary unknown keyword. The standalone,
+  `schema()` and `to_value()` thus agree, beside an array `items` or alone, and the document keeps what was
+  written. `GeneratedSchema::schema` documents the key. A standalone that already holds an inert key of its
+  target, anywhere (values included), is an `InvalidSchema` (`JSRS05004`) on those targets, with or without
+  `$schema`: the converter would write it back as a keyword. Any other key with the prefix
+  (`json-schema-rs:inert:type`, or `json-schema-rs:inert:const` on draft 7) is a plain unknown keyword, kept
+  as written. Keywords the converter reports instead of converting (`contains`, `if`, `unevaluated*`) are not
+  held inert: they fail loudly. A numeric `exclusiveMinimum` or `exclusiveMaximum` in draft 4 is not one
+  either: the validator reads it as the bound it states, as the model does. The boolean form is not converted
+  either: parsing rejects it in a standalone without `$schema`, so only a `JsonSchema` value read by serde
+  holds it, and then `to_value()` asserts it and `schema()` keeps a boolean 2020-12 does not define. A
+  hand-built Rust `JsonSchema` value holding the key is model vocabulary and is written back by design. Strict
+  ingestion (`disallow_unknown_fields`) still rejects a `prefixItems` in a draft 4-7 or 2019-09 document as an
+  unknown field: this happens at parse time, before any of this. A standalone that means a 2020-12 tuple says
+  so with `$schema`. Rejected: dropping it (the document would lose what was written), holding it as written
+  (the model and document asserted what the standalone ignores), the whole `read_in_own_draft` conversion (it
+  drops keywords the target's model may hold, as for identifiers above), and a NUL-prefixed key for
+  `prefixItems` alone (unprintable, and one constant per keyword).
+- **A keyword a `$ref` hides is dropped.** Drafts 4, 6 and 7 ignore what stands beside a `$ref`; the 2020-12
+  model reads it, and the converter would write it where the target reads it too (`allOf: [{$ref}]` beside
+  it). So on those targets `upgrade::hold_inert_keywords` also drops, in the same walk, each keyword beside a
+  `$ref` that the target's draft or 2020-12 defines, as `read_in_own_draft` does for a standalone that names
+  its draft. A ref into a dropped keyword, by pointer, anchor or URI, moves the schema it names into the
+  definitions. What cannot change a verdict stays as written: annotations (`title`, `default`), `definitions`
+  and `$defs`, identifiers and unknown keywords. A hidden keyword the target cannot express (`if`,
+  `unevaluatedProperties`) is no error, since it is not written. A ref to a dropped keyword's map of schemas
+  (`#/properties/x/properties`) is an `UnrepresentableKeyword`: no draft calls the map a schema, and moved into
+  the definitions it would become one. So is a ref to such a map inside a data value that another ref moves
+  there. An empty hidden `properties`, which the model omits, is no error: the ref dangles, and the document
+  rejects every value it applies to. Limit: the validator resolves a hidden ref too, and rejects every value
+  when it has no target, while the document has dropped that ref. Rejected: holding a hidden keyword under an
+  inert key. The reserved keys would grow to every keyword, and the converter would have to tell a hidden
+  sibling from one the model means when it wraps the `$ref` in an `allOf`.
+- **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
+  so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
+  value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
+  conversion, which knows them all from the start, writes the result, since the definitions' names depend on
+  the order they are moved in. Of several hidden resources or anchors with one name, a ref names the one the
+  second conversion meets first, so the first conversion keeps that order (`upgrade::Order`) for what it finds
+  out of turn. Otherwise it would move a schema the result has no ref to, and with it a second resource with
+  the same `$id`. Rejected: one conversion for each link of the chain, which is quadratic.
 - **The renaming walks enter what a ref resolves into, exactly.** The two walks above rename keywords in the
   model that the converter must find again, so a keyword they rename and it does not would leave an inert key
   in the document. They resolve each ref against the resource it stands in and enter only the unknown keyword
-  it lands in (`upgrade::enter_named_values`). The hoister, `ref_tails` and the converter match a ref's
-  pointer against the end of a keyword's location (`RefPointers`), which covers every exact match, so whatever
-  the renaming walks enter, the converter enters as well. Rejected: matching by the end of the location in the
-  renaming walks too. They run before the schema moves under `$defs`, so the same ref matches other keywords
-  there than in the document.
-  - Draft 4 ignores a `$id`, but the model and the document both hold it as the identifier, so the walks read
-    the refs below it from there too (`upgrade::named_resource`). `ref_tails` also restores the inert keys in
-    a ref it cannot resolve.
-  - A ref that names a value inside a data keyword (`#/default`, `#/enum/0`) makes that value a schema. Its
+  it lands in (`upgrade::follow_refs`). The hoister, `ref_tails` and the converter do the same with the refs
+  of the result (`RefPointers`). A ref can also lead the walks through a keyword and
+  then name a schema moved into the definitions, or be dropped beside another `$ref`. So when the refs are
+  rewritten (`upgrade::rewrite_refs`), an entered keyword that no ref of the result names is put back as
+  written, and its refs are not rewritten; one that names a dropped map of schemas is still an error. Rejected:
+  matching a ref's tokens against the end of a keyword's location without resolving it. A ref to another
+  resource, or to nothing, then enters a keyword that only ends alike, whose content is data: the converter
+  reported what the target lacks there, and refused a standalone the validator reads. Also rejected: entering a
+  keyword in the converter because it holds an inert key. The hoister and `ref_tails` would have to do the same.
+  - Every walk must see the same resources, or a ref resolves in one and not in the next. An identifier hidden
+    beside a `$ref` opens none in drafts 4 to 7, so draft 4's is never spelled `$id`, not even until it is
+    dropped: beside a `$schema` it would switch the draft of everything below it, whose `id`s would then stay
+    unread (`read_draft_04_ids_as_model_ids`).
+  - A value that only a ref makes a schema, with no keyword of its draft, is a container to every walk: each of
+    its entries is read by its content, one named like a data keyword (draft 4 `id`) included.
+  - `ref_tails` restores the inert keys in a ref it cannot resolve.
+  - A ref that names a value inside a data keyword (`#/default`, `#/enum/0`) makes that value a schema, or,
+    outside `enum`, `const`, `default` and `examples`, the outermost object with an id it passes through. Its
     refs are rewritten in the model and mapped back in the document. Its keywords stay as written, since the
     same value is still data, so what the target reads differently (`const` in draft 4, `dependentRequired` and
-    `dependentSchemas` in drafts 4 to 7, an array `items` below 2020-12) reads as 2020-12 there. Data no ref
-    names is untouched.
+    `dependentSchemas` in drafts 4 to 7, an array `items` below 2020-12, a keyword beside a `$ref` in drafts 4
+    to 7) reads as 2020-12 in `schema()`, while `to_value()` agrees with the standalone. An entry of an unknown
+    keyword that is named like a data keyword (`#/foo/default`, `#/dependentSchemas/const` in drafts 4 to 7)
+    counts as one. Data no ref names is untouched.
+  - In drafts 4 to 7 the identifiers of that schema, and those on the way to it, are spelled for the model
+    there: a `$id` the target ignores is dropped, and a draft 4 `id` gets an equal `$id` beside it
+    (`upgrade::spell_model_id`). Draft 4 reads no `$id`, so replacing another one beside the `id` changes no
+    verdict; one that is no string stays, since a ref may enter it. The document keeps data as written, so the
+    hoister, `ref_tails` and the converter read the identifiers in it in the target's draft
+    (`Reading::identifiers`, `Source::in_data`), where every other schema is still the model's. A value of the
+    wrong kind for its keyword (`{"allOf": {...}}`) is not walked, so a `$id` a `$ref` hides there is still a
+    base in `schema()`.
+  - At and below `enum`, `const`, `default` and `examples`, or an entry of an unknown keyword with such a name,
+    identifiers stay as written whatever a ref names: they are part of the instance, and an instance must match
+    `enum` and `const` with them. So a ref in or through such a value may read another base in `schema()` than
+    in the standalone: the model ignores a draft 4 `id` there and counts a `$id` the target ignores.
+    `to_value()` agrees with the standalone. In draft 4, `const` and `examples` are unknown keywords, so only
+    data inside them follows this rule; their schemas are spelled like those in any unknown keyword.
   - A standalone's own `$id` (draft 4 `id`) places it, so a ref may name it by that URI (`urn:s#/items/0`). A
     ref that names a resource only because of where the document was loaded from is left as written.
   - In a standalone that holds such a keyword, what a ref enters spells its identifiers as the model reads
-    them: a draft 4 `id` as `$id`, and none beside a `$ref` that hides it. An anchor-only `$id` (`#a`) there is
-    not made an `$anchor`, so a ref to `#a` does not resolve in the model, as in any unknown keyword.
+    them: a draft 4 `id` as `$id`, and none beside a `$ref` that hides it. An anchor-only `$id` (`#a`,
+    draft 4 `id`) there is not made an `$anchor`, so a ref to `#a` resolves in `to_value()` and not in
+    `schema()`, which rejects every value there. The same holds in any unknown keyword a ref enters: three later
+    walks read anchors, and none of them enters what a ref names.
+  - A schema a ref enters in an unknown keyword that holds both `$defs` and `definitions` with a name in common
+    is an `UnrepresentableKeyword` on drafts 4 to 7, which write both as `definitions`.
   - An `additionalItems` beside no array `items` is a schema in drafts 4 to 2019-09 and unknown to the 2020-12
     model, whose registry reads all of it once a ref passes through it, refs in nested unknown keywords
     included. So such a ref enters every unknown keyword below it, in all four walks
@@ -4516,9 +4935,14 @@ as a separate document.
   the anchor and dynamic-anchor walks, identifier detection) calls `opens_embedded_resource`: a `$schema`
   names a subschema's dialect only where the enclosing draft's id keyword is a string with a non-empty part
   before `#` and no `$ref` beside it hides it, which is where the registry opens a resource. Elsewhere the
-  subschema reads as its surroundings. The standalone root of `inline_subschema` is the one exception (its
-  own `$schema` always names its draft). Rejected: switching on `$schema` alone, which made `schema()` and
-  `to_value()` disagree with the parser and registry.
+  subschema reads as its surroundings. The standalone root of `inline_subschema` is the one exception (its own
+  `$schema` always names its draft). In a standalone read in a draft 4-7 target's draft, a nested `$schema`
+  that opens no resource (a draft 4 subschema with a `$id` and no `id`, or any subschema without an
+  identifier) is ignored, as the standalone validator ignores it, so `hold_inert_keywords` drops one that
+  names another known draft (`upgrade::names_another_draft`): the converter would report it, though its
+  removal changes no verdict. This is what a hand-written type gets when it embeds a derived root schema. One
+  that names the target's draft is kept, and one this crate does not know stays an error. Rejected: switching
+  on `$schema` alone, which made `schema()` and `to_value()` disagree with the parser and registry.
 - **Fragment ids become `$anchor` from 2019-09.** From 2019-09 `$id` must not carry a non-empty fragment
   ([2019-09 core
   §8.2.2](https://json-schema.org/draft/2019-09/draft-handrews-json-schema-02.html#rfc.section.8.2.2); the
@@ -4540,18 +4964,51 @@ as a separate document.
 - **A hand-written `$anchor` is inert below 2019-09.** A hand-written schema without `$schema` (a root body,
   a `schema_with` result, an inlined standalone) is read in a draft 4-7 target's draft, where `$anchor` names
   nothing and only the target's naming keyword does (`$id` on drafts 6 and 7, `id` on draft 4, where a fragment
-  `$id` names nothing either). So every such `$anchor` (and on draft 4 every fragment `$id`) is dropped before
-  the model reads it (`drop_inert_anchors`), and a `$ref` that only a dropped one would satisfy (`#foo`, or the
-  resource's identifier with that fragment) is `RefToInertAnchor`: an error, never a ref that resolves in the
-  model and dangles in the standalone. Beside an identifier of the target's that declares the same name in the
-  same resource, `#foo` names that schema, as the target reads it, and no error or `DuplicateAnchor` is raised.
-  An identifier beside `$ref` is ignored there, so it declares nothing. An anchor inside data or an unknown
+  `$id` names nothing either). So every such `$anchor` (and on draft 4 every fragment `$id` of a hand-written
+  body; an inlined standalone's is held inert, above) is dropped before the model reads it
+  (`drop_inert_anchors`), and a `$ref` that only such an anchor would satisfy (`#foo`, or the resource's
+  identifier with that fragment) is `RefToInertAnchor`: an error, never a ref that resolves in the model and
+  dangles in the standalone. Beside an identifier of the target's that declares the same name in the same
+  resource, `#foo` names that schema, as the target reads it, and no error or `DuplicateAnchor` is raised. An
+  identifier beside `$ref` is ignored there, so it declares nothing. An anchor inside data or an unknown
   keyword's value is left as written, but a ref into the value makes it a schema in the model only, so a ref
   to its name is `RefToInertAnchor` too. The model's own anchors stay (`model_anchors`): a type's fragment
-  `$id`, draft 4's `id` read as `$id`, and the `$anchor`s a standalone read in its own draft (2019-09 or later) keeps;
-  an inert anchor that shares a name with one of them is kept. Rejected: keeping a lone `$anchor` as a model
-  anchor written in the target's naming form (the model and the document resolve a ref the standalone
-  leaves dangling).
+  `$id`, draft 4's `id` read as `$id`, and the `$anchor`s a standalone read in its own draft (2019-09 or
+  later) keeps; an inert anchor that shares a name with one of them is kept. Rejected: keeping a lone
+  `$anchor` as a model anchor written in the target's naming form (the model and the document resolve a ref
+  the standalone leaves dangling).
+  In an unknown keyword a ref enters nothing drops it, and there the model would read it: two of one name, which
+  the target ignores, made every value invalid. So `hold_inert_keywords` holds it inert there, like `prefixItems`,
+  and the document keeps it. A ref to its name is still `RefToInertAnchor`. Everywhere else it is not held, since
+  dropping it is enough.
+- **An identifier that is no string is dropped from `$defs`, and kept elsewhere.** Drafts 4 to 7 do not know
+  `$defs`, so the validator reads `{"$defs": {"A": {"$id": 5}}}` (`id` on draft 4). The document writes `$defs`
+  as `definitions`, and the model knows `$defs`; both require a string, so keeping the identifier would make the
+  whole document invalid. It names nothing, so it goes, as an ignored `$schema` or `$id` does
+  (`upgrade::misplaces_id`); a ref into one that is a schema moves that schema into the definitions, as for any
+  dropped keyword. A ref to the schema that holds the identifier, or to one that holds that one as a subschema,
+  is an `UnrepresentableKeyword`: the validator checks what a ref names and rejects every value, which a
+  document without the identifier would not. The same holds in a schema moved into the definitions out of a
+  keyword its own draft does not know. A ref in `$defs` that no ref from outside reaches is never checked,
+  so it raises no error. The exception: when any checked ref names no location found here (such as one to
+  another document), `checked_refs` treats every ref as checked, so such a ref can still be reported. Outside
+  `$defs` the validator rejects the schema for such an identifier, beside a `$ref` too, so it stays there, spelled
+  `$id` in the model, and neither the model nor the document is a schema. The validator checks a keyword that is
+  dropped (one a `$ref` hides, or an `additionalItems` without an `items` array) in the same way, so an
+  identifier inside one moves to the schema that held the keyword. A keyword the schema's draft does not define
+  does not count: the validator checks nothing in it, so an identifier in one beside a `$ref`
+  (`{"unevaluatedProperties": {"$ref": "#", "$id": 5}}`) goes, as in `$defs`. In a nested resource of another
+  draft it stays in `$defs` too, and the document is then no schema. In an unknown keyword a ref enters, and in
+  data, it stays as written. A wrong value of any other keyword (`{"minimum": "x"}`) is not dropped from
+  `$defs`: dropping it would hide the mistake.
+  Rejected: an error for every such identifier (the document without it is right).
+- **Known limit: what drafts 4 to 7 ignore in `$defs`, the document's `definitions` checks.** A ref in `$defs`
+  that names nothing, and that nothing reaches, is never read in the standalone; the document rejects every
+  value for it (`{"$defs": {"A": {"$ref": "other.json"}}}`). A ref to `#/definitions/A` names nothing beside
+  `{"$defs": {"A": {}}}`; in the document it names `A`. Both need a schema that is broken as written. Rejected:
+  writing such a `$defs` back as written, like the other unknown keywords: every standalone with a `$defs` would
+  then have refs into a keyword its draft does not know, which few readers follow. Also rejected: an error for a
+  ref that names nothing here: it may name a document the reader has.
 
 ### Dynamic references
 
@@ -4704,7 +5161,7 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 | `$defs` | drafts 4-7 | `definitions` (merged with one beside it; a name collision is an error) | the root's go to the definitions path (`components/schemas` for OpenAPI) |
 | `$ref` with siblings | before 2019-09, OpenAPI 3.0 | `allOf: [..., {"$ref"}]` | siblings of `$ref` are ignored there; a root `$ref` is wrapped too when `$schema` or definitions sit beside it, or their meaning would be lost |
 | `$anchor` | drafts 4-7 | fragment of `$id` / `id` | an `$anchor` beside a fragment id of another name is an error |
-| `$id` | draft 4 | `id` | |
+| `$id` | draft 4 | `id` | the model's identifier; one a draft-4 standalone wrote is an unknown keyword, held inert and written back as `$id` |
 | `prefixItems` / `items` | 2019-09, drafts 4-7 | array `items` / `additionalItems` | `prefixItems` beside an `additionalItems` (no 2020-12 keyword) is an error, since the rename would take its place; OpenAPI 3.0 has no array `items` |
 | empty `enum` | drafts 4-7, OpenAPI 3.0 | `"not": {}`, or `{"not": {}}` last in `allOf` beside a `not` (a malformed `allOf`: error) | their metaschemas require an `enum` member; both match nothing. Runs before `const`, which then has no `enum` beside it |
 | `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with a non-empty `enum` present, `{"enum": [value]}` last in `allOf`, ahead of a wrapped `$ref` (a malformed `allOf`: error) | the `enum` keeps its members, so a ref into it names the same value; draft 4's metaschema requires a non-empty `enum` |
@@ -4733,7 +5190,7 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   `multipleOf: 1`: every integer field would become a float. Rejected: that rewrite always, for this reason;
   an opt-in setting for it, which makes the caller choose between exact verdicts and integer client types.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
-  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms rewritten) is converted
+  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms spelled as draft 4's) is converted
   from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
   convert one in another draft, dropping its `$schema` (it reads as the target's). Every rule reads the source
   draft: keywords move only where the source defines them, siblings are wrapped only where the source
@@ -4761,8 +5218,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   keyword's value only when a `$ref` pointer passes through it (see [Schema registry](#schema-registry)), so
   the converter and the ref-tail walk enter an unknown keyword exactly when some followable ref's pointer
   names it, and read it as the registry does (an object with a keyword of its dialect, or a value a ref names,
-  is a schema). The rule matches tokens without resolving URIs, a superset of what the registry enters, which
-  is harmless: data no ref evaluates cannot change a verdict. Entering runs to a fixpoint (refs inside an
+  is a schema). Each ref is resolved to its resource, and its pointer is read from that resource's root; one that
+  names no resource of the document, or nothing in it, enters nothing. A looser match is no harmless superset:
+  converting data can fail on a keyword the target lacks. Entering runs to a fixpoint (refs inside an
   entered keyword can enter others), matched via rolling hashes so it stays linear. Rejected: converting
   every unknown keyword (OpenAPI `x-*` holds arbitrary data; rewriting it or failing OpenAPI 3.0 on an `$id`
   in it would change documents no validator reads as schemas). The decision is deferred to the end of the
@@ -4783,8 +5241,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 - **A value a ref names inside a data keyword is a schema** (`#/examples/0`, `#/$defs/H/enum/0`), since the
   registry reads a ref's target as a schema whatever holds it, so its refs are rewritten like any schema's: into
   the hoisted entries when inlined, through moved keywords (`$defs` to `definitions`) in the converted document.
-  Only the exact value a ref names is entered (`RefPointers::add_data_keyword`), never the whole keyword: the
-  rest of `examples`, `enum`, `const` or `default` stays data and is left as written. Inside the named value,
+  Only that value is entered (`RefPointers::add_data_keyword`), never the whole keyword: the rest of `examples`,
+  `enum`, `const` or `default` stays data and is left as written. In any other keyword, a ref through an object
+  with an id enters that object instead, whole, as the registry does (`data_schema_depth`). Inside the value,
   keywords are read as inside a schema of an entered unknown keyword. The walks register a data keyword only when
   its value is an object or a list holding one (or a list), so documents without such data pay nothing.
   A data keyword inside an entered unknown keyword or a named value is read once that value is entered, by
@@ -4809,8 +5268,14 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   writes the draft-04 document byte for byte, `$schema` `http://json-schema.org/draft-04/schema#` included.
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
+- **A draft-3 schema given to the generator** (a type's `json_schema()` or a root body that names draft 3 or
+  carries the parser's mark) is first spelled in draft 4's keywords, and the draft 4 keywords it wrote, which
+  draft 3 ignores, are dropped (`draft3::read_as_draft4`): the generator's own model has draft 4's.
+  A `$ref` by JSON Pointer into a keyword respelled or dropped there (`#/extends/0`, `#/allOf/0`) is an
+  `UnrepresentableKeyword`: it would name nothing, or the schema another keyword puts at that place.
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
-  (`draft_03.rs`, explicit stack) over the draft-4 JSON. Its tests read it back through a test-only
+  (`draft_03.rs`, explicit stack) over the draft-4 JSON. What it writes uses only keywords draft 3 defines, so
+  it reads back the same with the default settings. Its tests read it back through a test-only
   translator into draft 4 (the parser's own reading is in [Draft 3](#draft-3)):
   the draft-03 metaschema, translated, checks each document (every unit-test golden too), and the
   translated document must accept and reject what the model does.
@@ -4964,6 +5429,16 @@ draft 7. The derive emits none of them.
   URI must be absolute.
 - **`number_formats`** is written only by `json_schema_with` (a standalone number `json_schema()` has no
   generator). In the OpenAPI mapping `u64` has no format: OpenAPI defines no unsigned 64-bit one.
+- **`untagged_enum_variant_titles`** gives each untagged branch the variant's serde name as `title`, for tools
+  that name a union's members after it. The JSON does not hold the name, so it is off by default. A branch
+  that has a title keeps it. A branch that is a `$ref` gets the title beside it.
+- **`additional_properties`** decides whether derived objects accept unknown keys. Serde accepts them, so the
+  default does. `Deny` closes every object: see
+  [Closing every object](#closing-every-object). It is an enum in an `Option`, so another policy can join it.
+- **`contract`** decides whether the schema describes what serde reads (the default) or what it writes: see
+  [The serialize contract](#the-serialize-contract).
+- **`validation_attributes`** reads the rules of the `validator` and `garde` crates. Serde does not run them, so the
+  default leaves them out: see [Validation attributes](#validation-attributes).
 
 #### Transforms
 
@@ -5040,10 +5515,11 @@ schemars' `Transform`, for output tools need in a shape the spec does not requir
 
 ### Serde contract
 
-The derived schema describes exactly what serde's derived `Deserialize` accepts, so a type moves from
+By default the derived schema describes exactly what serde's derived `Deserialize` accepts, so a type moves from
 schemars by changing only the derive name, and the schema accepts the type's own serialized output. Every
 serde attribute that changes accepted JSON is read, in its `deserialize = ...` form where it has one; `into`
-and `serialize_with` change only output and are ignored; `remote` is not modelled. Names follow serde's
+and `serialize_with` change only output and count only in
+[the serialize contract](#the-serialize-contract); `remote` is not modelled. Names follow serde's
 eight `rename_all` rules character for character (`rename_rule.rs`), `r#` stripped; an unknown rule is a
 compile error. Errors serde would raise only at run time (an internally tagged tuple variant) are compile
 errors at the attribute.
@@ -5075,7 +5551,7 @@ errors at the attribute.
   per name.
 - **`skip` in tuples:** a tuple struct or tuple variant is an array of exactly the fields serde reads, so a
   field marked `skip` or `skip_deserializing` takes no element (every field skipped: an empty array), as a
-  skipped named field takes no property. `skip_serializing` alone keeps its element: deserialize wins (#222).
+  skipped named field takes no property. `skip_serializing` alone keeps its element, as serde reads it.
   A newtype struct reads its one field whatever its attributes, as serde does. A newtype variant whose field
   is skipped reads as a unit variant (serde_derive's `effective_style`), except adjacently tagged, where
   serde reads an absent content as the field's type (optional for an `Option`, required otherwise), and a
@@ -5438,6 +5914,146 @@ Why a check, not the parent's closure keyword: the merged properties name keys s
 of a struct that flattens), and a part or a map check evaluates keys `unevaluatedProperties` would then let
 through. Rejected: stating the intended shape (accepts input serde rejects).
 
+#### Closing every object
+
+`AdditionalProperties::Deny` gives each derived object the schema `deny_unknown_fields` gives it. One rule
+decides the rest: **the schema never rejects what serde writes for the type**.
+
+- **An object is closed where it ends, not where it is declared.** A flattened struct and the payload of an
+  internally tagged variant share their object with other keys. They are built open and report their keys, and
+  the outermost object closes over all of them. The same type used as a value is closed on its own.
+- **`additionalProperties: false` when the object names every key itself, else `unevaluatedProperties: false`**
+  beside its `allOf`. Drafts 4 to 7 get the usual exact rewrite. OpenAPI 3.0 and drafts 0 to 3 have none, so
+  there the object lists the keys of every branch as `true` and closes with `additionalProperties: false`: looser
+  (a key of another variant passes), never stricter. Rejected: leaving it open there, which accepts any key.
+- **Not `deny_unknown_fields` itself on a flattening struct.** Serde does not support the two together: a closed
+  part rejects its parent's keys. `Deny` states the intended shape instead.
+- **A part that does not say its keys keeps the object open**: a map, a hand-written type, a type whose
+  transform changed its schema, a type that flattens itself. A hand-written type that returns a derived type's
+  schema says that type's keys.
+- **Keys serde writes but does not read are allowed with any value** (`true`): a `skip_deserializing` field, a
+  `rename(serialize = ..)`, the `tag` of a struct. The schema describes what serde reads, so it has nothing to say
+  of their values. When such keys have no names (a flattened `skip_deserializing` field, a flattened
+  `serialize_with`, `into`), the object stays open.
+- **A type serde may write in a shape the schema does not know stays open, and so do the payloads written in
+  it**: a type with `into`, and an enum with a variant that is written but not read (`skip_deserializing`) or
+  is read by another name (`rename(serialize = ..)`, `rename_all(serialize = ..)`; an untagged variant's name is
+  never written, so its rename opens nothing). The named types it refers to are closed as everywhere else, since
+  their definitions are shared.
+- **A type's own choice wins.** `deny_unknown_fields` writes what it writes without the setting. An
+  `extend` of `additionalProperties` or `unevaluatedProperties` starts from the open schema, and so does one of
+  any keyword that names keys (`properties`, `allOf`, `$ref`, ...), as the keys it replaces are unknown. There
+  is no attribute of our own: those two close and open one type already.
+- **A transform sees and edits the closed schema**, as it sees the one `deny_unknown_fields` gives.
+- **A unit variant of an internally tagged enum stays open**, as with `deny_unknown_fields`: serde ignores the
+  keys beside its tag.
+- **A flattened `Option` accepts unknown keys inside its payload**: serde then reads `None`.
+- **A second variant key passes for a flattened enum with an aliased variant on OpenAPI 3.0 and drafts 0 to 3**:
+  the enum takes the form it has in an open object, since draft 3 cannot write a branch with several names
+  exactly. Any other flattened externally tagged enum takes one variant key there, as in the other dialects.
+- **On drafts 4 to 7 a type with its own `id` stays open when its parts name its keys**, unless it is the root,
+  and so does each such type defined inside its resource: the rewrite of `unevaluatedProperties` does not enter a
+  nested resource. Rejected: an error, as the type generates without the setting.
+- **Not covered**: a value serde writes in another shape than it reads (`from` without the same `into`,
+  a field's `serialize_with`). The default contract describes the reading side, with or without `Deny`;
+  [the serialize contract](#the-serialize-contract) describes the other.
+  Inside an untagged enum or a flattened `Option`, the open schema may accept such a value by chance; closed, it
+  does not. Rejected: leaving a type with `from` open, which opens every type that is only read.
+
+#### The serialize contract
+
+`Contract::Serialize` describes what serde's derived `Serialize` writes. One rule decides: **every value
+serde_json writes for the type validates, and the schema is as tight as that allows**.
+
+- **One reader, two views.** `reader.rs` reads the written view of a type by mapping each serde argument to the
+  reading one with the same effect (`rename(serialize)` to `rename`, `skip_serializing` to `skip`, `into` to `from`,
+  `serialize_with` to `deserialize_with`) and dropping those that act only on input (`alias`, `default`, `from`).
+  Everything after it is shared. Rejected: a second reader, which would drift from the first.
+- **A type read and written alike is described once.** A scan of the attributes decides, so most types expand to
+  one description. Others carry both, and the setting picks one while generating.
+- **An error only in the written view** (a wrong attribute on a `skip_deserializing` field) is reported when that
+  contract is asked for: by `from_rust` as a diagnostic, by the derive as an `InvalidWrittenType` with the same code
+  and message. Rejected: a compile error, which would break a type that is only read; and the reading schema, which
+  can reject what serde writes.
+- **One contract per document.** The generator holds it, so every definition has the same one. A hand-written
+  `json_schema` has no generator: a derived type it asks for is described as read.
+- **Required** is every written field, an `Option` (as `null`) and one with a `default` included. Only
+  `skip_serializing_if` makes a field optional, over `#[json_schema(required)]` too. When its function is
+  `Option::is_none` on an `Option`, `null` is dropped from the field's schema, a tuple's element included; any other
+  function may let it through.
+- **`into`** gives the target type's schema; the type's own `json_schema` annotations stay off it, as for `from`.
+- **Tuples:** serde leaves out an element with `skip_serializing_if` and moves the later ones up, so each position
+  accepts every element that can end there.
+- **`deny_unknown_fields`** closes the written object as well, as in schemars: its keys are known. An object that
+  flattens a map stays open. The openings `Deny` needs because reading and writing differ are not made.
+- **Buffering limits do not apply:** a flattened `u128` or a map with number keys cannot be read back, but is
+  written.
+- **Two parts that write one key** (a flattened struct with a key of its parent) accept any value for that key when
+  both names are known. A flattened map that holds a key of its parent is not modelled.
+- **A flattened `Option` of a struct** makes that struct's keys optional one by one, not together.
+- **NaN and infinities** are the exception to the rule: serde_json writes them as `null`, and a float stays a
+  `number`, as in schemars. Rejected: `null` in every float, which would make each one nullable for its readers.
+- **Std and third-party types** have one schema for both contracts, so one that reads more forms than it writes (a
+  `Decimal` as a number, a weekday's short name) is looser than what is written. `Decimal` is described for its
+  default string output, not for `rust_decimal`'s own number features.
+- **No macro argument.** A type is used in documents of both kinds, and one that chose for itself would mix contracts
+  in one document. What a single type needs is already serde's: `rename(serialize = ..)`, `into`.
+
+#### Validation attributes
+
+`ValidationAttributes::Read` reads `#[validate(...)]` (`validator` 0.21) and `#[garde(...)]` (`garde` 0.23). One rule
+decides: **the schema never rejects a value the crate accepts**. A rule with no exact form gets the nearest looser one,
+or nothing. `email` and a field without `nested` are the two exceptions. The README has the table of rules.
+
+- **Rules become constraints in the shared reader** (`json_schema_rs_reverse_core/src/validation.rs`), so the derive and
+  `from_rust` cannot differ. They are static data in the field's spec, applied where `#[json_schema(...)]` constraints
+  are, which win. A field without rules expands to what it did before.
+- **The reader decides by the written name of the field's type** (`String`, integers, floats, std and `indexmap`
+  collections, through `Option`, references, `Box`, `Rc`, `Arc` and `Cow`), as a macro cannot resolve a type. An alias or
+  another type gets nothing: `length` on it may count something else. Rejected: deciding from the generated schema's
+  `type`, as schemars does; a type written as a string may have a length that is not its characters.
+- **Never an error.** The two crates own their attributes, so an unknown rule, a malformed one or a bound that is not a
+  literal is skipped and its siblings are read. `from_rust` resolves constants only for discriminants and array
+  lengths and a derive cannot evaluate them, so neither uses a constant bound.
+- **`length` counts characters**, as JSON Schema does, in `validator` and in garde's `chars`. garde's default counts the
+  bytes of a string: a character is 1 to 4 of them, so `min = 5` gives `minLength: 2` and `max = 9` gives
+  `maxLength: 9`. UTF-16 units are 1 or 2 per character. A grapheme has no longest form, so its `max` is left out.
+- **Fewer keys or members than JSON text.** Two JSON items may read as one member of a set, and two keys as one key of
+  a map. `maxItems` is written for a set only when equal members have one JSON form (strings, integers, `bool`,
+  `char`), and `maxProperties` only for `String` keys.
+- **`f32` bounds are rounded outwards** to the midpoint with the next `f32`: serde reads `0.09999999999` as the `f32`
+  nearest to 0.1, which passes `min = 0.1`.
+- **`email` is `format: "email"`, an exception to the rule.** Both crates follow HTML's grammar, which accepts dots
+  anywhere before the `@`, and international domains. A validator that asserts formats rejects those. It is what users
+  of schemars expect, and most validators only record it. Rejected: `idn-email`, which few tools know and drafts before 7
+  lack; and a pattern of HTML's grammar, which is long and still narrower than the international domains.
+- **`url` is left out.** Both crates parse the WHATWG way, which accepts `http://a/b c`; `uri` is RFC 3986.
+- **`does_not_contain`** is `not: {"type": "string", "pattern": "text"}`, one pattern of alternatives for several rules.
+  Without the `type` it would reject `null`, which matches any `pattern`. It is another keyword than `pattern`, so
+  `#[json_schema(pattern = ...)]` leaves it. Drafts 0 to 2 get nothing: their `disallow` names only types. Rejected:
+  `^(?![\s\S]*text)`, as `RegexEngine::Linear` and every RE2-like engine refuse a lookahead, and with it the whole
+  schema.
+- **garde's literal `pattern` is translated only where Rust's `regex` and ECMA-262 agree.** `.` is written `[^\n]`, as it
+  also excludes `\r`, U+2028 and U+2029 in ECMA-262. Classes such as `\d` are Unicode in Rust, and flags, named groups,
+  nested classes and class operators differ or do not exist, so such a pattern is left out. A `regex` rule names a
+  static, which cannot be read.
+- **Several patterns:** the first is `pattern`, the others are branches of `allOf`.
+- **`required`** makes the key required, where it is the `Option` that made it optional: not with a serde `default`, as
+  serde then fills in the value. Under `Contract::Serialize` the key was required already, and loses its `null`.
+  `#[json_schema(required = false)]` drops the rule, so the field is as without it: its written value may be `null`.
+- **A field whose JSON is not its type's** (`with`, `deserialize_with`, `schema_with`) gets nothing: the rules check the
+  Rust value.
+- **`skip` drops the field's rules; `if`, `adapt` and `custom` give nothing**, as they depend on code.
+- **`nested` and `dive` change nothing, an exception to the rule.** A type's own rules are in its definition, which all
+  its uses share, so a field without `nested` refers to constraints the crate does not check there. Rejected: a second definition of the
+  type, and dropping every rule of a type that is once used without it.
+- **Written values:** with `Contract::Serialize` the constraints describe values that passed validation. `Serialize` does
+  not check, so a program that writes unvalidated values should leave the setting off.
+- **`validate` and `garde` are helper attributes of the derive**, as in schemars, so a type may carry them without either
+  crate's derive.
+- **No macro argument.** Whether the document describes validated values is a property of the document. A single type
+  that wants constraints always has `#[json_schema(...)]`.
+
 ### Enums
 
 Serde's representations, variants in declaration order.
@@ -5456,6 +6072,15 @@ Serde's representations, variants in declaration order.
   other key for a `#[serde(other)]` variant) and holding `null` or `{}`. Elsewhere it is the string only (see
   *Adjacent tag as `{"Name": null}`* below). A tagged object
   accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
+- **`#[json_schema(repr)]`** describes an enum read and written by the `serde_repr` crate: the integers of
+  its variants, `{"type": "integer", "enum": [1, 2]}`. It is a key and not the default, because serde's own
+  derive writes the names of a `#[repr(u8)]` enum, and a derive cannot see which other derives the type has.
+  The integers are the discriminants, counted as Rust counts them, so `value` does not apply. `from_rust`
+  evaluates literals and a `const` of the file set to one that is not negative, as it does for array lengths.
+  What `serde_repr` does not read is an error (`invalid-repr`): no `#[repr(<integer>)]`, a variant with fields, no
+  variants. So is a `#[serde(...)]` attribute, which `serde_repr` ignores, and its one exception,
+  `#[serde(other)]`, which makes every integer valid. A 128-bit `repr` is an error too: the model holds
+  integers of at most 64 bits.
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
   payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
@@ -5469,12 +6094,22 @@ Serde's representations, variants in declaration order.
   numbers by value, so a tag written `0.0` or `1e0` also matches index 0 or 1 there, looser than serde:
   serde_json buffers those as floats, which `deserialize_identifier` rejects. Drafts 4 and 5 (and OpenAPI 3.0)
   take `integer` as a number written without a fraction or exponent, so they reject them as serde does. Read
-  from the text the tag is a string, so elsewhere a tag stays the names, as serde reads it. A value merely
-  inside borrowed buffered data (a field of an untagged variant) keeps string tags, stricter than serde there,
-  since the generator does not tell borrowed copies from the text: of what a buffered copy reads differently,
-  only units, adjacent tags and these indexes are modeled (see *Buffered reads*). An enum read both ways is a
-  definition each way. Rejected: names only everywhere (the schema would reject data serde reads); the
+  from the text the tag is a string, so there a tag stays the names, as serde reads it. An enum read both ways
+  is a definition each way. Rejected: names only everywhere (the schema would reject data serde reads); the
   `{"Name": null}` forms read from the text (see below).
+- **Internal tag as a variant index in a borrowed copy.** serde reads the index from a borrowed copy too, but
+  there the schema accepts only the names, stricter than serde. This covers an internally tagged enum anywhere
+  inside a variant of an untagged enum or a `#[serde(untagged)]` variant, a flattened map's value, or an own
+  field of a flattened struct that itself flattens (except one flattened as an `Option`, whose part is left
+  out of the schema, so any value passes), however deep (newtype and tuple variants, `Option`, `Box`,
+  sequences, maps, tagged payloads, nested untagged enums), up to where an owned copy starts, inside which
+  the index is accepted. Only the index form is lost: every name-tagged value serde reads is accepted. That is
+  deliberate: serde never writes an index, and untagged enums are common. The indexes would turn the tag of
+  every internally tagged enum under one from `{"const": "text"}` into `{"enum": ["text", 0]}`, no longer a
+  string discriminator for OpenAPI and TypeScript clients, and codegen would give the tag's Rust enum a second
+  variant for the number. An enum also read from the text would gain a `<Type>Buffered` definition, as would
+  each ancestor on the path. Rejected: describing the index there; reading a borrowed copy as an owned one
+  (units would accept `{}`, which serde rejects there).
 - **Unit variant as `{"Name": null}`.** serde_json also reads an externally tagged unit variant `C` from
   `{"C": null}`, but the schema accepts only the string `"C"`, stricter than serde. That is deliberate: a
   two-branch `oneOf` would double every unit enum's schema, give OpenAPI and TypeScript clients an awkward
@@ -5496,7 +6131,7 @@ Serde's representations, variants in declaration order.
   variant also reads `{"Name": null}` or `{"Name": {}}`. It reads from an owned copy the fields of an
   internally tagged variant, the payloads of a flattened enum, the fields of a flattened struct that
   flattens nothing (`deserialize_struct`), and everything nested in them (fields, elements, `Option`,
-  `Box`, newtypes). It reads from a borrowed copy (`ContentRefDeserializer`, as strict as the text) the
+  `Box`, newtypes). It reads from a borrowed copy (`ContentRefDeserializer`, as strict as the text on units) the
   variants of an untagged enum or a `#[serde(untagged)]` variant, the values of a flattened map, and the own
   fields of a flattened struct that itself flattens (`deserialize_map`), so a struct that flattens reads its
   own fields leniently only when it is itself inside an owned copy. The generator tracks which reader a
@@ -5579,6 +6214,31 @@ Serde's representations, variants in declaration order.
 - **Checked by syntax, not by use**: a field serde skips or a `from` type's field is checked like any other,
   so a typo fails even where it would have no effect today. The `Deserialize` derive shares the attribute,
   reads only `crate` and leaves the rest to `ToJsonSchema`, since a type usually derives both.
+
+### Annotations and extra keywords
+
+`example`, `extend` and `deprecated` go on a struct, an enum or a named field.
+
+- **`example = <JSON literal>`** adds one entry to `examples`; repeat it for more. A field's list replaces the
+  one its type has. An example is not checked against the schema.
+- **`extend("name" = <JSON literal>, ...)`** writes keywords into the schema as given. A keyword the schema
+  has is replaced whole: `extend("minimum" = 1)` on a `u8` replaces its `minimum`, and `extend("properties" =
+  {})` drops every property. Rejected: merging (each keyword would need its own rule), and an error (changing
+  a keyword is a common reason to use `extend`). Nothing checks the result, as with `transform`, so `extend`
+  can make a schema that serde does not follow. A name given twice is an error, and so is a second `extend`.
+  `$id` is an error too: it makes the schema a resource of its own, so `#/$defs/..` refs in it would point
+  nowhere. `#[json_schema(id = "...")]` moves the definitions along. Draft 3 and 4's `id` is not checked: the
+  attribute reader does not know the draft, and in later drafts `id` is an unknown keyword.
+- **Rust's `#[deprecated]` gives `deprecated: true`**, as `#[json_schema(deprecated)]` does: forward codegen
+  writes the attribute for the keyword, so reading it gives the schema back.
+  `#[json_schema(deprecated = false)]` leaves it out. A variant's `#[deprecated]` is not read: a unit variant
+  is one value of an `enum` list, which has no place for an annotation. Nor is one on a tuple field, a
+  flattened field, or a `from` or `try_from` type.
+- **Order**: the other keys, then `deprecated`, `example` and `extend`, then `transform`, so `extend` wins over
+  `example` and a transform sees all of them.
+- **Merged into another object** (`#[serde(flatten)]`, an internally tagged payload), a type's `examples` and
+  `deprecated` are left out: they are about the whole value, and the merged object is another one. Its
+  `extend` keywords stay. On a flattened field, `example` and `extend` are errors, as `transform` is.
 
 ### `macro_rules!` fragments and `#[serde]` values
 
@@ -5665,9 +6325,20 @@ dialect and setting.
   file being read is not built with this crate's features.
 - **Identity as the compiler would print it.** A type's `schema_id` is the derive's: `module_path::Name`,
   with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
-  `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
-  reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
-  keep their written text: only `generic_name`, which cuts every path to its last segment, reads it.
+  `type_name` the instantiation would have (trailing arguments equal to their defaults left out, lifetimes
+  `'_`, a reference's lifetime dropped unless a function pointer declares it, by itself or through the
+  arguments of an alias). Arguments that never reach a schema (a hasher, a `PhantomData` marker, a time zone)
+  may be types with no schema, so the ordinary resolver lowers them for their name only: through aliases,
+  imports and generic arguments, but not into a type's body, and with no need of a derive. A type that only
+  the compiler can name (`dyn` and `impl` types, associated types, macros, a type a glob of another file
+  gives, and one with a const argument other than an unsigned integer literal or a constant defined as one, so
+  `true`, `'a'`, `{-1}`, `{1 + 2}` and `{self::N}`) keeps its written text. A number that `generic_name`
+  leaves out tells apart the places it is written, and in one place the arguments of the parameters it may
+  depend on: every lifetime, the types and constants it mentions, and all of them when it holds a macro.
+  So two types are never one definition, but one type written in two places is two, and an associated type
+  is named as written (`Out`). A std or external type that is not in the table may also be two when it is
+  imported by two paths. Rejected: comparing scope and text, as the same text can be two types there (a
+  macro defined again, a `dyn` whose lifetime comes from the type around it).
 - **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
   with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
   one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,
@@ -5717,6 +6388,8 @@ dialect and setting.
   a bigger stack than the default. A type written in place at every use (`inline_subschemas`, `flatten`) can
   double at each step, and a closed type below several flattened ones has a copy for each set of keys they
   hide, so the schemas of copies are counted too, as written: a body that became a `$ref` counts as one.
+  A copy counts with what it holds (`enum`, `examples`, `default`, `extend` and texts), since a few types can
+  hold a lot; that size is taken once per type, not per copy.
   Their bound is memory (512 MiB of schemas, `COPIES_MIB`), not a count picked by hand, so a moderate
   schema whose shared types are each written in place many times still generates. A chain too deep
   names the innermost type of the file at the level that crosses the limit, not a std wrapper.
@@ -5951,13 +6624,26 @@ Every error and warning the library, the CLI and the playground report has an en
   `error[CODE] name: schema: <message>`.
 - **The playground** shows each problem's code and name before its message, linked to its page; its
   report JSON carries `code` and `name`.
-- **Entries can carry a fix and an example.** `Diagnostic::fix` is a sentence or two on how to fix it;
-  `Diagnostic::example` is an input that reports it and the same input fixed (`Example::Schema`, or
-  `Example::Instance` with its schema, or `Example::InstanceText` for an instance refused while its text is
-  read, with `reject_duplicate_keys` on). Both are optional: an entry gets them when a short, true one
-  exists. A test runs every example through the library and checks that the failing input reports the
-  entry and the fixed one reports neither it nor any error, so the website never shows an example that
-  stopped working.
+- **Every entry says how to fix it, and most show it.** `Diagnostic::fix` is a sentence or two on what to change,
+  or on what to do instead when the input is not at fault (a bug, a full disk). The registry does not compile an
+  entry without one. `Diagnostic::example` is an input that reports the entry and the same input fixed, of the
+  kind the reader has in front of them: `Example::Schema`; `Example::Instance` with its schema (or
+  `Example::InstanceText`, for an instance refused while its text is read, with `reject_duplicate_keys` on);
+  `Example::Rust`; `Example::Command`, a `jsonschemars` command line and the files it reads, where the options are
+  at fault; and `Example::File`, one of those files, where the options only make the problem reachable.
+- **Every example is run.** The failing input reports its entry and nothing else, and the fixed one neither it nor
+  any error, so the website never shows an example that stopped working. The library's tests run schemas
+  and instances; the macro crate's run the Rust its derive and `json_schema_to_rust!` refuse; the CLI's run the
+  command lines and the Rust that reverse codegen reads, as the CLI always has `from-rust` and the library may not.
+- **An entry without an example is on a list with the reason** (`WITHOUT_EXAMPLE` in the registry's tests): it needs
+  a compiled program (its own calls, generated code at run time, custom keywords, a hand-written `ToJsonSchema` or
+  a transform), crates of two releases, a feature that is off by default, a retriever, the playground's page, or a
+  bug or missing Cargo; its input is too large to show or is not text; or it is the CLI's closing line. The test
+  fails for an entry in neither place and for one in both.
+- **Help text is not in a program that doesn't ask for it.** `Diagnostic` holds only what a message needs. Fixes and
+  examples are in a table of their own that only `fix`, `example` and the entry's serialization read, so the linker
+  drops it from the CLI, the playground's wasm and any program that only reports diagnostics. Rejected: fields of
+  `Diagnostic`, which put every text in each of them.
 - **Compile errors carry the label in their message** (goddtriffin/json-schema-rs#792): rustc prints
   `error: [JSRS05031] unknown-attribute-key: <message>`, so the severity is not repeated, and there is no
   link, which would add a line to every error. `json_schema_to_rust!` depends on the library and labels from
@@ -6051,7 +6737,7 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   with the shared items in `mod shared` and each schema in a module named after its file, as the macro lays
   them out, so there is one text to copy and one `.rs` to download. The page offers the dialect, the four
   settings that change what a reader sees most (self-validating types, constrained newtypes, builders,
-  schema defaults) and the two leniencies an error can name (`lenient_refs`, `lenient_booleans`), starting at
+  schema defaults) and the leniencies (`lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`), starting at
   the library's defaults; the rest keep the library's defaults. The output is
   highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
   numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter
@@ -6226,26 +6912,37 @@ real bug: file it), and refresh `make differential`.
 ### Competitors' test schemas
 
 `make harvest` (`json_schema_rs/tests/harvest.rs`) runs codegen on every schema the competitor code
-generators test with, read from their clones under `research/repos/` (`make research_clone`). The aim
-is that we generate from anything they do.
+generators test with, read from their clones under `research/repos/`. The aim is that we generate from
+anything they do.
+
+- **Pinned.** `research/harvest-pins.txt` holds one commit per clone, and `make harvest` puts each clone
+  there first (cloning a missing one; no network when nothing moves), so a failure is a change of ours,
+  never of theirs. `make harvest_update` moves the pins to the latest upstream commits: run `make harvest`
+  after it and review what the new schemas do. Without a deliberate bump, new upstream schemas go unseen.
+  `make research_clone` still takes every clone to its latest commit, for the research reports.
+  Both refuse a clone with local changes, or with commits on no branch: moving it would lose them, and
+  the harvest would read them as the competitor's files.
 
 - **Manifest, not copies.** `json_schema_rs/tests/harvest.json` lists each clone's schema directories,
   file extension and default draft (the draft the competitor assumes without `$schema`). Vendoring
-  thousands of files under several licences was rejected; the clones track upstream, and the run reports
-  a stale entry when a refresh moves a file.
+  thousands of files under several licences was rejected; the run reports a stale entry when a new pin
+  moves a file.
 - **What is left out.** `exclude` names files that are not schemas to generate from, each with a reason:
   instances and templates, schemas the competitor expects to fail, refs to missing files or the network,
   and inputs our documented decisions reject (non-ECMA regexes, numbers beyond `f64`, invalid keyword
   values, duplicate keys).
-- **Known failures.** `xfail` names files we should accept but do not, each with its issue. A pass is
-  an error, so a fix must remove its entries. It also names files we reject on purpose although their
-  competitor accepts them (the `$ref` spellings of #778 that would need a guess, the duplicate keys of
-  #779), each linked to the issue that decided it, so the decision stays visible beside the schemas it costs.
+- **Known failures.** `xfail` names files that must fail, each with its reason and the texts its error
+  lines contain. A pass is an error, so a fix must remove its entries, and so is another error, so a bug
+  elsewhere in the same file still shows. They are files we should accept but do not, each with its issue;
+  files we reject on purpose although their competitor accepts them (the `$ref` spellings of #778 that
+  would need a guess, the duplicate keys of #779), each linked to the issue that decided it, so the decision
+  stays visible beside the schemas it costs; and invalid schemas, whose error is worth checking. Prefer it
+  to `exclude` for a schema we must refuse.
 - **Settings.** `settings` names files generated with an opt-in leniency on (`lenient_refs`,
   `lenient_booleans`), because the competitor reads their non-standard spelling. Every other file gets the
   defaults, so the run still measures strict reading.
-- **Loaded together.** Competitors' tests load a directory's schemas at once, so an absolute `$ref` to
-  another file's root `$id` is served from that file. Otherwise each file resolves on its own, through a
+- **Loaded together.** Competitors' tests load a directory's schemas at once, so a `$ref` to another
+  file's root `$id` is served from that file (the nearest one, when several directories declare it). Otherwise each file resolves on its own, through a
   `FileRetriever` rooted at its clone.
 - **Out of `make test`.** It needs the clones, which are not in the repository.
 

@@ -332,6 +332,82 @@ fn a_schema_that_doubles_at_each_type_is_a_diagnostic() {
     }
 }
 
+/// The error of a schema whose types are written in place too often, for the root of `text`.
+fn copies_error(text: &str, inline_subschemas: bool) -> (DiagnosticKind, bool, String) {
+    let options: FromRustOptions<'_> = FromRustOptions {
+        root: None,
+        settings: ReverseCodeGenSettings {
+            inline_subschemas,
+            ..Default::default()
+        },
+    };
+    let error: FromRustError =
+        rust_to_json_schema(&RustSource::new(text), &options).expect_err("too many copies");
+    let [diagnostic]: [SourceDiagnostic; 1] = error.diagnostics.try_into().expect("one diagnostic");
+    (
+        diagnostic.kind,
+        diagnostic
+            .message
+            .contains("writes the same types in place"),
+        diagnostic.help.expect("a help"),
+    )
+}
+
+/// Few schemas, with much in each: the size of a copy counts, not only how many schemas it holds.
+#[test]
+fn copies_of_a_type_with_large_values_are_a_diagnostic() {
+    const LINK: &str =
+        "#[derive(ToJsonSchema)] #[json_schema(inline)] struct S$i { a: S$n, b: S$n }";
+    const LAST: &str = "#[derive(ToJsonSchema)] struct S13 { a: u8 }";
+    let text: String = "x".repeat(100_000);
+    let variants: String = format!("A{text}, B,");
+    let leaves: [String; 5] = [
+        format!("#[json_schema(inline, example = [\"{text}\"])] struct S13 {{ a: u8 }}"),
+        format!("#[json_schema(inline)] enum S13 {{ {variants} }}"),
+        format!(
+            "#[json_schema(inline)] struct S13 {{ #[json_schema(default = \"{text}\")] a: String }}"
+        ),
+        format!("#[json_schema(inline, description = \"{text}\")] struct S13 {{ a: u8 }}"),
+        // A newtype of a definition: a `$ref` with the examples beside it.
+        format!(
+            "#[json_schema(inline, example = \"{text}\")] struct S13(D); \
+             #[derive(ToJsonSchema)] struct D {{ a: u8 }}"
+        ),
+    ];
+    let expected: (DiagnosticKind, bool, String) = (
+        DiagnosticKind::RecursionLimit,
+        true,
+        "turn `inline_subschemas` off, remove `#[json_schema(inline)]`, or use a field in place \
+         of a `#[serde(flatten)]`"
+            .to_owned(),
+    );
+    for leaf in leaves {
+        let source: String =
+            chain(13, LINK).replace(LAST, &format!("#[derive(ToJsonSchema)] {leaf}"));
+        let actual: (DiagnosticKind, bool, String) = copies_error(&source, false);
+        assert_eq!(expected, actual, "{}", &leaf[..60]);
+    }
+    let link: &str = "#[derive(ToJsonSchema)] struct S$i { a: S$n, b: S$n }";
+    let source: String = chain(13, link).replace(
+        LAST,
+        &format!("#[derive(ToJsonSchema)] enum S13 {{ {variants} }}"),
+    );
+    let actual: (DiagnosticKind, bool, String) = copies_error(&source, true);
+    assert_eq!(expected, actual);
+}
+
+/// A large value held once, or a few times, is no reason to refuse a schema.
+#[test]
+fn a_few_copies_of_a_large_value_are_generated() {
+    let numbers: String = "1,".repeat(20_000);
+    let text: String = format!(
+        "#[derive(ToJsonSchema)] struct R {{ a: A, b: Vec<A>, c: Option<A> }}
+        #[derive(ToJsonSchema)] #[json_schema(inline, example = [{numbers}])] struct A {{ a: u8 }}"
+    );
+    let actual: Vec<(DiagnosticKind, String)> = messages(&text, false);
+    assert_eq!(Vec::<(DiagnosticKind, String)>::new(), actual);
+}
+
 #[test]
 fn a_chain_too_deep_names_the_type_where_it_crosses_the_limit() {
     let run = || -> Vec<(DiagnosticKind, String)> {

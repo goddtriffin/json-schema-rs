@@ -17,7 +17,9 @@ make benchmark_full     # full: every tool, refreshes results.{json,md} (~60 min
 
 Where [admit](https://crates.io/crates/admit) is installed, the two timed modes run under it
 with the Makefile's `BENCHMARK_ADMIT_FLAGS` (a long timeout and a memory reservation), so a full
-run finishes and a run never starts short of memory.
+run finishes and a run never starts short of memory. They never use the
+[mbx](https://github.com/jdx/mr-boxington) build cache, which the Makefile uses for other targets where it is
+installed (`MBX_SHIM=` turns it off).
 
 ### Smoke mode (`make benchmark_smoke`)
 
@@ -345,10 +347,10 @@ and with `--cgs-constrained-newtypes false`. The `code_size` binary then measure
 - lines and bytes by category:
   - **type definitions**: `pub struct`, `pub enum` and `pub type` items, with their fields and
     variants;
-  - **serde impls**: `impl Serialize` / `impl Deserialize`, `deserialize_untagged!` and serde
-    helper functions;
-  - **validation impls**: `impl TryFrom<serde_json::Value>`, `self_validating!` and
-    `constrained_newtype!`;
+  - **serde impls**: `impl Serialize` / `impl Deserialize`, `deserialize_untagged!`,
+    `deserialize_validated!` and serde helper functions;
+  - **validation impls**: `impl TryFrom<serde_json::Value>`, `self_validating_types!` and
+    `constrained_newtypes!`;
   - **inherent impls**: `impl Type { … }`, holding default accessors;
   - **embedded schema**: the `TYPE_VALIDATORS` static that self-validation reads;
   - **docs** and **attributes**: doc comments and `#[…]` lines, wherever they appear;

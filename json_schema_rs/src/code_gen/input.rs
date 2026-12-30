@@ -103,25 +103,24 @@ impl<'a> CodeGenInput<'a> {
         &self.settings
     }
 
-    /// A registry builder for input schema `index`: its retrieval URI as the base, every other
+    /// A registry builder for input schema `index`, reading the input schemas as `schemas` (the
+    /// same number, in the same order): its retrieval URI as the base, every other
     /// input schema as a parsed document (under its URI and, through the registry, its root
     /// id, `$id` or draft 4's `id`; one without a URI only under an absolute root id), and
     /// `retriever`.
     pub(crate) fn registry_builder<'r>(
         &'r self,
         index: usize,
+        schemas: &[&'r Schema],
         retriever: &'r CachingRetriever<'r>,
-    ) -> RegistryBuilder<'r>
-    where
-        'a: 'r,
-    {
+    ) -> RegistryBuilder<'r> {
         let mut builder: RegistryBuilder<'r> = RegistryBuilder::default()
             .retriever(retriever)
             .settings(self.settings.clone());
         if let Some(uri) = &self.schemas[index].1 {
             builder = builder.base_uri(uri.clone());
         }
-        for (other, (schema, uri)) in self.schemas.iter().enumerate() {
+        for (other, (schema, (_, uri))) in schemas.iter().zip(&self.schemas).enumerate() {
             if other == index {
                 continue;
             }

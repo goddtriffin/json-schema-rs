@@ -1,15 +1,18 @@
 //! `OpenAPI` 3.x documents read as JSON Schema ([`InputFormat::OpenApi`]): the JSON Schema
 //! document an `OpenAPI` document's `components/schemas` stand for (DESIGN.md, *`OpenAPI` input*).
 
-use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
+use super::dialect::{Dialect, IntegerSemantics, RefSiblings, ResolvedDialect, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
 use super::json_schema::{JsonSchema, Schema};
 use super::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
-use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
+use super::settings::{
+    InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas, resolve_dialect_for_uri,
+};
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// `$schema` of a document converted from `OpenAPI` 3.0.
@@ -142,19 +145,19 @@ pub(crate) struct Converted {
 impl Converted {
     /// The definitions of `schema`, parsed from [`Converted::document`], when
     /// [`Copies::add_to`] can add each copy to them. `None` when one of the schemas to copy is
-    /// not there: in a draft without the container's keyword, a definition that is no schema
-    /// (`null`) leaves the whole container unparsed.
+    /// not there: under a `$schema` whose keywords only its metaschema tells, a definition that is
+    /// no schema (`null`) leaves the whole container unparsed.
     pub(crate) fn definitions_to_copy<'a>(
         &self,
         schema: &'a mut Schema,
     ) -> Option<&'a mut BTreeMap<String, Schema>> {
         let object: &mut JsonSchema = schema.as_object_mut()?;
-        let definitions: &mut BTreeMap<String, Schema> =
-            if self.locations.container == SchemaObject::Draft04.container() {
-                object.definitions.as_mut()?
-            } else {
-                object.defs.as_mut()?
-            };
+        let definitions: &mut BTreeMap<String, Schema> = if self.locations.container == DEFINITIONS
+        {
+            object.definitions.as_mut()?
+        } else {
+            object.defs.as_mut()?
+        };
         self.copies
             .last_use
             .keys()
@@ -404,18 +407,39 @@ impl SchemaObject {
         }
     }
 
-    /// The root keyword the components move to.
-    fn container(self) -> &'static str {
+    /// The dialect of its draft.
+    fn dialect(self) -> Dialect {
+        Dialect::for_spec_version(self.spec_version())
+    }
+
+    /// The root keyword the components move to when they are read in `dialect`: `$defs`, or
+    /// `definitions` in `OpenAPI` 3.0 and in a dialect without `$defs`, whose schemas under
+    /// `$defs` would be the value of an unknown keyword, neither checked nor normalised.
+    fn container(self, dialect: Dialect) -> &'static str {
         match self {
-            SchemaObject::Draft04 => "definitions",
-            SchemaObject::Draft202012 => "$defs",
+            SchemaObject::Draft202012 if dialect.keyword("$defs").is_some() => "$defs",
+            SchemaObject::Draft04 | SchemaObject::Draft202012 => DEFINITIONS,
         }
     }
 }
 
+/// The dialect a converted document whose `$schema` is `schema_uri` is parsed in under `settings`.
+/// A `$schema` they refuse gives the Schema Object's: parsing the document reports it.
+fn converted_dialect(
+    schema_object: SchemaObject,
+    schema_uri: &str,
+    settings: &JsonSchemaSettings,
+) -> Dialect {
+    resolve_dialect_for_uri(Some(schema_uri), settings).map_or_else(
+        |_| schema_object.dialect(),
+        |resolved: ResolvedDialect| resolved.dialect,
+    )
+}
+
 /// The JSON Schema document `document` (an `OpenAPI` 3.x document) stands for, and the settings to
-/// parse it with: `components/schemas` become the root's `definitions` (`OpenAPI` 3.0, draft 4) or
-/// `$defs` (3.1 and 3.2, Draft 2020-12), with each reference to them moved along: a
+/// parse it with: `components/schemas` become the root's `definitions` (`OpenAPI` 3.0, draft 4,
+/// and a `jsonSchemaDialect` without `$defs`) or `$defs` (3.1 and 3.2, Draft 2020-12), with each
+/// reference to them moved along: a
 /// `#/components/schemas/...` `$ref`, one that spells out the document's own URI
 /// ([`JsonSchemaSettings::openapi_document_uri`]), and each `discriminator.mapping` value naming
 /// a component. Under [`OperationSchemas::Included`], each inline schema of an operation (in
@@ -449,17 +473,23 @@ pub(crate) fn to_json_schema(
     let written: Option<Value> = (settings.openapi_operation_schemas == OperationSchemas::Included)
         .then(|| Value::Object(document.clone()));
     let mut schemas: Map<String, Value> = take_schemas(&mut document)?;
-    let container: &'static str = schema_object.container();
+    let dialect: Dialect = converted_dialect(schema_object, &schema_uri, settings);
+    let container: &'static str = schema_object.container(dialect);
     let mut locations: Locations = Locations::of_components(container, &schemas);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
+        read_in: (dialect.strict_draft3()
+            || schema_object == SchemaObject::Draft202012
+                && dialect.spec_version != schema_object.spec_version())
+        .then_some(dialect),
         container,
         names: schemas.keys().cloned().collect(),
         document_uri,
         root: None,
         nullable_ref: settings.openapi_nullable_ref,
         lenient_refs: settings.lenient_refs,
-        null_components: BTreeSet::new(),
+        dialect,
+        null_components: NullComponents::default(),
     };
     if rewrite.nullable_ref == NullableRef::AllowsNull {
         rewrite.null_components = rewrite.null_components(&schemas);
@@ -484,9 +514,10 @@ pub(crate) fn to_json_schema(
             "$ref".to_string(),
             Value::String(component_reference(container, name)),
         );
-        // `allOf`, not a `$ref` beside `definitions`: draft 4 ignores a `$ref`'s siblings.
+        // `allOf` (`extends` in draft 3), not a `$ref` beside `definitions`: draft 4 ignores a
+        // `$ref`'s siblings.
         root.insert(
-            "allOf".to_string(),
+            dialect.all_of_keyword().to_string(),
             Value::Array(vec![Value::Object(target)]),
         );
     }
@@ -567,13 +598,15 @@ pub(crate) fn schema_objects(
     let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, map);
     let rewrite: Rewrite = Rewrite {
         schema_object,
-        container: schema_object.container(),
+        read_in: None,
+        container: schema_object.container(schema_object.dialect()),
         names: BTreeSet::new(),
         document_uri: document_uri(settings)?,
         root: None,
         nullable_ref: NullableRef::Ignored,
         lenient_refs: settings.lenient_refs,
-        null_components: BTreeSet::new(),
+        dialect: converted_dialect(schema_object, &schema_uri, settings),
+        null_components: NullComponents::default(),
     };
     let references: References<'_> = References {
         document,
@@ -622,6 +655,9 @@ pub(crate) fn is_openapi_document(document: &Value) -> bool {
     document.get("openapi").is_some_and(Value::is_string)
 }
 
+/// The root keyword the components move to in a draft without `$defs`.
+const DEFINITIONS: &str = "definitions";
+
 /// Where the components of an `OpenAPI` document a `$ref` loaded stay: it keeps its layout.
 const LOADED_CONTAINER: &str = "components/schemas";
 
@@ -644,20 +680,21 @@ pub(crate) struct LoadedOpenApi {
 /// they are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
 /// Everything else in the document (parameters, responses, headers, paths) stays as written: only
 /// the registry knows which of it is a schema, so it moves a reference back into the root where it
-/// reads one ([`OpenApiSource::convert_reference`]). `lenient_refs` is how the document's
-/// references are read ([`JsonSchemaSettings::lenient_refs`]).
+/// reads one ([`OpenApiSource::convert_reference`]). `settings` are those the document is parsed
+/// with.
 pub(crate) fn convert_loaded(
     document: &mut Map<String, Value>,
     uri: &Uri,
     root_uri: &Uri,
     source: &OpenApiSource,
-    lenient_refs: bool,
+    settings: &JsonSchemaSettings,
 ) -> Result<LoadedOpenApi, OpenApiError> {
     let nullable_ref: NullableRef = source.nullable_ref;
     let schema_object: SchemaObject = SchemaObject::of(document)?;
     let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, document);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
+        read_in: None,
         container: LOADED_CONTAINER,
         names: BTreeSet::new(),
         document_uri: Some(uri.clone()),
@@ -667,8 +704,9 @@ pub(crate) fn convert_loaded(
             SchemaObject::Draft04 => nullable_ref,
             SchemaObject::Draft202012 => NullableRef::Ignored,
         },
-        lenient_refs,
-        null_components: BTreeSet::new(),
+        lenient_refs: settings.lenient_refs,
+        dialect: converted_dialect(schema_object, &schema_uri, settings),
+        null_components: NullComponents::default(),
     };
     match document.get_mut("components") {
         None => {}
@@ -1562,48 +1600,14 @@ fn component_reference(container: &str, name: &str) -> String {
     reference
 }
 
-/// Points each `$ref` below `schemas` (walked through the subschema positions of `dialect`)
-/// that `hoisted` maps at the component it maps to: the rewritten copy of the data value it
-/// named ([`Rewrite::schemas`]).
-fn repoint_references(
-    schemas: &mut Map<String, Value>,
-    dialect: Dialect,
-    hoisted: &BTreeMap<String, String>,
-) {
-    let mut stack: Vec<&mut Value> = schemas.values_mut().collect();
-    while let Some(node) = stack.pop() {
-        let Value::Object(map) = node else {
-            continue;
-        };
-        if let Some(Value::String(reference)) = map.get_mut("$ref")
-            && let Some(component) = hoisted.get(reference.as_str())
-        {
-            reference.clone_from(component);
-        }
-        for (key, child) in map.iter_mut() {
-            let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
-                continue;
-            };
-            match (position, child) {
-                (
-                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
-                    Value::Array(items),
-                ) => stack.extend(items.iter_mut()),
-                (SubschemaPosition::Map, Value::Object(entries)) => {
-                    stack.extend(entries.values_mut());
-                }
-                (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
-                    stack.push(child);
-                }
-                (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
-            }
-        }
-    }
-}
-
 /// How the schemas of `components/schemas` are rewritten.
 struct Rewrite {
     schema_object: SchemaObject,
+    /// The dialect the schemas are read in when the document's `jsonSchemaDialect` or the settings
+    /// make it another draft than the Schema Object's (for `OpenAPI` 3.0 only strict draft 3,
+    /// whose `type`, `extends` and `disallow` hold schemas): the positions it reads schemas at are
+    /// rewritten too, and it decides which id is a base.
+    read_in: Option<Dialect>,
     /// Where the components are after the rewrite (`definitions`, `$defs`, or
     /// `components/schemas` in a document a `$ref` loaded, which keeps its layout), which each
     /// reference to one is moved to.
@@ -1620,10 +1624,46 @@ struct Rewrite {
     nullable_ref: NullableRef,
     /// [`JsonSchemaSettings::lenient_refs`]: how a reference is read ([`resolve_ref`]).
     lenient_refs: bool,
-    /// Under [`NullableRef::AllowsNull`], the components that already allow `null`
-    /// ([`Rewrite::null_components`]), so a nullable `$ref` to one is not wrapped again.
-    null_components: BTreeSet<String>,
+    /// The dialect the rewritten schemas are validated in.
+    dialect: Dialect,
+    /// Under [`NullableRef::AllowsNull`], what each component says of `null`.
+    null_components: NullComponents,
 }
+
+/// Whether a schema accepts `null`, ordered so that `allOf` is the least of its branches and
+/// `anyOf` the greatest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NullVerdict {
+    Rejects,
+    /// Not known: a reference out of `components/schemas`, a circle of references, or a keyword
+    /// that is not looked into.
+    Unsure,
+    Accepts,
+}
+
+/// What the components (`OpenAPI` 3.0, as written) say of `null` ([`Rewrite::null_components`]).
+#[derive(Debug, Default)]
+struct NullComponents {
+    verdicts: BTreeMap<String, NullVerdict>,
+    /// The components that accept `null` and whose type shows it, so a nullable `$ref` to one is
+    /// not wrapped again.
+    typed: BTreeSet<String>,
+}
+
+/// A schema that applies to the same value as the one it is found in ([`Rewrite::in_place`]).
+struct InPlace<'a> {
+    /// `None` when it is no schema object.
+    map: Option<&'a Map<String, Value>>,
+    base: Option<usize>,
+    /// The component its `$ref` names; `None` without a `$ref`, or when it names something else.
+    component: Option<String>,
+    /// The branches of its `allOf`, `anyOf`, `oneOf` and `not`, as positions in the list.
+    branches: [Range<usize>; 4],
+}
+
+/// The keywords whose schemas [`Rewrite::in_place`] follows, in the order of
+/// [`InPlace::branches`].
+const IN_PLACE_KEYWORDS: [&str; 4] = ["allOf", "anyOf", "oneOf", "not"];
 
 impl Rewrite {
     /// Rewrites every schema object below `schemas` (walked through the subschema positions of
@@ -1649,7 +1689,6 @@ impl Rewrite {
         schemas: &mut Map<String, Value>,
         copies: &Copies,
     ) -> Result<(), OpenApiError> {
-        let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
         // The base URIs met so far (each nested `$id` adds one); each node carries its index.
         let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
         let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
@@ -1671,7 +1710,7 @@ impl Rewrite {
         let mut named_by: Vec<(usize, Vec<String>)> = Vec::new();
         for (_, first, schema) in uses {
             let mut fragments: Vec<String> = Vec::new();
-            self.rewrite_schemas(vec![(schema, start)], dialect, &mut bases, &mut fragments)?;
+            self.rewrite_schemas(vec![(schema, start)], &mut bases, &mut fragments)?;
             named_by.push((first, fragments));
         }
         named_by.sort_unstable_by_key(|(first, _)| std::cmp::Reverse(*first));
@@ -1686,7 +1725,7 @@ impl Rewrite {
                 continue;
             }
             let Some((name, pointer, base)) =
-                self.named_value(schemas, copies, dialect, &fragment, &mut bases, start)
+                self.named_value(schemas, copies, &fragment, &mut bases, start)
             else {
                 continue;
             };
@@ -1700,7 +1739,7 @@ impl Rewrite {
                 continue;
             }
             let mut copy: Value = value.clone();
-            self.rewrite_schemas(vec![(&mut copy, base)], dialect, &mut bases, &mut named)?;
+            self.rewrite_schemas(vec![(&mut copy, base)], &mut bases, &mut named)?;
             if copy == *value {
                 continue;
             }
@@ -1719,24 +1758,72 @@ impl Rewrite {
             schemas.insert(component, copy);
         }
         if !hoisted.is_empty() {
-            repoint_references(schemas, dialect, &hoisted);
+            self.repoint_references(schemas, &hoisted);
         }
         Ok(())
     }
 
-    /// The base below `map` (a schema at `base`): its `$id`'s (draft 4: `id`, ignored beside
-    /// `$ref`, as every sibling is), added to `bases`, else `base`.
+    /// Where the keyword `key` holds schemas: in the dialect they are read in, or in the Schema
+    /// Object's draft.
+    fn subschemas(&self, key: &str) -> Option<SubschemaPosition> {
+        let position = |dialect: Dialect| dialect.keyword(key).and_then(|k| k.subschemas);
+        self.read_in
+            .and_then(position)
+            .or_else(|| position(self.schema_object.dialect()))
+    }
+
+    /// Points each `$ref` below `schemas` (walked through the subschema positions)
+    /// that `hoisted` maps at the component it maps to: the rewritten copy of the data value it
+    /// named ([`Rewrite::schemas`]).
+    fn repoint_references(
+        &self,
+        schemas: &mut Map<String, Value>,
+        hoisted: &BTreeMap<String, String>,
+    ) {
+        let mut stack: Vec<&mut Value> = schemas.values_mut().collect();
+        while let Some(node) = stack.pop() {
+            let Value::Object(map) = node else {
+                continue;
+            };
+            if let Some(Value::String(reference)) = map.get_mut("$ref")
+                && let Some(component) = hoisted.get(reference.as_str())
+            {
+                reference.clone_from(component);
+            }
+            for (key, child) in map.iter_mut() {
+                let Some(position) = self.subschemas(key) else {
+                    continue;
+                };
+                match (position, child) {
+                    (
+                        SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                        Value::Array(items),
+                    ) => stack.extend(items.iter_mut()),
+                    (SubschemaPosition::Map, Value::Object(entries)) => {
+                        stack.extend(entries.values_mut());
+                    }
+                    (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                        stack.push(child);
+                    }
+                    (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+                }
+            }
+        }
+    }
+
+    /// The base below `map` (a schema at `base`): its `$id`'s (draft 4: `id`; up to draft 7
+    /// ignored beside `$ref`, as every sibling is), added to `bases`, else `base`.
     fn base_of(
         &self,
         map: &Map<String, Value>,
-        id_keyword: &str,
         base: Option<usize>,
         bases: &mut Vec<Uri>,
     ) -> Option<usize> {
+        let dialect: Dialect = self.read_in.unwrap_or_else(|| self.schema_object.dialect());
         let ignores_id: bool =
-            self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
+            dialect.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref");
         if let (Some(index), Some(Value::String(id)), false) =
-            (base, map.get(id_keyword), ignores_id)
+            (base, map.get(dialect.id_keyword()), ignores_id)
             && let Ok(uri) = resolve_uri(&bases[index], id)
         {
             bases.push(uri);
@@ -1754,7 +1841,6 @@ impl Rewrite {
         &self,
         schemas: &Map<String, Value>,
         copies: &Copies,
-        dialect: Dialect,
         fragment: &str,
         bases: &mut Vec<Uri>,
         start: Option<usize>,
@@ -1775,29 +1861,28 @@ impl Rewrite {
         let mut at: usize = 0;
         while at < rest.len() {
             let map: &Map<String, Value> = node.as_object()?;
-            base = self.base_of(map, dialect.id_keyword(), base, bases);
+            base = self.base_of(map, base, bases);
             let token: &str = rest[at].as_str();
             let child: &Value = map.get(token)?;
             let key: Option<&str> = rest.get(at + 1).map(String::as_str);
             // As [`Rewrite::rewrite_schemas`] walks them.
-            let next: Option<&Value> =
-                match (dialect.keyword(token).and_then(|k| k.subschemas), child) {
-                    (
-                        Some(SubschemaPosition::Array | SubschemaPosition::SingleOrArray),
-                        Value::Array(items),
-                    ) => {
-                        at += 1;
-                        Some(items.get(key?.parse::<usize>().ok()?)?)
-                    }
-                    (Some(SubschemaPosition::Map), Value::Object(entries)) => {
-                        at += 1;
-                        Some(entries.get(key?)?)
-                    }
-                    (Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray), child) => {
-                        Some(child)
-                    }
-                    _ => None,
-                };
+            let next: Option<&Value> = match (self.subschemas(token), child) {
+                (
+                    Some(SubschemaPosition::Array | SubschemaPosition::SingleOrArray),
+                    Value::Array(items),
+                ) => {
+                    at += 1;
+                    Some(items.get(key?.parse::<usize>().ok()?)?)
+                }
+                (Some(SubschemaPosition::Map), Value::Object(entries)) => {
+                    at += 1;
+                    Some(entries.get(key?)?)
+                }
+                (Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray), child) => {
+                    Some(child)
+                }
+                _ => None,
+            };
             let Some(next) = next else {
                 let pointer: JsonPointer =
                     JsonPointer::from_segments(rest.iter().map(String::as_str));
@@ -1817,20 +1902,23 @@ impl Rewrite {
     fn rewrite_schemas(
         &self,
         mut stack: Vec<(&mut Value, Option<usize>)>,
-        dialect: Dialect,
         bases: &mut Vec<Uri>,
         named: &mut Vec<String>,
     ) -> Result<(), OpenApiError> {
-        let id_keyword: &'static str = dialect.id_keyword();
         while let Some((node, base)) = stack.pop() {
             let Value::Object(map) = node else {
                 continue;
             };
             if self.schema_object == SchemaObject::Draft04 {
+                // Strict draft 3 has other keywords that reject `null` than 3.0's
+                // (`extends`, `disallow`), so there every nullable reference is wrapped: a spare
+                // `null` branch changes nothing.
                 let wrap_reference: bool = self.nullable_ref == NullableRef::AllowsNull
+                    && map.get("nullable") == Some(&Value::Bool(true))
                     && is_reference_schema(map)
-                    && !self.references_null_component(map, base.map(|index| &bases[index]));
-                apply_nullable(map, wrap_reference);
+                    && (self.dialect.strict_draft3()
+                        || !self.reference_allows_null(map, base.map(|index| &bases[index])));
+                apply_nullable(map, wrap_reference.then(|| self.dialect.any_of_keyword()));
             }
             // OAS 3.1 §4.8.24.5: a Schema Object may name the OAS dialect in `$schema`; it is
             // Draft 2020-12 with the OAS vocabulary's annotations, which strict parsing accepts.
@@ -1840,7 +1928,7 @@ impl Rewrite {
             {
                 *uri = DRAFT_2020_12_URI.to_string();
             }
-            let base: Option<usize> = self.base_of(map, id_keyword, base, bases);
+            let base: Option<usize> = self.base_of(map, base, bases);
             let base_uri: Option<&Uri> = base.map(|index| &bases[index]);
             if let Some(Value::String(reference)) = map.get_mut("$ref") {
                 let local: String = self.local_reference(reference, base_uri);
@@ -1878,7 +1966,7 @@ impl Rewrite {
                 self.rewrite_mapping(target, base_uri);
             }
             for (key, child) in map.iter_mut() {
-                let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
+                let Some(position) = self.subschemas(key) else {
                     continue;
                 };
                 match (position, child) {
@@ -1922,81 +2010,179 @@ impl Rewrite {
         }
     }
 
-    /// The components (`OpenAPI` 3.0, as written) whose schema already allows `null`: a `type`
-    /// that includes `"null"` or `nullable: true` beside a `type` (either with no `enum`, or one
-    /// that lists `null`), `nullable: true` beside a
-    /// reference ([`is_reference_schema`], which [`NullableRef::AllowsNull`] wraps), or a reference
-    /// to such a component. Found by repeating a pass over the components until none is added,
-    /// so a chain of references needs no recursion; each pass adds one or stops.
-    fn null_components(&self, schemas: &Map<String, Value>) -> BTreeSet<String> {
-        let mut found: BTreeSet<String> = BTreeSet::new();
-        loop {
-            let before: usize = found.len();
-            for (name, schema) in schemas {
-                let Value::Object(map) = schema else {
-                    continue;
-                };
-                if found.contains(name) {
-                    continue;
-                }
-                let nullable: bool = map.get("nullable") == Some(&Value::Bool(true));
-                let allows_null: bool = type_and_enum_allow_null(map)
-                    || (nullable && is_reference_schema(map))
-                    || (is_reference_schema(map)
-                        && self.references(map, self.document_uri.as_ref(), &found));
-                if allows_null {
-                    found.insert(name.clone());
-                }
+    /// What each component says of `null` once every nullable reference to a schema that may
+    /// reject it is wrapped. A component is judged after those it applies in place (with an
+    /// explicit stack), so each is judged once, and a reference is judged only by verdicts that do
+    /// not rest on it: a component that a circle of references leads back to is never
+    /// [`NullVerdict::Accepts`], which would leave every reference of the circle unwrapped.
+    fn null_components(&self, schemas: &Map<String, Value>) -> NullComponents {
+        let mut found: NullComponents = NullComponents::default();
+        let mut begun: BTreeSet<&str> = BTreeSet::new();
+        let mut in_circle: BTreeSet<&str> = BTreeSet::new();
+        let mut stack: Vec<&str> = schemas.keys().map(String::as_str).collect();
+        while let Some(&name) = stack.last() {
+            let Some(Value::Object(map)) = schemas.get(name) else {
+                stack.pop();
+                continue;
+            };
+            if found.verdicts.contains_key(name) {
+                stack.pop();
+                continue;
             }
-            if found.len() == before {
-                return found;
+            let base: Option<&Uri> = self.document_uri.as_ref();
+            let parts: Vec<InPlace<'_>> = self.in_place(map, base);
+            if begun.insert(name) {
+                for component in parts.iter().filter_map(|part| part.component.as_deref()) {
+                    let Some((component, _)) = schemas.get_key_value(component) else {
+                        continue;
+                    };
+                    if found.verdicts.contains_key(component) {
+                        continue;
+                    }
+                    if begun.contains(component.as_str()) {
+                        in_circle.insert(component);
+                    } else {
+                        stack.push(component);
+                    }
+                }
+                continue;
             }
+            stack.pop();
+            let is_nullable_reference: bool =
+                map.get("nullable") == Some(&Value::Bool(true)) && is_reference_schema(map);
+            let mut verdict: NullVerdict = if is_nullable_reference {
+                NullVerdict::Accepts
+            } else {
+                self.null_verdict(&parts, &found.verdicts)
+            };
+            if in_circle.contains(name) {
+                verdict = verdict.min(NullVerdict::Unsure);
+            }
+            if verdict == NullVerdict::Accepts
+                && (is_nullable_reference
+                    || type_and_enum_allow_null(map)
+                    || (is_reference_schema(map) && references(&parts, &found.typed)))
+            {
+                found.typed.insert(name.to_string());
+            }
+            found.verdicts.insert(name.to_string(), verdict);
         }
+        found
     }
 
-    /// Whether the reference schema `map` ([`is_reference_schema`]) points at a component in
-    /// [`Rewrite::null_components`]. `base` is the base URI of `map`'s parent.
-    fn references_null_component(&self, map: &Map<String, Value>, base: Option<&Uri>) -> bool {
-        self.references(map, base, &self.null_components)
+    /// Whether the reference schema `map` ([`is_reference_schema`]), below base URI `base`,
+    /// allows `null` without a wrap: what it names does, and so does every keyword beside it.
+    fn reference_allows_null(&self, map: &Map<String, Value>, base: Option<&Uri>) -> bool {
+        let parts: Vec<InPlace<'_>> = self.in_place(map, base);
+        references(&parts, &self.null_components.typed)
+            && self.null_verdict(&parts, &self.null_components.verdicts) == NullVerdict::Accepts
     }
 
-    /// Whether the reference schema `map`, below base URI `base`, points at a component named
-    /// in `names`. Its own `id` (draft 4 ignores one beside `$ref`) is resolved first.
-    fn references(
+    /// `map`, below base URI `base`, then every schema below it that applies to the same value.
+    /// Each one's branches come after it.
+    fn in_place<'a>(&self, map: &'a Map<String, Value>, base: Option<&Uri>) -> Vec<InPlace<'a>> {
+        let part = |map: Option<&'a Map<String, Value>>, base: Option<usize>| InPlace {
+            map,
+            base,
+            component: None,
+            branches: std::array::from_fn(|_| 0..0),
+        };
+        let mut bases: Vec<Uri> = base.into_iter().cloned().collect();
+        let mut parts: Vec<InPlace<'a>> = vec![part(Some(map), base.map(|_| 0))];
+        let mut at: usize = 0;
+        while at < parts.len() {
+            if let Some(map) = parts[at].map {
+                let base: Option<usize> = self.base_of(map, parts[at].base, &mut bases);
+                parts[at].component = map
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|r| self.component_named(r, base.map(|index| &bases[index])));
+                if !self.ignores_siblings(map) {
+                    for (index, key) in IN_PLACE_KEYWORDS.into_iter().enumerate() {
+                        let branches: &[Value] = match map.get(key) {
+                            Some(Value::Array(branches)) => branches,
+                            Some(branch) => std::slice::from_ref(branch),
+                            None => &[],
+                        };
+                        let start: usize = parts.len();
+                        parts.extend(branches.iter().map(|b| part(b.as_object(), base)));
+                        parts[at].branches[index] = start..parts.len();
+                    }
+                }
+            }
+            at += 1;
+        }
+        parts
+    }
+
+    /// What the first of `parts` ([`Rewrite::in_place`]) says of `null`, by the `verdicts` of the
+    /// components. A nullable reference among its branches accepts it: it is wrapped if need be.
+    fn null_verdict(
         &self,
-        map: &Map<String, Value>,
-        base: Option<&Uri>,
-        names: &BTreeSet<String>,
-    ) -> bool {
-        let reference: Option<&str> = match map.get("$ref") {
-            Some(Value::String(reference)) => Some(reference),
-            Some(_) => None,
-            None => match map.get("allOf") {
-                Some(Value::Array(entries)) => match entries.as_slice() {
-                    [Value::Object(entry)] => entry.get("$ref").and_then(Value::as_str),
-                    _ => None,
-                },
-                _ => None,
-            },
-        };
-        let Some(reference) = reference else {
-            return false;
-        };
-        let own_base: Option<Uri> = match (base, map.get("id"), map.contains_key("$ref")) {
-            (Some(base), Some(Value::String(id)), false) => resolve_uri(base, id).ok(),
-            _ => None,
-        };
-        let local: String = self.local_reference(reference, own_base.as_ref().or(base));
-        let Some(token) = local
-            .strip_prefix(COMPONENTS_SCHEMAS)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .filter(|token| !token.contains('/'))
-        else {
-            return false;
-        };
-        fragment_to_pointer(token)
-            .and_then(|token| decode_token(&token).ok())
-            .is_some_and(|name| names.contains(&name))
+        parts: &[InPlace<'_>],
+        verdicts: &BTreeMap<String, NullVerdict>,
+    ) -> NullVerdict {
+        let mut judged: Vec<NullVerdict> = vec![NullVerdict::Unsure; parts.len()];
+        for (at, part) in parts.iter().enumerate().rev() {
+            let Some(map) = part.map else {
+                continue;
+            };
+            let nullable: bool = map.get("nullable") == Some(&Value::Bool(true));
+            if nullable && at > 0 && is_reference_schema(map) {
+                judged[at] = NullVerdict::Accepts;
+                continue;
+            }
+            let mut verdict: NullVerdict = NullVerdict::Accepts;
+            if map.contains_key("$ref") {
+                let named: Option<&NullVerdict> =
+                    part.component.as_ref().and_then(|name| verdicts.get(name));
+                verdict = named.copied().unwrap_or(NullVerdict::Unsure);
+            }
+            if !self.ignores_siblings(map) {
+                if map.contains_key("type") && !nullable && !type_includes_null(map)
+                    || !enum_allows_null(map)
+                {
+                    verdict = NullVerdict::Rejects;
+                }
+                // Keywords draft 4 lacks, in case the settings read the document in another.
+                if ["const", "if", "$dynamicRef", "$recursiveRef"]
+                    .iter()
+                    .any(|key| map.contains_key(*key) && self.dialect.keyword(key).is_some())
+                {
+                    verdict = verdict.min(NullVerdict::Unsure);
+                }
+                let [all_of, any_of, one_of, not] =
+                    part.branches.each_ref().map(|range| &judged[range.clone()]);
+                verdict = all_of
+                    .iter()
+                    .copied()
+                    .chain(any_of.iter().copied().max())
+                    .chain((!one_of.is_empty()).then(|| one_of_verdict(one_of)))
+                    .chain(not.iter().map(|branch| match branch {
+                        NullVerdict::Accepts => NullVerdict::Rejects,
+                        NullVerdict::Unsure => NullVerdict::Unsure,
+                        NullVerdict::Rejects => NullVerdict::Accepts,
+                    }))
+                    .fold(verdict, NullVerdict::min);
+            }
+            judged[at] = verdict;
+        }
+        judged[0]
+    }
+
+    /// Whether the keywords beside `map`'s `$ref`, if it has one, are ignored.
+    fn ignores_siblings(&self, map: &Map<String, Value>) -> bool {
+        self.dialect.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref")
+    }
+
+    /// The name of the component that `reference`, read against `base`, points at.
+    fn component_named(&self, reference: &str, base: Option<&Uri>) -> Option<String> {
+        let local: String = self.local_reference(reference, base);
+        let token: &str = local
+            .strip_prefix(COMPONENTS_SCHEMAS)?
+            .strip_prefix('/')
+            .filter(|token| !token.contains('/'))?;
+        decode_token(&fragment_to_pointer(token)?).ok()
     }
 
     /// Rewrites a `discriminator.mapping` value: a component's name (`Cat`, which wins over
@@ -2030,14 +2216,37 @@ impl Rewrite {
     }
 }
 
+/// What a `oneOf` of `branches` says of `null`: exactly one must accept it.
+fn one_of_verdict(branches: &[NullVerdict]) -> NullVerdict {
+    let count = |verdict: NullVerdict| branches.iter().filter(|v| **v == verdict).count();
+    match (count(NullVerdict::Accepts), count(NullVerdict::Unsure)) {
+        (1, 0) => NullVerdict::Accepts,
+        (0 | 1, 1..) => NullVerdict::Unsure,
+        _ => NullVerdict::Rejects,
+    }
+}
+
+/// Whether the reference schema `parts` starts with ([`is_reference_schema`]) names a component
+/// in `names`, with its `$ref` or that of its one `allOf` branch.
+fn references(parts: &[InPlace<'_>], names: &BTreeSet<String>) -> bool {
+    let [all_of, ..] = &parts[0].branches;
+    let has_reference: bool = parts[0].map.is_some_and(|map| map.contains_key("$ref"));
+    let at: usize = if has_reference { 0 } else { all_of.start };
+    parts[at]
+        .component
+        .as_ref()
+        .is_some_and(|name| names.contains(name))
+}
+
 /// Reads `OpenAPI` 3.0's boolean `nullable` into `schema`'s `type`: `true` adds `"null"` to an
 /// explicit `type` (`OpenAPI` 3.0.3 §4.7.24.1: without `type` it has no effect). `enum` is left as
 /// written, so a nullable enum allows `null` only when it lists it. A `nullable` that is not a
-/// boolean is left as an unknown keyword. With `wrap_reference` (under
-/// [`NullableRef::AllowsNull`], for a reference to a component that does not already allow
-/// `null`), `nullable: true` beside a `$ref` (whose siblings 3.0 ignores) or beside an `allOf`
-/// holding only one `$ref` wraps the schema as `{"anyOf": [<schema>, {"type": "null"}]}` instead.
-fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
+/// boolean is left as an unknown keyword. With `wrap_reference`, a keyword whose schemas are
+/// alternatives (under [`NullableRef::AllowsNull`], for a reference that may not already allow
+/// `null`: [`Rewrite::reference_allows_null`]), `nullable: true` beside a `$ref` (whose siblings
+/// 3.0 ignores) or beside an `allOf` holding only one `$ref` wraps the schema as
+/// `{"anyOf": [<schema>, {"type": "null"}]}` instead.
+fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: Option<&str>) {
     let Some(&Value::Bool(nullable)) = schema.get("nullable") else {
         return;
     };
@@ -2045,12 +2254,14 @@ fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
     if !nullable {
         return;
     }
-    if wrap_reference && is_reference_schema(schema) {
+    if let Some(any_of) = wrap_reference
+        && is_reference_schema(schema)
+    {
         let inner: Map<String, Value> = std::mem::take(schema);
         let mut null: Map<String, Value> = Map::new();
         null.insert("type".to_string(), Value::String("null".to_string()));
         schema.insert(
-            "anyOf".to_string(),
+            any_of.to_string(),
             Value::Array(vec![Value::Object(inner), Value::Object(null)]),
         );
         return;
@@ -2071,8 +2282,8 @@ fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
 }
 
 /// Whether the `OpenAPI` 3.0 `schema` has a `type` that includes `"null"` or has `nullable: true`
-/// beside it, and no `enum` that lacks `null`. Its other keywords may still reject `null`.
-pub(crate) fn type_and_enum_allow_null(schema: &Map<String, Value>) -> bool {
+/// beside it, and no `enum` that lacks `null`.
+fn type_and_enum_allow_null(schema: &Map<String, Value>) -> bool {
     let nullable: bool = schema.get("nullable") == Some(&Value::Bool(true));
     (type_includes_null(schema) || (nullable && schema.contains_key("type")))
         && enum_allows_null(schema)
@@ -2097,7 +2308,7 @@ fn type_includes_null(schema: &Map<String, Value>) -> bool {
 
 /// Whether `schema` stands for a referenced schema: it has a `$ref`, or an `allOf` of exactly
 /// one schema object whose only keyword is `$ref` (`allOf: [{$ref: ...}]`).
-pub(crate) fn is_reference_schema(schema: &Map<String, Value>) -> bool {
+fn is_reference_schema(schema: &Map<String, Value>) -> bool {
     if schema.contains_key("$ref") {
         return true;
     }
@@ -2112,18 +2323,22 @@ pub(crate) fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Converted, Found, LoadedOpenApi, Located, Locations, Names, Once, OpenApiKeywords,
-        OpenApiSource, Part, References, Rewrite, SchemaObject, Uses, convert_loaded,
-        document_operation_schemas, is_openapi_dialect, is_openapi_document,
+        Converted, Found, LoadedOpenApi, Located, Locations, Names, NullComponents, Once,
+        OpenApiKeywords, OpenApiSource, Part, References, Rewrite, SchemaObject, Uses,
+        convert_loaded, document_operation_schemas, is_openapi_dialect, is_openapi_document,
         is_openapi_object_field, pascal_case, push_schema, schema_objects, to_json_schema,
     };
+    use crate::RefSiblings;
     use crate::json_pointer::JsonPointer;
+    use crate::json_schema::SpecVersion;
     use crate::json_schema::dialect::IntegerSemantics;
     use crate::json_schema::error::OpenApiError;
-    use crate::json_schema::registry::{Uri, parse_uri};
+    use crate::json_schema::json_schema::Schema;
+    use crate::json_schema::registry::{Registry, Uri, parse_uri};
     use crate::json_schema::settings::{
         InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
     };
+    use crate::validator::CompiledSchema;
     use serde_json::{Map, Value, json};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
@@ -2171,6 +2386,15 @@ mod tests {
 
     fn convert_error(document: Value, settings: &JsonSchemaSettings) -> OpenApiError {
         to_json_schema(document, settings).expect_err("not convertible")
+    }
+
+    /// [`allows_null`] with draft 3 forced on the document.
+    fn allows_null_draft_03() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_nullable_ref(NullableRef::AllowsNull)
+            .forced_spec_version(SpecVersion::Draft03)
+            .build()
     }
 
     #[test]
@@ -3324,6 +3548,162 @@ mod tests {
             "Pet": {"$ref": "#/components/schemas/Owner", "nullable": true},
         }))["Pet"]
             .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// Which of `targets` a nullable `$ref` under [`allows_null`] is left as written for, in a
+    /// document that also holds `Text`, `NullText` (allows `null`) and `Any` (has no `type`).
+    fn targets_not_wrapped(targets: Vec<Value>) -> Vec<Value> {
+        targets
+            .into_iter()
+            .filter(|target: &Value| {
+                let definitions: Value = definitions_allowing_null(&json!({
+                    "Any": {},
+                    "NullText": {"type": "string", "nullable": true},
+                    "Pet": {"$ref": "#/components/schemas/Target", "nullable": true},
+                    "Target": target,
+                    "Text": {"type": "string"},
+                }));
+                definitions["Pet"] == json!({"$ref": "#/definitions/Target"})
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nullable_reference_to_a_component_that_may_still_reject_null_is_wrapped() {
+        let text: Value = json!({"$ref": "#/components/schemas/Text"});
+        let null_text: Value = json!({"$ref": "#/components/schemas/NullText"});
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = targets_not_wrapped(vec![
+            json!({"type": "string", "nullable": true, "allOf": [{"type": "string"}]}),
+            json!({"type": "string", "nullable": true, "allOf": [null_text, text]}),
+            json!({"type": "string", "nullable": true, "anyOf": [{"$ref": "other.json"}]}),
+            json!({"type": "string", "nullable": true, "anyOf": [text, {"enum": ["a"]}]}),
+            json!({"type": "string", "nullable": true, "oneOf": [text, {"type": "integer"}]}),
+            json!({"type": "object", "nullable": true, "oneOf": [{"required": ["a"]}, {"required": ["b"]}]}),
+            json!({"type": "string", "nullable": true, "not": {"enum": [null]}}),
+            json!({"type": "string", "nullable": true, "not": null_text}),
+            json!({"type": "string", "nullable": true, "allOf": [{"anyOf": [{"oneOf": [text]}]}]}),
+            json!({"type": "string", "allOf": [null_text]}),
+            json!({"enum": ["a"], "allOf": [null_text]}),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_component_whose_every_part_allows_null_is_not_wrapped() {
+        let text: Value = json!({"$ref": "#/components/schemas/Text"});
+        let null_text: Value = json!({"$ref": "#/components/schemas/NullText"});
+        let targets: Vec<Value> = vec![
+            json!({"type": "string", "nullable": true, "allOf": [null_text, {"minLength": 1}]}),
+            json!({"type": "string", "nullable": true, "allOf": [{"$ref": "#/components/schemas/Any"}]}),
+            json!({"type": "string", "nullable": true, "allOf": [{"$ref": "#/components/schemas/Text", "nullable": true}]}),
+            json!({"type": "string", "nullable": true, "anyOf": [text, null_text]}),
+            json!({"type": "string", "nullable": true, "anyOf": [null_text, {"$ref": "other.json"}]}),
+            json!({"type": "string", "nullable": true, "oneOf": [text, null_text]}),
+            json!({"type": "string", "nullable": true, "not": text}),
+            json!({"type": "object", "nullable": true, "properties": {"a": text}, "required": ["a"]}),
+        ];
+        let expected: Vec<Value> = targets.clone();
+        let actual: Vec<Value> = targets_not_wrapped(targets);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_component_without_a_type_is_wrapped() {
+        let expected: Vec<Value> = Vec::new();
+        let actual: Vec<Value> = targets_not_wrapped(vec![
+            json!({}),
+            json!({"enum": ["a", null]}),
+            json!({"anyOf": [{"type": "string", "nullable": true}, {"type": "integer"}]}),
+            json!({"$ref": "#/components/schemas/Any"}),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_all_of_reference_beside_a_keyword_that_rejects_null_is_wrapped() {
+        let expected: Value = json!({"anyOf": [
+            {"allOf": [{"$ref": "#/definitions/NullText"}], "enum": ["a"]},
+            {"type": "null"},
+        ]});
+        let actual: Value = definitions_allowing_null(&json!({
+            "NullText": {"type": "string", "nullable": true},
+            "Pet": {"allOf": [{"$ref": "#/components/schemas/NullText"}], "enum": ["a"], "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_circle_of_nullable_references_is_wrapped_once() {
+        let expected: Value = json!({
+            "A": {"anyOf": [{"$ref": "#/definitions/B"}, {"type": "null"}]},
+            "B": {"$ref": "#/definitions/A"},
+        });
+        let actual: Value = definitions_allowing_null(&json!({
+            "A": {"$ref": "#/components/schemas/B", "nullable": true},
+            "B": {"$ref": "#/components/schemas/A", "nullable": true},
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_reference_below_a_property_makes_no_circle() {
+        let node: Value = json!({"$ref": "#/definitions/Node"});
+        let expected: Value = json!({"Node": {
+            "type": ["object", "null"],
+            "allOf": [{"properties": {"next": node}}],
+        }});
+        let actual: Value = definitions_allowing_null(&json!({"Node": {
+            "type": "object",
+            "nullable": true,
+            "allOf": [{"properties": {"next": {"$ref": "#/components/schemas/Node", "nullable": true}}}],
+        }}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_long_chain_of_references_is_followed_to_its_end() {
+        let depth: usize = 20_000;
+        let mut schemas: Map<String, Value> = Map::new();
+        for i in 0..depth {
+            let next: String = format!("#/components/schemas/S{}", i + 1);
+            schemas.insert(
+                format!("S{i}"),
+                json!({"type": "string", "nullable": true, "anyOf": [{"$ref": next}]}),
+            );
+        }
+        schemas.insert(format!("S{depth}"), json!({"type": "string"}));
+        schemas.insert(
+            "Pet".to_string(),
+            json!({"$ref": "#/components/schemas/S0", "nullable": true}),
+        );
+        let expected: Value = json!({"anyOf": [{"$ref": "#/definitions/S0"}, {"type": "null"}]});
+        let actual: Value = definitions_allowing_null(&Value::Object(schemas))["Pet"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_keyword_beside_a_reference_counts_only_where_it_applies() {
+        let pet = |ref_siblings: RefSiblings| {
+            let settings: JsonSchemaSettings = JsonSchemaSettings {
+                ref_siblings: Some(ref_siblings),
+                ..allows_null()
+            };
+            let document: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+                "Link": {"$ref": "#/components/schemas/NullText", "enum": ["a"]},
+                "NullText": {"type": "string", "nullable": true},
+                "Pet": {"$ref": "#/components/schemas/Link", "nullable": true},
+            }}});
+            to_json_schema(document, &settings)
+                .expect("convert")
+                .document["definitions"]["Pet"]
+                .clone()
+        };
+        let link: Value = json!({"$ref": "#/definitions/Link"});
+        let expected: [Value; 2] = [link.clone(), json!({"anyOf": [link, {"type": "null"}]})];
+        let actual: [Value; 2] = [RefSiblings::Ignored, RefSiblings::Evaluated].map(pet);
         assert_eq!(expected, actual);
     }
 
@@ -4824,13 +5204,15 @@ mod tests {
         };
         let rewrite: Rewrite = Rewrite {
             schema_object: SchemaObject::of(map).expect("3.1"),
+            read_in: None,
             container: "$defs",
             names: BTreeSet::new(),
             document_uri: None,
             root: None,
             nullable_ref: NullableRef::Ignored,
             lenient_refs: false,
-            null_components: BTreeSet::new(),
+            dialect: SchemaObject::Draft202012.dialect(),
+            null_components: NullComponents::default(),
         };
         let references: References<'_> = References {
             document: &document,
@@ -5010,7 +5392,13 @@ mod tests {
     ) -> Result<(Value, OpenApiKeywords), OpenApiError> {
         let uri: Uri = parse_uri("https://example.com/common.json").expect("uri");
         let root_uri: Uri = parse_uri("https://example.com/api.json").expect("uri");
-        let loaded: LoadedOpenApi = convert_loaded(&mut map, &uri, &root_uri, source, false)?;
+        let loaded: LoadedOpenApi = convert_loaded(
+            &mut map,
+            &uri,
+            &root_uri,
+            source,
+            &JsonSchemaSettings::default(),
+        )?;
         Ok((Value::Object(map), loaded.keywords))
     }
 
@@ -5381,11 +5769,75 @@ mod tests {
             &parse_uri("https://example.com/common.json").expect("uri"),
             &parse_uri("https://example.com/my%20api.json").expect("uri"),
             &source,
-            true,
+            &JsonSchemaSettings {
+                lenient_refs: true,
+                ..JsonSchemaSettings::default()
+            },
         )
         .expect("converts");
         let expected: Value = json!({"$ref": "my api.json#/$defs/A%3CB%3E"});
         let actual: Value = document["components"]["schemas"]["P"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn forced_draft3_wraps_a_nullable_ref_in_its_type() {
+        let pet: Value = json!({"$ref": "#/components/schemas/Cat", "nullable": true});
+        let expected: Value = json!({"type": [{"$ref": "#/definitions/Cat"}, {"type": "null"}]});
+        let actual: Value = pet_30(&pet, &allows_null_draft_03());
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether `null`, `5` and `"s"` are valid against a nullable `$ref` to `target` with draft 3
+    /// forced on the document, then against its bundle.
+    fn nullable_ref_verdicts_in_draft3(target: &Value) -> [Vec<bool>; 2] {
+        let verdicts = |document: &Value, settings: &JsonSchemaSettings| {
+            let schema: Schema = Schema::new_from_serde_value(document, settings).expect("parse");
+            let registry: Registry<'_> = Registry::new(&schema).expect("build registry");
+            let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile");
+            let verdicts: Vec<bool> = [json!(null), json!(5), json!("s")]
+                .iter()
+                .map(|instance: &Value| compiled.is_valid(instance))
+                .collect();
+            (verdicts, registry.bundle().expect("bundle"))
+        };
+        let document: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "N": {"$ref": "#/components/schemas/T", "nullable": true},
+            "S": {"type": "string"},
+            "T": target
+        }}});
+        let mut settings: JsonSchemaSettings = allows_null_draft_03();
+        settings.openapi_schema = Some("N".to_string());
+        let (original, bundle): (Vec<bool>, Value) = verdicts(&document, &settings);
+        let plain: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .forced_spec_version(SpecVersion::Draft03)
+            .build();
+        [original, verdicts(&bundle, &plain).0]
+    }
+
+    #[test]
+    fn forced_draft3_nullable_ref_keeps_the_rules_of_its_target_and_allows_null() {
+        let string: Value = json!({"$ref": "#/components/schemas/S"});
+        // Every one accepts a string and not 5, and only some accept null.
+        let targets: [Value; 9] = [
+            json!({"type": "string"}),
+            json!({"type": "string", "nullable": true}),
+            json!({"type": ["string", "null"]}),
+            json!({"type": ["null", string]}),
+            json!({"enum": ["s"]}),
+            json!({"extends": [string]}),
+            json!({"type": "string", "nullable": true, "extends": string}),
+            json!({"disallow": ["integer", "null"]}),
+            json!({"$ref": "#/components/schemas/S", "nullable": true}),
+        ];
+        let expected: Vec<(&Value, [Vec<bool>; 2])> = targets
+            .iter()
+            .map(|target: &Value| (target, [(); 2].map(|()| vec![true, false, true])))
+            .collect();
+        let actual: Vec<(&Value, [Vec<bool>; 2])> = targets
+            .iter()
+            .map(|target: &Value| (target, nullable_ref_verdicts_in_draft3(target)))
+            .collect();
         assert_eq!(expected, actual);
     }
 }

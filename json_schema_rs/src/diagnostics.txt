@@ -85,6 +85,7 @@ JSRS03041 invalid-macro-setting active
 JSRS03042 missing-macro-feature active
 JSRS03043 missing-manifest-dir active
 JSRS03044 unparsable-generated-code active
+JSRS03045 change-without-validation active
 JSRS04001 type active
 JSRS04002 false-schema active
 JSRS04003 unique-items active
@@ -170,6 +171,7 @@ JSRS05037 underivable-type active
 JSRS05038 invalid-transparent active
 JSRS05039 internally-tagged-tuple active
 JSRS05040 macro-version-mismatch active
+JSRS05041 invalid-repr active
 JSRS06001 retrieval-disabled active
 JSRS06002 document-not-found active
 JSRS06003 unsupported-uri-scheme active

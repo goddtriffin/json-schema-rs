@@ -9,8 +9,9 @@ use clap::{Arg, ArgMatches};
 use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
 use json_schema_rs::{
-    FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings,
-    RustSource, SourceDiagnostic, SourceSpan, TargetDialect, rust_to_json_schema,
+    AdditionalProperties, Contract, FromRust, FromRustError, FromRustOptions, MetaSchema,
+    NumberFormats, ReverseCodeGenSettings, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
+    ValidationAttributes, rust_to_json_schema,
 };
 use std::fmt::Write as _;
 use std::io::Read;
@@ -46,7 +47,7 @@ pub(crate) fn is_reverse_arg(id: &str) -> bool {
 }
 
 /// `--root` and the Reverse Codegen Settings (`rcgs-`) arguments of `generate json-schema`.
-pub(crate) fn reverse_args() -> [Arg; 7] {
+pub(crate) fn reverse_args() -> [Arg; 11] {
     [
         Arg::new("root")
             .long("root")
@@ -74,6 +75,25 @@ pub(crate) fn reverse_args() -> [Arg; 7] {
             .value_name("FORMATS")
             .value_parser(["openapi", "schemars"])
             .help("Reverse Codegen Settings: the `format` number types carry: openapi (int32, int64, float, double) or schemars (int8 .. uint64, float, double) (default: none)"),
+        Arg::new("rcgs-untagged-enum-variant-titles")
+            .long("rcgs-untagged-enum-variant-titles")
+            .action(clap::ArgAction::SetTrue)
+            .help("Reverse Codegen Settings: give each branch of an untagged enum its variant's serde name as title; a branch that has a title keeps it (default: off)"),
+        Arg::new("rcgs-additional-properties")
+            .long("rcgs-additional-properties")
+            .value_name("POLICY")
+            .value_parser(["deny"])
+            .help("Reverse Codegen Settings: whether the objects of structs and struct variants accept unknown keys: deny (they reject them, as if each type had #[serde(deny_unknown_fields)]) (default: as serde reads each type)"),
+        Arg::new("rcgs-contract")
+            .long("rcgs-contract")
+            .value_name("CONTRACT")
+            .value_parser(["deserialize", "serialize"])
+            .help("Reverse Codegen Settings: which side of serde the schema describes: deserialize (the values each type reads) or serialize (the values it writes) (default: deserialize)"),
+        Arg::new("rcgs-validation-attributes")
+            .long("rcgs-validation-attributes")
+            .value_name("USE")
+            .value_parser(["read"])
+            .help("Reverse Codegen Settings: what the #[validate(...)] and #[garde(...)] rules of the validator and garde crates do: read (each becomes the constraint that says the same, or a looser one) (default: they are ignored)"),
         Arg::new("rcgs-transform")
             .long("rcgs-transform")
             .value_name("TRANSFORM")
@@ -108,6 +128,22 @@ fn reverse_settings(matches: &ArgMatches) -> ReverseCodeGenSettings {
     {
         Some("openapi") => builder = builder.number_formats(NumberFormats::OpenApi),
         Some("schemars") => builder = builder.number_formats(NumberFormats::Schemars),
+        _ => {}
+    }
+    builder =
+        builder.untagged_enum_variant_titles(matches.get_flag("rcgs-untagged-enum-variant-titles"));
+    if matches.contains_id("rcgs-validation-attributes") {
+        builder = builder.validation_attributes(ValidationAttributes::Read);
+    }
+    if matches.contains_id("rcgs-additional-properties") {
+        builder = builder.additional_properties(AdditionalProperties::Deny);
+    }
+    match matches
+        .get_one::<String>("rcgs-contract")
+        .map(String::as_str)
+    {
+        Some("deserialize") => builder = builder.contract(Contract::Deserialize),
+        Some("serialize") => builder = builder.contract(Contract::Serialize),
         _ => {}
     }
     for name in matches

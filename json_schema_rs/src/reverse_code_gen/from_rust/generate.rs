@@ -5,13 +5,15 @@
 use super::guard::{Guard, Place};
 use crate::json_schema::JsonSchema;
 use crate::reverse_code_gen::derive_support::{
-    ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, FieldSpec, FlattenSpec,
-    FlattenedKeys, KeyWalk, KeysRef, LeafVTable, NewtypeSpec, NumberLiteral, ObjectSpec,
-    Positional, SchemaRef, Tagging, VariantClosure, VariantKeys, VariantReads, VariantShape,
-    VariantSpec, enum_flattened_keys, enum_schema, forwarded_flattened_by_id,
-    forwarded_flattened_keys_by_id, forwarded_schema_by_id, named_flattened, named_root,
-    named_schema, newtype_flattened, newtype_flattened_keys, newtype_schema, object_flattened_keys,
-    object_schema, tuple_schema, unit_struct_schema, value_enum_schema,
+    Constraints, ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, ExtraKeywords,
+    Extras, FieldSpec, FlattenSpec, FlattenedKeys, KeyWalk, KeysRef, LeafVTable, NewtypeSpec,
+    NumberLiteral, ObjectSpec, Omitted, Positional, SchemaRef, Tagging, Validation, VariantClosure,
+    VariantKeys, VariantReads, VariantShape, VariantSpec, WrittenOnly, annotated,
+    enum_flattened_keys, enum_schema, forwarded_flattened_by_id, forwarded_flattened_keys_by_id,
+    forwarded_schema_by_id, inlined_flattened, inlined_schema, left_open, named_flattened,
+    named_root, named_schema, newtype_flattened, newtype_flattened_keys, newtype_schema,
+    object_flattened_keys, object_schema, omitting_tuple_schema, repr_enum_schema, tuple_schema,
+    unit_struct_schema, value_enum_schema,
 };
 use crate::reverse_code_gen::{
     GeneratedSchemaResult, KeyNames, ReverseCodeGenError, SchemaGenerator, kernels,
@@ -96,6 +98,8 @@ pub(super) struct Def {
     pub(super) name: String,
     /// `#[json_schema(id = "...")]`.
     pub(super) resource_id: Option<String>,
+    /// `#[json_schema(inline)]`.
+    pub(super) inline: bool,
     /// What the derive emits for it.
     pub(super) body: DefBody,
 }
@@ -134,11 +138,20 @@ pub(super) enum DefBody {
         items: Vec<NodeId>,
         /// How many of them the array must have.
         required: usize,
+        /// Which of them serde may leave out when it writes, if any.
+        omitted: Vec<bool>,
     },
     /// A unit struct.
     Unit {
         /// Its annotations.
         container: LContainer,
+    },
+    /// An enum with `#[json_schema(repr)]`.
+    Repr {
+        /// Its annotations.
+        container: LContainer,
+        /// Its variants' discriminants.
+        values: Vec<i128>,
     },
     /// An enum of unit variants only, externally tagged.
     ValueEnum {
@@ -164,6 +177,22 @@ pub(super) enum DefBody {
     },
 }
 
+impl DefBody {
+    /// The type's annotations.
+    fn container(&self) -> Option<&LContainer> {
+        match self {
+            DefBody::Pending | DefBody::Forwarded(_) => None,
+            DefBody::Newtype { spec, .. } => Some(&spec.container),
+            DefBody::Object { container, .. }
+            | DefBody::Tuple { container, .. }
+            | DefBody::Unit { container }
+            | DefBody::Repr { container, .. }
+            | DefBody::ValueEnum { container, .. }
+            | DefBody::Enum { container, .. } => Some(container),
+        }
+    }
+}
+
 /// A container's annotations ([`ContainerSpec`], owned).
 #[derive(Debug, Default)]
 pub(super) struct LContainer {
@@ -171,6 +200,12 @@ pub(super) struct LContainer {
     pub(super) description: Vec<String>,
     pub(super) comment: Option<String>,
     pub(super) id: Option<String>,
+    /// `deprecated`, `example` and `extend` for the type as a value of its own.
+    pub(super) extras: Option<ExtraKeywords>,
+    /// The same for the type under `#[serde(flatten)]`.
+    pub(super) flattened_extras: Option<ExtraKeywords>,
+    /// Whether serde writes the type as another.
+    pub(super) written_as_other: bool,
 }
 
 /// A newtype's constraints ([`NewtypeSpec`], owned).
@@ -185,6 +220,24 @@ pub(super) struct LNewtype {
     pub(super) min_length: Option<u64>,
     pub(super) max_length: Option<u64>,
     pub(super) pattern: Option<String>,
+    pub(super) validation: Option<LValidation>,
+}
+
+/// What `validator` and `garde` rules say of a field ([`Validation`], owned).
+#[derive(Debug)]
+pub(super) struct LValidation {
+    pub(super) required: bool,
+    pub(super) levels: Vec<Constraints>,
+}
+
+impl LValidation {
+    /// As the specs hold it.
+    fn spec(&self) -> Validation<'_> {
+        Validation {
+            required: self.required,
+            levels: &self.levels,
+        }
+    }
 }
 
 /// Whether a field is required ([`FieldSpec::required`]).
@@ -226,15 +279,23 @@ pub(super) struct LField {
     pub(super) pattern: Option<String>,
     pub(super) deprecated: bool,
     pub(super) default: Option<LDefault>,
+    pub(super) extras: Option<ExtraKeywords>,
+    pub(super) omitted: Omitted,
+    pub(super) explicit_option: bool,
+    pub(super) validation: Option<LValidation>,
 }
 
 /// The named fields of a struct or struct variant ([`ObjectSpec`], owned).
 #[derive(Debug, Default)]
 pub(super) struct LObject {
     pub(super) name: String,
+    /// The key and value of the container's `#[serde(tag = "...")]`, when serde writes the object.
+    pub(super) tag: Option<(&'static str, String)>,
     pub(super) fields: Vec<LField>,
     pub(super) flattens: Vec<(String, NodeId)>,
     pub(super) denies: bool,
+    /// What serde writes and does not read, by key.
+    pub(super) written: Vec<(&'static str, WrittenOnly)>,
 }
 
 /// A variant's shape ([`VariantShape`], owned).
@@ -251,6 +312,8 @@ pub(super) enum LShape {
     Tuple {
         items: Vec<NodeId>,
         required: usize,
+        /// Which of them serde may leave out when it writes, if any.
+        omitted: Vec<bool>,
     },
     Struct(LObject),
 }
@@ -501,7 +564,11 @@ impl Graph {
     fn flattened_within(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
         match &self.nodes[id].kind {
             Kind::Leaf(table) => (table.flattened)(generator),
-            Kind::Optional(inner) | Kind::Wrapper(inner) => self.flattened(*inner, generator),
+            Kind::Optional(inner) => {
+                let schema: JsonSchema = self.flattened(*inner, generator);
+                kernels::flattened_option(generator, schema)
+            }
+            Kind::Wrapper(inner) => self.flattened(*inner, generator),
             Kind::Pair(first, second, names) => self.pair(*first, *second, names, true, generator),
             Kind::Bound(inner) => self.bound(*inner, true, generator),
             Kind::User(def) => {
@@ -514,13 +581,14 @@ impl Graph {
                         SchemaRef::DynFlattened(&target),
                     );
                 }
-                named_flattened(
-                    generator,
-                    def.schema_id,
-                    &def.name,
-                    |generator: &mut SchemaGenerator| self.flattened_body(def, generator),
-                    |generator: &mut SchemaGenerator| self.schema(id, generator),
-                )
+                let flattened =
+                    |generator: &mut SchemaGenerator| self.flattened_body(def, generator);
+                let with = |generator: &mut SchemaGenerator| self.schema(id, generator);
+                if def.inline {
+                    inlined_flattened(generator, def.schema_id, &def.name, flattened, with)
+                } else {
+                    named_flattened(generator, def.schema_id, &def.name, flattened, with)
+                }
             }
             _ => self.schema(id, generator),
         }
@@ -610,6 +678,14 @@ impl Graph {
                 SchemaRef::Dyn(&target),
             );
         }
+        if def.inline {
+            return inlined_schema(
+                generator,
+                def.schema_id,
+                &def.name,
+                |generator: &mut SchemaGenerator| self.body(def, generator),
+            );
+        }
         named_schema(
             generator,
             def.schema_id,
@@ -654,7 +730,10 @@ impl Graph {
                 keys: LKeys::Buffered { variants, closures },
                 ..
             } => self.buffered_keys(def.schema_id, variants, closures, visiting),
-            DefBody::Tuple { .. } | DefBody::Unit { .. } | DefBody::Pending => FlattenedKeys::NONE,
+            DefBody::Tuple { .. }
+            | DefBody::Unit { .. }
+            | DefBody::Repr { .. }
+            | DefBody::Pending => FlattenedKeys::NONE,
         }
     }
 
@@ -724,6 +803,23 @@ impl Graph {
 
     /// The body a derived type's definition holds (`__json_schema_rs_body`).
     fn body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
+        written_body(def, generator, |generator: &mut SchemaGenerator| {
+            self.read_body(def, generator)
+        })
+    }
+
+    /// [`Graph::body`] of the type as serde reads it.
+    fn read_body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
+        let schema: JsonSchema = self.bare_body(def, generator);
+        let extras: Option<&ExtraKeywords> = def
+            .body
+            .container()
+            .and_then(|container: &LContainer| container.extras.as_ref());
+        with_extras(generator, schema, extras)
+    }
+
+    /// [`Graph::body`] without `deprecated`, `example` and `extend`.
+    fn bare_body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
         match &def.body {
             DefBody::Newtype { spec, ty, .. } => {
                 let ty: Ty<'_> = self.ty(*ty);
@@ -742,16 +838,27 @@ impl Graph {
                 container,
                 items,
                 required,
+                omitted,
             } => {
                 let tys: Vec<Ty<'_>> = items.iter().map(|item: &NodeId| self.ty(*item)).collect();
                 let refs: Vec<SchemaRef<'_>> = tys
                     .iter()
                     .map(|ty: &Ty<'_>| SchemaRef::Dyn(ty as &dyn DynType))
                     .collect();
-                apply_container(container, tuple_schema(generator, &refs, *required))
+                let schema: JsonSchema = if omitted.is_empty() {
+                    tuple_schema(generator, &refs, *required)
+                } else {
+                    omitting_tuple_schema(generator, &refs, omitted)
+                };
+                apply_container(container, schema)
             }
             DefBody::Unit { container } => {
                 apply_container(container, unit_struct_schema(generator))
+            }
+            DefBody::Repr { container, values } => {
+                with_container(container, |container: &ContainerSpec<'_>| {
+                    repr_enum_schema(container, values)
+                })
             }
             DefBody::ValueEnum {
                 container,
@@ -791,6 +898,18 @@ impl Graph {
 
     /// The body a derived type has under `#[serde(flatten)]` (`__json_schema_rs_flattened_body`).
     fn flattened_body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
+        written_body(def, generator, |generator: &mut SchemaGenerator| {
+            let schema: JsonSchema = self.bare_flattened_body(def, generator);
+            let extras: Option<&ExtraKeywords> = def
+                .body
+                .container()
+                .and_then(|container: &LContainer| container.flattened_extras.as_ref());
+            with_extras(generator, schema, extras)
+        })
+    }
+
+    /// [`Graph::flattened_body`] without `extend`.
+    fn bare_flattened_body(&self, def: &Def, generator: &mut SchemaGenerator) -> JsonSchema {
         match &def.body {
             DefBody::Newtype { spec, ty, .. } => {
                 let ty: Ty<'_> = self.ty(*ty);
@@ -809,7 +928,7 @@ impl Graph {
                 });
                 apply_container(container, schema)
             }
-            _ => self.body(def, generator),
+            _ => self.bare_body(def, generator),
         }
     }
 
@@ -838,10 +957,30 @@ impl Graph {
     fn object_refs<'a>(&self, object: &'a LObject, tys: &'a ObjectTys<'a>) -> ObjectRefs<'a> {
         ObjectRefs {
             fields: object
-                .fields
+                .tag
                 .iter()
-                .zip(tys.fields.iter().zip(&tys.docs))
-                .map(|(field, (ty, doc))| field_spec(self, field, ty, doc))
+                .map(|(key, name): &(&'static str, String)| FieldSpec {
+                    key,
+                    constant: Some(name),
+                    ..FieldSpec::BLANK
+                })
+                .chain(
+                    object
+                        .fields
+                        .iter()
+                        .zip(tys.fields.iter().zip(&tys.docs))
+                        .map(|(field, (ty, doc))| field_spec(self, field, ty, doc)),
+                )
+                .chain(
+                    object
+                        .written
+                        .iter()
+                        .map(|(key, written): &(&'static str, WrittenOnly)| FieldSpec {
+                            key,
+                            written_only: Some(*written),
+                            ..FieldSpec::BLANK
+                        }),
+                )
                 .collect(),
             flattens: object
                 .flattens
@@ -945,10 +1084,22 @@ impl Graph {
             (LShape::SkippedNewtype { reads_absent }, _, _) => VariantShape::SkippedNewtype {
                 reads_absent: self.reads_absent_of(*reads_absent),
             },
-            (LShape::Tuple { required, .. }, _, _) => VariantShape::Tuple {
-                items,
-                required: *required,
-            },
+            (
+                LShape::Tuple {
+                    required, omitted, ..
+                },
+                _,
+                _,
+            ) => {
+                if omitted.is_empty() {
+                    VariantShape::Tuple {
+                        items,
+                        required: *required,
+                    }
+                } else {
+                    VariantShape::OmittingTuple { items, omitted }
+                }
+            }
             (LShape::Struct(lowered), _, Some(refs)) => {
                 VariantShape::Struct(object_spec(lowered, refs))
             }
@@ -1013,6 +1164,23 @@ impl Graph {
     }
 }
 
+/// `build`, the body of `def`, left open when serde writes the type as another.
+fn written_body(
+    def: &Def,
+    generator: &mut SchemaGenerator,
+    build: impl Fn(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    if def
+        .body
+        .container()
+        .is_some_and(|container: &LContainer| container.written_as_other)
+    {
+        left_open(generator, build)
+    } else {
+        build(generator)
+    }
+}
+
 /// An object's `ObjectSpec` from its specs.
 fn object_spec<'a>(object: &'a LObject, refs: &'a ObjectRefs<'a>) -> ObjectSpec<'a> {
     ObjectSpec {
@@ -1061,8 +1229,26 @@ fn field_spec<'a>(
                 LDefault::Bool(value) => DefaultLiteral::Bool(*value),
                 LDefault::Number(value) => DefaultLiteral::Number(*value),
             }),
+        extras: field.extras.as_ref().map(Extras::Held),
         // The run-time path reports a `transform` instead of running it.
         transform: None,
+        written_only: None,
+        omitted: field.omitted,
+        explicit_option: field.explicit_option,
+        constant: None,
+        validation: field.validation.as_ref().map(LValidation::spec),
+    }
+}
+
+/// `schema` with `extras`, if any, on top.
+fn with_extras(
+    generator: &mut SchemaGenerator,
+    schema: JsonSchema,
+    extras: Option<&ExtraKeywords>,
+) -> JsonSchema {
+    match extras {
+        None => schema,
+        Some(extras) => annotated(generator, schema, Extras::Held(extras)),
     }
 }
 
@@ -1095,6 +1281,7 @@ fn with_newtype<R>(spec: &LNewtype, f: impl FnOnce(&NewtypeSpec<'_>) -> R) -> R 
             min_length: spec.min_length,
             max_length: spec.max_length,
             pattern: spec.pattern.as_deref(),
+            validation: spec.validation.as_ref().map(LValidation::spec),
         })
     })
 }

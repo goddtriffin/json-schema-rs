@@ -5,14 +5,20 @@
 //!
 //! `serde_json`'s own `&Value` deserializer hands children out as plain `&Value`s, and a moved
 //! (`from_value`) instance has no stable addresses at all. [`ValueRef`] wraps every value it
-//! hands out, and answers a union's `deserialize_newtype_struct(`[`UNION_TOKEN`]`)` by noting the
-//! value's address before visiting it. Any other deserializer visits the union's newtype as
-//! usual, so the union takes its buffered path.
+//! hands out, and notes the value's address when a union asks for it with
+//! `deserialize_newtype_struct(`[`UNION_TOKEN`]`)`. Any other deserializer visits the union's
+//! newtype without a note, so the union takes its buffered path.
+//!
+//! A type that cannot hold the JSON type of the value it is given (a struct given an array) is a
+//! *misfit*: [`ValueRef`] notes the value's address, which tells the union reading that value that
+//! its variant failed there and not somewhere below, without reading anything twice to find out. The
+//! union then gets a copy of the value ([`take_unheld`]) to read as another variant. A read that
+//! succeeds notes and copies nothing.
 
 use serde::de::value::BorrowedStrDeserializer;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, forward_to_deserialize_any};
-use serde_json::{Error, Value};
+use serde_json::{Error, Map, Value};
 use std::cell::Cell;
 
 /// The newtype-struct name a generated union deserializes through.
@@ -21,6 +27,37 @@ pub(crate) const UNION_TOKEN: &str = "$json_schema_rs::private::Union";
 thread_local! {
     /// The value [`ValueRef`] is handing to a union, until the union takes it.
     static UNION_VALUE: Cell<Option<UnionValue>> = const { Cell::new(None) };
+
+    /// The address of the value whose type could not hold its JSON type, until a union takes it
+    /// (see the module docs).
+    static MISFIT: Cell<Option<usize>> = const { Cell::new(None) };
+
+    /// The value a union has just failed to read as a misfit, with its address, until the union
+    /// takes it.
+    static UNHELD: Cell<Option<(usize, Value)>> = const { Cell::new(None) };
+}
+
+/// Notes that the type reading the value at `address` cannot hold its JSON type.
+pub(crate) fn note_misfit(address: usize) {
+    MISFIT.with(|cell: &Cell<Option<usize>>| cell.set(Some(address)));
+}
+
+/// Whether the last misfit is the value at `address`; no misfit is left noted. Whoever goes on
+/// after a failed read takes it, so none is left for a later value at the same address.
+pub(crate) fn take_misfit(address: usize) -> bool {
+    MISFIT.with(|cell: &Cell<Option<usize>>| cell.replace(None)) == Some(address)
+}
+
+/// Forgets the misfit of a failed read that something else is tried after.
+pub(crate) fn forget_misfit() {
+    MISFIT.with(|cell: &Cell<Option<usize>>| cell.set(None));
+}
+
+/// The address and a copy of the value the union that has just failed was given, when the type it
+/// read cannot hold the value.
+#[cold]
+pub(crate) fn take_unheld() -> Option<(usize, Value)> {
+    UNHELD.with(|cell: &Cell<Option<(usize, Value)>>| cell.replace(None))
 }
 
 /// The value a union reads, as [`ValueRef`] gave it.
@@ -34,18 +71,20 @@ pub(crate) struct UnionValue {
     pub(crate) container: bool,
 }
 
-/// The address of the value the union being deserialized reads, when [`ValueRef`] gave it and
-/// it is an object or an array; taken, so a later union never sees it.
-pub(crate) fn take_union_value() -> Option<usize> {
-    take_any_union_value()
-        .filter(|value: &UnionValue| value.container)
-        .map(|value: UnionValue| value.address)
+impl UnionValue {
+    /// `value`, given for the value at `address`.
+    pub(crate) fn new(address: usize, value: &Value) -> Self {
+        UnionValue {
+            address,
+            container: value.is_object() || value.is_array(),
+        }
+    }
 }
 
 /// The value the union being deserialized reads, of any JSON type, when [`ValueRef`] gave it;
 /// taken, so a later union never sees it. A union on an in-place loop needs scalars' addresses
 /// too (see [`generated`](super::generated), *In-place loops*).
-pub(crate) fn take_any_union_value() -> Option<UnionValue> {
+pub(crate) fn take_union_value() -> Option<UnionValue> {
     UNION_VALUE.with(|cell: &Cell<Option<UnionValue>>| cell.replace(None))
 }
 
@@ -54,16 +93,79 @@ pub(crate) fn take_any_union_value() -> Option<UnionValue> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ValueRef<'de>(pub(crate) &'de Value);
 
+// Each read has one place for its result, which the compiler can then build where the caller wants
+// it: a struct is large, and is not copied on the way out.
+impl<'de> ValueRef<'de> {
+    /// Reads the value, the array `items`, noting a misfit.
+    fn read_array<V: Visitor<'de>>(
+        self,
+        items: &'de [Value],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        let mut access: SeqRef<'de> = SeqRef(items.iter());
+        let mut read: Result<V::Value, Error> = visitor.visit_seq(&mut access);
+        if read.is_err() {
+            if access.0.len() == items.len() {
+                note_misfit(self.address());
+            }
+        } else if access.0.len() != 0 {
+            read = Err(Error::invalid_length(
+                items.len(),
+                &"fewer elements in array",
+            ));
+        }
+        read
+    }
+
+    /// Reads the value, the object `map`, noting a misfit.
+    fn read_object<V: Visitor<'de>>(
+        self,
+        map: &'de Map<String, Value>,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        let mut access: MapRef<'de> = MapRef {
+            entries: map.iter(),
+            value: None,
+        };
+        let read: Result<V::Value, Error> = visitor.visit_map(&mut access);
+        if read.is_err() && access.entries.len() == map.len() {
+            note_misfit(self.address());
+        }
+        read
+    }
+
+    /// Reads the value as a union, keeping it when the union's type cannot hold it.
+    fn read_union<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let read: Result<V::Value, Error> = visitor.visit_newtype_struct(self);
+        if read.is_err() {
+            self.keep_unheld();
+        }
+        read
+    }
+
+    /// The value's address.
+    fn address(self) -> usize {
+        std::ptr::from_ref(self.0).addr()
+    }
+
+    /// Keeps the value for [`take_unheld`] when the read of it that has just failed did so at the
+    /// value itself.
+    #[cold]
+    fn keep_unheld(self) {
+        if take_misfit(self.address()) {
+            let unheld: (usize, Value) = (self.address(), self.0.clone());
+            UNHELD.with(|cell: &Cell<Option<(usize, Value)>>| cell.set(Some(unheld)));
+        }
+    }
+}
+
 impl<'de> Deserializer<'de> for ValueRef<'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.0 {
-            Value::Array(items) => visitor.visit_seq(SeqRef(items.iter())),
-            Value::Object(map) => visitor.visit_map(MapRef {
-                entries: map.iter(),
-                value: None,
-            }),
+            Value::Array(items) => self.read_array(items, visitor),
+            Value::Object(map) => self.read_object(map, visitor),
             other => other.deserialize_any(visitor),
         }
     }
@@ -81,11 +183,9 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
         visitor: V,
     ) -> Result<V::Value, Error> {
         if name == UNION_TOKEN {
-            let value: UnionValue = UnionValue {
-                address: std::ptr::from_ref(self.0).addr(),
-                container: matches!(self.0, Value::Object(_) | Value::Array(_)),
-            };
+            let value: UnionValue = UnionValue::new(self.address(), self.0);
             UNION_VALUE.with(|cell: &Cell<Option<UnionValue>>| cell.set(Some(value)));
+            return self.read_union(visitor);
         }
         visitor.visit_newtype_struct(self)
     }

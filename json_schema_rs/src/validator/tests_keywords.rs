@@ -4,7 +4,7 @@
 
 use super::ValidationErrorKind;
 use super::compiled::Keyword;
-use super::eval::DEPTH_LIMIT;
+use super::eval::{DEPTH_LIMIT, UnionChoices};
 use super::{
     CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder, CustomKeyword, SchemaError,
     ValidateError, ValidationError, ValidationResult, validate, validate_usable,
@@ -5416,6 +5416,41 @@ fn a_union_of_types_records_the_branch_of_an_object_and_an_array() {
             .validate_recording_at(&[compiled.root], instance)
             .1
             .len()
+    })
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_union_of_types_records_its_branch_for_each_way_of_reading_a_dynamic_scope() {
+    let schema: JsonSchema = schema(
+        r##"{
+            "$defs":{
+                "union":{"$dynamicAnchor":"T","oneOf":[{"type":"null"},{"type":"object"}]}
+            },
+            "properties":{
+                "direct":{"oneOf":[{"type":"null"},{"type":"object"}]},
+                "reference":{"$ref":"#/$defs/union"},
+                "dynamic":{"$dynamicRef":"#T"}
+            },
+            "additionalProperties":{"items":{"$ref":"#/$defs/union"}}
+        }"##,
+    );
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<(usize, usize)> = vec![(0, 0), (1, 1), (1, 1), (1, 1), (2, 2)];
+    let actual: Vec<(usize, usize)> = [
+        json!({"direct": null, "reference": null, "dynamic": null, "items": [null]}),
+        json!({"direct": {}}),
+        json!({"reference": {}}),
+        json!({"dynamic": {}}),
+        json!({"items": [{}, null, {}]}),
+    ]
+    .iter()
+    .map(|instance| {
+        let (_, recorded) = compiled.validate_recording_at(&[compiled.root], instance);
+        let mut chosen: UnionChoices = UnionChoices::default();
+        compiled.choose_in(compiled.root, &[], instance, &mut chosen);
+        (recorded.len(), chosen.len())
     })
     .collect();
     assert_eq!(expected, actual);

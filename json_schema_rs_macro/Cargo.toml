@@ -91,5 +91,7 @@ rust_decimal = { workspace = true, features = ["serde", "std"] }
 # `rc`: the tests read `Rc`, `Arc` and their `Weak`s.
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
+# The integers `#[json_schema(repr)]` describes are the ones `serde_repr` reads and writes.
+serde_repr.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

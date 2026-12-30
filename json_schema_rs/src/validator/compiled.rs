@@ -21,10 +21,11 @@ use super::recursion;
 use super::simple_pattern::SimplePattern;
 use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
+use crate::json_schema::draft3;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, JsonSchema, JsonType,
     Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef, Scope, SpecVersion,
-    TypeSet, UnknownFormats, ValueShape, VocabularyKind,
+    TypeSet, UnknownFormats, ValueShape, VocabularyKind, vocabulary_read,
 };
 use crate::number;
 use crate::shown::escaped;
@@ -1598,15 +1599,33 @@ impl CompiledSchemaBuilder {
 /// compiled schema and, per entry, the nodes of its URIs, in order.
 pub(crate) type CompiledEntries = (CompiledSchema, Vec<Box<[NodeId]>>);
 
-/// Where compiled schemas sit: each as its document's retrieval URI and JSON Pointer segments,
-/// sorted and deduplicated.
+/// How the compiler read a schema object.
 #[cfg(feature = "codegen")]
-pub(crate) type Positions = Vec<(String, Vec<String>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// The dialect of its resource.
+    pub(crate) dialect: Dialect,
+    /// Whether only its `$ref` was read: the dialect ignores what is beside one
+    /// ([`RefSiblings::Ignored`]).
+    pub(crate) ref_only: bool,
+}
+
+/// Where a compiled schema sits.
+#[cfg(feature = "codegen")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// Its document's retrieval URI.
+    pub(crate) uri: String,
+    /// Its JSON Pointer segments, from its document's root.
+    pub(crate) pointer: Vec<String>,
+    /// How it was read; `None` for a boolean schema.
+    pub(crate) reading: Option<Reading>,
+}
 
 /// A schema compiled for several entry points and the positions its nodes were built from (see
 /// [`CompiledSchema::with_entries_located`]).
 #[cfg(feature = "codegen")]
-pub(crate) type LocatedEntries = (CompiledEntries, Positions);
+pub(crate) type LocatedEntries = (CompiledEntries, Vec<Position>);
 
 impl CompiledSchema {
     /// Compiles the root schema of `registry` (and everything it references) with the default
@@ -1659,8 +1678,8 @@ impl CompiledSchema {
 
     /// [`CompiledSchema::with_entries`], also returning where every compiled schema sits: each
     /// schema position the compiled nodes were built from (a subschema, a `$ref` target, an
-    /// entry), as its document's retrieval URI and JSON Pointer segments, deduplicated and
-    /// sorted. Positions in the embedded standard metaschemas are left out.
+    /// entry), and how it was read, deduplicated and sorted by document and pointer. Positions in
+    /// the embedded standard metaschemas are left out.
     ///
     /// # Errors
     ///
@@ -1672,18 +1691,19 @@ impl CompiledSchema {
     ) -> Result<LocatedEntries, CompileErrors> {
         let mut compiler: Compiler<'_, '_> = Compiler::new(registry);
         compiler.located = Some(Vec::new());
-        let mut positions: Positions = Vec::new();
+        let mut positions: Vec<Position> = Vec::new();
         let entries: CompiledEntries = compiler.compile_entries_with(entries, |done| {
-            let mut located: Vec<(Scope, usize)> = done.located.clone().unwrap_or_default();
-            located.sort_unstable();
-            located.dedup();
-            for (scope, entry) in located {
+            for &(scope, entry, reading) in done.located.iter().flatten() {
                 if let Some(uri) = done.registry.document_uri(scope) {
-                    positions.push((uri.to_string(), done.location_segments(entry)));
+                    positions.push(Position {
+                        uri: uri.to_string(),
+                        pointer: done.location_segments(entry),
+                        reading,
+                    });
                 }
             }
         })?;
-        positions.sort_unstable();
+        positions.sort_unstable_by(|a, b| (&a.uri, &a.pointer).cmp(&(&b.uri, &b.pointer)));
         positions.dedup();
         Ok((entries, positions))
     }
@@ -2113,18 +2133,10 @@ struct DialectFacts {
 
 impl DialectFacts {
     fn of(dialect: Dialect) -> DialectFacts {
-        let applicators: bool = dialect.vocabulary_active(VocabularyKind::Applicator);
-        // Drafts without vocabularies keep `unevaluated*` with the applicators.
-        let unevaluated: bool = dialect.vocabulary_active(VocabularyKind::Unevaluated)
-            || (applicators
-                && !dialect
-                    .vocabularies()
-                    .iter()
-                    .any(|v| VocabularyKind::from_uri(v.uri) == Some(VocabularyKind::Unevaluated)));
         DialectFacts {
-            applicators,
+            applicators: dialect.vocabulary_active(VocabularyKind::Applicator),
             assertions: dialect.vocabulary_active(VocabularyKind::Validation),
-            unevaluated,
+            unevaluated: vocabulary_read(dialect, VocabularyKind::Unevaluated),
             tuple_items: dialect.keyword("prefixItems").is_none(),
         }
     }
@@ -2190,9 +2202,10 @@ struct Compiler<'r, 'a> {
     /// The custom keywords compiled so far, by [`CustomKeywordId`].
     custom_keywords: Vec<CompiledCustomKeyword>,
     errors: Vec<CompileError>,
-    /// When recording (see [`CompiledSchema::with_entries_located`]): every (scope, location
-    /// entry) a node was requested for.
-    located: Option<Vec<(Scope, usize)>>,
+    /// When recording (see [`CompiledSchema::with_entries_located`]): the scope and location
+    /// entry of every schema compiled, and how it was read.
+    #[cfg(feature = "codegen")]
+    located: Option<Vec<(Scope, usize, Option<Reading>)>>,
 }
 
 /// The schema object's keywords, read from the typed model and its `extensions` (or from a raw
@@ -2244,11 +2257,43 @@ struct Parts<'r> {
     any_of: Option<Vec<Source<'r>>>,
     one_of: Option<Vec<Source<'r>>>,
     not: Option<Source<'r>>,
+    /// Draft 3's `disallow`: each of them must fail.
+    disallow: Vec<Source<'r>>,
+    /// Whether `all_of` and `any_of` were read from draft 3's `extends` and `type`.
+    draft3_names: bool,
     if_: Option<Source<'r>>,
     then: Option<Source<'r>>,
     else_: Option<Source<'r>>,
     unevaluated_properties: Option<Source<'r>>,
     unevaluated_items: Option<Source<'r>>,
+}
+
+/// The draft-3 forms of a schema object that hold schemas, as [`draft3::normalize`] writes them.
+struct Draft3Forms<'r> {
+    extends: Option<Vec<Source<'r>>>,
+    /// A `type` of schemas.
+    union: Option<Vec<Source<'r>>>,
+    disallow: Vec<Source<'r>>,
+}
+
+impl<'r> Draft3Forms<'r> {
+    /// Reads them with `get`. A `type` of schemas is one only in a raw object (`is_raw`): a typed
+    /// one holds it in its `any_of`.
+    fn read(get: &impl Fn(&str) -> Option<&'r Value>, is_raw: bool) -> Draft3Forms<'r> {
+        let schemas = |value: &'r Value| -> Option<Vec<Source<'r>>> {
+            draft3::are_schemas(value)
+                .then(|| value.as_array())
+                .flatten()
+                .map(|items| items.iter().filter_map(Source::from_value).collect())
+        };
+        Draft3Forms {
+            extends: get("extends").and_then(schemas),
+            union: get("type")
+                .filter(|types| is_raw && draft3::is_union(types))
+                .and_then(schemas),
+            disallow: get("disallow").and_then(schemas).unwrap_or_default(),
+        }
+    }
 }
 
 /// `dependentRequired` as read: each property and the names it requires.
@@ -2303,6 +2348,13 @@ fn metaschema_shape(
     }
 }
 
+#[cfg(all(test, feature = "codegen"))]
+thread_local! {
+    /// How many schemas this thread has compiled: a test's measure of work that no other load on
+    /// the machine changes.
+    pub(crate) static COMPILED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'r, 'a> Compiler<'r, 'a> {
     fn new(registry: &'r Registry<'a>) -> Self {
         let ref_targets: IntSet<(usize, Scope)> = registry
@@ -2339,6 +2391,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             custom_definitions: Vec::new(),
             custom_keywords: Vec::new(),
             errors: Vec::new(),
+            #[cfg(feature = "codegen")]
             located: None,
             collect_annotations: false,
             annotations: IntMap::default(),
@@ -2580,14 +2633,23 @@ impl<'r, 'a> Compiler<'r, 'a> {
         segments
     }
 
+    /// When recording, records the boolean schema `source` at `location`. Its node serves every
+    /// place it is written; a schema object has one place, recorded where its node is compiled.
+    #[cfg(feature = "codegen")]
+    fn locate(&mut self, source: Source<'r>, scope: Scope, location: usize) {
+        if let (Source::Bool(_), Some(located)) = (source, &mut self.located) {
+            located.push((scope, location, None));
+        }
+    }
+
     /// The node for `source` in `scope`, queueing it when it is new.
     fn node_for(&mut self, source: Source<'r>, scope: Scope, location: usize) -> NodeId {
-        if let Some(located) = &mut self.located {
-            located.push((scope, location));
-        }
         let key: (usize, Scope) = (source.key(), scope);
         if let Some(id) = self.by_source.get(&key) {
-            return *id;
+            let id: NodeId = *id;
+            #[cfg(feature = "codegen")]
+            self.locate(source, scope, location);
+            return id;
         }
         let id: NodeId = self.new_node(source, scope, location);
         self.by_source.insert(key, id);
@@ -2596,9 +2658,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
 
     /// Queues `source` in `scope` as a new node.
     fn new_node(&mut self, source: Source<'r>, scope: Scope, location: usize) -> NodeId {
-        if let Some(located) = &mut self.located {
-            located.push((scope, location));
-        }
+        #[cfg(feature = "codegen")]
+        self.locate(source, scope, location);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a schema with more than u32::MAX nodes cannot be held in memory"
@@ -2615,6 +2676,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
     }
 
     fn compile_node(&mut self, pending: &Pending<'r>) -> Node {
+        #[cfg(all(test, feature = "codegen"))]
+        COMPILED_NODES.with(|count| count.set(count.get() + 1));
         let scope: Scope = match pending.source {
             Source::Bool(_) => pending.scope,
             Source::Typed(s) => self.registry.enter(pending.scope, s),
@@ -2646,6 +2709,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 ref_: parts.ref_,
                 ..Parts::default()
             };
+        }
+        #[cfg(feature = "codegen")]
+        if let Some(located) = &mut self.located {
+            let reading: Reading = Reading {
+                dialect,
+                ref_only: siblings_ignored,
+            };
+            located.push((pending.scope, pending.location, Some(reading)));
         }
         let mut keywords: Vec<Keyword> = self.lower(&parts, dialect, scope, pending.location);
         if !self.custom_definitions.is_empty() && !siblings_ignored {
@@ -2797,6 +2868,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
             ..
         } = self.facts(dialect);
 
+        // Strict draft 3 has its own forms in place of `allOf`, `anyOf`, `oneOf`, `not` and
+        // `multipleOf`, and the typed fields of those count when they hold the forms.
+        let strict_draft3: bool = dialect.strict_draft3();
+        let typed_forms: bool = matches!(source, Source::Typed(s) if s.draft3_forms);
+        let typed_lists: bool = !strict_draft3 || typed_forms;
+        parts.draft3_names = strict_draft3 || typed_forms;
+
         // Keywords the typed model holds.
         if let Source::Typed(s) = source {
             parts.ref_ = s.ref_.as_deref();
@@ -2814,7 +2892,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.maximum = s.maximum.as_ref();
                 parts.exclusive_minimum = s.exclusive_minimum.as_ref();
                 parts.exclusive_maximum = s.exclusive_maximum.as_ref();
-                parts.multiple_of = s.multiple_of.as_ref();
+                parts.multiple_of = s.multiple_of.as_ref().filter(|_| typed_lists);
                 parts.min_length = s.min_length;
                 parts.max_length = s.max_length;
                 parts.pattern = s.pattern.as_deref();
@@ -2837,9 +2915,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     l.as_ref()
                         .map(|l| l.iter().map(Source::from_schema).collect::<Vec<_>>())
                 };
-                parts.all_of = list(&s.all_of);
-                parts.any_of = list(&s.any_of);
-                parts.one_of = list(&s.one_of);
+                if typed_lists {
+                    parts.all_of = list(&s.all_of);
+                    parts.any_of = list(&s.any_of);
+                }
+                if !strict_draft3 {
+                    parts.one_of = list(&s.one_of);
+                }
             }
         }
 
@@ -2968,7 +3050,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 }
             }
             if raw_fields {
-                match get("type").map(TypeSet::deserialize) {
+                let type_names: Option<&'r Value> = get("type")
+                    .filter(|types| !(is_raw && strict_draft3 && draft3::is_union(types)));
+                match type_names.map(TypeSet::deserialize) {
                     Some(Ok(types)) => parts.types = Some(types),
                     Some(Err(_)) => errors.push(("type", "a type name or an array of type names")),
                     None => {}
@@ -2992,6 +3076,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.minimum = number("minimum", &mut errors).or(parts.minimum);
                 parts.maximum = number("maximum", &mut errors).or(parts.maximum);
                 parts.multiple_of = number("multipleOf", &mut errors).or(parts.multiple_of);
+                if strict_draft3 {
+                    parts.multiple_of = get("divisibleBy")
+                        .filter(|divisor| draft3::is_divisor(divisor))
+                        .and_then(Value::as_number)
+                        .or(parts.multiple_of);
+                }
                 let boolean_bounds: bool =
                     dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
                 for (modifier, bound, exclusive) in [
@@ -3076,6 +3166,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.all_of = list_at("allOf", &mut errors).or(parts.all_of.take());
                 parts.any_of = list_at("anyOf", &mut errors).or(parts.any_of.take());
                 parts.one_of = list_at("oneOf", &mut errors).or(parts.one_of.take());
+                if strict_draft3 {
+                    let forms: Draft3Forms<'r> = Draft3Forms::read(&get, is_raw);
+                    parts.all_of = forms.extends.or(parts.all_of.take());
+                    parts.any_of = forms.union.or(parts.any_of.take());
+                    parts.disallow = forms.disallow;
+                }
             }
             // `items`: 2020-12 splits the tuple form out as `prefixItems`; earlier drafts take
             // an array (with `additionalItems` for the rest) or one schema.
@@ -3539,9 +3635,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
 
         // In-place applicators.
+        let (all_of, any_of): (&'static str, &'static str) = if parts.draft3_names {
+            ("extends", "type")
+        } else {
+            ("allOf", "anyOf")
+        };
         let lists: [ListKeyword<'_, 'r>; 3] = [
-            ("allOf", &parts.all_of, Keyword::AllOf),
-            ("anyOf", &parts.any_of, |nodes| {
+            (all_of, &parts.all_of, Keyword::AllOf),
+            (any_of, &parts.any_of, |nodes| {
                 Keyword::AnyOf(Union::boxed(nodes))
             }),
             ("oneOf", &parts.one_of, |nodes| {
@@ -3563,6 +3664,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
         if let Some(source) = parts.not {
             let node: NodeId = self.child((source, "not", None), scope, location);
             out.push(Keyword::Not(node));
+        }
+        for (i, source) in parts.disallow.iter().enumerate() {
+            let child: Child<'r> = (*source, "disallow", Some(Step::Index(i)));
+            out.push(Keyword::Not(self.child(child, scope, location)));
         }
         if let Some(source) = parts.if_ {
             let condition: NodeId = self.child((source, "if", None), scope, location);
@@ -3758,8 +3863,8 @@ impl crate::diagnostics::HasDiagnostic for CompileError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompileError, CompiledSchema, Compiler, EnumId, Keyword, Node};
-    use crate::json_schema::{Registry, Schema};
+    use super::{CompileError, CompiledSchema, Compiler, EnumId, Keyword, LocatedEntries, Node};
+    use crate::json_schema::{JsonSchemaSettings, Registry, Schema, SpecVersion};
     use serde_json::{Value, json};
 
     fn compile(schema: &Value) -> CompiledSchema {
@@ -3782,6 +3887,9 @@ mod tests {
         CompiledSchema::with_entries_located(&registry, entries)
             .expect("test schema compiles")
             .1
+            .into_iter()
+            .map(|position| (position.uri, position.pointer))
+            .collect()
     }
 
     fn position(pointer: &[&str]) -> (String, Vec<String>) {
@@ -3808,6 +3916,43 @@ mod tests {
             position(&["$defs", "A", "properties", "b"]),
             position(&["$defs", "B"]),
         ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether the root `{"$ref": .., "minimum": 1}` of draft `spec_version` was read for its
+    /// `$ref` only.
+    fn root_ref_only(spec_version: SpecVersion) -> Option<bool> {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .forced_spec_version(spec_version)
+            .build();
+        let schema: Schema = Schema::new_from_serde_value(
+            &json!({"$ref": "#/definitions/A", "minimum": 1, "definitions": {"A": {}}}),
+            &settings,
+        )
+        .expect("test schema parses");
+        let registry: Registry<'static> = Registry::builder()
+            .settings(settings)
+            .entry("json-schema:///#")
+            .build_owned(schema)
+            .expect("test registry builds");
+        let entries: [&[&str]; 1] = [&["json-schema:///#"]];
+        let (_, positions): LocatedEntries =
+            CompiledSchema::with_entries_located(&registry, &entries)
+                .expect("test schema compiles");
+        positions
+            .iter()
+            .find(|position| position.pointer.is_empty())?
+            .reading
+            .map(|reading| reading.ref_only)
+    }
+
+    #[test]
+    fn located_ref_reports_whether_its_siblings_were_read() {
+        let expected: (Option<bool>, Option<bool>) = (Some(true), Some(false));
+        let actual: (Option<bool>, Option<bool>) = (
+            root_ref_only(SpecVersion::Draft07),
+            root_ref_only(SpecVersion::Draft201909),
+        );
         assert_eq!(expected, actual);
     }
 

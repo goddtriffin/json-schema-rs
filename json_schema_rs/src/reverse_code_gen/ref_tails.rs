@@ -28,11 +28,14 @@ use super::dialect::{
     Source, const_joins_all_of, document_data, entered_data, holds_list, splits_types,
     subschema_position, written_as,
 };
-use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
+use super::resource_uri::{
+    Placed, depth_of_chains, depth_within, place, placeholder_bases, starts_resource,
+};
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, is_opaque, tokens_of, value_in};
+use super::unknown_keywords::{RefPointers, data_schema_depth, is_opaque, tokens_of, value_in};
 use super::upgrade::{inert_original, is_model_schema_content};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::registry::has_id_in_effect;
 use crate::json_schema::{Dialect, SubschemaPosition};
 use serde_json::{Map, Value};
 use std::cell::RefCell;
@@ -133,6 +136,28 @@ enum Step<'d> {
     Index(usize),
 }
 
+/// The schemas `value`, the value of the keyword `key` at `position`, holds, each with its step
+/// from the value (`None` when the value is the schema itself).
+fn subschemas_of<'d>(
+    key: &str,
+    position: SubschemaPosition,
+    value: &'d Value,
+) -> Vec<(Option<Step<'d>>, &'d Value)> {
+    match value {
+        Value::Array(items) if holds_list(key, position) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (Some(Step::Index(index)), item))
+            .collect(),
+        Value::Object(entries) if position == SubschemaPosition::Map => entries
+            .iter()
+            .map(|(name, entry)| (Some(Step::Key(name)), entry))
+            .collect(),
+        Value::Object(_) if position != SubschemaPosition::Array => vec![(None, value)],
+        _ => Vec::new(),
+    }
+}
+
 /// A schema resource of the document: the document itself (always the first) or one embedded
 /// in it.
 struct Resource<'d> {
@@ -140,6 +165,9 @@ struct Resource<'d> {
     parent: Option<usize>,
     /// Its `$id` (or, in draft 4, `id`), `None` for a document root without one.
     id: Option<&'d str>,
+    /// The piece that holds it, and the JSON Pointer of its root within that piece.
+    piece: Option<usize>,
+    location: String,
     /// Where a fragment of a ref to it is read.
     base: Base<'d>,
     /// The dialect its root is written in.
@@ -172,13 +200,13 @@ struct Walk<'d> {
     /// The data keywords whose value may hold a schema a ref names (an object, or an array that
     /// holds one or another array), numbered as `refs` numbers them once registered.
     data: Vec<Deferred<'d>>,
-    /// The pointer fragments of the refs of the schemas walked outside unknown keywords, and
-    /// of those inside the ones entered.
-    refs: RefPointers,
-    /// The refs found before any unknown keyword is entered (`None` from then on), added to
-    /// `refs` only once one is: until then nothing reads `refs`, and most documents have no
-    /// unknown keyword.
-    unadded: Option<Vec<&'d str>>,
+    /// The refs found before any unknown keyword is entered, each with the resource it is written
+    /// in. They are matched only once there is a keyword to enter: most documents have none.
+    unadded: Vec<(&'d str, usize)>,
+    /// The refs of the schemas walked outside unknown keywords, and of those inside the ones
+    /// entered. None until [`Document::enter_unknown_keywords`] starts; from then on it knows
+    /// every resource in `resources`, by the same number.
+    refs: Option<RefPointers>,
     /// Each fragment-only ref's mapping, by the resource it is read in and its fragment: a
     /// document repeats refs to the same definition, and the mapping reads only the
     /// unchanged document.
@@ -235,6 +263,8 @@ pub(super) fn convert_ref_tails(
             resources: vec![Resource {
                 parent: None,
                 id: None,
+                piece: None,
+                location: String::new(),
                 base: Base::Document,
                 source: Source::model(),
             }],
@@ -243,8 +273,8 @@ pub(super) fn convert_ref_tails(
             deferred: Vec::new(),
             opaque: Vec::new(),
             data: Vec::new(),
-            refs: RefPointers::new(),
-            unadded: Some(Vec::new()),
+            unadded: Vec::new(),
+            refs: None,
             mapped: HashMap::new(),
         };
         document.collect(None, root, &mut walk);
@@ -264,6 +294,36 @@ pub(super) fn convert_ref_tails(
             map.insert(keyword.to_string(), Value::String(reference));
         }
     }
+}
+
+/// The `$id` (or, in draft 4, `id`) with which the schema `map`, written in `source`,
+/// starts a schema resource of its own in `target`: one that is not fragment-only. At
+/// an embedded resource's root, `enclosing` (the source around it) reads the identifier,
+/// as [`Source::of`] does. A value `in_data` is as the document holds it
+/// ([`Source::in_data`]).
+pub(super) fn resource_id(
+    target: TargetDialect,
+    map: &Map<String, Value>,
+    (source, enclosing): (Source, Option<Source>),
+    in_data: bool,
+) -> Option<&str> {
+    let dialect: Dialect = source.identifiers(in_data, target);
+    // An embedded resource is named by the enclosing draft's id keyword (2020-12 core
+    // §9.3), and a draft-4 `$id` declares nothing; the model names a resource by `$id`,
+    // which a draft-4 target reads as `id`.
+    let keywords: &[&str] = match enclosing {
+        Some(enclosing) => &[enclosing.identifiers(in_data, target).id_keyword()],
+        None if source.is_model() && !in_data && target == TargetDialect::Draft04 => &["$id", "id"],
+        None if source.is_model() && !in_data => &["$id"],
+        // Before 2019-09 a `$ref` beside the identifier hides it.
+        None if !has_id_in_effect(map, dialect) => &[],
+        None => &[dialect.id_keyword()],
+    };
+    keywords.iter().find_map(|keyword: &&str| {
+        map.get(*keyword)
+            .and_then(Value::as_str)
+            .filter(|id: &&str| starts_resource(id))
+    })
 }
 
 impl<'d> Document<'d> {
@@ -292,30 +352,39 @@ impl<'d> Document<'d> {
             return;
         }
         let deferred: Vec<Deferred<'d>> = std::mem::take(&mut walk.deferred);
-        for reference in walk.unadded.take().into_iter().flatten() {
-            walk.refs.add(reference);
+        let pieces = std::iter::once(self.root).chain(self.definitions.iter().map(|(_, d)| d));
+        let mut refs: RefPointers = RefPointers::new(depth_within(pieces), walk.resources[0].id);
+        // A resource comes after the one it is embedded in.
+        for resource in &walk.resources {
+            if let (Some(parent), Some(id)) = (resource.parent, resource.id) {
+                let location: Vec<String> = self.model_tokens(resource.piece, &resource.location);
+                refs.add_resource(parent, id, location);
+            }
+        }
+        for (reference, resource) in std::mem::take(&mut walk.unadded) {
+            refs.add(reference, resource);
         }
         for (piece, holder, keyword) in std::mem::take(&mut walk.opaque) {
-            walk.refs
-                .add_opaque(self.model_tokens(piece, &holder), keyword.to_string());
+            refs.add_opaque(self.model_tokens(piece, &holder), keyword.to_string());
         }
         for keyword in &deferred {
-            walk.refs.add_keyword(
+            refs.add_keyword(
                 self.model_tokens(keyword.piece, &keyword.holder),
                 keyword.keyword.to_string(),
             );
         }
         // Data keywords found from here on are registered as they are found.
         for keyword in &walk.data {
-            walk.refs.add_data_keyword(
+            refs.add_data_keyword(
                 self.model_tokens(keyword.piece, &keyword.holder),
                 keyword.keyword.to_string(),
             );
         }
+        walk.refs = Some(refs);
         // Walking an entered keyword or a named value adds its refs, which may enter or name
         // more.
-        loop {
-            let start: Start<'d> = if let Some(id) = walk.refs.next_entered() {
+        while let Some(refs) = &mut walk.refs {
+            let start: Start<'d> = if let Some(id) = refs.next_entered() {
                 let keyword: &Deferred<'d> = &deferred[id];
                 Start {
                     piece: keyword.piece,
@@ -330,7 +399,14 @@ impl<'d> Document<'d> {
                     in_unknown: true,
                     schema: false,
                 }
-            } else if let Some((id, rest)) = walk.refs.next_data_target() {
+            } else if let Some((id, rest)) =
+                refs.next_data_target(|id: usize, tokens: &[String]| {
+                    let keyword: &Deferred<'d> = &walk.data[id];
+                    data_schema_depth(keyword.keyword, keyword.value, tokens, |object| {
+                        has_id_in_effect(object, keyword.source.in_data(self.target))
+                    })
+                })
+            {
                 let keyword: &Deferred<'d> = &walk.data[id];
                 let Some(value) = value_in(keyword.value, &rest).filter(|value| value.is_object())
                 else {
@@ -374,6 +450,7 @@ impl<'d> Document<'d> {
             schema,
         } = start;
         let document_root: bool = index.is_none() && !in_unknown;
+        let in_data: bool = in_unknown && schema;
         let mut steps: Vec<(usize, Step<'d>)> = vec![(0, Step::Index(0))];
         let mut stack: Vec<(&'d Value, usize, usize, Source, bool)> =
             vec![(top, 0, resource, source, !schema)];
@@ -395,14 +472,16 @@ impl<'d> Document<'d> {
             let Value::Object(map) = value else {
                 continue;
             };
+            let parent: Dialect = source.identifiers(in_data, self.target);
             let (source, enclosing): (Source, Option<Source>) = match (at != 0 || !document_root)
-                .then(|| Source::of(self.target, map, source.dialect))
+                .then(|| Source::of(self.target, map, parent))
                 .flatten()
             {
                 Some(own) => (own, Some(source)),
                 None => (source, None),
             };
-            let resource: usize = match self.resource_id(map, source, enclosing) {
+            let resource: usize = match resource_id(self.target, map, (source, enclosing), in_data)
+            {
                 // The document root's own `$id` names the document: its refs still reach the
                 // generated definitions.
                 Some(id) if at == 0 && document_root => {
@@ -410,9 +489,15 @@ impl<'d> Document<'d> {
                     0
                 }
                 Some(id) => {
+                    let location: String = here(&steps, at);
+                    if let Some(refs) = &mut walk.refs {
+                        refs.add_resource(resource, id, self.model_tokens(index, &location));
+                    }
                     walk.resources.push(Resource {
                         parent: Some(resource),
                         id: Some(id),
+                        piece: index,
+                        location,
                         base: Base::Resource(value),
                         source,
                     });
@@ -444,25 +529,14 @@ impl<'d> Document<'d> {
                 if !in_unknown && is_opaque(key, source.dialect) {
                     walk.opaque.push((index, here(&steps, at), key));
                 }
-                let here: usize = steps.len();
+                let keyword: usize = steps.len();
                 steps.push((at, Step::Key(key)));
-                match child {
-                    Value::Array(items) if holds_list(key, position) => {
-                        for (item_index, item) in items.iter().enumerate() {
-                            steps.push((here, Step::Index(item_index)));
-                            stack.push((item, steps.len() - 1, resource, source, false));
-                        }
-                    }
-                    Value::Object(entries) if position == SubschemaPosition::Map => {
-                        for (name, entry) in entries {
-                            steps.push((here, Step::Key(name)));
-                            stack.push((entry, steps.len() - 1, resource, source, false));
-                        }
-                    }
-                    Value::Object(_) if position != SubschemaPosition::Array => {
-                        stack.push((child, here, resource, source, false));
-                    }
-                    _ => {}
+                for (step, schema) in subschemas_of(key, position, child) {
+                    let at: usize = step.map_or(keyword, |step: Step<'d>| {
+                        steps.push((keyword, step));
+                        steps.len() - 1
+                    });
+                    stack.push((schema, at, resource, source, false));
                 }
             }
         }
@@ -487,8 +561,8 @@ impl<'d> Document<'d> {
             walk.deferred.push(keyword);
             return;
         }
-        if walk.unadded.is_none() {
-            walk.refs.add_data_keyword(
+        if let Some(refs) = &mut walk.refs {
+            refs.add_data_keyword(
                 self.model_tokens(keyword.piece, &keyword.holder),
                 keyword.keyword.to_owned(),
             );
@@ -510,9 +584,9 @@ impl<'d> Document<'d> {
             let Some(Value::String(reference)) = map.get(keyword) else {
                 continue;
             };
-            match &mut walk.unadded {
-                Some(unadded) => unadded.push(reference),
-                None => walk.refs.add(reference),
+            match &mut walk.refs {
+                Some(refs) => refs.add(reference, resource),
+                None => walk.unadded.push((reference, resource)),
             }
             match reference.split_once('#') {
                 Some(("", fragment)) => {
@@ -571,20 +645,12 @@ impl<'d> Document<'d> {
         if walk.pending.is_empty() {
             return;
         }
-        let mut nesting: Vec<usize> = Vec::with_capacity(walk.resources.len());
-        for resource in &walk.resources {
-            nesting.push(
-                resource
-                    .parent
-                    .map_or(0, |parent: usize| nesting[parent] + 1),
-            );
-        }
-        let ids = walk
-            .resources
-            .iter()
-            .filter_map(|resource: &Resource<'d>| resource.id)
-            .chain(walk.pending.iter().map(|pending: &Pending<'d>| pending.uri));
-        let depth: usize = placeholder_depth(ids, nesting.iter().copied().max().unwrap_or(0) + 1);
+        let depth: usize = depth_of_chains(
+            walk.resources
+                .iter()
+                .map(|resource: &Resource<'d>| (resource.parent, resource.id)),
+            walk.pending.iter().map(|pending: &Pending<'d>| pending.uri),
+        );
         let bases: Placed = placeholder_bases(depth);
         // A resource comes after the one it is embedded in.
         let mut placed: Vec<Option<Placed>> = Vec::with_capacity(walk.resources.len());
@@ -631,32 +697,6 @@ impl<'d> Document<'d> {
         }
     }
 
-    /// The `$id` (or, in draft 4, `id`) with which the schema `map`, written in `source`,
-    /// starts a schema resource of its own in the target: one that is not fragment-only. At
-    /// an embedded resource's root, `enclosing` (the source around it) reads the identifier,
-    /// as [`Source::of`] does.
-    fn resource_id(
-        &self,
-        map: &'d Map<String, Value>,
-        source: Source,
-        enclosing: Option<Source>,
-    ) -> Option<&'d str> {
-        // An embedded resource is named by the enclosing draft's id keyword (2020-12 core
-        // §9.3), and a draft-4 `$id` declares nothing; the model names a resource by `$id`,
-        // which a draft-4 target reads as `id`.
-        let keywords: &[&str] = match enclosing {
-            Some(enclosing) => &[enclosing.dialect.id_keyword()],
-            None if source.is_model() && self.target == TargetDialect::Draft04 => &["$id", "id"],
-            None if source.is_model() => &["$id"],
-            None => &[source.dialect.id_keyword()],
-        };
-        keywords.iter().find_map(|keyword: &&str| {
-            map.get(*keyword)
-                .and_then(Value::as_str)
-                .filter(|id: &&str| starts_resource(id))
-        })
-    }
-
     /// The fragment `fragment` of a ref to `base`, whose root is written in `source`, as it
     /// reads after the conversion, with its `#`: `None` when it stays as written (it is not a
     /// JSON Pointer, or no token changes).
@@ -667,9 +707,7 @@ impl<'d> Document<'d> {
     }
 
     /// `tokens` with every inert key as the keyword it stands for. The model alone holds inert
-    /// keys, so the document gets none, not even in a ref that names nothing the conversion finds
-    /// (in draft 4 a `$id` is an unknown keyword the refs below it ignore, and the model reads it
-    /// as the start of a resource).
+    /// keys, so the document gets none, not even in a ref that names nothing the conversion finds.
     fn without_inert_keys(&self, tokens: Vec<String>) -> Vec<String> {
         tokens
             .into_iter()

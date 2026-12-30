@@ -12,6 +12,8 @@ mod error;
 mod input;
 #[cfg(test)]
 mod merge_check_tests;
+#[cfg(test)]
+pub(crate) mod mutation_check_tests;
 mod rust_backend;
 mod rust_validators;
 mod schema_defaults;

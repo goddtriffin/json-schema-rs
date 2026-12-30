@@ -7,6 +7,8 @@
 //! [`passes`] rewrite it in a fixed order (DESIGN.md, *Passes*).
 
 mod build;
+mod keywords;
+mod loops;
 pub(crate) mod passes;
 
 pub(crate) use build::{RawSubschemas, TargetSources, build};
@@ -206,8 +208,9 @@ pub(crate) struct Variant {
     /// Whether the branch is a `$ref` (its variant is named after the target's type).
     pub(crate) is_ref: bool,
     /// When the variant stands for several branches (string `enum` / `const` branches merged
-    /// into one enum), each branch's validation target, in branch order; empty for a variant of
-    /// one branch, which validates at its type's target.
+    /// into one enum), each branch's validation target, in branch order; when it stands for the
+    /// union's own conjunction without the union (`Builder::loop_union`), the union's target.
+    /// Empty for any other variant, which validates at its type's target.
     pub(crate) branches: Vec<Option<ValidationTarget>>,
     /// The `discriminator` values that select this variant (under
     /// [`Discriminators::Tagged`](crate::Discriminators::Tagged), when the union has a
@@ -395,8 +398,20 @@ pub(crate) enum NameTier {
     Root,
     /// The property key (or the `title`, with `ModelNameSource::PropertyKeyFirst`).
     Secondary,
+    /// The key of a `$defs` / `definitions` entry whose conjunction is not that definition's own
+    /// alone (an `allOf` of a `$ref` and more): it names the type when nothing else does.
+    SpareDefinition,
+    /// The singular of the `$defs` / `definitions` key of the array the type is the items of.
+    SpareItem,
     /// `Unnamed`, for a node with no usable proposal.
     Fallback,
+}
+
+impl NameTier {
+    /// Whether the name is a `$defs` / `definitions` key as the author wrote it.
+    pub(crate) fn is_definition_key(self) -> bool {
+        matches!(self, Self::Definition | Self::SpareDefinition)
+    }
 }
 
 /// Where a schema's roots sit in the graph.
@@ -474,8 +489,8 @@ pub(crate) struct TypeGraph {
     /// Per input schema, the root and its definitions.
     pub(crate) schemas: Vec<SchemaRoots>,
     /// Per `anyOf` / `oneOf` union with a variant target, its branches' targets as the union's
-    /// walk built them, each with the position of the variant it reads (recorded by `dedup`,
-    /// which may merge a variant with an equivalent type of another location).
+    /// walk built them, each with the position of the variant it reads (recorded before
+    /// `dedup`, which may merge a variant with an equivalent type of another location).
     pub(crate) variant_targets: HashMap<TypeId, Vec<VariantTarget>>,
     /// The `Option` nodes of a plain nullable union (`{"anyOf": [X, {"type": "null"}]}` with
     /// nothing else that asserts, and for `oneOf` an `X` that rejects `null`): as a union's

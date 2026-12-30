@@ -63,7 +63,7 @@ impl GeneratedSchema {
     ///
     /// On a draft 4 to 2019-09 target, a keyword a standalone ignores because the target's draft
     /// does not define it (`prefixItems`; before 2019-09 `dependentRequired` and
-    /// `dependentSchemas`; in draft 4 `const`) is held in the model under the key
+    /// `dependentSchemas`; in draft 4 `const` and `$id`) is held in the model under the key
     /// `json-schema-rs:inert:<keyword>`, so the model ignores it too.
     /// [`GeneratedSchema::to_value`] writes it back under its own name. A standalone that holds
     /// such a key itself is rejected on those targets.

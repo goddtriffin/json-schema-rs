@@ -21,6 +21,9 @@
 //! `discriminator` tags: it buffers a [`serde_json::Value`] too and reads the variant its tag
 //! names.
 //!
+//! [`deserialize_validated!`](crate::deserialize_validated) is the `Deserialize` of an `anyOf` /
+//! `oneOf` union whose type validates itself, through the type's validators.
+//!
 //! None of these paths buffers through `Content`, where no typed number deserializes with
 //! `serde_json/arbitrary_precision` on (DESIGN.md, *Arbitrary precision*). The first two accept and reject
 //! what serde's derive does, with its error messages, except that a struct reads only from a JSON
@@ -56,9 +59,9 @@ macro_rules! deserialize_untagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
-                Err(::serde::de::Error::custom(concat!(
+                ::core::result::Result::Err(::serde::de::Error::custom(concat!(
                     "data did not match any variant of untagged enum ",
                     stringify!($name)
                 )))
@@ -69,14 +72,14 @@ macro_rules! deserialize_untagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
                 $(
-                    if let Ok(variant) = $crate::deserialize_untagged!(@read &value, $ty $(, $with)?) {
-                        return Ok(Self::$variant(variant));
+                    if let ::core::result::Result::Ok(variant) = $crate::deserialize_untagged!(@read &value, $ty $(, $with)?) {
+                        return ::core::result::Result::Ok(Self::$variant(variant));
                     }
                 )+
-                Err(::serde::de::Error::custom(concat!(
+                ::core::result::Result::Err(::serde::de::Error::custom(concat!(
                     "data did not match any variant of untagged enum ",
                     stringify!($name)
                 )))
@@ -87,9 +90,46 @@ macro_rules! deserialize_untagged {
         <$ty as ::serde::Deserialize>::deserialize($value)
     };
     (@read $value:expr, $ty:ty, $with:path) => {{
-        let read: Result<$ty, ::serde_json::Error> = $with($value);
+        let read: ::core::result::Result<$ty, ::serde_json::Error> = $with($value);
         read
     }};
+}
+
+/// The `Deserialize` of a generated `anyOf` / `oneOf` union whose type validates itself: one arm
+/// per variant, in the form [`deserialize_untagged!`](crate::deserialize_untagged) writes them,
+/// expanded to [`deserialize_union!`](crate::deserialize_union) (whose arguments the others
+/// are). `position => Variant(Type)` reads the branches at `position` as `Type`, and
+/// `Variant(Type = with(path))` reads them through `path` instead of `Type`'s `Deserialize`:
+///
+/// ```ignore
+/// json_schema_rs::deserialize_validated!(Shape, TYPE_VALIDATORS, OneOf, Some(4), [1, 3, 5], {
+///     0 => Circle(Circle),
+///     1 => Side(i64 = with(json_schema_rs::integer::deserialize)),
+///     _ => Square(Square),
+/// });
+/// ```
+#[macro_export]
+macro_rules! deserialize_validated {
+    (
+        $name:ident, $validators:expr, $kind:ident, $union:expr, [$($index:expr),* $(,)?],
+        $(nullable [$($nullable:expr),* $(,)?],)?
+        { $( $position:pat => $variant:ident ( $ty:ty $( = with ( $with:path ) )? ) ),+ $(,)? }
+        $(, $in_place_loop:ident)?
+    ) => {
+        $crate::deserialize_union!(
+            $name, $validators, $kind, $union, [$($index),*], $(nullable [$($nullable),*],)?
+            |value| {
+                $($position => $crate::deserialize_validated!(@read value, $variant, $ty $(, $with)?)),+
+            }
+            $(, $in_place_loop)?
+        );
+    };
+    (@read $value:expr, $variant:ident, $ty:ty) => {
+        <$ty as ::serde::Deserialize>::deserialize($value).map(Self::$variant)
+    };
+    (@read $value:expr, $variant:ident, $ty:ty, $with:path) => {
+        $with($value).map(|read: $ty| Self::$variant(read))
+    };
 }
 
 /// The `Deserialize` of a generated union read by its `discriminator` (codegen's
@@ -142,7 +182,7 @@ macro_rules! deserialize_tagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 const TAGS: &[&str] = &[$($($value),+),+];
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
                 $crate::generated_serde::__private::tagged_object(&value).map_err(::serde::de::Error::custom)?;
@@ -150,21 +190,21 @@ macro_rules! deserialize_tagged {
                 let present: bool = tag.is_some();
                 let tag: ::core::option::Option<::std::string::String> =
                     tag.and_then(::serde_json::Value::as_str).map(::std::borrow::ToOwned::to_owned);
-                let read: Result<Self, ::serde_json::Error> = match tag.as_deref() {
+                let read: ::core::result::Result<Self, ::serde_json::Error> = match tag.as_deref() {
                     $(
                         ::core::option::Option::Some($($value)|+) => {
                             <$ty as ::serde::Deserialize>::deserialize(value).map(Self::$variant)
                         }
                     )+
-                    ::core::option::Option::Some(other) => Err(
+                    ::core::option::Option::Some(other) => ::core::result::Result::Err(
                         $crate::generated_serde::__private::unknown_tag($tag, other, TAGS),
                     ),
-                    ::core::option::Option::None if present => Err(
+                    ::core::option::Option::None if present => ::core::result::Result::Err(
                         <::serde_json::Error as ::serde::de::Error>::custom(concat!(
                             "invalid type: the tag `", $tag, "` is not a string"
                         )),
                     ),
-                    ::core::option::Option::None => Err(
+                    ::core::option::Option::None => ::core::result::Result::Err(
                         <::serde_json::Error as ::serde::de::Error>::missing_field($tag),
                     ),
                 };
@@ -180,14 +220,14 @@ macro_rules! deserialize_tagged {
         // A deprecated type or field is still read (as serde's derive does).
         #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> ::core::result::Result<Self, __D::Error> {
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
                 $crate::generated_serde::__private::tagged_object(&value).map_err(::serde::de::Error::custom)?;
                 let tag: ::core::option::Option<::std::string::String> = value
                     .get($tag)
                     .and_then(::serde_json::Value::as_str)
                     .map(::std::borrow::ToOwned::to_owned);
-                let read: Result<Self, ::serde_json::Error> = match tag.as_deref() {
+                let read: ::core::result::Result<Self, ::serde_json::Error> = match tag.as_deref() {
                     $(
                         ::core::option::Option::Some($($value)|+) => {
                             <$ty as ::serde::Deserialize>::deserialize(value).map(Self::$variant)
@@ -536,6 +576,21 @@ pub mod __private {
         Ok(())
     }
 
+    /// [`read_field`], never inlined: how a struct of many fields reads one. It keeps `slot` in
+    /// memory, where the loop over the keys would otherwise move every field's slot at each key.
+    ///
+    /// # Errors
+    ///
+    /// See [`read_field`].
+    #[inline(never)]
+    pub fn read_field_apart<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+        map: &mut A,
+        slot: &mut Slot<T>,
+        key: &'static str,
+    ) -> Result<(), A::Error> {
+        read_field(map, slot, key)
+    }
+
     /// A constrained newtype (`json_schema_rs::constrained_newtype!` implements it): read as its
     /// `Raw` value, then checked into the newtype by `check`, which no input format is generic
     /// over.
@@ -630,10 +685,12 @@ pub mod __private {
     /// The field type `T`, as a value whose methods choose how a field of that type is read:
     /// `(&Reader::<T>(PhantomData)).read(map, slot, key)` resolves to [`ReadNewtypeField::read`]
     /// when `T` is a [`Newtype`] or an `Option` of one, else to [`ReadField::read`] (method lookup
-    /// tries the receiver `&Reader<T>` before autoref'ing it to `&&Reader<T>`).
-    pub struct Reader<T>(pub PhantomData<T>);
+    /// tries the receiver `&Reader<T>` before autoref'ing it to `&&Reader<T>`). `APART` when the
+    /// struct has many fields.
+    pub struct Reader<T, const APART: bool = false>(pub PhantomData<T>);
 
-    /// How a field of any type is read: through [`read_field`].
+    /// How a field of any type is read: through [`read_field`], or [`read_field_apart`] when
+    /// `APART`.
     pub trait ReadField<'de, T> {
         /// See [`read_field`].
         ///
@@ -648,7 +705,7 @@ pub mod __private {
         ) -> Result<(), A::Error>;
     }
 
-    impl<'de, T: Deserialize<'de>> ReadField<'de, T> for &Reader<T> {
+    impl<'de, T: Deserialize<'de>, const APART: bool> ReadField<'de, T> for &Reader<T, APART> {
         #[inline]
         fn read<A: MapAccess<'de>>(
             &self,
@@ -656,7 +713,11 @@ pub mod __private {
             slot: &mut Slot<T>,
             key: &'static str,
         ) -> Result<(), A::Error> {
-            read_field(map, slot, key)
+            if APART {
+                read_field_apart(map, slot, key)
+            } else {
+                read_field(map, slot, key)
+            }
         }
     }
 
@@ -676,7 +737,7 @@ pub mod __private {
         ) -> Result<(), A::Error>;
     }
 
-    impl<'de, N: Newtype> ReadNewtypeField<'de, N> for Reader<N> {
+    impl<'de, N: Newtype, const APART: bool> ReadNewtypeField<'de, N> for Reader<N, APART> {
         #[inline]
         fn read<A: MapAccess<'de>>(
             &self,
@@ -689,7 +750,9 @@ pub mod __private {
         }
     }
 
-    impl<'de, N: Newtype> ReadNewtypeField<'de, Option<N>> for Reader<Option<N>> {
+    impl<'de, N: Newtype, const APART: bool> ReadNewtypeField<'de, Option<N>>
+        for Reader<Option<N>, APART>
+    {
         #[inline]
         fn read<A: MapAccess<'de>>(
             &self,

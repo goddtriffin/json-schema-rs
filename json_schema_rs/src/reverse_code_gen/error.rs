@@ -192,7 +192,7 @@ pub enum ReverseCodeGenError {
     /// A hand-written schema read in a draft 4 to 7 target's draft (no `$schema` of its own)
     /// declares a plain-name anchor with a keyword that draft does not read as one: `$anchor`,
     /// which only 2019-09 on defines, or, on draft 4, a fragment-only `$id`, where `id` names
-    /// anchors. The generator drops it, and a `$ref` that only it would satisfy names nothing
+    /// anchors. The model does not declare it, and a `$ref` that only it would satisfy names nothing
     /// there, so the target cannot resolve it.
     RefToInertAnchor {
         /// The dialect being written.
@@ -203,6 +203,18 @@ pub enum ReverseCodeGenError {
         anchor: String,
         /// The `$ref` that names it, as written.
         reference: String,
+    },
+    /// A derived type has an attribute that is wrong only for what serde writes, for example on a
+    /// field with `#[serde(skip_deserializing)]`, and the schema is one of
+    /// [`Contract::Serialize`](super::Contract::Serialize). The derive accepts the type, as its
+    /// schema of what serde reads does not use the attribute.
+    InvalidWrittenType {
+        /// The type ([`std::any::type_name`]).
+        type_name: String,
+        /// The code of the attribute error's diagnostic (`JSRS05036`).
+        code: &'static str,
+        /// The attribute error.
+        message: String,
     },
 }
 
@@ -294,18 +306,19 @@ impl fmt::Display for ReverseCodeGenError {
                 dialect,
                 id,
                 reference,
-            } => write!(
-                f,
-                "`$ref` {reference:?} names the $id {id:?}, which sits beside a `$ref`, where \
-                 {dialect} ignores it; move the $id off the schema with the `$ref` (wrap the \
-                 `$ref` in an `allOf`)"
-            ),
+            } => write_ref_to_ignored_id(f, *dialect, id, reference),
             ReverseCodeGenError::RefToInertAnchor {
                 dialect,
                 keyword,
                 anchor,
                 reference,
             } => write_ref_to_inert_anchor(f, *dialect, keyword, anchor, reference),
+            ReverseCodeGenError::InvalidWrittenType {
+                type_name, message, ..
+            } => write!(
+                f,
+                "`{type_name}` has no schema of what serde writes: {message}"
+            ),
         }
     }
 }
@@ -323,6 +336,19 @@ fn write_flatten_key_order(
          {keys:?}, so what serde accepts depends on the order of the object's keys, which a \
          schema cannot see; rename the variant or field, or use an internally or adjacently \
          tagged enum"
+    )
+}
+
+fn write_ref_to_ignored_id(
+    f: &mut fmt::Formatter<'_>,
+    dialect: TargetDialect,
+    id: &str,
+    reference: &str,
+) -> fmt::Result {
+    write!(
+        f,
+        "`$ref` {reference:?} names the $id {id:?}, which sits beside a `$ref`, where {dialect} \
+         ignores it; move the $id off the schema with the `$ref` (wrap the `$ref` in an `allOf`)"
     )
 }
 
@@ -411,6 +437,9 @@ impl crate::diagnostics::HasDiagnostic for ReverseCodeGenError {
             }
             ReverseCodeGenError::RefToIgnoredId { .. } => crate::diagnostics::REF_TO_IGNORED_ID,
             ReverseCodeGenError::RefToInertAnchor { .. } => crate::diagnostics::REF_TO_INERT_ANCHOR,
+            ReverseCodeGenError::InvalidWrittenType { code, .. } => {
+                crate::diagnostics::find(code).unwrap_or(crate::diagnostics::INVALID_ATTRIBUTE)
+            }
         }
     }
 }
@@ -527,6 +556,20 @@ mod tests {
             keyword: "$anchor".to_string(),
             anchor: "foo".to_string(),
             reference: "#foo".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn invalid_written_type_display_names_the_type_and_the_attribute_error() {
+        let expected: String = "`shop::Order` has no schema of what serde writes: \
+                                json_schema(with = \"Vec<u8\"): expected `,`"
+            .to_string();
+        let actual: String = ReverseCodeGenError::InvalidWrittenType {
+            type_name: "shop::Order".to_string(),
+            code: "JSRS05036",
+            message: "json_schema(with = \"Vec<u8\"): expected `,`".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);

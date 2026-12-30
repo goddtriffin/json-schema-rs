@@ -244,6 +244,12 @@ fn node_shape(schema: &CompiledSchema, index: usize, out: &mut String, edges: &m
                 let _ = write!(out, "Properties({closed}");
                 for (name, node) in schema.property_table(*id).iter() {
                     let _ = write!(out, ", {name:?}");
+                    // What `validate_mut` inserts, no part of evaluation.
+                    if schema.mutations.apply_defaults
+                        && let Some(default) = schema.default_in_place(node)
+                    {
+                        let _ = write!(out, "={default}");
+                    }
                     edges.push(node);
                 }
                 out.push(')');
@@ -547,6 +553,27 @@ mod tests {
             class(0, &first_entries) == class(1, &second_entries),
             class(0, &first_entries) == class(2, &third_entries),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_default_tells_subschemas_apart_only_where_it_is_inserted() {
+        let document: Value = json!({"properties": {
+            "a": {"properties": {"x": {"type": "string", "default": "v"}}},
+            "b": {"properties": {"x": {"type": "string", "default": "w"}}}
+        }});
+        let expected: Vec<bool> = vec![true, false];
+        let actual: Vec<bool> = [false, true]
+            .into_iter()
+            .map(|apply_defaults| {
+                let (mut schema, entries) = compile(&document, &["/properties/a", "/properties/b"]);
+                schema.mutations.apply_defaults = apply_defaults;
+                let classes: Vec<u32> = validation_classes(&[&schema])
+                    .remove(0)
+                    .expect("no dynamic scope");
+                classes[entries[0][0].index()] == classes[entries[1][0].index()]
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

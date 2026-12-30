@@ -2,7 +2,7 @@
 
 mod depth;
 pub mod dialect;
-mod draft3;
+pub(crate) mod draft3;
 pub mod error;
 #[expect(clippy::module_inception)]
 pub mod json_schema;
@@ -19,27 +19,26 @@ pub mod type_set;
 pub use depth::SCHEMA_NESTING_LIMIT;
 pub(crate) use depth::is_repeated_key;
 #[cfg(feature = "from-rust")]
-pub(crate) use depth::schema_count;
+pub(crate) use depth::{content_size, schema_count};
 pub use dialect::{
     ContentMode, Dialect, DialectWarning, ExclusiveBounds, FormatMode, IntegerSemantics, Keyword,
     RefSiblings, ResolvedDialect, SubschemaPosition, UnknownFormats, Vocabulary, VocabularyKind,
     VocabularySet,
 };
 pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError};
-#[cfg(feature = "codegen")]
-pub(crate) use json_schema::check_unparsed_model;
 pub(crate) use json_schema::embedded_spec_version;
 pub(crate) use json_schema::opens_embedded_resource;
+#[cfg(feature = "codegen")]
+pub(crate) use json_schema::read_unparsed_model;
 pub use json_schema::{
     JsonSchema, Schema, SchemaRef, schema_value_from_slice, schema_value_from_str, skip_bom,
     skip_bom_bytes,
 };
-pub(crate) use keyword_value::ValueShape;
+#[cfg(feature = "codegen")]
+pub(crate) use keyword_value::evaluated;
+pub(crate) use keyword_value::{ValueShape, vocabulary_read};
 pub use openapi::OpenApiSource;
-pub(crate) use openapi::{
-    OpenApiKeywords, SchemaObjects, enum_allows_null, is_reference_schema, schema_objects,
-    type_and_enum_allow_null,
-};
+pub(crate) use openapi::{OpenApiKeywords, SchemaObjects, enum_allows_null, schema_objects};
 #[cfg(feature = "async")]
 pub use registry::{AsyncRetrieve, RetrieveFuture};
 pub use registry::{

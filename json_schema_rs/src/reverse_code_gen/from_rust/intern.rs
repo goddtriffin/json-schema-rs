@@ -1,4 +1,5 @@
-//! Interned strings and string slices: the keys, tags and ids `derive_support` keeps as
+//! Interned strings and string slices: the keys, tags, ids and `validator` and `garde`
+//! patterns `derive_support` keeps as
 //! `&'static str` (DESIGN.md, *Schema generation*). Each distinct string, and each distinct slice
 //! of them, is leaked once and reused by every later run, so memory is bounded by the distinct
 //! names ever typed, not by the number of runs.

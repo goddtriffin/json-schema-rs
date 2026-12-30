@@ -10,33 +10,42 @@ use super::RootCandidate;
 use super::cfg::{Dropped, Inactive};
 use super::generate::{
     Def, DefBody, Graph, Kind, LClosure, LContainer, LDefault, LEnum, LField, LKeys, LNewtype,
-    LObject, LReads, LReadsAbsent, LRequired, LShape, LValue, LVariant, Node, NodeId,
+    LObject, LReads, LReadsAbsent, LRequired, LShape, LValidation, LValue, LVariant, Node, NodeId,
 };
 use super::intern;
-use super::names::{Missing, Names, Resolved, USE_LIMIT, extern_entry, is_crate, unraw};
+use super::names::{
+    Missing, Names, Resolved, USE_LIMIT, extern_entry, is_crate, normalized, unraw,
+};
 use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
-    self, AdjacentContent, FlattenedKeys, LeafVTable, NumberLiteral, Positional, Tagging,
+    self, AdjacentContent, Constraints, ExtraKeywords, FlattenedKeys, LeafVTable, NumberLiteral,
+    Omitted, Positional, Tagging, WrittenOnly,
 };
+use crate::reverse_code_gen::{Contract, ReverseCodeGenSettings, ValidationAttributes};
 use json_schema_rs_reverse_core::codes;
 use json_schema_rs_reverse_core::model::{
-    Body, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel, EnumValue, FieldModel,
-    NewtypeModel, NumericLiteral, ObjectModel, ReadsAbsent, Required, SchemaOf,
-    Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantModel,
-    VariantReads, VariantShape,
+    Body, Constraints as ModelConstraints, Container, DefaultValue, Description, Doc, EnumKeys,
+    EnumModel, EnumValue, ExtraKeywords as ModelExtras, FieldModel, FlattenModel, NewtypeModel,
+    NumericLiteral, ObjectModel, Omitted as ModelOmitted, ReadsAbsent, Required, SchemaOf,
+    StructTag, Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, Validation, VariantClosure,
+    VariantModel, VariantReads, VariantShape, WrittenOnly as ModelWrittenOnly,
 };
-use json_schema_rs_reverse_core::reader::read_source_model;
+use json_schema_rs_reverse_core::reader::{discriminant_value, read_source_model};
 use json_schema_rs_reverse_core::source::{
-    DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
+    ConstItem, DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
 };
-use proc_macro2::{Delimiter, Span, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use serde_json::{Map, Number, Value};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::RandomState;
 use std::ops::Range;
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{Expr, GenericArgument, GenericParam, Lit, PathArguments, Type, TypePath};
+use syn::{
+    Expr, GenericArgument, GenericParam, Ident, Lit, PathArguments, Type, TypePath, Variant,
+};
 
 /// How many generic types deep instantiation may go, as rustc's default `recursion_limit`.
 const INSTANTIATION_LIMIT: usize = 128;
@@ -59,6 +68,9 @@ const VALUE_LIMIT: usize = 64;
 /// The longest tuple with a `ToJsonSchema` impl.
 const TUPLE_LIMIT: usize = 16;
 
+/// The name in [`Env::params`] of a lifetime left out, or written `'_`.
+const LEFT_OUT: &str = "'_";
+
 /// The help of an unknown type.
 const UNKNOWN_HELP: &str = "define it in this file with `#[derive(ToJsonSchema)]`, or use a type \
      json-schema-rs maps (std, chrono, uuid, url, serde_json, jiff, semver, indexmap, ...)";
@@ -72,6 +84,8 @@ enum Arg {
     Type(NodeId),
     /// A const generic.
     Const(u128),
+    /// A lifetime (`'a`, or `'_` for one left out), and whether a function pointer declares it.
+    Lifetime { of_function: bool },
 }
 
 /// Where names are looked up: a scope, the type `Self` names and the generic parameters.
@@ -99,6 +113,44 @@ impl Env {
             .rev()
             .find(|(param, _)| param == name)
             .map(|(_, arg)| *arg)
+    }
+
+    /// Whether `lifetime` (`None` for one left out) is one a function pointer around here
+    /// declares, by itself or through the arguments of an alias.
+    fn is_function_lifetime(&self, lifetime: Option<&syn::Lifetime>) -> bool {
+        let name: String = lifetime.map_or_else(|| LEFT_OUT.to_owned(), lifetime_name);
+        matches!(self.param(&name), Some(Arg::Lifetime { of_function: true }))
+    }
+
+    /// Whether `ty` is written with a lifetime no function pointer declares. As in Rust's rule
+    /// for a lifetime left out of an output, those inside another function pointer do not count.
+    /// The parser's nesting guard bounds the recursion.
+    fn writes_other_lifetime(&self, ty: &Type) -> bool {
+        let other = |lifetime: &syn::Lifetime| !self.is_function_lifetime(Some(lifetime));
+        match ty {
+            Type::Paren(inner) => self.writes_other_lifetime(&inner.elem),
+            Type::Group(inner) => self.writes_other_lifetime(&inner.elem),
+            Type::Slice(slice) => self.writes_other_lifetime(&slice.elem),
+            Type::Array(array) => self.writes_other_lifetime(&array.elem),
+            Type::Ptr(pointer) => self.writes_other_lifetime(&pointer.elem),
+            Type::Reference(reference) => {
+                reference.lifetime.as_ref().is_some_and(other)
+                    || self.writes_other_lifetime(&reference.elem)
+            }
+            Type::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .any(|elem: &Type| self.writes_other_lifetime(elem)),
+            Type::Path(path) => path.path.segments.iter().any(|segment| {
+                matches!(&segment.arguments, PathArguments::AngleBracketed(arguments)
+                if arguments.args.iter().any(|arg: &GenericArgument| match arg {
+                    GenericArgument::Lifetime(lifetime) => other(lifetime),
+                    GenericArgument::Type(ty) => self.writes_other_lifetime(ty),
+                    _ => false,
+                }))
+            }),
+            _ => false,
+        }
     }
 }
 
@@ -145,8 +197,27 @@ fn each_once(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
     diagnostics
 }
 
+/// What the types lowered so far gave.
+#[derive(Default)]
+struct Known {
+    /// The nodes, by type name.
+    nodes: HashMap<String, NodeId>,
+    /// The nodes of the aliases without parameters that lowered without a problem.
+    aliases: HashMap<usize, NodeId>,
+}
+
+/// A type that cannot be named: the place it is written (the address of its syntax, which
+/// outlives the [`Lowerer`]), and the names and arguments of the parameters it may depend on.
+type Unnamed = (*const Type, Vec<(String, String)>);
+
 /// Lowers the file's types into a [`Graph`].
+#[expect(clippy::struct_excessive_bools, reason = "each is a mode of its own")]
 pub(super) struct Lowerer<'f, 'm> {
+    /// Whether the schemas describe what serde writes ([`Contract::Serialize`](crate::Contract)).
+    writes: bool,
+    /// Whether `validator` and `garde` rules are constraints
+    /// ([`ValidationAttributes::Read`](crate::ValidationAttributes)).
+    reads_validation: bool,
     file: &'f SourceFile,
     module_path: &'f str,
     /// `module_path` without `r#`, as `type_name` prints it.
@@ -158,9 +229,14 @@ pub(super) struct Lowerer<'f, 'm> {
     roots: &'m [RootCandidate],
     names: Names<'f>,
     graph: Graph,
-    cache: HashMap<String, NodeId>,
-    /// The nodes of the aliases without parameters that lowered without a problem.
-    aliases: HashMap<usize, NodeId>,
+    known: Known,
+    /// Whether the type being lowered gives only its name (see [`Self::name_only`]).
+    names_only: bool,
+    /// [`Self::known`] of the types that give only a name while a type that gives a schema is
+    /// lowered, and the other way around: a node of the first has no schema.
+    known_apart: Known,
+    /// The types only compiled code can name, numbered as they were met.
+    unnamed: HashMap<Unnamed, usize>,
     /// The aliases of the chains [`Self::expand_chain`] is expanding: a cycle of them then
     /// expands as any other alias does, one level deeper each time, to the nesting limit.
     chaining: HashSet<usize>,
@@ -197,15 +273,19 @@ pub(super) struct Lowerer<'f, 'm> {
 }
 
 impl<'f, 'm> Lowerer<'f, 'm> {
-    /// A lowerer of `file`, whose root is the module `module_path`.
+    /// A lowerer of `file`, whose root is the module `module_path`, for the schemas `settings`
+    /// ask for.
     pub(super) fn new(
         file: &'f SourceFile,
         module_path: &'f str,
         models: &'m Models<'f>,
         dropped: &'m Dropped,
         roots: &'m [RootCandidate],
+        settings: &ReverseCodeGenSettings,
     ) -> Self {
         Self {
+            writes: settings.contract == Some(Contract::Serialize),
+            reads_validation: settings.validation_attributes == Some(ValidationAttributes::Read),
             file,
             module_path,
             type_path: module_path.replace("r#", ""),
@@ -214,8 +294,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             roots,
             names: Names::new(file),
             graph: Graph::default(),
-            cache: HashMap::new(),
-            aliases: HashMap::new(),
+            known: Known::default(),
+            names_only: false,
+            known_apart: Known::default(),
+            unnamed: HashMap::new(),
             chaining: HashSet::new(),
             failed: None,
             hand_written: OnceCell::new(),
@@ -284,7 +366,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     }
 
     /// The root type given as an option, whose spans are not the file's.
-    pub(super) fn lower_option(&mut self, ty: &Type) -> NodeId {
+    pub(super) fn lower_option(&mut self, ty: &'f Type) -> NodeId {
         self.foreign = true;
         let node: NodeId = self.lower_root(ty);
         self.foreign = false;
@@ -320,7 +402,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
 
     /// The node of `type_name`, made with `kind` the first time.
     fn node(&mut self, type_name: String, kind: Kind) -> NodeId {
-        if let Some(&id) = self.cache.get(&type_name) {
+        if let Some(&id) = self.known.nodes.get(&type_name) {
             return id;
         }
         let id: NodeId = self.graph.nodes.len();
@@ -329,8 +411,14 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             reads_absent: false,
             kind,
         });
-        self.cache.insert(type_name, id);
+        self.known.nodes.insert(type_name, id);
         id
+    }
+
+    /// The node of an `Option` of node `inner`.
+    fn option_of(&mut self, inner: NodeId) -> NodeId {
+        let name: String = format!("core::option::Option<{}>", self.name_of(inner));
+        self.node(name, Kind::Optional(inner))
     }
 
     /// The node of a compiled type.
@@ -384,6 +472,76 @@ impl<'f, 'm> Lowerer<'f, 'm> {
 
     /// The node of the written type `ty` in `env`.
     fn lower_type(&mut self, ty: &Type, env: &Env, depth: usize) -> NodeId {
+        let problems: usize = self.diagnostics.len();
+        let node: NodeId = self.lower_within_limits(ty, env, depth);
+        if self.names_only && self.diagnostics.len() > problems {
+            self.diagnostics.truncate(problems);
+            let name: String = self.written_name(ty, env);
+            return self.node(name, Kind::Phantom);
+        }
+        node
+    }
+
+    /// The type name of `ty`, which no schema is read from (a marker, a hasher), so that it may
+    /// be a type without one. It is lowered as any type is, except that a type of the file gives
+    /// its name and not its body, and a type that cannot be lowered gives
+    /// [`written_name`](Self::written_name) and no diagnostic.
+    fn name_only(&mut self, ty: &Type, env: &Env, depth: usize) -> String {
+        let around: bool = std::mem::replace(&mut self.names_only, true);
+        if !around {
+            std::mem::swap(&mut self.known, &mut self.known_apart);
+        }
+        let node: NodeId = self.lower_type(ty, env, depth);
+        if !around {
+            std::mem::swap(&mut self.known, &mut self.known_apart);
+        }
+        self.names_only = around;
+        self.name_of(node).to_owned()
+    }
+
+    /// A name for the type `ty`, which only compiled code can name: its text, after a number of
+    /// its own, which `generic_name` leaves out as it does any path. The same text elsewhere, or
+    /// for other arguments, may be another type, and gets another number. A type or const it does
+    /// not mention is left out: a generic type that holds itself with this type as the argument
+    /// would otherwise give a new one each time, without end.
+    fn written_name(&mut self, ty: &Type, env: &Env) -> String {
+        let text: String = unraw_text(ty);
+        if self.type_names {
+            return text;
+        }
+        let tokens: TokenStream = ty.to_token_stream();
+        let any: bool = holds_macro(tokens.clone());
+        let bound: Vec<(String, String)> = env
+            .params
+            .iter()
+            .map(|(name, arg)| (name.as_str(), *arg))
+            .chain(env.self_node.map(|node: NodeId| ("Self", Arg::Type(node))))
+            .filter(|(name, arg)| {
+                // A `dyn` type may take a lifetime from around it without a mention.
+                any || matches!(arg, Arg::Lifetime { .. }) || mentions(tokens.clone(), name)
+            })
+            .map(|(name, arg)| (name.to_owned(), self.arg_name(arg)))
+            .collect();
+        let next: usize = self.unnamed.len();
+        let number: usize = *self
+            .unnamed
+            .entry((std::ptr::from_ref(ty), bound))
+            .or_insert(next);
+        format!("{number}::{text}")
+    }
+
+    /// `arg` as `type_name` prints it.
+    fn arg_name(&self, arg: Arg) -> String {
+        match arg {
+            Arg::Type(node) => self.name_of(node).to_owned(),
+            Arg::Const(value) => value.to_string(),
+            Arg::Lifetime { of_function: true } => LEFT_OUT.to_owned(),
+            Arg::Lifetime { of_function: false } => String::new(),
+        }
+    }
+
+    /// [`lower_type`](Self::lower_type), its problems reported.
+    fn lower_within_limits(&mut self, ty: &Type, env: &Env, depth: usize) -> NodeId {
         if depth > NESTING_LIMIT {
             return self.report(
                 DiagnosticKind::RecursionLimit,
@@ -422,12 +580,20 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             Type::Group(inner) => self.lower_type(&inner.elem, env, depth + 1),
             Type::Reference(reference) => {
                 let inner: NodeId = self.lower_type(&reference.elem, env, depth + 1);
-                let prefix: &str = if reference.mutability.is_some() {
-                    "&mut "
+                // Only a function pointer's own lifetimes are printed.
+                let lifetime: &str = if self.names_only
+                    && self.is_function_lifetime(reference.lifetime.as_ref(), env)
+                {
+                    "'_ "
                 } else {
-                    "&"
+                    ""
                 };
-                let name: String = format!("{prefix}{}", self.name_of(inner));
+                let mutability: &str = if reference.mutability.is_some() {
+                    "mut "
+                } else {
+                    ""
+                };
+                let name: String = format!("&{lifetime}{mutability}{}", self.name_of(inner));
                 self.node(name, Kind::Wrapper(inner))
             }
             Type::Slice(slice) => {
@@ -447,7 +613,8 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 self.node(name, Kind::FixedArray(inner, len))
             }
             Type::Tuple(tuple) if tuple.elems.is_empty() => self.leaf(LeafVTable::of::<()>()),
-            Type::Tuple(tuple) if tuple.elems.len() > TUPLE_LIMIT => self.report(
+            Type::Tuple(tuple) if tuple.elems.len() > TUPLE_LIMIT && !self.names_only => self
+                .report(
                 DiagnosticKind::UnknownType,
                 ty.span(),
                 format!(
@@ -457,23 +624,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ),
                 Some("split it, or use a struct"),
             ),
-            Type::Tuple(tuple) => {
-                let items: Vec<NodeId> = tuple
-                    .elems
-                    .iter()
-                    .map(|elem: &Type| self.lower_type(elem, env, depth + 1))
-                    .collect();
-                let names: Vec<&str> = items
-                    .iter()
-                    .map(|item: &NodeId| self.name_of(*item))
-                    .collect();
-                let name: String = if names.len() == 1 {
-                    format!("({},)", names[0])
-                } else {
-                    format!("({})", names.join(", "))
-                };
-                self.node(name, Kind::Tuple(items))
-            }
+            Type::Tuple(tuple) => self.lower_tuple(tuple, env, depth),
             Type::Path(path) => self.lower_path(path, env, depth),
             Type::Macro(mac) => self.report(
                 DiagnosticKind::Macro,
@@ -494,6 +645,19 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ),
                 Some(TRAIT_HELP),
             ),
+            Type::Ptr(pointer) if self.names_only => {
+                let inner: NodeId = self.lower_type(&pointer.elem, env, depth + 1);
+                let prefix: &str = match pointer.mutability {
+                    syn::PointerMutability::Mut(_) => "*mut ",
+                    syn::PointerMutability::Const(_) => "*const ",
+                };
+                let name: String = format!("{prefix}{}", self.name_of(inner));
+                self.node(name, Kind::Phantom)
+            }
+            Type::FnPtr(function) if self.names_only && function.variadic.is_none() => {
+                self.name_function(function, env, depth)
+            }
+            Type::Never(_) if self.names_only => self.node("!".to_owned(), Kind::Phantom),
             Type::FnPtr(_) => self.report(
                 DiagnosticKind::TraitDependent,
                 ty.span(),
@@ -507,6 +671,88 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 None,
             ),
         }
+    }
+
+    /// The node of a tuple with elements.
+    fn lower_tuple(&mut self, tuple: &syn::TypeTuple, env: &Env, depth: usize) -> NodeId {
+        let items: Vec<NodeId> = tuple
+            .elems
+            .iter()
+            .map(|elem: &Type| self.lower_type(elem, env, depth + 1))
+            .collect();
+        let names: Vec<&str> = items
+            .iter()
+            .map(|item: &NodeId| self.name_of(*item))
+            .collect();
+        let name: String = if names.len() == 1 {
+            format!("({},)", names[0])
+        } else {
+            format!("({})", names.join(", "))
+        };
+        self.node(name, Kind::Tuple(items))
+    }
+
+    /// [`Env::is_function_lifetime`], where `type_name` prints a lifetime only when it is one.
+    fn is_function_lifetime(&self, lifetime: Option<&syn::Lifetime>, env: &Env) -> bool {
+        (lifetime.is_some() || !self.type_names) && env.is_function_lifetime(lifetime)
+    }
+
+    /// The node of a function pointer that gives only its name.
+    fn name_function(&mut self, function: &syn::TypeFnPtr, env: &Env, depth: usize) -> NodeId {
+        let mut env: Env = env.clone();
+        let declared = function
+            .lifetimes
+            .iter()
+            .flat_map(|bound| &bound.lifetimes)
+            .filter_map(|param| match param {
+                GenericParam::Lifetime(param) => Some(lifetime_name(&param.lifetime)),
+                _ => None,
+            });
+        env.params.extend(
+            declared
+                .chain([LEFT_OUT.to_owned()])
+                .map(|name: String| (name, Arg::Lifetime { of_function: true })),
+        );
+        let inputs: Vec<String> = function
+            .inputs
+            .iter()
+            .map(|input| {
+                let input: NodeId = self.lower_type(&input.ty, &env, depth + 1);
+                self.name_of(input).to_owned()
+            })
+            .collect();
+        let unsafety: &str = if function.unsafety.is_some() {
+            "unsafe "
+        } else {
+            ""
+        };
+        let abi: Option<String> = function.abi.as_ref().map(|abi| {
+            abi.name
+                .as_ref()
+                .map_or_else(|| "C".to_owned(), syn::LitStr::value)
+        });
+        let abi: String = abi
+            .filter(|abi: &String| abi != "Rust")
+            .map_or_else(String::new, |abi: String| format!("extern \"{abi}\" "));
+        let mut name: String = format!("{unsafety}{abi}fn({})", inputs.join(", "));
+        if let syn::ReturnType::Type(_, output) = &function.output {
+            // One left out of the output is the one the inputs have.
+            if function
+                .inputs
+                .iter()
+                .any(|input| env.writes_other_lifetime(&input.ty))
+            {
+                env.params
+                    .push((LEFT_OUT.to_owned(), Arg::Lifetime { of_function: false }));
+            }
+            let output: NodeId = self.lower_type(output, &env, depth + 1);
+            let output: &str = self.name_of(output);
+            if output != "()" {
+                name.push_str(" -> ");
+                name.push_str(output);
+            }
+        }
+        self.node(name, Kind::Phantom)
     }
 
     /// Reports a type whose name is past [`NAME_LIMIT`].
@@ -614,13 +860,69 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ),
                 Some(TRAIT_HELP),
             ),
+            Resolved::Missing(Missing::OtherFile { path, .. }) if self.names_only => {
+                let name: String = [self.type_path.clone(), path.join("::")].join("::");
+                self.name_with_arguments(name, arguments, env, depth)
+            }
             Resolved::Missing(missing) => self.missing(span, segments, missing),
         }
     }
 
+    /// The node of the type `name` with `arguments`, of which nothing but the name is known.
+    fn name_with_arguments(
+        &mut self,
+        mut name: String,
+        arguments: &PathArguments,
+        env: &Env,
+        depth: usize,
+    ) -> NodeId {
+        let mut names: Vec<String> = Vec::new();
+        for arg in type_arguments(arguments) {
+            names.push(match arg {
+                GenericArgument::Type(ty) if !self.is_const(ty, env) => {
+                    let node: NodeId = self.lower_type(ty, env, depth + 1);
+                    self.name_of(node).to_owned()
+                }
+                _ => match self.const_arg(arg, env) {
+                    Some(value) => value.to_string(),
+                    None => return self.placeholder(),
+                },
+            });
+        }
+        if !names.is_empty() {
+            name = format!("{name}<{}>", names.join(", "));
+        }
+        self.node(name, Kind::Phantom)
+    }
+
+    /// Whether the generic argument `ty`, which syn reads as a type, names a constant.
+    fn is_const(&self, ty: &Type, env: &Env) -> bool {
+        let Type::Path(TypePath {
+            qself: None, path, ..
+        }) = ty
+        else {
+            return false;
+        };
+        path.get_ident().is_some_and(|ident: &syn::Ident| {
+            let name: String = unraw(ident);
+            match env.param(&name) {
+                Some(arg) => matches!(arg, Arg::Const(_)),
+                None => {
+                    self.names.const_item(env.scope, &name).is_some()
+                        && matches!(
+                            self.names.resolve(&[&name], false, env.scope),
+                            Resolved::Missing(_)
+                        )
+                }
+            }
+        })
+    }
+
     /// The node `id` where a schema is read, reporting what it kept (see `deferred`).
     fn use_node(&mut self, id: NodeId) -> NodeId {
-        if let Some(diagnostics) = self.deferred.get(&id) {
+        if !self.names_only
+            && let Some(diagnostics) = self.deferred.get(&id)
+        {
             self.diagnostics.extend(diagnostics.iter().cloned());
         }
         id
@@ -642,7 +944,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     Some("import it from where it is declared"),
                 );
             }
-            Missing::OtherFile(module) => format!(
+            Missing::OtherFile { module, .. } => format!(
                 "cannot find `{path}`: the module `{module}` is in another file, and only this \
                  file is read"
             ),
@@ -662,7 +964,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             (Some(import), _) if self.foreign => format!("write `{import}`"),
             (Some(import), _) => format!("add `use {import};`"),
             (None, _) if self.foreign => self.unknown_help(),
-            (None, Missing::OtherFile(_)) => "paste the module's types into this file".to_owned(),
+            (None, Missing::OtherFile { .. }) => {
+                "paste the module's types into this file".to_owned()
+            }
             (None, Missing::Glob(_)) => "paste the type into this file".to_owned(),
             (None, _) => self.unknown_help(),
         };
@@ -738,6 +1042,14 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             Some(Entry::Generic(generic)) => {
                 self.lower_generic(generic, &path[path.len() - 1], arguments, env, span, depth)
             }
+            None if self.names_only => {
+                let name: String = match table::schemaless(path) {
+                    Some(name) => name.to_owned(),
+                    None if self.type_names => path.join("::"),
+                    None => normalized(path).join("::"),
+                };
+                self.name_with_arguments(name, arguments, env, depth)
+            }
             None if is_crate(&path[0]) => self.report(
                 DiagnosticKind::UnknownType,
                 span,
@@ -809,7 +1121,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 let inner: NodeId = self.type_arg(args[0], env, depth);
                 let hasher: String = args
                     .get(1)
-                    .map_or_else(String::new, |hasher| self.hasher_suffix(hasher, env));
+                    .map_or_else(String::new, |hasher| self.hasher_suffix(hasher, env, depth));
                 let name: String = format!("{path}<{}{hasher}>", self.name_of(inner));
                 self.node(name, Kind::Set(inner))
             }
@@ -832,7 +1144,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 self.node(name, Kind::Range(inner, fields))
             }
             Generic::Phantom => {
-                let inner: String = self.arg_text(args[0], env);
+                let inner: String = self.arg_text(args[0], env, depth);
                 self.node(format!("{}<{inner}>", table::phantom_path()), Kind::Phantom)
             }
             Generic::NonZero | Generic::Saturating => {
@@ -857,7 +1169,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 )
             }
             Generic::DateTime => {
-                let zone: String = self.time_zone(args[0], env);
+                let zone: String = self.arg_text(args[0], env, depth);
                 self.node(
                     format!("{}<{zone}>", table::CHRONO_DATE_TIME),
                     Kind::Kernel(crate::reverse_code_gen::kernels::date_time),
@@ -967,7 +1279,11 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             &self.graph.nodes[key].kind,
             Kind::Leaf(table) if table.key_names.is_some()
         );
-        if !is_key && !self.deferred.contains_key(&key) && self.failed != Some(key) {
+        if !is_key
+            && !self.names_only
+            && !self.deferred.contains_key(&key)
+            && self.failed != Some(key)
+        {
             let key_name: String = self.name_of(key).to_owned();
             return self.report(
                 DiagnosticKind::UnknownType,
@@ -981,7 +1297,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
         let hasher: String = args
             .get(2)
-            .map_or_else(String::new, |hasher| self.hasher_suffix(hasher, env));
+            .map_or_else(String::new, |hasher| self.hasher_suffix(hasher, env, depth));
         let name: String = format!(
             "{path}<{}, {}{hasher}>",
             self.name_of(key),
@@ -992,55 +1308,34 @@ impl<'f, 'm> Lowerer<'f, 'm> {
 
     /// `, Hasher` for a hasher argument, empty for std's `RandomState` (the default, which
     /// `type_name` leaves out). Any hasher works: it never needs a schema.
-    fn hasher_suffix(&mut self, hasher: &GenericArgument, env: &Env) -> String {
-        let text: String = self.arg_text(hasher, env);
-        if let GenericArgument::Type(Type::Path(path)) = hasher {
-            let last: Option<&syn::PathSegment> = path.path.segments.last();
-            if path.qself.is_none() && last.is_some_and(|last| last.ident == "RandomState") {
-                return String::new();
-            }
+    fn hasher_suffix(&mut self, hasher: &GenericArgument, env: &Env, depth: usize) -> String {
+        let name: String = self.arg_text(hasher, env, depth);
+        if name == std::any::type_name::<RandomState>() {
+            return String::new();
         }
-        format!(", {text}")
+        format!(", {name}")
     }
 
-    /// The type name of a `chrono::DateTime` time zone (any `TimeZone` works).
-    fn time_zone(&mut self, arg: &GenericArgument, env: &Env) -> String {
-        if let GenericArgument::Type(Type::Path(path)) = arg
-            && let Resolved::Extern(path) = self.names.resolve(
-                &path_segments(&path.path),
-                path.path.leading_colon.is_some(),
-                env.scope,
-            )
-            && path[0] == "chrono"
-            && let Some(zone) = table::chrono_time_zone(&path[path.len() - 1])
-        {
-            return zone.to_owned();
-        }
-        self.arg_text(arg, env)
-    }
-
-    /// The type name of an argument that needs no schema (a hasher, a marker): a bound
-    /// parameter's own name, else the argument as written. Its name must still be one the file
-    /// declares or imports.
-    fn arg_text(&mut self, arg: &GenericArgument, env: &Env) -> String {
-        if let GenericArgument::Type(Type::Path(path)) = arg
+    /// The type name of an argument that needs no schema (a hasher, a marker, a time zone). A
+    /// name alone must still be one the file declares or imports.
+    fn arg_text(&mut self, arg: &GenericArgument, env: &Env, depth: usize) -> String {
+        let GenericArgument::Type(ty) = arg else {
+            return unraw_text(arg);
+        };
+        if !self.names_only
+            && let Type::Path(path) = ty
             && let Some(ident) = path.path.get_ident()
         {
             let name: [String; 1] = [unraw(ident)];
-            match env.param(&name[0]) {
-                Some(Arg::Type(node)) => return self.name_of(node).to_owned(),
-                Some(Arg::Const(_)) => {}
-                None if name[0] == "Self" => {}
-                None => {
-                    if self.names.resolve(&name, false, env.scope)
-                        == Resolved::Missing(Missing::Unknown)
-                    {
-                        self.missing(ident.span(), &name, Missing::Unknown);
-                    }
-                }
+            if name[0] != "Self"
+                && env.param(&name[0]).is_none()
+                && self.names.resolve(&name, false, env.scope)
+                    == Resolved::Missing(Missing::Unknown)
+            {
+                self.missing(ident.span(), &name, Missing::Unknown);
             }
         }
-        token_text(arg)
+        self.name_only(ty, env, depth + 1)
     }
 
     /// The node of a type argument.
@@ -1122,7 +1417,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if let Some(arg) = env.param(name) {
             return match arg {
                 Arg::Const(value) => Some(value),
-                Arg::Type(_) => {
+                Arg::Type(_) | Arg::Lifetime { .. } => {
                     self.report(
                         DiagnosticKind::ConstExpr,
                         span,
@@ -1185,7 +1480,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     ) -> NodeId {
         let item: &'f syn::ItemType = &self.file.aliases[alias].item;
         let scope: ScopeId = self.file.aliases[alias].scope;
-        if let Some(&node) = self.aliases.get(&alias)
+        if let Some(&node) = self.known.aliases.get(&alias)
             && matches!(arguments, PathArguments::None)
         {
             return node;
@@ -1214,7 +1509,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         };
         let node: NodeId = self.lower_type(&item.ty, &alias_env, depth + 1);
         if item.generics.params.is_empty() && self.diagnostics.len() == problems {
-            self.aliases.insert(alias, node);
+            self.known.aliases.insert(alias, node);
         }
         node
     }
@@ -1229,7 +1524,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         let mut chain: Vec<usize> = Vec::new();
         let mut at: usize = alias;
         while let Some(next) = self.plain_alias(at) {
-            if self.aliases.contains_key(&next) || !self.chaining.insert(next) {
+            if self.known.aliases.contains_key(&next) || !self.chaining.insert(next) {
                 break;
             }
             chain.push(next);
@@ -1281,6 +1576,26 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
     }
 
+    /// The lifetime parameters of `generics` whose argument (written in `env`) is a lifetime a
+    /// function pointer declares: it stays one under the parameter's name.
+    fn function_lifetimes(
+        &self,
+        generics: &syn::Generics,
+        arguments: &PathArguments,
+        env: &Env,
+    ) -> Vec<(String, Arg)> {
+        let given: Vec<&syn::Lifetime> = lifetime_arguments(arguments);
+        generics
+            .lifetimes()
+            .enumerate()
+            .filter(|(index, _)| self.is_function_lifetime(given.get(*index).copied(), env))
+            .map(|(_, param)| {
+                let name: String = lifetime_name(&param.lifetime);
+                (name, Arg::Lifetime { of_function: true })
+            })
+            .collect()
+    }
+
     /// Binds `generics` to `arguments` (written in `env`), defaults filled in from `scope`;
     /// also gives the rendered arguments as `type_name` prints them (`None` for no
     /// parameter).
@@ -1303,6 +1618,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             .iter()
             .filter(|param| !matches!(param, GenericParam::Lifetime(_)))
             .collect();
+        let of_function: Vec<(String, Arg)> = self.function_lifetimes(generics, arguments, env);
         let lifetimes: usize = generics.params.len() - params.len();
         if given.len() > params.len() {
             self.report(
@@ -1319,11 +1635,13 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             return None;
         }
         // The parameters bound so far, which a default may name.
+        let first: usize = of_function.len();
         let mut bound: Env = Env {
             scope,
             self_node: None,
-            params: Vec::with_capacity(params.len()),
+            params: of_function,
         };
+        bound.params.reserve(params.len());
         // Whether each argument is the parameter's default (`type_name` leaves trailing ones
         // out).
         let mut defaulted: Vec<bool> = Vec::with_capacity(params.len());
@@ -1343,7 +1661,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                             return None;
                         }
                     };
-                    (unraw(&param.ident), Arg::Type(arg), default == Some(arg))
+                    // By name: a type without a schema gets a node each time it is lowered.
+                    let is_default: bool = default
+                        .is_some_and(|default: NodeId| self.name_of(default) == self.name_of(arg));
+                    (unraw(&param.ident), Arg::Type(arg), is_default)
                 }
                 GenericParam::Const(param) => {
                     let default: Option<u128> = match &param.default {
@@ -1377,10 +1698,11 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             .rposition(|is_default| !is_default)
             .map_or(0, |last| last + 1);
         let mut parts: Vec<String> = vec!["'_".to_owned(); lifetimes];
-        parts.extend(bound.params[..shown].iter().map(|(_, arg)| match arg {
-            Arg::Type(node) => self.name_of(*node).to_owned(),
-            Arg::Const(value) => value.to_string(),
-        }));
+        parts.extend(
+            bound.params[first..first + shown]
+                .iter()
+                .map(|(_, arg)| self.arg_name(*arg)),
+        );
         let rendered: Option<String> =
             (!parts.is_empty()).then(|| format!("<{}>", parts.join(", ")));
         Some((bound.params, rendered))
@@ -1427,9 +1749,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             return node;
         }
         let kept: Vec<SourceDiagnostic> = each_once(self.diagnostics.split_off(mark));
+        let type_name: String = self.name_only(ty, env, depth + 1);
         let id: NodeId = self.graph.nodes.len();
         self.graph.nodes.push(Node {
-            type_name: token_text(ty),
+            type_name,
             reads_absent: false,
             kind: Kind::Phantom,
         });
@@ -1449,7 +1772,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         let file: &'f SourceFile = self.file;
         let source = &file.items[item];
         let ident: &syn::Ident = &source.input.ident;
-        if !source.derives {
+        if !source.derives && !self.names_only {
             return self.not_derived(item, span);
         }
         let Some((params, rendered)) = self.bind_params(
@@ -1470,11 +1793,14 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if let Some(rendered) = &rendered {
             type_name.push_str(rendered);
         }
-        if let Some(&id) = self.cache.get(&type_name) {
+        if let Some(&id) = self.known.nodes.get(&type_name) {
             return id;
         }
         if type_name.len() > NAME_LIMIT {
             return self.name_too_long(span);
+        }
+        if self.names_only {
+            return self.node(type_name, Kind::Phantom);
         }
         let per_instantiation: bool = !params.is_empty();
         self.instantiations += usize::from(per_instantiation);
@@ -1511,9 +1837,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             name: if per_instantiation {
                 derive_support::generic_name(&type_name)
             } else {
-                ident.to_string()
+                unraw(ident)
             },
             resource_id: None,
+            inline: false,
             body: DefBody::Pending,
         });
         self.queue.push_back(Pending {
@@ -1632,7 +1959,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     fn warn_inactive(&mut self, item: usize) {
         let dropped: &'m Dropped = self.dropped;
         for inactive in dropped.get(&item).into_iter().flatten() {
-            if inactive.describes {
+            if inactive.describes || self.reads_validation && inactive.validates {
                 self.warnings.push(self.file.diagnostic(
                     DiagnosticKind::InactiveCfgAttr,
                     inactive.span,
@@ -1703,20 +2030,21 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if cell.get().is_none() {
             self.warn_inactive(item);
             let file: &'f SourceFile = self.file;
-            let model: Option<TypeModel<'f>> = match read_source_model(&file.items[item].input) {
-                Ok(model) => Some(model),
-                Err(errors) => {
-                    for error in errors {
-                        // Every error of the reader has a code; the kind carries it apart from the message.
-                        let text: String = error.to_string();
-                        let (code, message): (u16, &str) =
-                            codes::split(&text).unwrap_or((0, &text));
-                        let kind: DiagnosticKind = DiagnosticKind::Attribute { code };
-                        self.report(kind, error.span(), message.to_owned(), None);
+            let model: Option<TypeModel<'f>> =
+                match read_source_model(&file.items[item].input, self.writes) {
+                    Ok(model) => Some(model),
+                    Err(errors) => {
+                        for error in errors {
+                            // Every error of the reader has a code; the kind carries it apart from the message.
+                            let text: String = error.to_string();
+                            let (code, message): (u16, &str) =
+                                codes::split(&text).unwrap_or((0, &text));
+                            let kind: DiagnosticKind = DiagnosticKind::Attribute { code };
+                            self.report(kind, error.span(), message.to_owned(), None);
+                        }
+                        None
                     }
-                    None
-                }
-            };
+                };
             let _ = cell.set(model);
         }
         cell.get().and_then(Option::as_ref)
@@ -1730,7 +2058,26 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         };
         let env: &Env = &pending.env;
         let at: Span = model.ident.span();
-        let (body, resource_id): (DefBody, Option<String>) = match &model.body {
+        let (body, resource_id): (DefBody, Option<String>) = self.def_body(&model.body, env, at);
+        let def: &mut Def = &mut self.graph.defs[pending.def];
+        def.body = body;
+        def.resource_id = resource_id;
+        if let Some(container) = model.body.container() {
+            def.inline = container.inline;
+            if let Some(rename) = &container.rename {
+                def.name = if pending.env.params.is_empty() {
+                    rename.clone()
+                } else {
+                    derive_support::renamed_generic_name(rename, def.self_id)
+                };
+            }
+        }
+    }
+
+    /// A derived type's body and resource id.
+    #[expect(clippy::too_many_lines, reason = "one arm per body")]
+    fn def_body(&mut self, body: &Body<'_>, env: &Env, at: Span) -> (DefBody, Option<String>) {
+        match body {
             Body::Forwarded(ty) => (DefBody::Forwarded(self.lower_parsed(ty, at, env)), None),
             Body::Newtype(newtype) => self.newtype(newtype, env),
             Body::Object {
@@ -1754,6 +2101,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 container,
                 items,
                 required,
+                omitted,
             } => {
                 let container: LContainer = self.container(container);
                 let id: Option<String> = container.id.clone();
@@ -1766,6 +2114,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                         container,
                         items,
                         required: *required,
+                        omitted: omitted.clone(),
                     },
                     id,
                 )
@@ -1774,6 +2123,15 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 let container: LContainer = self.container(container);
                 let id: Option<String> = container.id.clone();
                 (DefBody::Unit { container }, id)
+            }
+            Body::Repr {
+                container,
+                variants,
+            } => {
+                let container: LContainer = self.container(container);
+                let id: Option<String> = container.id.clone();
+                let values: Vec<i128> = self.discriminants(variants, env);
+                (DefBody::Repr { container, values }, id)
             }
             Body::ValueEnum {
                 container,
@@ -1819,10 +2177,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     id,
                 )
             }
-        };
-        let def: &mut Def = &mut self.graph.defs[pending.def];
-        def.body = body;
-        def.resource_id = resource_id;
+        }
     }
 
     /// A newtype struct's body and resource id.
@@ -1839,6 +2194,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             min_length: newtype.min_length,
             max_length: newtype.max_length,
             pattern: newtype.pattern.clone(),
+            validation: self.validation(newtype.validation.as_ref()),
         };
         let ty: NodeId = self.lower_type(newtype.ty, env, 0);
         let body: DefBody = DefBody::Newtype {
@@ -1906,6 +2262,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if let Some(transform) = &container.transform {
             self.transform_error(transform);
         }
+        let extras: Option<ExtraKeywords> = self.extras(&container.extras);
         LContainer {
             title: container.title.clone(),
             description: match &container.description {
@@ -1917,13 +2274,74 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             },
             comment: container.comment.clone(),
             id: container.id.clone(),
+            flattened_extras: extras.as_ref().and_then(|extras: &ExtraKeywords| {
+                (!extras.extend.is_empty()).then(|| ExtraKeywords {
+                    extend: extras.extend.clone(),
+                    ..ExtraKeywords::default()
+                })
+            }),
+            extras,
+            written_as_other: container.written_as_other,
         }
+    }
+
+    /// The keywords `example` and `extend` add, with a container's `deprecated`, if any.
+    fn extras(&mut self, extras: &ModelExtras) -> Option<ExtraKeywords> {
+        (!extras.is_empty()).then(|| ExtraKeywords {
+            deprecated: extras.deprecated,
+            examples: extras
+                .examples
+                .iter()
+                .map(|tokens: &TokenStream| self.json(tokens, "example"))
+                .collect(),
+            extend: extras
+                .extend
+                .iter()
+                .map(|(key, tokens)| (key.value(), self.json(tokens, "extend")))
+                .collect(),
+        })
+    }
+
+    /// The variants' discriminants: a literal, a literal `const` of the file, or one more than the
+    /// variant before. Any other expression is reported, with the variants that follow from it.
+    fn discriminants(&mut self, variants: &[&Variant], env: &Env) -> Vec<i128> {
+        let mut found: Vec<i128> = Vec::new();
+        let mut next: Option<i128> = Some(0);
+        for variant in variants {
+            let written: Option<&Expr> = variant.discriminant.as_ref().map(|(_, expr)| expr);
+            let known: Option<i128> = written.map_or(next, |expr: &Expr| {
+                discriminant_value(expr, |name: &Ident| {
+                    let item: &ConstItem = self.names.const_item(env.scope, &unraw(name))?;
+                    i128::try_from(item.value?).ok()
+                })
+            });
+            next = known.and_then(|known: i128| known.checked_add(1));
+            if let Some(known) = known {
+                found.push(known);
+                continue;
+            }
+            self.report(
+                DiagnosticKind::Macro,
+                written.map_or_else(|| variant.ident.span(), Spanned::span),
+                format!(
+                    "the discriminant of `{}` follows from a Rust expression, which only compiled \
+                     code can evaluate",
+                    variant.ident
+                ),
+                Some("write the discriminant as a literal, or a `const` of this file set to one that is not negative"),
+            );
+        }
+        found
     }
 
     /// A struct's or struct variant's fields.
     fn object(&mut self, object: &ObjectModel<'_>, env: &Env, at: Span) -> LObject {
         LObject {
             name: object.label.clone(),
+            tag: object
+                .tag
+                .as_ref()
+                .map(|tag: &StructTag| (intern::str(&tag.key.value()), tag.name.value())),
             fields: object
                 .fields
                 .iter()
@@ -1932,10 +2350,60 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             flattens: object
                 .flattens
                 .iter()
-                .map(|flatten| (flatten.field.clone(), self.lower_ref(&flatten.ty, at, env)))
+                .map(|flatten: &FlattenModel<'_>| {
+                    let ty: NodeId = self.lower_ref(&flatten.ty, at, env);
+                    let ty: NodeId = if flatten.omitted {
+                        self.option_of(ty)
+                    } else {
+                        ty
+                    };
+                    (flatten.field.clone(), ty)
+                })
                 .collect(),
             denies: object.denies,
+            written: object
+                .written
+                .iter()
+                .map(|written: &ModelWrittenOnly| match written {
+                    ModelWrittenOnly::Key(key) => (intern::str(&key.value()), WrittenOnly::Key),
+                    ModelWrittenOnly::Unknown => ("", WrittenOnly::Unknown),
+                })
+                .collect(),
         }
+    }
+
+    /// The `validator` and `garde` rules of a field, if the schemas follow them.
+    fn validation(&self, validation: Option<&Validation>) -> Option<LValidation> {
+        let validation: &Validation = validation.filter(|_: &&Validation| self.reads_validation)?;
+        let levels = validation.levels.iter().map(|level: &ModelConstraints| {
+            let patterns: Vec<&'static str> = level
+                .patterns
+                .iter()
+                .map(|pattern: &String| intern::str(pattern))
+                .collect();
+            Constraints {
+                minimum: level.minimum.as_ref().map(number),
+                maximum: level.maximum.as_ref().map(number),
+                exclusive_minimum: level.exclusive_minimum.as_ref().map(number),
+                exclusive_maximum: level.exclusive_maximum.as_ref().map(number),
+                min_length: level.min_length,
+                max_length: level.max_length,
+                min_items: level.min_items,
+                max_items: level.max_items,
+                min_properties: level.min_properties,
+                max_properties: level.max_properties,
+                patterns: intern::slice(&patterns),
+                excluded: level
+                    .excluded
+                    .as_ref()
+                    .map(|pattern: &String| intern::str(pattern)),
+                formats: level.formats,
+            }
+        });
+        Some(LValidation {
+            required: validation.required,
+            levels: levels.collect(),
+        })
     }
 
     /// A named field.
@@ -2007,6 +2475,14 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     DefaultValue::Bool(lit) => LDefault::Bool(lit.value),
                     DefaultValue::Number(literal) => LDefault::Number(number(literal)),
                 }),
+            extras: self.extras(&field.extras),
+            omitted: match field.omitted {
+                ModelOmitted::Never => Omitted::Never,
+                ModelOmitted::Sometimes => Omitted::Sometimes,
+                ModelOmitted::WhenNone => Omitted::WhenNone,
+            },
+            explicit_option: field.explicit_option,
+            validation: self.validation(field.validation.as_ref()),
         }
     }
 
@@ -2052,12 +2528,17 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ty: self.lower_ref(ty, name_span, env),
                 reads_absent: self.reads_absent(reads_absent, env),
             },
-            VariantShape::Tuple { items, required } => LShape::Tuple {
+            VariantShape::Tuple {
+                items,
+                required,
+                omitted,
+            } => LShape::Tuple {
                 items: items
                     .iter()
                     .map(|item: &TypeRef<'_>| self.lower_ref(item, name_span, env))
                     .collect(),
                 required: *required,
+                omitted: omitted.clone(),
             },
             VariantShape::Struct(object) => LShape::Struct(self.object(object, env, name_span)),
         };
@@ -2164,22 +2645,20 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     fn value(&mut self, value: &EnumValue) -> LValue {
         match value {
             EnumValue::Name(lit) => LValue::Name(lit.value()),
-            EnumValue::Json(tokens) => {
-                let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-                let mut at: usize = 0;
-                match json_value(&trees, &mut at, 0) {
-                    Ok(value) if at == trees.len() => LValue::Json(value),
-                    Ok(_) => {
-                        self.value_error(trees[at].span());
-                        LValue::Json(Value::Null)
-                    }
-                    Err(span) => {
-                        self.value_error(span.unwrap_or_else(|| tokens.span()));
-                        LValue::Json(Value::Null)
-                    }
-                }
-            }
+            EnumValue::Json(tokens) => LValue::Json(self.json(tokens, "value")),
         }
+    }
+
+    /// The JSON literal `tokens` of the attribute `key`; `null`, reported, for anything else.
+    fn json(&mut self, tokens: &TokenStream, key: &str) -> Value {
+        let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+        let mut at: usize = 0;
+        match json_value(&trees, &mut at, 0) {
+            Ok(value) if at == trees.len() => return value,
+            Ok(_) => self.value_error(trees[at].span(), key),
+            Err(span) => self.value_error(span.unwrap_or_else(|| tokens.span()), key),
+        }
+        Value::Null
     }
 
     /// Reports a `#[json_schema(transform = expr)]`, whose Rust code rewrites the schema.
@@ -2195,13 +2674,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         );
     }
 
-    /// Reports a `value = ...` that is not a JSON literal.
-    fn value_error(&mut self, span: Span) {
+    /// Reports a value of the attribute `key` that is not a JSON literal.
+    fn value_error(&mut self, span: Span, key: &str) {
         self.report(
             DiagnosticKind::Macro,
             span,
-            "this `value` holds a Rust expression, which only compiled code can evaluate"
-                .to_owned(),
+            format!("this `{key}` holds a Rust expression, which only compiled code can evaluate"),
             Some("write the value as a JSON literal (`\"text\"`, `1`, `true`, `null`, `[..]`, `{..}`)"),
         );
     }
@@ -2225,6 +2703,26 @@ fn type_arguments(arguments: &PathArguments) -> Vec<&GenericArgument> {
             .collect(),
         PathArguments::None | PathArguments::Parenthesized(_) => Vec::new(),
     }
+}
+
+/// The lifetime arguments of a path segment.
+fn lifetime_arguments(arguments: &PathArguments) -> Vec<&syn::Lifetime> {
+    match arguments {
+        PathArguments::AngleBracketed(arguments) => arguments
+            .args
+            .iter()
+            .filter_map(|arg: &GenericArgument| match arg {
+                GenericArgument::Lifetime(lifetime) => Some(lifetime),
+                _ => None,
+            })
+            .collect(),
+        PathArguments::None | PathArguments::Parenthesized(_) => Vec::new(),
+    }
+}
+
+/// The name of `lifetime` in [`Env::params`].
+fn lifetime_name(lifetime: &syn::Lifetime) -> String {
+    format!("'{}", unraw(&lifetime.ident))
 }
 
 /// A path as written, without spaces (`a::b`).
@@ -2251,6 +2749,44 @@ pub(super) fn token_text<T: ToTokens>(tokens: &T) -> String {
         out.push(c);
     }
     out
+}
+
+/// [`token_text`] with every identifier without `r#`, as `type_name` prints it.
+fn unraw_text<T: ToTokens>(tokens: &T) -> String {
+    /// The parser's nesting guard bounds the recursion.
+    fn unraw_all(tokens: TokenStream) -> TokenStream {
+        tokens
+            .into_iter()
+            .map(|token: TokenTree| match token {
+                TokenTree::Ident(ident) => TokenTree::Ident(ident.unraw()),
+                TokenTree::Group(group) => {
+                    TokenTree::Group(Group::new(group.delimiter(), unraw_all(group.stream())))
+                }
+                other => other,
+            })
+            .collect()
+    }
+    token_text(&unraw_all(tokens.to_token_stream()))
+}
+
+/// Whether `tokens` hold the identifier `name`. The parser's nesting guard bounds the recursion.
+fn mentions(tokens: TokenStream, name: &str) -> bool {
+    tokens.into_iter().any(|token: TokenTree| match token {
+        TokenTree::Ident(ident) => unraw(&ident) == name,
+        TokenTree::Group(group) => mentions(group.stream(), name),
+        _ => false,
+    })
+}
+
+/// Whether `tokens` hold a macro call, which may expand to any name. The parser's nesting guard
+/// bounds the recursion.
+fn holds_macro(tokens: TokenStream) -> bool {
+    let mut after_bang: bool = false;
+    tokens.into_iter().any(|token: TokenTree| {
+        let called: bool = after_bang;
+        after_bang = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '!');
+        matches!(token, TokenTree::Group(group) if called || holds_macro(group.stream()))
+    })
 }
 
 /// A literal's text as `concat!` writes it.

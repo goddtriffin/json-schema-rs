@@ -18,3 +18,4 @@ pub mod reader;
 pub mod rename_rule;
 #[cfg(feature = "source")]
 pub mod source;
+mod validation;

@@ -204,6 +204,41 @@ jsonschemars generate rust -o src/generated schema.json
 Wrap a generated type in `json_schema_rs::Validated<T>` where a framework deserializes for you
 (`axum::Json<Validated<Pet>>`): deserializing it checks the whole schema.
 
+Generated types can change a value before they validate it, as [`validate_mut`](#validate-an-instance)
+does: `coerce_types`, `remove_additional` and `apply_defaults`, off by default
+(`--cgs-coerce-types scalars`, `--cgs-remove-additional disallowed`, `--cgs-apply-defaults`):
+
+```rust
+use json_schema_rs_macro::json_schema_to_rust;
+
+json_schema_to_rust!(
+    r#"{
+        "type": "object",
+        "properties": {
+            "page": { "type": "integer", "minimum": 1 },
+            "sort": { "type": "string", "default": "name" }
+        },
+        "additionalProperties": false
+    }"#,
+    coerce_types = Scalars,
+    remove_additional = Disallowed,
+    apply_defaults = true
+);
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use schema_0::Root;
+
+    let query: Root = Root::try_from(serde_json::json!({"page": "2", "utm": "x"}))?;
+    assert_eq!(serde_json::json!({"page": 2, "sort": "name"}), serde_json::to_value(&query)?);
+    Ok(())
+}
+```
+
+Read with `TryFrom<serde_json::Value>` or `Validated<T>` to get the changes. A plain `serde_json::from_str` or
+`from_value` never changes a value: it checks only what it checks without these settings. `validate(&self)`
+checks the value as it is. A root that is a type alias (`pub type Root = Option<RootInner>`) has no `TryFrom`, so
+no changes ([details](DESIGN.md#changing-what-a-generated-type-reads)).
+
 ### OpenAPI input
 
 An OpenAPI 3.0, 3.1 or 3.2 document can be the input for validation and codegen. Set
@@ -289,11 +324,148 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 It prints a 2020-12 schema that follows the serde attributes: `hostName` with its doc comment as
 `description`, `port` with `minimum` 1 and `maximum` 65535, and only `hostName` and `port` required.
-It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them.
+It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them,
+and the setting [`additional_properties`](#reject-unknown-keys) does so for every type.
+It describes what serde reads; the setting [`contract`](#describe-what-serde-writes) switches to what serde
+writes, and [`validation_attributes`](#read-validator-and-garde-attributes) adds the rules of the `validator` and
+`garde` crates.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft (draft 0 to 2020-12) or OpenAPI.
 Transforms post-process the output, as schemars' do: `settings.transforms.push(Box::new(RemoveRefSiblings))`
 rewrites the whole document, `#[json_schema(transform = add_x)]` one type or field. The built-ins are in
 `json_schema_rs::transform`.
+
+`#[json_schema(...)]` adds what serde does not know:
+
+| Attribute | On | Effect |
+|---|---|---|
+| `example = 3` | type, field | An entry of `examples`; repeat it for more |
+| `extend("x-unit" = "cm", "x-min" = 0)` | type, field | Writes the keywords, replacing ones the schema has. Put all in one list: a second `extend` is an error. Not checked. `$id` is an error: use `id = "..."` |
+| `deprecated` | type, field | `deprecated: true`. Rust's `#[deprecated]` does the same; `deprecated = false` leaves it out |
+| `rename = "T"` | type | The type's name in `$defs` |
+| `inline` | type | Written in place at each use, with no definition |
+| `repr` | enum | The integers of a `#[repr(u8)]` enum that derives `serde_repr`'s traits |
+| `crate = "path"` | type | The path of this library |
+
+```rust
+#[derive(ToJsonSchema)]
+#[json_schema(example = 3, extend("x-unit" = "cm"))]
+struct Length(u8);
+```
+
+`ReverseCodeGenSettings::inline_subschemas` inlines every type, and `untagged_enum_variant_titles` gives each
+branch of an untagged enum its variant's name as `title`.
+
+#### Describe what serde writes
+
+`contract: Some(Contract::Serialize)` describes the JSON `Serialize` writes, for an API's responses for example.
+The default, `Contract::Deserialize`, describes what `Deserialize` reads. A type needs no change for either:
+
+```rust
+use json_schema_rs::{Contract, ReverseCodeGenSettings, SchemaGenerator};
+
+let settings = ReverseCodeGenSettings::builder()
+    .contract(Contract::Serialize)
+    .build();
+let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
+```
+
+| | `Deserialize` | `Serialize` |
+|---|---|---|
+| Names | `rename(deserialize = ..)` and every `alias` | `rename(serialize = ..)` |
+| Left out | `skip`, `skip_deserializing` | `skip`, `skip_serializing` |
+| Optional | An `Option`, or a field with a `default` | Only a field with `skip_serializing_if` |
+| Another type's JSON | `from`, `try_from` | `into` |
+
+- A field with `deserialize_with` or `serialize_with` has its type's schema in both. Say what the function reads or
+  writes with `#[json_schema(with = "Type")]`; `#[json_schema(...)]` applies in both contracts.
+- `skip_serializing_if = "Option::is_none"` also drops `null` from the field's schema, as it is never written.
+- An `f32` or `f64` is a `number`, but serde_json writes NaN and infinities as `null`.
+- A hand-written `ToJsonSchema` gives the same schema in both, unless it implements `json_schema_with` and passes
+  its generator on.
+- The derive needs `ToJsonSchema` on the `into` type, and on the type of a `skip_deserializing` field.
+
+#### Read `validator` and `garde` attributes
+
+`validation_attributes: Some(ValidationAttributes::Read)` turns `#[validate(...)]` and `#[garde(...)]` rules into
+constraints. It is off by default: serde does not run those rules, so it reads values they reject.
+
+```rust
+use json_schema_rs::{ReverseCodeGenSettings, SchemaGenerator, ValidationAttributes};
+
+#[derive(ToJsonSchema)]
+struct Signup {
+    #[validate(length(min = 1), email)]
+    email: String, // {"type": "string", "minLength": 1, "format": "email"}
+}
+
+let settings = ReverseCodeGenSettings::builder()
+    .validation_attributes(ValidationAttributes::Read)
+    .build();
+let schema = SchemaGenerator::new(settings).into_root_schema_for::<Signup>();
+```
+
+| `validator` | `garde` | Schema |
+|---|---|---|
+| `length` | `length(chars)` | `minLength`, `maxLength` |
+| | `length`, `length(bytes)`, `length(utf16)` | The same, looser: a character is up to 4 bytes or 2 UTF-16 units, so `min` is divided by that |
+| | `length(graphemes)` | `minLength` only |
+| `length` on a list or set | `length` | `minItems`, `maxItems` |
+| `length` on a map | `length` | `minProperties`, `maxProperties` |
+| `range` | `range` | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
+| `email` | `email` | `format: "email"` |
+| `ip`, `ip(v4)`, `ip(v6)` | `ip`, `ipv4`, `ipv6` | `format: "ipv4"`, `"ipv6"`, or `anyOf` the two |
+| `contains` | `contains`, `prefix`, `suffix` | `pattern` |
+| `does_not_contain` | | `not` with a `pattern` (nothing in drafts 0 to 2, whose `disallow` names only types) |
+| `non_control_character` | `ascii` | `pattern` |
+| | `pattern("literal")` | `pattern`, when it means the same in ECMA-262 (no `\d`, `\w`, `\s`, `\b`, `\p`, flags) |
+| `required` | `required` | The `Option` is required |
+| | `inner(...)` | The same rules on the items |
+
+- Nothing is written for any other rule (`url`, `credit_card`, `custom`, `regex`, `if`, `schema`, ...), for a bound or
+  pattern that is not a literal, or for a field type the derive does not know by name, a type alias included.
+- The schema accepts every value the crate accepts, but not the reverse. There are two exceptions. Where a validator
+  checks `format`, `email` rejects addresses both crates accept, such as `a..b@example.com` or `a@é.com`. And a struct's
+  rules apply wherever it is used, also in a field without `nested` or `dive`, which the crates do not look into.
+- An `Option` without `required` is described as without the setting: optional, and not `null`.
+- `#[json_schema(...)]` wins over a rule for the same keyword, `required = false` included. Rules of both crates on
+  one field all apply.
+- The derive owns the attribute names `validate` and `garde`, as schemars' does: your own attribute macro of either name
+  is ambiguous on a type that derives `ToJsonSchema`, a compile error, unless written by its path
+  (`#[my_macros::validate]`).
+- A flattened field, the fields of a tuple struct with several and those of a tuple variant get no constraints.
+
+#### Reject unknown keys
+
+`additional_properties: Some(AdditionalProperties::Deny)` closes the object of every derived struct and
+struct variant, as if each type had `#[serde(deny_unknown_fields)]`:
+
+```rust
+use json_schema_rs::{AdditionalProperties, ReverseCodeGenSettings, SchemaGenerator};
+
+let settings = ReverseCodeGenSettings::builder()
+    .additional_properties(AdditionalProperties::Deny)
+    .build();
+let schema = SchemaGenerator::new(settings).into_root_schema_for::<Config>();
+```
+
+- The schema accepts everything serde writes for the type. The exception is a type written in another shape
+  than it is read (`into`, `from` without `into`, `serialize_with`): the default contract describes what serde reads,
+  also where such a type is a variant of an untagged enum or a flattened `Option`. A key serde writes but does
+  not read (a `skip_deserializing` field) is accepted with any value.
+- A struct with `#[serde(flatten)]` is closed once, over its own keys and those of its parts.
+- Maps stay open. So does an object that flattens a map, a type with a hand-written `ToJsonSchema`, or a type
+  that does not say which keys it writes: `#[serde(into = "...")]`, or an enum with a variant serde writes but
+  does not read, or writes under another name. Under `Contract::Serialize` the last two are closed.
+- A unit variant of an internally tagged enum stays open, as with `deny_unknown_fields`.
+- The setting leaves a hand-written `ToJsonSchema` as it is. To keep one derived type open, write
+  `#[json_schema(extend("additionalProperties" = true))]` on it. An `extend` that replaces the keys
+  (`properties`, `allOf`, `$ref`, ...) leaves the type open too.
+- A `#[json_schema(transform = ...)]` sees and edits the closed schema, as with `deny_unknown_fields`.
+- OpenAPI 3.0 and drafts 0 to 3 cannot name the keys of one enum variant only. A struct that flattens an
+  internally tagged or untagged enum accepts the keys of every variant there. So does one that flattens an
+  externally tagged enum with a variant that has an `alias` or is itself `untagged`.
+- On drafts 4 to 7, a type with its own `id` that flattens an enum stays open where another type refers to it. So
+  does a type that flattens an enum and is defined inside the resource of that `id`.
 
 ### Generate a schema from Rust source
 
@@ -334,7 +506,8 @@ is an error at its line and column, if the root type reaches it:
 | A hand-written `impl ToJsonSchema` | Derive it |
 | A type from another file or crate | Put the type in the file |
 | A type a macro writes, `include_str!` and `env!` in attributes | Write it out |
-| A variant's `#[json_schema(value = ...)]` holding a Rust expression | A JSON literal |
+| `value`, `example` or `extend` in `#[json_schema(...)]` holding a Rust expression | A JSON literal |
+| A computed discriminant of a `#[json_schema(repr)]` enum (`A = BASE + 1`) | A literal (`7`, `-7`, `b'a'`), or a `const` set to one that is not negative |
 | Associated types (`T::Item`), `dyn`, `impl Trait`, function pointers | Name the concrete type |
 | A computed array length or const argument (`[u8; N * 2]`) | A literal, or a `const` set to a literal |
 | A generic root without arguments (`Page<T>`) | `type Root = Page<User>;`, or pass the root as `Page<User>` |
@@ -363,8 +536,9 @@ jsonschemars lint schema.json --allow unknown-keyword --allow unreachable-defini
 `generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
 compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
 parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
-`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`, `--rcgs-transform`). What
-[only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
+`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`,
+`--rcgs-untagged-enum-variant-titles`, `--rcgs-additional-properties`, `--rcgs-contract`,
+`--rcgs-validation-attributes`, `--rcgs-transform`). What [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
 way rustc shows one:
 
 ```text
@@ -399,7 +573,7 @@ Rust, every error type implements
 and [`json_schema_rs::diagnostics::ALL`](https://docs.rs/json-schema-rs/latest/json_schema_rs/diagnostics/constant.ALL.html)
 lists the registry.
 
-Two opt-in leniencies read schemas other generators accept, on every front end (library
+Three opt-in leniencies read schemas other generators accept, on every front end (library
 `JsonSchemaSettings`, CLI `--jss-*`, the `json_schema_to_rust!` setting, Settings in the validator and codegen
 playgrounds):
 
@@ -407,8 +581,11 @@ playgrounds):
 |---|---|---|
 | `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<`, `>`, `[` or `]` (`#/$defs/Line Item`) as if percent-encoded; `bundle` and `canonicalize` write it encoded |
 | `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}` |
+| `lenient_draft3_keywords` | `--jss-lenient-draft3-keywords` | in draft 3, the draft 4 keywords it does not define (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`, `definitions`) as draft 4 does |
 
-Without them such a schema is an error that names the setting. A `$ref` spelled another non-standard way
+Without the first two such a schema is an error that names the setting. Without the third the keywords are
+ignored, as every draft ignores a keyword it does not define; `lint` reports them, and a `$ref` into
+`#/definitions/...` resolves either way. A `$ref` spelled another non-standard way
 (`#definitions/x`, `a.json#/`, `#/a//b`) is always an error, with "did you mean …?" and the standard
 spelling.
 
@@ -466,7 +643,7 @@ Selected results against the Rust libraries in the benchmark, on 13 real and gen
 | Validate (valid), in-process | Lowest peak heap on all 13 fixtures (0.00 KiB on 12). jsonschema-macros wins 12 of 13. The jsonschema runtime is faster than ours on 11 of 13 (`small/config`: 156.1 ns vs 170.4 ns); on `generated/wide-object` no tool wins, and ours has the lowest median (190.2 µs). |
 | Schema compile, in-process | jsonschema-valid wins 11 of 13. On `medium/package-json`, which jsonschema-valid cannot load, ours (15.91 ms) and jsonschema (17.25 ms) are within noise. |
 | Codegen, in-process | schemafy wins 7 of 12. Ours is the only codegen that passes all 13 fixtures. Its output is under 0.1× to 1.9× the schema's pretty-printed lines (*Generated code*). |
-| Generated types, in-process | Measured for ours only: no other codegen in the benchmark generates types that check the whole schema. `TryFrom<serde_json::Value>` validates the instance and builds the typed value in 1.7× to 6.5× the time of our validator alone (median 3.3×); `small/config`: 512.0 ns. `serde_json::from_str` into the types, which checks shape, constrained newtypes and union variants only: 385.6 ns (it parses the text; `TryFrom` starts from a `Value`). |
+| Generated types, in-process | Measured for ours only: no other codegen in the benchmark generates types that check the whole schema. `TryFrom<serde_json::Value>` validates the instance and builds the typed value in 1.7× to 6.5× the time of our validator alone (median 3.3×); `small/config`: 512.0 ns. `serde_json::from_str` into the types, which checks only shape, constrained newtypes and union variants (below a `$dynamicRef` leniently: an outer resource may allow more): 385.6 ns (it parses the text; `TryFrom` starts from a `Value`). |
 | Schema generation, in-process | schemars is faster on all 11 fixtures and has lower peak heap on 5 of 11. |
 | CLI | Validate: fastest on 11 of 13 fixtures for valid instances and 12 of 13 for invalid ones; lowest peak RSS on 6 of 13 for valid and for invalid instances (boon 6, fastjsonschema 1). Codegen: faster than typify on 9 of the 10 fixtures it passes, with lower peak RSS on all 10. Startup, from the validate (valid) table: 1.6 ms (jsonschema-cli 1.9 ms, boon 4.2 ms). |
 
