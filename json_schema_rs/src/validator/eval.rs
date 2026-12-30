@@ -343,6 +343,12 @@ impl UnionChoices {
         self.entries.truncate(kept);
     }
 
+    /// How many choices are recorded.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// The choice recorded for `key`.
     pub(crate) fn get(&self, key: (usize, usize)) -> Option<UnionChoice> {
         self.entries
@@ -848,21 +854,16 @@ fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
 /// smaller side's entries in the larger one is cheaper.
 const MERGE_RATIO: usize = 4;
 
+/// The longest string and array a member's schema may read before the walk that checks
+/// `required` too has found every required name (see [`Node::bounded`]).
+const SHORT: usize = 64;
+
 /// Whether the object (its keys in sorted order) has every one of the sorted, distinct `names`:
-/// one walk over both.
+/// one walk over both. It only asks whether a key is the name, which the lengths mostly decide:
+/// ordering them, to stop at the first key past a missing name, costs more per key.
 fn contains_all_names<I: Instance>(object: &I::Object, names: &[Box<str>]) -> bool {
     let mut keys = object.iter().map(|(key, _)| key);
-    'names: for name in names {
-        for key in keys.by_ref() {
-            match key.cmp(name) {
-                Ordering::Less => {}
-                Ordering::Equal => continue 'names,
-                Ordering::Greater => return false,
-            }
-        }
-        return false;
-    }
-    true
+    names.iter().all(|name| keys.any(|key| key == &**name))
 }
 
 /// Records, in the collect and trace modes, the error `$kind` of the keyword `$keyword`
@@ -1169,7 +1170,14 @@ impl CompiledSchema {
             instance,
             location: &Location::ROOT,
         };
-        self.keyword::<Verdict, _>(keyword, at, &mut self.context(), None)
+        let cx: &mut Context = &mut self.context();
+        // The walk that a list marked `Required::in_walk` leaves its check to is not asked here.
+        if let (Keyword::Required(required), InstanceRef::Object(object)) =
+            (keyword, instance.view())
+        {
+            return self.required_names::<Verdict, _>(required, object, at, cx);
+        }
+        self.keyword::<Verdict, _>(keyword, at, cx, None)
     }
 
     /// A fresh evaluation state. Its depth starts `max_depth` levels below the guard, so a lower
@@ -1532,7 +1540,7 @@ impl CompiledSchema {
         // A leaf that passes is valid in the verdict and collect modes (it records nothing); one
         // that fails is evaluated again below in collect mode, which builds its errors. The
         // trace records every keyword that passes, so it evaluates each.
-        if node.leaf && !M::TRACE {
+        if node.is_leaf() && !M::TRACE {
             if self.leaf_valid(&node.keywords, instance, cx) {
                 return true;
             }
@@ -1670,13 +1678,79 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf_levels != 0
-            && cx.guard.is_none()
-            && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
-            .then(|| match node.only_type {
-                Some((types, integer_semantics)) => types.matches(instance, integer_semantics),
-                None => self.leaf_valid(&node.keywords, instance, cx),
-            })
+        if node.leaf_levels == 0
+            || cx.guard.is_some()
+            || cx.depth + usize::from(node.leaf_levels) > DEPTH_LIMIT
+        {
+            return None;
+        }
+        match node.only_type {
+            Some(_) if node.chooses && cx.choices.is_some() => None,
+            Some((types, integer_semantics)) => Some(types.matches(instance, integer_semantics)),
+            None => Some(self.leaf_valid(&node.keywords, instance, cx)),
+        }
+    }
+
+    /// [`CompiledSchema::leaf_verdict`] for a branch of a union, which most instances fail: also
+    /// decides a node whose leading `type` rejects `instance`.
+    #[inline]
+    fn branch_verdict<M: Mode, I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        cx: &Context,
+    ) -> Option<bool> {
+        if M::TRACE || cx.guard.is_some() {
+            return None;
+        }
+        let node: &Node = self.node(id);
+        if node.leaf_levels != 0 {
+            return self.leaf_verdict::<M, _>(id, instance, cx);
+        }
+        match node.keywords.first() {
+            Some(Keyword::Type {
+                types,
+                integer_semantics,
+            }) if cx.depth < DEPTH_LIMIT && !types.matches(instance, *integer_semantics) => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// Tries the branches of an `anyOf` or `oneOf` (`keyword`) in turn until `most` of them
+    /// passed, when no annotations are wanted: how many passed, and the first that did.
+    #[inline(never)]
+    fn passing_branches<M: Mode, I: Instance>(
+        &self,
+        keyword: Kw,
+        nodes: &[NodeId],
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        most: usize,
+    ) -> (usize, usize) {
+        let mut passed: usize = 0;
+        let mut first: usize = 0;
+        for (i, node) in nodes.iter().enumerate() {
+            let valid: bool = if let Some(valid) =
+                self.branch_verdict::<M, _>(*node, at.instance, cx)
+            {
+                valid
+            } else {
+                let branch: Location<'_> = at.location.in_place(Via::Index(keyword, index_u32(i)));
+                self.eval::<M, _>(*node, at.instance, &branch, cx, None)
+            };
+            if valid {
+                if passed == 0 {
+                    first = i;
+                }
+                passed += 1;
+                if passed == most {
+                    break;
+                }
+            }
+        }
+        (passed, first)
     }
 
     /// [`CompiledSchema::leaf_verdict`] on each of `instances`: whether all of them pass, when
@@ -1692,19 +1766,105 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf_levels != 0
-            && cx.guard.is_none()
-            && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
-            .then(|| self.leaf_valid_all(&node.keywords, instances, cx))
+        if node.leaf_levels == 0
+            || cx.guard.is_some()
+            || cx.depth + usize::from(node.leaf_levels) > DEPTH_LIMIT
+        {
+            return None;
+        }
+        if node.chooses && cx.choices.is_some() {
+            return None;
+        }
+        Some(self.leaf_items(node, instances, cx))
     }
 
-    /// Whether `instance` passes every keyword of a leaf node (see [`Node::leaf`]): the same
+    /// Whether every one of `items` passes the leaf `node`.
+    #[inline]
+    fn leaf_items<I: Instance>(&self, node: &Node, items: &[I], cx: &Context) -> bool {
+        match node.only_type {
+            Some((types, integer_semantics)) => items
+                .iter()
+                .all(|item| types.matches_in_loop(item, integer_semantics)),
+            None => self.leaf_valid_all(&node.keywords, items, cx),
+        }
+    }
+
+    /// Whether `instance` passes every keyword of a leaf node (see [`Node::is_leaf`]): the same
     /// verdicts as [`CompiledSchema::keyword`], without its dispatch or error reporting.
     #[inline(never)]
     fn leaf_valid<I: Instance>(&self, keywords: &[Keyword], instance: &I, cx: &Context) -> bool {
-        keywords
-            .iter()
-            .all(|keyword| self.leaf_keyword(keyword, std::iter::once(instance), cx))
+        keywords.iter().all(|keyword| match keyword {
+            Keyword::Type {
+                types,
+                integer_semantics,
+            } => types.matches(instance, *integer_semantics),
+            Keyword::Enum(id) => self.enum_list(*id).contains(instance),
+            Keyword::MinLength(_) | Keyword::MaxLength(_) => {
+                self.leaf_valid_length(keyword, instance, cx)
+            }
+            Keyword::Pattern(_) => self.leaf_valid_pattern(keyword, instance, cx),
+            Keyword::MinItems(_) | Keyword::MaxItems(_) | Keyword::Items { .. } => {
+                self.leaf_valid_all_arrays(keyword, std::slice::from_ref(instance), cx)
+            }
+            Keyword::Ref { .. } | Keyword::AnyOf(_) | Keyword::OneOf(_) => {
+                self.leaf_valid_applied(keyword, instance, cx)
+            }
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        })
+    }
+
+    /// [`CompiledSchema::leaf_keyword`] on one instance, for the keywords whose check is long.
+    /// Out of line: inlined, the compiler converts the instance's number ahead of the loop over
+    /// the keywords, for every leaf.
+    #[inline(never)]
+    fn leaf_valid_rare<I: Instance>(&self, keyword: &Keyword, instance: &I, cx: &Context) -> bool {
+        self.leaf_keyword(keyword, std::iter::once(instance), cx)
+    }
+
+    /// [`CompiledSchema::leaf_valid_rare`] for the length keywords.
+    #[inline(never)]
+    fn leaf_valid_length<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::MinLength(_) | Keyword::MaxLength(_) => {
+                self.leaf_keyword(keyword, std::iter::once(instance), cx)
+            }
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        }
+    }
+
+    /// [`CompiledSchema::leaf_valid_rare`] for `pattern`.
+    #[inline(never)]
+    fn leaf_valid_pattern<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::Pattern(_) => self.leaf_keyword(keyword, std::iter::once(instance), cx),
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        }
+    }
+
+    /// [`CompiledSchema::leaf_valid_rare`] for the keywords that apply another node in place.
+    #[inline(never)]
+    fn leaf_valid_applied<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::Ref { .. } | Keyword::AnyOf(_) | Keyword::OneOf(_) => {
+                self.leaf_keyword(keyword, std::iter::once(instance), cx)
+            }
+            _ => self.leaf_valid_rare(keyword, instance, cx),
+        }
     }
 
     /// Whether every one of `instances` passes every keyword of a leaf node: [`leaf_valid`] on
@@ -1720,13 +1880,55 @@ impl CompiledSchema {
         instances: &[I],
         cx: &Context,
     ) -> bool {
-        keywords
-            .iter()
-            .all(|keyword| self.leaf_keyword(keyword, instances.iter(), cx))
+        keywords.iter().all(|keyword| match keyword {
+            Keyword::Type {
+                types,
+                integer_semantics,
+            } => instances
+                .iter()
+                .all(|instance| types.matches_in_loop(instance, *integer_semantics)),
+            Keyword::MinItems(_) | Keyword::MaxItems(_) | Keyword::Items { .. } => {
+                self.leaf_valid_all_arrays(keyword, instances, cx)
+            }
+            _ => self.leaf_valid_all_rare(keyword, instances, cx),
+        })
+    }
+
+    /// [`CompiledSchema::leaf_keyword`] on `instances`, for the keywords whose check is long. Out
+    /// of line as [`CompiledSchema::leaf_valid_rare`] is.
+    #[inline(never)]
+    fn leaf_valid_all_rare<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instances: &[I],
+        cx: &Context,
+    ) -> bool {
+        self.leaf_keyword(keyword, instances.iter(), cx)
+    }
+
+    /// [`CompiledSchema::leaf_valid_all_rare`] for the keywords of an array.
+    #[inline(never)]
+    fn leaf_valid_all_arrays<I: Instance>(
+        &self,
+        keyword: &Keyword,
+        instances: &[I],
+        cx: &Context,
+    ) -> bool {
+        match keyword {
+            Keyword::MinItems(_) | Keyword::MaxItems(_) | Keyword::Items { .. } => {
+                self.leaf_keyword(keyword, instances.iter(), cx)
+            }
+            _ => self.leaf_valid_all_rare(keyword, instances, cx),
+        }
     }
 
     /// Whether each of `instances` passes `keyword`, one of a leaf node's.
-    #[inline]
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "each caller has matched the keyword, so only its arm is left of the copy"
+    )]
+    #[expect(clippy::too_many_lines, reason = "one arm per leaf keyword")]
     fn leaf_keyword<'v, I: Instance + 'v>(
         &self,
         keyword: &Keyword,
@@ -1782,7 +1984,7 @@ impl CompiledSchema {
             Keyword::Pattern(id) => {
                 let pattern: &Pattern = self.pattern(*id);
                 // A pattern that may exceed the memory limit never sits in a leaf (see
-                // `Node::leaf`), so `None` does not occur here.
+                // `Node::is_leaf`), so `None` does not occur here.
                 instances.all(|instance| match instance.view() {
                     InstanceRef::String(s) => pattern.is_match(s) == Some(true),
                     _ => true,
@@ -1797,8 +1999,32 @@ impl CompiledSchema {
                 instances.all(|instance| format.check(instance))
             }
             Keyword::Custom(id) => self.custom_leaf(*id, instances),
-            // Only in an array leaf (see `Node::leaf_levels`), whose `items` schema is a plain
-            // leaf: this nests one level at most.
+            // Only in a reference leaf (see `Node::leaf_levels`), whose target has no reference:
+            // this nests one level at most.
+            Keyword::Ref { target, .. } => {
+                let target: &Node = self.node(*target);
+                match target.only_type {
+                    Some((types, integer_semantics)) => {
+                        instances.all(|instance| types.matches(instance, integer_semantics))
+                    }
+                    None => {
+                        instances.all(|instance| self.leaf_valid(&target.keywords, instance, cx))
+                    }
+                }
+            }
+            // Only in a union leaf, whose branches are plain leaves told apart by the string
+            // itself: only the picked one can pass, and it does when the string is all it asserts.
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => {
+                instances.all(|instance| match Self::pick(union, instance) {
+                    Pick::Branch(i) => {
+                        let keywords: &[Keyword] = &self.node(union.nodes[i]).keywords;
+                        keywords.len() == 1 || self.leaf_valid(keywords, instance, cx)
+                    }
+                    Pick::NoBranch | Pick::Undecided => false,
+                })
+            }
+            // Only in an array leaf, whose `items` schema is a plain leaf or a reference to one:
+            // this nests one level at most.
             Keyword::MinItems(min_items) => instances.all(|instance| match instance.view() {
                 InstanceRef::Array(items) => items.len() as u64 >= *min_items,
                 _ => true,
@@ -1808,11 +2034,11 @@ impl CompiledSchema {
                 _ => true,
             }),
             Keyword::Items { node, .. } => {
-                let keywords: &[Keyword] = &self.node(*node).keywords;
+                let node: &Node = self.node(*node);
                 instances.all(|instance| match instance.view() {
                     InstanceRef::Array(items) => {
                         Self::count(items.len() as u64, cx);
-                        self.leaf_valid_all(keywords, items, cx)
+                        self.leaf_items(node, items, cx)
                     }
                     _ => true,
                 })
@@ -2999,16 +3225,19 @@ impl CompiledSchema {
         }
     }
 
-    /// Whether the walk of [`Keyword::ClosedProperties`] checks the `required` list marked
-    /// [`Required::in_walk`]. It counts the required members it meets, so no name may repeat. The
-    /// trace records each keyword on its own. The limited mode may be done after a missing name,
-    /// and a member's evaluation is refused at the depth limit, so both check the names first.
+    /// Whether the walk of [`Keyword::Properties`] or [`Keyword::ClosedProperties`] checks the
+    /// `required` list marked [`Required::in_walk`]. It counts the required members it meets, so no
+    /// name may repeat. The trace records each keyword on its own. The limited mode may be done
+    /// after a missing name, so it checks the names first. So does an object so near the depth
+    /// limit that a member decided before a name is found missing may not fit below it: a bounded
+    /// member (see [`Node::bounded`]) is a leaf, which takes up to
+    /// [`MOST_LEAF_LEVELS`](super::compiled::MOST_LEAF_LEVELS).
     #[inline]
     fn required_in_walk<M: Mode, I: Instance>(cx: &Context) -> bool {
         !M::TRACE
             && !M::LIMITED
             && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
-            && cx.depth < DEPTH_LIMIT
+            && cx.depth + super::compiled::MOST_LEAF_LEVELS <= DEPTH_LIMIT
     }
 
     /// `required`: decided against the object's sorted keys in one pass when the maps are
@@ -3027,7 +3256,7 @@ impl CompiledSchema {
         self.required_names::<M, _>(required, object, at, cx)
     }
 
-    /// [`CompiledSchema::required`] apart from the closed-object walk.
+    /// [`CompiledSchema::required`] apart from the walk over the members.
     fn required_names<M: Mode, I: Instance>(
         &self,
         required: &Required,
@@ -3063,15 +3292,99 @@ impl CompiledSchema {
             ))
     }
 
+    /// [`Keyword::Properties`]. When the table carries the node's `required` list, the walk
+    /// checks that too, with the errors and the verdict the two keywords give in turn.
     fn properties<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
-        mut evaluated: Option<&mut Evaluated>,
+        evaluated: Option<&mut Evaluated>,
     ) -> bool {
+        let required: Option<&Required> = table
+            .required()
+            .filter(|_| Self::required_in_walk::<M, I>(cx));
+        let errors: usize = cx.errors.len();
+        let (valid, present): (bool, usize) =
+            self.listed_members::<M, _>(table, required, object, at, cx, evaluated);
+        let Some(required) = required.filter(|required| present != required.sorted.len()) else {
+            return valid;
+        };
+        if M::ALL {
+            self.missing_first::<M, _>(required, object, at, cx, errors);
+        }
+        false
+    }
+
+    /// Records the error of each `required` name `object` lacks ahead of the errors from the
+    /// `errors`th on.
+    #[cold]
+    #[inline(never)]
+    fn missing_first<M: Mode, I: Instance>(
+        &self,
+        required: &Required,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        errors: usize,
+    ) {
+        let members: Vec<ValidationError> = cx.errors.split_off(errors);
+        self.required_names::<M, _>(required, object, at, cx);
+        cx.errors.extend(members);
+    }
+
+    /// In the verdict mode, whether a walk that checks `required` may evaluate the member
+    /// `value` against `node`: when that may take longer than a bounded time, only if no
+    /// required name is missing, which it then checks once and for all (`required` becomes
+    /// `None`). `present` is how many of the names the walk has met. In a recursive union,
+    /// evaluating nested members only to find a name missing takes exponential time.
+    #[inline]
+    fn may_evaluate<M: Mode, I: Instance>(
+        &self,
+        (required, present): (&mut Option<&Required>, usize),
+        (node, value): (NodeId, &I),
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        if M::ALL || required.is_none() || self.takes_bounded_time(node, value) {
+            return true;
+        }
+        required.take().is_none_or(|required| {
+            present == required.sorted.len()
+                || self.required_names::<M, _>(required, object, at, cx)
+        })
+    }
+
+    /// Whether deciding `value` against `node` takes a time that only the schema bounds.
+    #[inline]
+    pub(crate) fn takes_bounded_time<I: Instance>(&self, node: NodeId, value: &I) -> bool {
+        self.node(node).bounded
+            && match value.view() {
+                InstanceRef::String(s) => s.len() <= SHORT,
+                InstanceRef::Array(items) => items.len() <= SHORT,
+                _ => true,
+            }
+    }
+
+    /// Evaluates the members of `object` that `table` lists: whether they are valid (the verdict
+    /// mode stops at the first that is not), and how many of them the table marks required. In
+    /// the verdict mode a name of `required` that is missing may fail the walk early (see
+    /// [`CompiledSchema::may_evaluate`]), and a walk that found every one of them counts all.
+    #[inline]
+    fn listed_members<M: Mode, I: Instance>(
+        &self,
+        table: &PropertyTable,
+        required: Option<&Required>,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        mut evaluated: Option<&mut Evaluated>,
+    ) -> (bool, usize) {
         let via: Via<'_> = Via::Member(Kw::Properties);
+        let mut present: usize = 0;
+        let mut unchecked: Option<&Required> = required;
         // An object much larger than the list: look each name up in the object, unless
         // annotations need each member's position or a name may repeat (a lookup finds one of
         // its members). Without sorted maps the names' order is not the members', and errors
@@ -3085,32 +3398,58 @@ impl CompiledSchema {
                 table.len() <= object.len()
             };
         if by_name {
-            return each!(
+            let valid: bool = each!(
                 M,
-                table
-                    .iter()
-                    .filter_map(|(name, node)| object.get(name).map(|value| ((name, value), node))),
-                |((key, value), node)| match self.leaf_verdict::<M, _>(node, value, cx) {
-                    Some(true) => true,
-                    Some(false) if !M::ALL => false,
-                    _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
+                table.properties().filter_map(|(name, property)| object
+                    .get(name)
+                    .map(|value| (name, value, property))),
+                |(key, value, Property { node, required })| {
+                    present += usize::from(required);
+                    if !self.may_evaluate::<M, _>(
+                        (&mut unchecked, present),
+                        (node, value),
+                        object,
+                        at,
+                        cx,
+                    ) {
+                        return (false, present);
+                    }
+                    match self.leaf_verdict::<M, _>(node, value, cx) {
+                        Some(true) => true,
+                        Some(false) if !M::ALL => false,
+                        _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
+                    }
                 }
             );
+            return (valid, present);
         }
         if object.len() >= INDEXED_MEMBERS
             && object.len() > MERGE_RATIO * table.len()
             && let Some(marks) = evaluated.as_deref_mut()
-            && let Some(valid) = self.properties_by_position::<M, I>(table, object, at, cx, marks)
+            && let Some(result) =
+                self.properties_by_position::<M, I>(table, unchecked, object, at, cx, marks)
         {
-            return valid;
+            return result;
         }
-        each!(
+        let valid: bool = each!(
             M,
             object
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (key, value))| table.get(key).map(|node| (i, key, value, node))),
-            |(i, key, value, node)| {
+                .filter_map(|(i, (key, value))| table
+                    .property(key)
+                    .map(|property| (i, key, value, property))),
+            |(i, key, value, Property { node, required })| {
+                present += usize::from(required);
+                if !self.may_evaluate::<M, _>(
+                    (&mut unchecked, present),
+                    (node, value),
+                    object,
+                    at,
+                    cx,
+                ) {
+                    return (false, present);
+                }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
                 }
@@ -3120,32 +3459,48 @@ impl CompiledSchema {
                     _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
                 }
             }
-        )
+        );
+        (valid, present)
     }
 
-    /// [`CompiledSchema::properties`] under annotations on a large object, through
+    /// [`CompiledSchema::listed_members`] under annotations on a large object, through
     /// [`CompiledSchema::members_by_name`]; `None` when the caller walks the object instead. Out
     /// of line, so the common walk keeps its code size.
     #[inline(never)]
     fn properties_by_position<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,
+        required: Option<&Required>,
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
         evaluated: &mut Evaluated,
-    ) -> Option<bool> {
+    ) -> Option<(bool, usize)> {
         let via: Via<'_> = Via::Member(Kw::Properties);
-        let members: Vec<(usize, &str, &I, NodeId)> =
+        let mut present: usize = 0;
+        let members: Vec<(usize, &str, &I, Property)> =
             Self::members_by_name::<I>(table, object, cx)?;
-        Some(each!(M, members, |(i, key, value, node)| {
+        if !M::ALL
+            && let Some(required) = required
+            && !self.required_names::<M, _>(required, object, at, cx)
+        {
+            return Some((false, present));
+        }
+        let valid: bool = each!(M, members, |(
+            i,
+            key,
+            value,
+            Property { node, required },
+        )| {
+            present += usize::from(required);
             evaluated.mark(i);
             match self.leaf_verdict::<M, _>(node, value, cx) {
                 Some(true) => true,
                 Some(false) if !M::ALL => false,
                 _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
             }
-        }))
+        });
+        Some((valid, present))
     }
 
     /// The members of `object` that `table` lists, as position, name, value and schema, in the
@@ -3157,7 +3512,7 @@ impl CompiledSchema {
         table: &'t PropertyTable,
         object: &'o I::Object,
         cx: &mut Context,
-    ) -> Option<Vec<(usize, &'t str, &'o I, NodeId)>> {
+    ) -> Option<Vec<(usize, &'t str, &'o I, Property)>> {
         // Values of zero size share addresses, and objects of zero size can share one.
         if size_of::<I>() == 0 || size_of_val(object) == 0 {
             return None;
@@ -3187,14 +3542,14 @@ impl CompiledSchema {
         if entries.is_empty() {
             return None;
         }
-        let mut members: Vec<(usize, &'t str, &'o I, NodeId)> = Vec::new();
-        for (name, node) in table.iter() {
+        let mut members: Vec<(usize, &'t str, &'o I, Property)> = Vec::new();
+        for (name, property) in table.properties() {
             if let Some(value) = object.get(name) {
                 members.push((
                     MemberPositions::position(entries, value)?,
                     name,
                     value,
-                    node,
+                    property,
                 ));
             }
         }
@@ -3253,21 +3608,25 @@ impl CompiledSchema {
             object.iter().enumerate().filter_map(|(i, (key, value))| {
                 let property: Option<Property> = table.property(key);
                 unknown |= property.is_none();
-                property.map(|property| {
-                    present += usize::from(property.required);
-                    (i, key, value, property.node)
-                })
+                property.map(|property| (i, key, value, property))
             }),
-            |(i, key, value, node)| {
-                // A missing name fails the object before a member that may take longer than a
-                // lone `type` is evaluated: in a recursive union, evaluating nested members only
-                // to find a name missing takes exponential time.
-                if !M::ALL
-                    && required.is_some()
-                    && !self.node(node).is_constant_time()
-                    && let Some(required) = required.take()
-                    && !self.required_names::<M, _>(required, object, at, cx)
-                {
+            |(
+                i,
+                key,
+                value,
+                Property {
+                    node,
+                    required: listed,
+                },
+            )| {
+                present += usize::from(listed);
+                if !self.may_evaluate::<M, _>(
+                    (&mut required, present),
+                    (node, value),
+                    object,
+                    at,
+                    cx,
+                ) {
                     return false;
                 }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
@@ -3806,6 +4165,16 @@ impl CompiledSchema {
                 return false;
             }
         }
+        if evaluated.is_none() && !M::TRACE {
+            let (passed, first): (usize, usize) =
+                self.passing_branches::<M::Branch, _>(Kw::AnyOf, nodes, at, cx, 1);
+            if passed != 0 {
+                self.record_choice(union, at.instance, first, cx);
+            } else if M::ALL {
+                self.no_match::<M, _>(Kw::AnyOf, nodes, at, cx, Vec::new());
+            }
+            return passed != 0;
+        }
         let mut matched: bool = false;
         let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -3866,6 +4235,16 @@ impl CompiledSchema {
                 return false;
             }
         }
+        if evaluated.is_none() && !M::TRACE {
+            let most: usize = if M::ALL { usize::MAX } else { 2 };
+            let (passed, first): (usize, usize) =
+                self.passing_branches::<M::Branch, _>(Kw::OneOf, nodes, at, cx, most);
+            if passed == 1 {
+                self.record_choice(union, at.instance, first, cx);
+                return true;
+            }
+            return self.one_of_failed::<M, _>(nodes, at, cx, passed, Vec::new());
+        }
         let mut match_count: usize = 0;
         let mut first: Option<(usize, Evaluated)> = None;
         let mut causes: Vec<ValidationError> = Vec::new();
@@ -3899,24 +4278,38 @@ impl CompiledSchema {
                 }
                 true
             }
-            0 => {
-                if M::ALL {
-                    self.no_match::<M, _>(Kw::OneOf, nodes, at, cx, causes);
-                }
-                false
-            }
-            _ => fail!(
-                M,
-                self,
-                cx,
-                at.location,
-                Kw::OneOf,
-                ValidationErrorKind::MultipleSubschemasMatched {
-                    subschema_count: nodes.len(),
-                    match_count,
-                }
-            ),
+            _ => self.one_of_failed::<M, _>(nodes, at, cx, match_count, causes),
         }
+    }
+
+    /// Fails a `oneOf` of which `match_count` branches passed: none, with `causes` (see
+    /// [`CompiledSchema::no_match`]), or several.
+    #[inline]
+    fn one_of_failed<M: Mode, I: Instance>(
+        &self,
+        nodes: &[NodeId],
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        match_count: usize,
+        causes: Vec<ValidationError>,
+    ) -> bool {
+        if match_count == 0 {
+            if M::ALL {
+                self.no_match::<M, _>(Kw::OneOf, nodes, at, cx, causes);
+            }
+            return false;
+        }
+        fail!(
+            M,
+            self,
+            cx,
+            at.location,
+            Kw::OneOf,
+            ValidationErrorKind::MultipleSubschemasMatched {
+                subschema_count: nodes.len(),
+                match_count,
+            }
+        )
     }
 
     /// Evaluates a branch whose outcome alone counts (`run` evaluates it in `M::Branch`). The

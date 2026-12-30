@@ -18,7 +18,7 @@
 //! - Two values never share an address in a way that matters: an instance is borrowed throughout,
 //!   and values of a type without a size, which may share one, have nothing to differ by.
 
-use super::compiled::{CompiledSchema, IntHasher, Keyword, Node, NodeId};
+use super::compiled::{CompiledSchema, IntHasher, Keyword, MOST_LEAF_LEVELS, Node, NodeId};
 use super::eval::DEPTH_LIMIT;
 use crate::json_schema::Scope;
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ const MOST_WORK: u64 = 1 << 32;
 
 /// The most levels below the deepest node entered in full that a leaf check may still read (see
 /// [`Node::leaf_levels`]): those are not in [`Verdict::levels`].
-const LEAF_LEVELS: usize = 2;
+const LEAF_LEVELS: usize = MOST_LEAF_LEVELS;
 
 /// Mixes the high bits, where a multiplicative hash is strongest, into the low ones that pick a
 /// bucket: addresses are multiples of a power of two, which leaves the low bits of their product
@@ -1276,31 +1276,52 @@ mod tests {
 
     #[test]
     fn a_leaf_below_a_remembered_value_counts_towards_the_depth_limit() {
-        // The items are checked without entering a node, two levels below the array's owner.
-        let branch = |or: Value| {
-            json!({"properties": {
-                "child": {"$ref": "#"},
-                "list": {"items": {"items": {"type": "integer"}}},
-                "or": or
-            }})
-        };
-        let schema: Value = json!({"anyOf": [
-            branch(json!({"const": 2})),
-            {"allOf": [{"allOf": [branch(json!(true))]}]}
-        ]});
-        let list: Value = json!([[1, 2, 3], [4, 5, 6]]);
-        let mut instance: Value = json!({"or": 1, "list": list});
-        for _ in 0..11 {
-            instance = json!({"or": 1, "child": instance});
-        }
-        let saved: usize = (20..70)
-            .map(|max_depth| {
-                let mut compiled: CompiledSchema = compile(&schema);
-                compiled.max_depth = max_depth;
-                same_without_remembering(compiled, &instance)
+        // The items are checked without entering a node: two levels below `list`, or four with a
+        // reference at each, or five when the last is to a union.
+        let schema = |items: Value| -> Value {
+            let branch = |or: Value| {
+                json!({"properties": {
+                    "child": {"$ref": "#"},
+                    "list": {"items": items},
+                    "or": or
+                }})
+            };
+            json!({
+                "$defs": {
+                    "integer": {"type": "integer"},
+                    "integers": {"items": {"$ref": "#/$defs/integer"}},
+                    "mode": {"oneOf": [{"enum": ["on"]}, {"enum": ["off"]}]},
+                    "modes": {"items": {"$ref": "#/$defs/mode"}}
+                },
+                "anyOf": [
+                    branch(json!({"const": 2})),
+                    {"allOf": [{"allOf": [branch(json!(true))]}]}
+                ]
             })
-            .sum();
-        assert!(saved > 0);
+        };
+        let integers: Value = json!([[1, 2, 3], [4, 5, 6]]);
+        for (items, list) in [
+            (json!({"items": {"type": "integer"}}), &integers),
+            (json!({"$ref": "#/$defs/integers"}), &integers),
+            (
+                json!({"$ref": "#/$defs/modes"}),
+                &json!([["on", "off"], ["on"]]),
+            ),
+        ] {
+            let mut instance: Value = json!({"or": 1, "list": list});
+            for _ in 0..11 {
+                instance = json!({"or": 1, "child": instance});
+            }
+            let schema: Value = schema(items);
+            let saved: usize = (20..70)
+                .map(|max_depth| {
+                    let mut compiled: CompiledSchema = compile(&schema);
+                    compiled.max_depth = max_depth;
+                    same_without_remembering(compiled, &instance)
+                })
+                .sum();
+            assert!(saved > 0, "{schema}");
+        }
     }
 
     #[test]

@@ -3076,7 +3076,13 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   to build its errors. The `properties`, `additionalProperties` and `items` loops try it before building the
   child's location frame, only while the depth guard allows the child, so results match. Why: most nodes of
   real schemas are leaves, and on them the general path's bookkeeping (depth, dynamic scope, location frame,
-  per-keyword dispatch) cost more than the checks.
+  per-keyword dispatch) cost more than the checks. Rejected: reading a string once for all of a leaf's keywords,
+  which sped up no valid instance and slowed invalid ones.
+  - The function tests `type` and `enum` in place and calls a function of its own for each other group of
+    keywords. Compiled as one body, the rare arms' work (converting a number, saving registers for the regex
+    engine) was hoisted ahead of the dispatch and paid by every leaf. Rejected: the same split of the general
+    path's dispatch, or peeling a leading `type`, `required` or `$ref` off it, which each sped up one
+    fixture and slowed others.
 - **Nodes with only `type`** carry their type set on the node, and the member loops test it in place, without
   calling the leaf function. Why: `type` alone is the most common leaf, and the call and the walk over a
   one-keyword list cost more than the bit test. The check that a number is an integer sits out of line
@@ -3089,46 +3095,86 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   schema (no `unevaluatedItems`) is decided by the same leaf function when a `properties`,
   `additionalProperties` or `items` loop meets it as a child: arrays of numbers or strings skip the node's
   dispatch and location frame. It reads two instance levels, so it is taken only where the items still sit
-  below the depth limit. In place (`allOf`, `$ref`) it is evaluated in full, since there its `items` annotates
-  for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won on arrays but cost
-  small objects about 5% (a wider check on every node). Also rejected: deciding an `if` whose first keyword
-  is a `required` the object lacks without entering it; circleci, whose job types are such an `if` chain,
-  did not move, as entering a failing condition was a small share of its time.
+  below the depth limit (`Node::leaf_levels`). In place (`allOf`, `$ref`) it is evaluated in full, since there
+  its `items` annotates for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won
+  on arrays but cost small objects about 5% (a wider check on every node). Also rejected: deciding an `if`
+  whose first keyword is a `required` the object lacks without entering it; circleci, whose job types are such
+  an `if` chain, did not move, as entering a failing condition was a small share of its time.
+- **Reference leaves**: a node whose keywords are leaf keywords and a `$ref` to a leaf (array leaves
+  included) is decided the same way, by the target's keywords. Compiling marks it, and gives a lone `$ref` its
+  target's lone `type`, so a member that refers to a simple type costs about what the type written in place
+  does. The node stays its own: a failure is evaluated again through the reference, so the error's locations and
+  text are the general path's, and the leaf check takes one level of the depth limit more, as following the
+  reference does. Only one reference is followed, to a target without one, so the check's nesting has a fixed
+  bound (`MOST_LEAF_LEVELS`), and a leaf applies nothing in place, so the reference cannot close a loop. A
+  value that fails is checked once more before its errors are built, which only invalid data pays for. A node
+  with a second reference (a static `$dynamicRef` or `$recursiveRef`) is evaluated in full.
+  Rejected: replacing the node by its target, which loses the reference's keyword location.
+- **Union leaves**: a node whose keywords are leaf keywords and an `anyOf` / `oneOf` of leaves that pin the
+  instance to their own strings (`oneOf` of `{"enum": ["always"]}`, `{"enum": ["avoid"]}`) is decided the same
+  way: one search of the strings picks the only branch that can pass, and it is checked in place when it
+  asserts more than its strings. Only a string passes such a union, and a union's choice is recorded only for
+  objects and arrays, so skipping the evaluation loses no record.
+- **Unions of plain types** (`oneOf` of `{"type": "null"}` and `{"type": "object"}`) are compiled to the one
+  `type` they amount to, as in nodes with only `type`. The branches of a `oneOf` must share no type. An object
+  or an array can pass such a union, so when choices are recorded for generated types it takes the general path
+  (`Node::chooses`).
+- **Branches of other unions**: without annotations to collect, a branch is first tried as a leaf, or
+  rejected by its leading `type`, before its location frame is built. Why: most branches fail, and most of those
+  on their `type`.
 - **Name lookup is a head table** (`validator/name_index.rs`): sorted names with their length and first and
   last eight bytes in parallel arrays, an open-addressed index over the heads for longer lists, a linear head
   scan for short ones. Why: binary search or a merge walk over sorted names cost a `memcmp` call and a
   mispredicted branch per step, and on objects much smaller than their lists those comparisons dominated. A
   head comparison decides almost every probe without reading the name. Rejected: comparing eight-byte
   prefixes inside the sorted walks, which saved nothing because the time went to the branches and loads, not
-  the call. The short-list threshold is where scanning stopped beating hashing.
+  the call. The lookup is always inlined into the member walks, as a call per member costs more than a probe of
+  a short list. The short-list threshold is where scanning stopped beating hashing. Compiling tries a few hash
+  multipliers and keeps the first that costs few probes past the first, or else the one that costs the fewest,
+  counting listed and unlisted names, since each such probe is a mispredicted branch for every object. Rejected:
+  always trying them all, which spreads names little better and costs every compile, and trying more than one on
+  a long list, which places every name again (names with equal heads collide under all of them).
 - **`properties` picks its side**: it looks members up in its table, or its names up in the object when the
   object is much larger than the list (with unsorted maps, only when that keeps errors in the names' order),
   and only when the representation's names are unique (see
   [Instances other than `serde_json::Value`](#instances-other-than-serde_jsonvalue)).
 - **`required` merge walk**: when maps iterate in key order and the object and the name list are of
-  comparable size, it walks both sorted; the schema-order list still builds the errors. Whether maps are
+  comparable size, it walks both; the schema-order list still builds the errors. Whether maps are
   sorted is checked when the schema is compiled, since serde_json's `preserve_order` is decided by the final
-  binary.
-- **`required` inside the closed-object walk**: when `properties` + `additionalProperties: false` (next bullet)
-  directly follows `required` and lists every required name, its table marks those names and the walk counts
-  the ones it meets, so a valid object is walked once. The `required` step then only rejects, in the verdict
-  mode, an object with fewer members than required names. In collect mode a short count looks the names up in
-  schema order and puts their errors first, where `required` had them.
-  - **The early check**: in the verdict mode the count is only relied on while the members met have a lone
-    `type`. Before the first other member, the walk checks every required name and stops if one is missing. Why:
-    a missing name is what tells the branches of most unions apart, and it must reject the object before a
-    member's value is evaluated. Found only after the walk, it makes a union evaluate each nested object
-    once per branch, and makes a wrong branch read a large member in full.
-    Even a leaf (a `pattern`, an array of numbers) can take time linear in its value, so only `type` goes
-    before the check.
+  binary. It asks of each key only whether it is the next name, which the lengths mostly decide. Rejected:
+  ordering the two, to stop at the first key past a missing name, which costs a `memcmp` per key of every
+  valid object.
+- **`required` inside the walk over the members**: when `properties`, open or with `additionalProperties:
+  false` (next bullet), directly follows `required` and lists every required name, its table marks those names
+  and the walk counts the ones it meets, so a valid object is walked once. The `required` step then only
+  rejects, in the verdict mode, an object with fewer members than required names. In collect mode a short
+  count looks the names up in schema order and puts their errors first, where `required` had them.
+  - **The early check**: in the verdict mode the count is only relied on while each member met is decided in
+    bounded time. Before the first other member, the walk checks every required name and stops if one is
+    missing. Why: a missing name is what tells the branches of most unions apart, and it must reject the object
+    before a member's value is evaluated. Found only after the walk, it makes a union evaluate each nested
+    object once per branch, and makes a wrong branch read a large member in full. The price: `is_valid` of an
+    object that lacks a name may take longer than with the check first, as it decides the bounded members it
+    meets before that; accepted, since a valid object is walked once.
+  - **Bounded** (`Node::bounded`) is a leaf that reads a text once at most (its length, an `enum`, a `const`
+    string, a `pattern` our own automaton decides), or an array of items with a lone `type`, on a string or
+    array of at most 64 bytes or items. Another `pattern`, a `format`, a `const` or an `enum` that may hold an
+    object, and an exact number take time that grows with the value, so they wait for the check.
+  - Rejected: looking every member of a small object up first, into an array on the stack, and evaluating in a
+    second walk, so the count is complete before anything is evaluated. It cost small open objects more than the
+    check it saved.
   - **Long lists keep the separate check** (`WALK_LIMIT`), so what the walk does before it finds a name missing
     is bounded by a constant.
   - The **limited mode** (`max_errors`, the first error of `iter_errors`) also keeps it, as a missing name may be
     the last error it needs. So do representations whose member names may repeat, which counting would
-    miscount, and the trace, which records each keyword on its own.
+    miscount, and the trace, which records each keyword on its own. So does an object whose members have fewer
+    than five levels left to the depth limit (`MOST_LEAF_LEVELS`), since deciding even a bounded member too near
+    it may record the guard's error.
   - Only when adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the
     `required` check on every failed walk instead of passing on whether the count was short, which slowed invalid
     objects.
+  - **`additionalProperties` with a schema stays a walk of its own.** In one walk the verdict mode would evaluate
+    an unlisted member before a listed one that fails, which in a recursive schema can take exponential time.
 - **`properties` + `additionalProperties: false`** (no `patternProperties`) compile to one keyword that looks
   each member up once. Collect mode moves the unknown members' errors ahead of the members' own (the two
   keywords' order). In the verdict mode, where `additionalProperties` would have failed before any member was
@@ -3159,12 +3205,11 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   twice. An instance whose members share an address (zero-sized values) or a name (a custom `Instance`
   without unique names; a lookup finds one of them) keeps the walk. `additionalProperties`, `patternProperties` and the closed
   object form read every member anyway and are unchanged.
-- **Unions stay in the general path.** Rejected: deciding a node whose `anyOf` / `oneOf` branches are all
-  leaves (prettierrc's `oneOf` of one-string `enum`s) by the leaf function, and looking a discriminator's tag
-  up in the head table instead of a binary search. Neither moved prettierrc, package-json or circleci beyond
-  noise: on those small objects the time is spread over the member lookups and node entries, not the union
-  step. Also rejected: plain nested loops in place of `patternProperties`' iterator chain, which moved
-  nothing.
+- **Other unions are not leaves**: which branch passed may have to be recorded for generated types, and a
+  branch may annotate. Rejected: looking a discriminator's tag up in the head table instead of a binary
+  search, which moved no benchmark beyond noise. Also rejected: plain nested loops in place of
+  `patternProperties`' iterator chain, which moved nothing, and trying
+  `patternProperties`' members as leaves, which saved instructions but no time in `validate`.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
   bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
   integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not

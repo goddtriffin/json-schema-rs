@@ -44,7 +44,9 @@ pub(crate) fn cmp_num(a: &Number, b: &Number) -> Ordering {
     }
 }
 
-/// Exact comparison of an integer (within ±2^64) with an `f64`. See [`cmp_num`].
+/// Exact comparison of an integer (within ±2^64) with an `f64`. See [`cmp_num`]. Out of line:
+/// inlined, the compiler runs its conversions, which are calls, before it knows they are needed.
+#[inline(never)]
 fn cmp_int_float(x: i128, f: f64) -> Ordering {
     #[expect(clippy::cast_precision_loss)]
     let rounded: f64 = x as f64;

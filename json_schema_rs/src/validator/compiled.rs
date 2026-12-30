@@ -429,6 +429,16 @@ impl Pattern {
         }
     }
 
+    /// Whether an automaton of our own decides the pattern: one table lookup per byte, so a
+    /// short string takes little time whatever the pattern.
+    fn is_simple(&self) -> bool {
+        match &self.regex {
+            Matcher::Ecma(regex) => regex.is_simple(),
+            #[cfg(feature = "linear-regex")]
+            Matcher::Linear { simple, .. } => simple.is_some(),
+        }
+    }
+
     /// Whether [`Pattern::is_match`] may return `None`.
     pub(crate) fn may_exceed_limit(&self) -> bool {
         match &self.regex {
@@ -441,6 +451,10 @@ impl Pattern {
 
 /// One schema object: its keywords and the resource it sits in.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about a node, not states"
+)]
 pub(crate) struct Node {
     pub(crate) keywords: Box<[Keyword]>,
     /// The schema resource the keywords are evaluated in (its dynamic scope entry).
@@ -448,21 +462,27 @@ pub(crate) struct Node {
     /// Whether the node has `unevaluatedProperties` / `unevaluatedItems`, so its keywords'
     /// annotations must be collected.
     pub(crate) has_unevaluated: bool,
-    /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
-    /// the node applies no subschema, so it is decided without the evaluator's bookkeeping. A
-    /// node with a `pattern` that may exceed the memory limit (see [`Pattern::is_match`]) is
-    /// not a leaf.
-    pub(crate) leaf: bool,
-    /// How many levels of the instance a leaf check of the node reads: 1 for a [`Node::leaf`];
-    /// 2 for an array leaf, whose keywords are leaf keywords, `minItems`, `maxItems` and an
-    /// `items` whose schema is a leaf; 0 otherwise. Callers that decide a child before
-    /// evaluating it take an array leaf as a leaf too: its items sit one level deeper, so it is
-    /// decided only where they stay below the depth limit. [`CompiledSchema::eval`] takes only
-    /// a plain leaf, since there `items` may have to annotate the items it evaluated.
+    /// How many levels of the depth limit a leaf check of the node takes: 1 for a
+    /// [`Node::is_leaf`]; one more than its items' or target's for an array leaf, whose keywords
+    /// are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a leaf, and for a
+    /// reference leaf, whose keywords are leaf keywords and a `$ref` to a leaf; 2 for a union
+    /// leaf, whose keywords are leaf keywords and an `anyOf` / `oneOf` that pins the instance to
+    /// strings, or a lone one that amounts to a `type` (at most [`MOST_LEAF_LEVELS`]); 0
+    /// otherwise. Callers that decide a child before evaluating it take all of these, where the
+    /// last level stays below the limit. [`CompiledSchema::eval`] takes only a plain leaf: there
+    /// `items` may have to annotate the items it evaluated, and a reference may close a loop.
     pub(crate) leaf_levels: u8,
-    /// The node's `type`, when that is its only keyword: a caller deciding the node as a leaf
-    /// tests it in place, without a call or a walk over the keywords.
+    /// The node's `type`, when that is its only keyword, or its only keyword is a union that
+    /// amounts to one (see [`union_of_types`]) or a reference to such a node: a caller deciding
+    /// the node as a leaf tests it in place, without a call or a walk over the keywords.
     pub(crate) only_type: Option<(TypeSet, IntegerSemantics)>,
+    /// Whether the node has [`Node::only_type`] through a union an object or an array can pass,
+    /// whose chosen branch a generated type may want recorded, which a leaf check does not.
+    pub(crate) chooses: bool,
+    /// Whether deciding the node takes a time that only the schema bounds, on any string and array
+    /// of bounded length: a leaf check that reads a text once at most, and an array's items
+    /// only for their `type` (see [`mark_bounded`]).
+    pub(crate) bounded: bool,
     /// Whether its verdict on a member or item is worth remembering: evaluation can come back to
     /// the node at one location once per way through a recursive schema (see
     /// [`recursion`]).
@@ -470,15 +490,65 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    /// Whether deciding the node takes constant time on any instance: a lone `type`, unless it has
-    /// to read a number's digits, of which `arbitrary-precision` keeps as many as were written.
+    /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
+    /// the node applies no subschema, so it is decided without the evaluator's bookkeeping. A
+    /// node with a `pattern` that may exceed the memory limit (see [`Pattern::is_match`]) is
+    /// not a leaf.
     #[inline]
-    pub(crate) fn is_constant_time(&self) -> bool {
-        self.only_type.is_some_and(|(types, _)| {
-            !cfg!(feature = "arbitrary-precision")
-                || types.contains(JsonType::Number)
-                || !types.contains(JsonType::Integer)
+    pub(crate) fn is_leaf(&self) -> bool {
+        self.leaf_levels == 1
+    }
+}
+
+/// Whether `types` is checked without reading a number's digits, of which `arbitrary-precision`
+/// keeps as many as were written.
+fn is_constant_time(types: TypeSet) -> bool {
+    !cfg!(feature = "arbitrary-precision")
+        || types.contains(JsonType::Number)
+        || !types.contains(JsonType::Integer)
+}
+
+/// Marks each node that is decided in bounded time (see [`Node::bounded`]).
+fn mark_bounded(nodes: &mut [Node], enums: &[EnumList], patterns: &[Pattern]) {
+    let own: Vec<bool> = nodes
+        .iter()
+        .map(|node| {
+            node.leaf_levels != 0
+                && node.keywords.iter().all(|keyword| match keyword {
+                    Keyword::False
+                    | Keyword::MinLength(_)
+                    | Keyword::MaxLength(_)
+                    | Keyword::MinItems(_)
+                    | Keyword::MaxItems(_)
+                    // Decided below: the target of a reference leaf has no reference.
+                    | Keyword::Ref { .. } => true,
+                    Keyword::Type { types, .. } => is_constant_time(*types),
+                    // One that amounts to a `type`; the others compare strings.
+                    Keyword::AnyOf(_) | Keyword::OneOf(_) => node
+                        .only_type
+                        .is_some_and(|(types, _)| is_constant_time(types)),
+                    Keyword::Items { node: items, .. } => nodes[items.index()]
+                        .only_type
+                        .is_some_and(|(types, _)| is_constant_time(types)),
+                    // A list with other values may read the whole instance, as `const` may.
+                    Keyword::Enum(id) => enums[id.0 as usize].only_strings,
+                    Keyword::Const(expected) => expected.value.is_string(),
+                    Keyword::Pattern(id) => patterns[id.0 as usize].is_simple(),
+                    Keyword::Minimum(_)
+                    | Keyword::Maximum(_)
+                    | Keyword::ExclusiveMinimum(_)
+                    | Keyword::ExclusiveMaximum(_)
+                    | Keyword::MultipleOf(_) => !cfg!(feature = "arbitrary-precision"),
+                    _ => false,
+                })
         })
+        .collect();
+    for (index, node) in nodes.iter_mut().enumerate() {
+        node.bounded = own[index]
+            && node.keywords.iter().all(|keyword| match keyword {
+                Keyword::Ref { target, .. } => own[target.index()],
+                _ => true,
+            });
     }
 }
 
@@ -501,9 +571,9 @@ pub(crate) struct Required {
     pub(crate) names: Box<[Box<str>]>,
     /// Sorted and deduplicated, to check against an object's sorted keys in one pass.
     pub(crate) sorted: Box<[Box<str>]>,
-    /// Whether the node's [`Keyword::ClosedProperties`] comes next, lists every name and at most
-    /// [`WALK_LIMIT`] in all, so its walk over the members counts the required ones (see
-    /// [`CompiledSchema::required_in_walk`]).
+    /// Whether the node's [`Keyword::Properties`] or [`Keyword::ClosedProperties`] comes next,
+    /// lists every name and at most [`WALK_LIMIT`] in all, so its walk over the members counts
+    /// the required ones (see [`CompiledSchema::required_in_walk`]).
     pub(crate) in_walk: bool,
 }
 
@@ -860,26 +930,29 @@ impl Keyword {
     }
 }
 
-/// The most names a closed `properties` may list for its walk to check `required` too. In the
-/// verdict mode an object with more members is rejected before the walk, so a missing name costs
-/// at most this many lookups and `type` checks more than `required` on its own.
+/// The most names a `properties` may list for its walk to check `required` too, so in the
+/// verdict mode a missing name costs a bounded number of lookups and bounded leaf checks more
+/// than `required` on its own.
 const WALK_LIMIT: usize = 64;
 
 /// Marks each node that is a leaf through an array of leaves (see [`Node::leaf_levels`]): its
-/// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain
-/// leaf, so a leaf check reads at most two levels of the instance.
+/// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain or
+/// a reference leaf, so a leaf check reads at most two levels of the instance.
 fn mark_array_leaves(nodes: &mut [Node]) {
     let marked: Vec<usize> = (0..nodes.len())
         .filter(|&index| {
             let node: &Node = &nodes[index];
             let mut has_items: bool = false;
-            let all: bool = !node.leaf
+            let all: bool = node.leaf_levels == 0
                 && !node.has_unevaluated
                 && node.keywords.iter().all(|keyword| match keyword {
                     Keyword::MinItems(_) | Keyword::MaxItems(_) => true,
                     Keyword::Items { node: items, .. } => {
                         has_items = true;
-                        nodes[items.index()].leaf
+                        // Only a node that is a lone `type` or a reference to one may have a
+                        // choice to record, so the check for it stays with `only_type`.
+                        let items: &Node = &nodes[items.index()];
+                        items.leaf_levels != 0 && !items.chooses
                     }
                     // A `pattern` that may exceed the memory limit is no leaf keyword, and one
                     // on an array asserts nothing.
@@ -890,7 +963,125 @@ fn mark_array_leaves(nodes: &mut [Node]) {
         })
         .collect();
     for index in marked {
-        nodes[index].leaf_levels = 2;
+        let items: u8 = nodes[index]
+            .keywords
+            .iter()
+            .find_map(|keyword| match keyword {
+                Keyword::Items { node: items, .. } => Some(nodes[items.index()].leaf_levels),
+                _ => None,
+            })
+            .unwrap_or_default();
+        nodes[index].leaf_levels = 1 + items;
+    }
+}
+
+/// The most [`Node::leaf_levels`]: a reference to an array of references to a union of strings.
+pub(crate) const MOST_LEAF_LEVELS: usize = 5;
+
+/// The one `type` that `node` amounts to, when its only keyword is an `anyOf` or a `oneOf` of
+/// branches that are a lone `type` each (`{"oneOf": [{"type": "null"}, {"type": "object"}]}`). The
+/// branches of a `oneOf` must share no type: an instance of a shared one passes two branches.
+fn union_of_types(node: &Node, nodes: &[Node]) -> Option<(TypeSet, IntegerSemantics)> {
+    let (union, exclusive): (&Union, bool) = match &*node.keywords {
+        [Keyword::AnyOf(union)] => (union, false),
+        [Keyword::OneOf(union)] => (union, true),
+        _ => return None,
+    };
+    let mut all: Option<(TypeSet, IntegerSemantics)> = None;
+    for branch in &union.nodes {
+        let branch: &Node = &nodes[branch.index()];
+        let (types, semantics): (TypeSet, IntegerSemantics) =
+            branch.only_type.filter(|_| branch.is_leaf())?;
+        let (mut seen, first): (TypeSet, IntegerSemantics) =
+            all.unwrap_or((TypeSet::empty(), semantics));
+        if semantics != first {
+            return None;
+        }
+        for ty in types.iter() {
+            let shared: bool = seen.contains(ty)
+                || (ty == JsonType::Integer && seen.contains(JsonType::Number))
+                || (ty == JsonType::Number && seen.contains(JsonType::Integer));
+            // Checked before the branch's own types are added: those may overlap.
+            if exclusive && shared {
+                return None;
+            }
+        }
+        for ty in types.iter() {
+            seen.insert(ty);
+        }
+        all = Some((seen, first));
+    }
+    all
+}
+
+/// Marks each node of `unions` that is a leaf through an `anyOf` / `oneOf` (see
+/// [`Node::leaf_levels`]): its keywords are leaf keywords and unions of leaves told apart by the
+/// instance itself, or its only keyword is a union that amounts to a `type`. Only a string passes
+/// the first kind, so it never has a choice to record; the second may (see [`Node::chooses`]).
+fn mark_union_leaves(nodes: &mut [Node], unions: &[NodeId]) {
+    for id in unions {
+        let node: &Node = &nodes[id.index()];
+        if let Some((types, integer_semantics)) = union_of_types(node, nodes) {
+            let node: &mut Node = &mut nodes[id.index()];
+            node.leaf_levels = 2;
+            node.only_type = Some((types, integer_semantics));
+            node.chooses = types.contains(JsonType::Object) || types.contains(JsonType::Array);
+            continue;
+        }
+        let marks: bool = node.keywords.iter().all(|keyword| match keyword {
+            // Plain leaves have no property to be told apart by.
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => {
+                union.discriminator.is_some()
+                    && union.nodes.iter().all(|node| nodes[node.index()].is_leaf())
+            }
+            // It may exceed the memory limit.
+            Keyword::Pattern(_) => false,
+            keyword => keyword.is_leaf(),
+        });
+        if marks {
+            nodes[id.index()].leaf_levels = 2;
+        }
+    }
+}
+
+/// Marks each node that is a leaf through a reference (see [`Node::leaf_levels`]): its keywords
+/// are leaf keywords and a `$ref` to a leaf without a reference of its own, so a leaf check
+/// follows one. A leaf applies nothing in place, so the reference cannot close a loop. A second
+/// reference beside it (a static `$dynamicRef` or `$recursiveRef`) may lead anywhere.
+fn mark_reference_leaves(nodes: &mut [Node]) {
+    let targets = |node: &Node| -> (usize, Option<NodeId>) {
+        node.keywords
+            .iter()
+            .fold((0, None), |(count, to), keyword| match keyword {
+                Keyword::Ref { target, .. } => (count + 1, Some(*target)),
+                _ => (count, to),
+            })
+    };
+    let marked: Vec<(usize, NodeId)> = (0..nodes.len())
+        .filter_map(|index| {
+            let node: &Node = &nodes[index];
+            let (1, Some(to)) = targets(node) else {
+                return None;
+            };
+            let marks: bool = node.leaf_levels == 0
+                && nodes[to.index()].leaf_levels != 0
+                && (node.keywords.len() == 1 || !nodes[to.index()].chooses)
+                && targets(&nodes[to.index()]).0 == 0
+                && node.keywords.iter().all(|keyword| match keyword {
+                    Keyword::Ref { .. } => true,
+                    // It may exceed the memory limit.
+                    Keyword::Pattern(_) => false,
+                    keyword => keyword.is_leaf(),
+                });
+            marks.then_some((index, to))
+        })
+        .collect();
+    for (index, to) in marked {
+        nodes[index].leaf_levels = 1 + nodes[to.index()].leaf_levels;
+        nodes[index].chooses = nodes[to.index()].chooses;
+        if nodes[index].keywords.len() == 1 {
+            nodes[index].only_type = nodes[to.index()].only_type;
+        }
     }
 }
 
@@ -2318,8 +2509,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             return Err(errors);
         }
         inspect(&self);
-        let mut nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
-        mark_array_leaves(&mut nodes);
+        let nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
         let mut compiled: CompiledSchema = CompiledSchema {
             nodes,
             root,
@@ -2343,6 +2533,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
             mutations: Mutations::default(),
         };
         compiled.add_discriminators(&unions);
+        let nodes: &mut [Node] = &mut compiled.nodes;
+        mark_union_leaves(nodes, &unions);
+        // Again after the arrays, for the references to those.
+        mark_reference_leaves(nodes);
+        mark_array_leaves(nodes);
+        mark_reference_leaves(nodes);
+        mark_bounded(nodes, &compiled.enums, &compiled.patterns);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }
@@ -2496,9 +2693,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 keywords,
                 scope,
                 has_unevaluated: false,
-                leaf: !b,
                 leaf_levels: u8::from(!b),
                 only_type: None,
+                chooses: false,
+                bounded: false,
                 remembers: false,
             };
         }
@@ -2570,9 +2768,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
             keywords: keywords.into_boxed_slice(),
             scope,
             has_unevaluated,
-            leaf,
             leaf_levels: u8::from(leaf),
             only_type,
+            chooses: false,
+            bounded: false,
             remembers: false,
         }
     }
@@ -3311,18 +3510,23 @@ impl<'r, 'a> Compiler<'r, 'a> {
             self.properties.push(PropertyTable::new(properties));
             id
         });
+        let closed: bool = matches!(parts.additional_properties, Some(Source::Bool(false)));
+        // With patterns, a closed object's `additionalProperties` comes between the two.
+        if let Some(id) = properties
+            && (!closed || known_patterns.is_empty())
+            && let Some(Keyword::Required(required)) = out.last_mut()
+        {
+            let table: &mut PropertyTable = &mut self.properties[id.0 as usize];
+            if table.len() <= WALK_LIMIT
+                && required.sorted.iter().all(|name| table.contains(name))
+                && let Some(list) = Arc::get_mut(required)
+            {
+                list.in_walk = true;
+                table.require(Arc::clone(required));
+            }
+        }
         match (parts.additional_properties, properties) {
             (Some(Source::Bool(false)), Some(id)) if known_patterns.is_empty() => {
-                if let Some(Keyword::Required(required)) = out.last_mut() {
-                    let table: &mut PropertyTable = &mut self.properties[id.0 as usize];
-                    if table.len() <= WALK_LIMIT
-                        && required.sorted.iter().all(|name| table.contains(name))
-                        && let Some(list) = Arc::get_mut(required)
-                    {
-                        list.in_walk = true;
-                        table.require(Arc::clone(required));
-                    }
-                }
                 out.push(Keyword::ClosedProperties(id));
             }
             (Some(Source::Bool(false)), _) => {
@@ -3989,11 +4193,11 @@ mod tests {
         ];
         expected.sort();
         let root: &Node = compiled.node(compiled.root);
-        let mut actual: Vec<(String, bool)> = vec![("/".to_owned(), root.leaf)];
+        let mut actual: Vec<(String, bool)> = vec![("/".to_owned(), root.is_leaf())];
         for keyword in &root.keywords {
             if let Keyword::Properties(id) | Keyword::ClosedProperties(id) = keyword {
                 for (name, node) in compiled.property_table(*id).iter() {
-                    actual.push((name.to_owned(), compiled.node(node).leaf));
+                    actual.push((name.to_owned(), compiled.node(node).is_leaf()));
                 }
             }
         }
@@ -4034,6 +4238,209 @@ mod tests {
         let mut actual: Vec<(String, u8)> = Vec::new();
         for keyword in &root.keywords {
             if let Keyword::Properties(id) | Keyword::ClosedProperties(id) = keyword {
+                for (name, node) in compiled.property_table(*id).iter() {
+                    actual.push((name.to_owned(), compiled.node(node).leaf_levels));
+                }
+            }
+        }
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unions_of_plain_types_amount_to_a_type() {
+        let cases: Vec<(&str, u8, bool, bool)> = vec![
+            (
+                r#"{"oneOf":[{"type":"null"},{"type":"object"}]}"#,
+                2,
+                true,
+                true,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"},{"type":"string"}]}"#,
+                2,
+                true,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"number"},{"type":"integer"}]}"#,
+                2,
+                true,
+                false,
+            ),
+            (
+                r#"{"oneOf":[{"type":["integer","number"]},{"type":"null"}]}"#,
+                2,
+                true,
+                false,
+            ),
+            // An integer passes both branches.
+            (
+                r#"{"oneOf":[{"type":"number"},{"type":"integer"}]}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"oneOf":[{"type":"null"},{"type":["null","array"]}]}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"},{"type":"string","minLength":1}]}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"}],"minLength":1}"#,
+                0,
+                false,
+                false,
+            ),
+            (
+                r#"{"anyOf":[{"type":"null"},{"anyOf":[{"type":"object"}]}]}"#,
+                0,
+                false,
+                false,
+            ),
+        ];
+        let expected: Vec<(&str, u8, bool, bool)> = cases.clone();
+        let actual: Vec<(&str, u8, bool, bool)> = cases
+            .iter()
+            .map(|(schema, ..)| {
+                let compiled: CompiledSchema =
+                    compile(&serde_json::from_str(schema).expect("valid JSON"));
+                let root: &Node = compiled.node(compiled.root);
+                (
+                    *schema,
+                    root.leaf_levels,
+                    root.only_type.is_some(),
+                    root.chooses,
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_leaves_follow_one_reference_to_a_leaf() {
+        let compiled: CompiledSchema = compile(&json!({
+            "$defs": {
+                "word": {"type": "string", "minLength": 1},
+                "integer": {"type": "integer"},
+                "words": {"type": "array", "items": {"$ref": "#/$defs/word"}},
+                "chain": {"$ref": "#/$defs/word"},
+                "loop": {"$ref": "#/$defs/loop"},
+                "object": {"properties": {"a": {}}},
+                "anything": true,
+                "rows": {"items": {"$ref": "#/$defs/words"}},
+            },
+            "properties": {
+                "word": {"$ref": "#/$defs/word"},
+                "integer": {"$ref": "#/$defs/integer"},
+                "beside": {"$ref": "#/$defs/integer", "minimum": 1},
+                "words": {"$ref": "#/$defs/words"},
+                "items": {"items": {"$ref": "#/$defs/integer"}},
+                "chain": {"$ref": "#/$defs/chain"},
+                "loop": {"$ref": "#/$defs/loop"},
+                "object": {"$ref": "#/$defs/object"},
+                "anything": {"$ref": "#/$defs/anything"},
+                "rows": {"$ref": "#/$defs/rows"},
+                // Without a `$dynamicAnchor` there, a plain reference.
+                "dynamic": {"$dynamicRef": "#/$defs/word"},
+                "two": {"$ref": "#/$defs/word", "$dynamicRef": "#/$defs/object"},
+                "two leaves": {"$ref": "#/$defs/word", "$dynamicRef": "#/$defs/integer"},
+                "patterned": {"$ref": "#/$defs/word", "pattern": "^a"},
+                "objects": {"$ref": "#/$defs/word", "properties": {"a": {}}},
+                "unevaluated": {"$ref": "#/$defs/words", "unevaluatedItems": false},
+            },
+        }));
+        let row = |name: &str, levels: u8, only_type: bool, bounded: bool| {
+            (name.to_owned(), levels, only_type, bounded)
+        };
+        // An exact integer may have any number of digits.
+        let exact: bool = cfg!(feature = "arbitrary-precision");
+        let mut expected: Vec<(String, u8, bool, bool)> = vec![
+            row("word", 2, false, true),
+            row("integer", 2, true, !exact),
+            row("beside", 2, false, !exact),
+            row("words", 4, false, false),
+            row("items", 3, false, !exact),
+            row("chain", 0, false, false),
+            row("loop", 0, false, false),
+            row("object", 0, false, false),
+            row("anything", 0, false, false),
+            row("rows", 0, false, false),
+            row("two", 0, false, false),
+            row("two leaves", 0, false, false),
+            row("dynamic", 2, false, true),
+            row("patterned", 0, false, false),
+            row("objects", 0, false, false),
+            row("unevaluated", 0, false, false),
+        ];
+        expected.sort();
+        let root: &Node = compiled.node(compiled.root);
+        let mut actual: Vec<(String, u8, bool, bool)> = Vec::new();
+        for keyword in &root.keywords {
+            if let Keyword::Properties(id) = keyword {
+                for (name, node) in compiled.property_table(*id).iter() {
+                    let node: &Node = compiled.node(node);
+                    actual.push(row(
+                        name,
+                        node.leaf_levels,
+                        node.only_type.is_some(),
+                        node.bounded,
+                    ));
+                }
+            }
+        }
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_leaves_pin_the_instance_to_strings_of_plain_leaves() {
+        let compiled: CompiledSchema = compile(&json!({
+            "$defs": {"on": {"const": "on"}, "mode": {"oneOf": [{"const": "on"}, {"const": "off"}]}},
+            "properties": {
+                "one": {"oneOf": [{"enum": ["on"]}, {"enum": ["off", "a"], "minLength": 2}]},
+                "any": {"type": "string", "anyOf": [{"const": "on"}, {"const": "off"}]},
+                "ref": {"$ref": "#/$defs/mode"},
+                "list": {"items": {"$ref": "#/$defs/mode"}},
+                "shared": {"oneOf": [{"enum": ["on"]}, {"enum": ["off", "on"]}]},
+                "number": {"oneOf": [{"enum": ["on"]}, {"enum": [1]}]},
+                "open": {"oneOf": [{"enum": ["on"]}, {"type": "string"}]},
+                "tagged": {"oneOf": [
+                    {"properties": {"a": {"const": "on"}}},
+                    {"properties": {"a": {"const": "off"}}},
+                ]},
+                "inner": {"oneOf": [{"const": "off"}, {"const": "on", "items": {"type": "null"}}]},
+                "patterned": {"pattern": "^o", "oneOf": [{"const": "on"}, {"const": "off"}]},
+                "beside": {"properties": {"a": {}}, "oneOf": [{"const": "on"}, {"const": "off"}]},
+            },
+        }));
+        let mut expected: Vec<(String, u8)> = [
+            ("one", 2),
+            ("any", 2),
+            ("ref", 3),
+            ("list", 4),
+            ("shared", 0),
+            ("number", 0),
+            ("open", 0),
+            ("tagged", 0),
+            ("inner", 0),
+            ("patterned", 0),
+            ("beside", 0),
+        ]
+        .map(|(name, levels)| (name.to_owned(), levels))
+        .to_vec();
+        expected.sort();
+        let root: &Node = compiled.node(compiled.root);
+        let mut actual: Vec<(String, u8)> = Vec::new();
+        for keyword in &root.keywords {
+            if let Keyword::Properties(id) = keyword {
                 for (name, node) in compiled.property_table(*id).iter() {
                     actual.push((name.to_owned(), compiled.node(node).leaf_levels));
                 }

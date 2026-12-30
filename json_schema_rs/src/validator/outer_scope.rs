@@ -533,6 +533,8 @@ mod tests {
             ("then", vec![true, false, true]),
             ("properties", vec![true, false]),
             ("closed", vec![true, false, false]),
+            ("required", vec![true, false]),
+            ("closed required", vec![true, false]),
             ("patternProperties", vec![true, false, true]),
             ("additionalProperties", vec![true, false]),
             ("prefixItems", vec![true, false]),
@@ -570,6 +572,20 @@ mod tests {
                 "closed",
                 json!({"properties": {"a": dynamic}, "additionalProperties": false}),
                 vec![json!({"a": "ab"}), json!({"a": "a"}), json!({"b": 1})],
+            ),
+            (
+                "required",
+                json!({"properties": {"a": dynamic, "b": true}, "required": ["b"]}),
+                vec![json!({"a": "ab", "b": 1}), json!({"a": "ab"})],
+            ),
+            (
+                "closed required",
+                json!({
+                    "properties": {"a": dynamic, "b": true},
+                    "required": ["b"],
+                    "additionalProperties": false
+                }),
+                vec![json!({"a": "ab", "b": 1}), json!({"a": "ab"})],
             ),
             (
                 "patternProperties",

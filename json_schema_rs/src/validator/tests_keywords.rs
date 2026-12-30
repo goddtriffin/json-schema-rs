@@ -4,7 +4,7 @@
 
 use super::ValidationErrorKind;
 use super::compiled::Keyword;
-use super::eval::DEPTH_LIMIT;
+use super::eval::{DEPTH_LIMIT, UnionChoices};
 use super::{
     CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder, CustomKeyword, SchemaError,
     ValidateError, ValidationError, ValidationResult, validate, validate_usable,
@@ -14,7 +14,7 @@ use crate::json_schema::{
     ContentMode, FormatMode, JsonSchema, JsonSchemaSettings, RefSiblings, Registry, RegistryError,
     RegistryErrors, Schema, SpecVersion, UnknownFormats,
 };
-use serde_json::{Number, Value, json};
+use serde_json::{Map, Number, Value, json};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2045,7 +2045,7 @@ fn closed_properties_with_required_gives_the_errors_of_the_keywords_apart() {
 }
 
 #[test]
-fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
+fn walk_checks_required_only_next_to_it_and_with_every_name_listed() {
     let in_walk = |schema_json: &str| -> bool {
         compile(&schema(schema_json))
             .nodes
@@ -2053,7 +2053,9 @@ fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
             .flat_map(|node| &node.keywords)
             .any(|keyword| matches!(keyword, Keyword::Required(required) if required.in_walk))
     };
-    let expected: Vec<bool> = vec![true, false, false, false, true, false];
+    let expected: Vec<bool> = vec![
+        true, false, false, false, true, false, true, true, true, false, false, false,
+    ];
     let listing = |names: usize| -> String {
         let properties: String = (0..names)
             .map(|i| format!(r#""p{i}":{{}}"#))
@@ -2070,10 +2072,300 @@ fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
         r#"{"required":["a"],"minProperties":2,"properties":{"a":{}},"additionalProperties":false}"#,
         &listing(64),
         &listing(65),
+        r#"{"required":["a"],"properties":{"a":{}}}"#,
+        r#"{"required":["a"],"properties":{"a":{}},"patternProperties":{"^x":{}}}"#,
+        r#"{"required":["a"],"properties":{"a":{}},"additionalProperties":{"type":"null"}}"#,
+        r#"{"required":["a"],"properties":{"a":{}},"patternProperties":{"^x":{}},"additionalProperties":false}"#,
+        r#"{"required":["a","q"],"properties":{"a":{}}}"#,
+        &open_required(true),
     ]
     .into_iter()
     .map(in_walk)
     .collect();
+    assert_eq!(expected, actual);
+}
+
+/// An open object whose walk checks `required`: the names out of order, one of them given twice.
+/// With `apart`, a keyword that always passes sits between `required` and `properties`, so each
+/// runs on its own, at the same depth and locations.
+fn open_required(apart: bool) -> String {
+    let between: &str = if apart {
+        r#""maxProperties":1000,"#
+    } else {
+        ""
+    };
+    format!(
+        r##"{{"required":["c","a","c"],{between}"properties":{{"a":{{"type":"integer"}},"b":{{"type":"string","minLength":2}},"c":{{"items":{{"type":"string"}}}},"d":{{"$ref":"#"}}}}}}"##
+    )
+}
+
+/// Objects that meet and break each part of [`open_required`], alone and together, each also
+/// with enough other members for the names to be looked up in the object.
+fn open_required_instances() -> Vec<Value> {
+    let small: Vec<Value> = vec![
+        json!({"a": 1, "c": ["x"]}),
+        json!({"a": 1, "b": "yy", "c": [], "z": 1}),
+        json!({}),
+        json!({"a": 1}),
+        json!({"b": "yy"}),
+        json!({"a": "x", "b": "y"}),
+        json!({"a": "x", "b": 1, "c": [1, "x", 2]}),
+        json!({"b": "y", "d": {"a": "x"}}),
+        json!({"a": 1, "c": [], "d": {"b": "y", "d": {}}}),
+        json!({"a": 1, "c": vec!["x"; 65], "d": {"a": 1}}),
+        json!({"b": "y".repeat(65), "c": vec![1; 65]}),
+        json!([1]),
+    ];
+    let large: Vec<Value> = small
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|object| {
+            let mut object: Map<String, Value> = object.clone();
+            object.extend((0..100).map(|i| (format!("other{i}"), json!(i))));
+            Value::Object(object)
+        })
+        .collect();
+    [small, large].concat()
+}
+
+/// The verdict and the errors of `schema_json` on each of `instances`, under `limit` errors.
+fn outcomes(
+    schema_json: &str,
+    instances: &[Value],
+    limit: Option<usize>,
+) -> Vec<(bool, ValidationResult)> {
+    let builder: CompiledSchemaBuilder =
+        CompiledSchema::builder().max_errors(limit.and_then(NonZeroUsize::new));
+    built_outcomes(&schema(schema_json), &builder, instances)
+}
+
+/// The verdict and the errors of `schema`, compiled by `builder`, on each of `instances`.
+fn built_outcomes(
+    schema: &JsonSchema,
+    builder: &CompiledSchemaBuilder,
+    instances: &[Value],
+) -> Vec<(bool, ValidationResult)> {
+    let registry: Registry = Registry::new(schema).expect("registry");
+    let compiled: CompiledSchema = builder.build(&registry).expect("compile");
+    instances
+        .iter()
+        .map(|instance| {
+            let errors: ValidationResult = compiled
+                .validate(instance)
+                .map_err(|errors| errors.into_iter().collect());
+            (compiled.is_valid(instance), errors)
+        })
+        .collect()
+}
+
+#[test]
+fn open_properties_with_required_gives_the_errors_of_the_keywords_apart() {
+    let instances: Vec<Value> = open_required_instances();
+    for limit in [None, Some(1), Some(2), Some(3), Some(4)] {
+        let expected: Vec<(bool, ValidationResult)> =
+            outcomes(&open_required(true), &instances, limit);
+        let actual: Vec<(bool, ValidationResult)> =
+            outcomes(&open_required(false), &instances, limit);
+        assert_eq!(expected, actual, "limit {limit:?}");
+    }
+}
+
+/// `inner` four times under `unevaluatedProperties`: from the third walk of a large object,
+/// `properties` looks its names' positions up.
+fn four_times_annotated(inner: &str) -> String {
+    format!(
+        r##"{{"$defs":{{"inner":{}}},"allOf":[{{"$ref":"#/$defs/inner"}},{{"$ref":"#/$defs/inner"}},{{"$ref":"#/$defs/inner"}},{{"$ref":"#/$defs/inner"}}],"unevaluatedProperties":{{"type":"integer"}}}}"##,
+        inner.replace(r##""$ref":"#""##, r##""$ref":"#/$defs/inner""##)
+    )
+}
+
+#[test]
+fn properties_with_required_under_unevaluated_properties_gives_the_errors_of_the_keywords_apart() {
+    let instances: Vec<Value> = open_required_instances();
+    let expected: Vec<(bool, ValidationResult)> = outcomes(
+        &four_times_annotated(&open_required(true)),
+        &instances,
+        None,
+    );
+    let actual: Vec<(bool, ValidationResult)> = outcomes(
+        &four_times_annotated(&open_required(false)),
+        &instances,
+        None,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn properties_with_required_next_to_the_depth_limit_gives_the_errors_of_the_keywords_apart() {
+    let instances: Vec<Value> = (DEPTH_LIMIT / 2 - 3..=DEPTH_LIMIT / 2 + 1)
+        .chain(DEPTH_LIMIT - 3..=DEPTH_LIMIT + 1)
+        .flat_map(|levels| {
+            [json!({"b": "yy", "c": ["x"]}), json!({"a": 1, "c": ["x"]})].map(|innermost| {
+                (0..levels).fold(innermost, |d, _| json!({"a": 1, "c": [], "d": d}))
+            })
+        })
+        .collect();
+    let negated = |inner: String| -> String {
+        format!(
+            r##"{{"$defs":{{"inner":{}}},"not":{{"$ref":"#/$defs/inner"}}}}"##,
+            inner.replace(r##""$ref":"#""##, r##""$ref":"#/$defs/inner""##)
+        )
+    };
+    for wrap in [&negated as &dyn Fn(String) -> String, &|inner| inner] {
+        let expected: Vec<(bool, ValidationResult)> =
+            outcomes(&wrap(open_required(true)), &instances, None);
+        let actual: Vec<(bool, ValidationResult)> =
+            outcomes(&wrap(open_required(false)), &instances, None);
+        assert_eq!(expected, actual);
+    }
+}
+
+/// An object schema that lists `a`, a bounded leaf of one to five levels of the depth limit, and
+/// requires `z`. In the verdict mode an object without `z` must fail as `{"required":["z"]}`
+/// does, whatever `a` holds and however near the limit it sits.
+const BOUNDED_MEMBERS: [&str; 6] = [
+    r#"{"type":"array"}"#,
+    r##"{"$ref":"#/$defs/int"}"##,
+    r#"{"items":{"type":"integer"}}"#,
+    r##"{"items":{"$ref":"#/$defs/int"}}"##,
+    r##"{"$ref":"#/$defs/ints"}"##,
+    r##"{"$ref":"#/$defs/unions"}"##,
+];
+
+/// `not` of an object schema (see [`BOUNDED_MEMBERS`]), below any number of `next`; with
+/// `closing` after its `properties`.
+fn not_bounded_member(member: &str, closing: &str) -> String {
+    format!(
+        r##"{{
+            "$defs":{{
+                "int":{{"type":"integer"}},
+                "ints":{{"items":{{"$ref":"#/$defs/int"}}}},
+                "union":{{"anyOf":[{{"type":"integer"}},{{"type":"null"}}]}},
+                "unions":{{"items":{{"$ref":"#/$defs/union"}}}},
+                "o":{{"required":["z"],"properties":{{"a":{member},"z":{{}}}}{closing}}}
+            }},
+            "properties":{{"next":{{"$ref":"#"}},"last":{{"not":{{"$ref":"#/$defs/o"}}}}}}
+        }}"##
+    )
+}
+
+/// The same with nothing but `required` in the object schema.
+const NOT_REQUIRED: &str = r##"{
+    "$defs":{"o":{"required":["z"]}},
+    "properties":{"next":{"$ref":"#"},"last":{"not":{"$ref":"#/$defs/o"}}}
+}"##;
+
+#[test]
+fn missing_name_fails_before_a_reference_leaf_too_deep_for_the_depth_limit() {
+    let schema: JsonSchema = schema(
+        r##"{"$defs":{"int":{"type":"integer"},"o":{"required":["z"],"properties":{"a":{"items":{"$ref":"#/$defs/int"}},"z":{}}}},"not":{"$ref":"#/$defs/o"}}"##,
+    );
+    // The root, `not` and the reference take three levels; `required` needs no more.
+    let expected: Vec<(bool, bool)> = [vec![(false, false); 2], vec![(true, true); 11]].concat();
+    let actual: Vec<(bool, bool)> = (1..=13)
+        .map(|limit| {
+            let builder: CompiledSchemaBuilder = CompiledSchema::builder().max_depth(Some(limit));
+            let (valid, errors): (bool, ValidationResult) =
+                built_outcomes(&schema, &builder, &[json!({"a": [1]})]).remove(0);
+            (valid, errors.is_ok())
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn missing_name_fails_before_any_bounded_member_next_to_the_default_depth_limit() {
+    // Each `next` takes two levels, and `last` starts on either parity.
+    let instances: Vec<Value> = (DEPTH_LIMIT / 2 - 6..=DEPTH_LIMIT / 2)
+        .flat_map(|levels| {
+            [json!({"last": {"a": [1]}}), json!({"last": {"a": ["x"]}})]
+                .map(|last| (0..levels).fold(last, |next, _| json!({"next": next})))
+        })
+        .collect();
+    let is_valid = |schema_json: &str| -> Vec<bool> {
+        let wrapped: String = format!(r##"{{"$ref":"#/$defs/root","$defs":{{"root":{}}}}}"##, {
+            schema_json
+                .replace("#/$defs/", "#/$defs/root/$defs/")
+                .replace(r##""$ref":"#""##, r##""$ref":"#/$defs/root""##)
+        });
+        [schema_json, &wrapped]
+            .iter()
+            .flat_map(|schema_json| outcomes(schema_json, &instances, None))
+            .flat_map(|(valid, errors)| [valid, errors.is_ok()])
+            .collect()
+    };
+    let expected: Vec<bool> = is_valid(NOT_REQUIRED);
+    assert!(
+        expected.contains(&true) && expected.contains(&false),
+        "the deepest instances pass the depth limit"
+    );
+    for member in BOUNDED_MEMBERS {
+        for closing in ["", r#","additionalProperties":false"#] {
+            let actual: Vec<bool> = is_valid(&not_bounded_member(member, closing));
+            assert_eq!(expected, actual, "{member}{closing}");
+        }
+    }
+}
+
+#[test]
+fn members_decided_in_bounded_time_are_short_and_read_their_text_once_at_most() {
+    let exact: bool = cfg!(feature = "arbitrary-precision");
+    let cases: Vec<(&str, Value, bool)> = vec![
+        (r#"{"type":"string"}"#, json!("x"), true),
+        (r#"{"type":"string"}"#, json!("x".repeat(64)), true),
+        (r#"{"type":"string"}"#, json!("x".repeat(65)), false),
+        (r#"{"type":"integer"}"#, json!(1), !exact),
+        (r#"{"type":"number"}"#, json!(1), true),
+        (r#"{"minLength":1,"maxLength":9}"#, json!("x"), true),
+        (r#"{"minimum":1}"#, json!(1), !exact),
+        (r#"{"enum":["a","b"]}"#, json!("a"), true),
+        (r#"{"enum":["a",{}]}"#, json!("a"), false),
+        (r#"{"const":1}"#, json!(1), false),
+        (r#"{"const":"a"}"#, json!("a"), true),
+        (r#"{"const":"a"}"#, json!("a".repeat(65)), false),
+        (r#"{"pattern":"^a"}"#, json!("a"), true),
+        (r#"{"pattern":"^a"}"#, json!("a".repeat(65)), false),
+        (r#"{"pattern":"^(a)\\1"}"#, json!("aa"), false),
+        (r#"{"uniqueItems":true}"#, json!([1]), false),
+        (
+            r#"{"minItems":1,"items":{"type":"string"}}"#,
+            json!(["a"]),
+            true,
+        ),
+        (
+            r#"{"items":{"type":"string"}}"#,
+            json!(vec!["a"; 65]),
+            false,
+        ),
+        (r#"{"items":{"maxLength":3}}"#, json!(["a"]), false),
+        (
+            r#"{"items":{"items":{"type":"string"}}}"#,
+            json!([["a"]]),
+            false,
+        ),
+        (r#"{"properties":{"a":{}}}"#, json!({}), false),
+        (
+            r#"{"oneOf":[{"type":"null"},{"type":"object"}]}"#,
+            json!({}),
+            true,
+        ),
+        (
+            r#"{"anyOf":[{"type":"null"},{"minLength":1}]}"#,
+            json!("a"),
+            false,
+        ),
+    ];
+    let expected: Vec<(&str, bool)> = cases.iter().map(|case| (case.0, case.2)).collect();
+    let actual: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(schema_json, value, _)| {
+            let compiled: CompiledSchema = compile(&schema(schema_json));
+            (
+                *schema_json,
+                compiled.takes_bounded_time(compiled.root, value),
+            )
+        })
+        .collect();
     assert_eq!(expected, actual);
 }
 
@@ -2152,12 +2444,13 @@ fn counted_checks(schema_json: &str, instance: &Value) -> Vec<(bool, usize)> {
         .collect()
 }
 
-/// A union of two closed objects told apart by the name each requires, whose `child` is the union
-/// again. `child` sorts before both names, so a walk meets it first.
-fn recursive_closed_union(union: &str) -> String {
+/// A union of two objects told apart by the name each requires, whose `child` is the union
+/// again. `child` sorts before both names, so a walk meets it first. `closing` follows each
+/// `properties`.
+fn recursive_union(union: &str, closing: &str) -> String {
     let branch = |name: &str| -> String {
         format!(
-            r##"{{"required":["{name}"],"properties":{{"child":{{"$ref":"#"}},"{name}":{{"format":"counted"}}}},"additionalProperties":false}}"##
+            r##"{{"required":["{name}"],"properties":{{"child":{{"$ref":"#"}},"{name}":{{"format":"counted"}}}}{closing}}}"##
         )
     };
     format!(
@@ -2166,6 +2459,9 @@ fn recursive_closed_union(union: &str) -> String {
         branch("kind_b")
     )
 }
+
+/// Closes an object for [`recursive_union`].
+const CLOSING: &str = r#","additionalProperties":false"#;
 
 /// `levels` objects, each the `child` of the one around it, all of the union's second kind.
 fn nested_kind_b(levels: usize) -> Value {
@@ -2179,7 +2475,7 @@ fn nested_kind_b(levels: usize) -> Value {
 fn recursive_any_of_closed_objects_evaluates_each_level_once() {
     let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
     let actual: Vec<(bool, usize)> =
-        counted_checks(&recursive_closed_union("anyOf"), &nested_kind_b(12));
+        counted_checks(&recursive_union("anyOf", CLOSING), &nested_kind_b(12));
     assert_eq!(expected, actual);
 }
 
@@ -2187,7 +2483,54 @@ fn recursive_any_of_closed_objects_evaluates_each_level_once() {
 fn recursive_one_of_closed_objects_evaluates_each_level_once() {
     let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
     let actual: Vec<(bool, usize)> =
-        counted_checks(&recursive_closed_union("oneOf"), &nested_kind_b(12));
+        counted_checks(&recursive_union("oneOf", CLOSING), &nested_kind_b(12));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_unions_of_open_objects_evaluate_each_level_once() {
+    let expected: Vec<Vec<(bool, usize)>> = vec![vec![(true, 12); 4]; 2];
+    let actual: Vec<Vec<(bool, usize)>> = ["anyOf", "oneOf"]
+        .iter()
+        .map(|union| counted_checks(&recursive_union(union, ""), &nested_kind_b(12)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_union_of_large_open_objects_evaluates_each_level_once() {
+    let pad = |mut level: Value| -> Value {
+        for i in 0..20 {
+            level[format!("other{i}")] = json!(i);
+        }
+        level
+    };
+    let instance: Value = (1..12).fold(pad(json!({"kind_b": ""})), |child, _| {
+        pad(json!({"child": child, "kind_b": ""}))
+    });
+    let expected: Vec<(bool, usize)> = vec![(true, 12); 4];
+    let actual: Vec<(bool, usize)> = counted_checks(&recursive_union("anyOf", ""), &instance);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn open_properties_missing_name_fails_before_a_member_except_to_collect_all_errors() {
+    let schema_json: &str = r#"{"required":["id"],"properties":{"data":{"items":{"properties":{"x":{"format":"counted"}}}},"id":{},"k":{"type":"integer"}}}"#;
+    let instance: Value = json!({"data": vec![json!({"x": ""}); 50], "k": 1});
+    let expected: Vec<(bool, usize)> = vec![(false, 0), (false, 50), (false, 0), (false, 0)];
+    let actual: Vec<(bool, usize)> = counted_checks(schema_json, &instance);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn missing_name_fails_before_the_third_annotated_walk_of_a_large_object_in_verdict_mode() {
+    let schema_json: &str = r#"{"allOf":[{"properties":{"a":{}}},{"properties":{"b":{}}},{"required":["id"],"properties":{"data":{"format":"counted"},"id":{}}}],"unevaluatedProperties":true}"#;
+    let mut instance: Value = json!({"data": ""});
+    for i in 0..100 {
+        instance[format!("other{i}")] = json!(i);
+    }
+    let expected: Option<(bool, usize)> = Some((false, 0));
+    let actual: Option<(bool, usize)> = counted_checks(schema_json, &instance).into_iter().next();
     assert_eq!(expected, actual);
 }
 
@@ -4793,6 +5136,414 @@ fn array_leaf_under_unevaluated_items_keeps_annotations() {
     assert_eq!(expected, actual);
 }
 
+/// Every child position with a reference to a leaf: of `type` alone, of several keywords, beside
+/// a sibling, to an array of references, through two references, and around a loop; and unions
+/// of strings, in place and through references. With `general`, each leaf also holds a
+/// `maxProperties` that always passes, which no leaf holds, so every reference is followed in full.
+fn reference_leaves(general: bool) -> String {
+    let more: &str = if general {
+        r#","maxProperties":1000"#
+    } else {
+        ""
+    };
+    format!(
+        r##"{{
+            "definitions":{{
+                "integer":{{"type":"integer"{more}}},
+                "word":{{"type":"string","minLength":2,"maxLength":3{more}}},
+                "words":{{"type":"array","minItems":1,"items":{{"$ref":"#/definitions/word"}}{more}}},
+                "chain":{{"$ref":"#/definitions/word"}},
+                "mode":{{"oneOf":[{{"enum":["on","all"]{more}}},{{"enum":["off","a"],"minLength":2{more}}}]}},
+                "modes":{{"type":"array","items":{{"$ref":"#/definitions/mode"}}{more}}},
+                "loop":{{"$ref":"#/definitions/loop"}}
+            }},
+            "properties":{{
+                "integer":{{"$ref":"#/definitions/integer"}},
+                "word":{{"$ref":"#/definitions/word"}},
+                "words":{{"$ref":"#/definitions/words"}},
+                "beside":{{"$ref":"#/definitions/word","enum":["ab","a"]}},
+                "chain":{{"$ref":"#/definitions/chain"}},
+                "loop":{{"$ref":"#/definitions/loop"}},
+                "mode":{{"anyOf":[{{"enum":["on","all"]{more}}},{{"enum":["off","a"],"minLength":2{more}}}],"maxLength":2}},
+                "modes":{{"$ref":"#/definitions/modes"}},
+                "tuple":{{"items":{{"$ref":"#/definitions/words"}}}},
+                "map":{{"additionalProperties":{{"$ref":"#/definitions/integer"}}}},
+                "next":{{"$ref":"#"}}
+            }},
+            "patternProperties":{{"^p":{{"$ref":"#/definitions/word"}}}},
+            "additionalProperties":{{"$ref":"#/definitions/word"}}
+        }}"##
+    )
+}
+
+/// Objects that meet and break each part of [`reference_leaves`], alone and together.
+fn reference_leaves_instances() -> Vec<Value> {
+    vec![
+        json!({"integer": 1, "word": "ab", "words": ["ab", "abc"], "beside": "ab", "chain": "ab"}),
+        json!({"tuple": [["ab"], ["abc", "ab"]], "map": {"a": 1, "b": 2}, "p": "ab", "x": "ab"}),
+        json!({"next": {"next": {"words": ["ab"], "integer": 1}}}),
+        json!({"integer": "x"}),
+        json!({"integer": 1.5, "word": "a", "words": [], "beside": "a", "chain": "abcd"}),
+        json!({"word": 1, "words": ["ab", "a", 1, "abcd"], "beside": "abc", "x": "a", "y": 1}),
+        json!({"tuple": [["ab"], "x", [], ["a"], [1, "ab"]], "map": {"a": "x", "b": 1, "c": []}}),
+        json!({"p": "a", "px": 1, "word": "\u{e9}", "chain": "\u{1f600}\u{1f600}"}),
+        json!({"mode": "on", "modes": ["on", "all", "off"]}),
+        json!({"mode": "all", "modes": ["a", "x", 1, null, "on"]}),
+        json!({"mode": "a", "modes": 1}),
+        json!({"mode": "x", "integer": "x"}),
+        json!({"mode": ["on"]}),
+        json!({"loop": 1, "integer": "x"}),
+        json!({"next": {"word": "a", "next": {"words": ["ab", 1], "integer": "x"}}}),
+        json!([]),
+    ]
+}
+
+#[test]
+fn reference_leaves_give_the_errors_of_references_followed_in_full() {
+    let instances: Vec<Value> = reference_leaves_instances();
+    for version in VERSIONS {
+        let schemas: [JsonSchema; 2] =
+            [true, false].map(|general| schema_in(&reference_leaves(general), version));
+        for limit in [None, Some(1), Some(2), Some(3)] {
+            let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+                schemas.each_ref().map(|schema| {
+                    built_outcomes(
+                        schema,
+                        &CompiledSchema::builder().max_errors(limit.and_then(NonZeroUsize::new)),
+                        &instances,
+                    )
+                });
+            assert_eq!(expected, actual, "{version:?}, limit {limit:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reference_to_a_leaf_beside_another_reference_applies_both() {
+    // Each second reference is static, so it compiles to a plain one.
+    let schemas: [JsonSchema; 4] = [
+        (SpecVersion::Draft201909, "$recursiveRef", "#"),
+        (SpecVersion::Draft201909, "$recursiveRef", "#/$defs/closed"),
+        (SpecVersion::Draft202012, "$dynamicRef", "#"),
+        (SpecVersion::Draft202012, "$dynamicRef", "#/$defs/closed"),
+    ]
+    .map(|(version, keyword, target)| {
+        schema_in(
+            &format!(
+                r##"{{
+                    "$defs":{{
+                        "object":{{"type":"object"}},
+                        "closed":{{"properties":{{"v":{{"type":"string"}}}}}}
+                    }},
+                    "properties":{{
+                        "v":{{"type":"string"}},
+                        "next":{{"$ref":"#/$defs/object","{keyword}":"{target}"}}
+                    }}
+                }}"##
+            ),
+            version,
+        )
+    });
+    let instances: [Value; 3] = [
+        json!({"next": {"v": "x"}}),
+        json!({"next": {"v": 1}}),
+        json!({"next": 1}),
+    ];
+    let expected: [[bool; 3]; 4] = [[true, false, false]; 4];
+    let actual: [[bool; 3]; 4] = schemas.map(|schema| {
+        let compiled: CompiledSchema = compile(&schema);
+        instances
+            .each_ref()
+            .map(|instance| compiled.is_valid(instance) && compiled.validate(instance).is_ok())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn reference_leaves_count_towards_the_depth_limit_as_references_followed_in_full() {
+    let instances: Vec<Value> = reference_leaves_instances();
+    let schemas: [JsonSchema; 2] = [true, false].map(|general| schema(&reference_leaves(general)));
+    for max_depth in 1..=12 {
+        let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+            schemas.each_ref().map(|schema| {
+                built_outcomes(
+                    schema,
+                    &CompiledSchema::builder().max_depth(Some(max_depth)),
+                    &instances,
+                )
+            });
+        assert_eq!(expected, actual, "depth {max_depth}");
+    }
+}
+
+/// Unions of plain `type`s in every place a leaf check meets a child: a member, a member of a
+/// closed object, an item, a branch, a member under `patternProperties` and behind a reference,
+/// alone and beside a second reference. With `general`, each has a keyword that asserts nothing
+/// here and takes it off the fast path.
+fn type_unions(union: &str, general: bool) -> String {
+    let more: &str = if general {
+        r#","maxProperties":1000"#
+    } else {
+        ""
+    };
+    let union: String = format!("{union}{more}");
+    format!(
+        r##"{{
+            "$defs":{{"union":{{{union}}},"object":{{"type":["object","null","integer"]}}}},
+            "properties":{{
+                "member":{{{union}}},
+                "closed":{{"required":["b"],"properties":{{"a":{{{union}}},"b":{{}}}},"additionalProperties":false}},
+                "items":{{"items":{{{union}}}}},
+                "branch":{{"anyOf":[{{{union}}},{{"type":"array","items":{{"type":"array"}}}}]}},
+                "reference":{{"$ref":"#/$defs/union"}},
+                "references":{{"items":{{"$ref":"#/$defs/union"}}}},
+                "beside":{{"$ref":"#/$defs/union","$dynamicRef":"#/$defs/object"}}
+            }},
+            "patternProperties":{{"^p":{{{union}}}}}
+        }}"##
+    )
+}
+
+#[test]
+fn unions_of_types_give_the_verdicts_and_errors_of_the_general_path() {
+    let unions: [&str; 7] = [
+        r#""oneOf":[{"type":"null"},{"type":"object"}]"#,
+        r#""oneOf":[{"type":"integer"},{"type":"number"}]"#,
+        r#""oneOf":[{"type":["integer","number"]},{"type":"null"}]"#,
+        r#""oneOf":[{"type":["string","null"]},{"type":["null","array"]}]"#,
+        r#""anyOf":[{"type":"integer"},{"type":"number"}]"#,
+        r#""anyOf":[{"type":["string","null"]},{"type":["null","array"]}]"#,
+        r#""anyOf":[{"type":"boolean"}]"#,
+    ];
+    let values: [Value; 9] = [
+        json!(null),
+        json!(true),
+        json!(1),
+        json!(1.0),
+        json!(1.5),
+        json!("a"),
+        json!([]),
+        json!([[]]),
+        json!({}),
+    ];
+    let mut instances: Vec<Value> = Vec::new();
+    for value in &values {
+        for name in ["member", "branch", "reference", "beside", "p"] {
+            instances.push(json!({ name: value }));
+        }
+        for name in ["items", "references"] {
+            instances.push(json!({ name: [null, value] }));
+        }
+        instances.push(json!({"closed": {"a": value}}));
+        instances.push(json!({"closed": {"a": value, "b": 1}}));
+        instances.push(json!({"closed": {"a": value, "b": 1, "c": 1}}));
+    }
+    for union in unions {
+        let schemas: [JsonSchema; 2] =
+            [true, false].map(|general| schema(&type_unions(union, general)));
+        for max_depth in 1..=8 {
+            let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+                schemas.each_ref().map(|schema| {
+                    built_outcomes(
+                        schema,
+                        &CompiledSchema::builder().max_depth(Some(max_depth)),
+                        &instances,
+                    )
+                });
+            assert_eq!(expected, actual, "{union} at depth {max_depth}");
+        }
+    }
+}
+
+#[test]
+fn a_union_of_types_from_two_drafts_keeps_each_branchs_integer_rule() {
+    // Draft 4 takes `1.0` for no integer, later drafts do. A member is where such a union is
+    // checked as one `type`.
+    let union = |keyword: &str, draft_4: &str, latest: &str| -> String {
+        format!(
+            r#"{{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{{"a":{{"{keyword}":[
+                {{"$id":"http://example.com/4","id":"http://example.com/4","$schema":"http://json-schema.org/draft-04/schema#","type":"{draft_4}"}},
+                {{"type":"{latest}"}}
+            ]}}}}}}"#
+        )
+    };
+    let instances: [Value; 3] = [json!({"a": 1}), json!({"a": 1.0}), json!({"a": "a"})];
+    // Each keyword over a draft-4 branch and a later one, and what each instance gets.
+    let cases: [(&str, &str, &str, [bool; 3]); 4] = [
+        ("anyOf", "integer", "string", [true, false, true]),
+        ("oneOf", "integer", "string", [true, false, true]),
+        ("anyOf", "string", "integer", [true, true, true]),
+        ("oneOf", "string", "integer", [true, true, true]),
+    ];
+    let expected: Vec<Vec<(bool, bool)>> = cases
+        .iter()
+        .map(|case| case.3.map(|valid| (valid, valid)).to_vec())
+        .collect();
+    let actual: Vec<Vec<(bool, bool)>> = cases
+        .iter()
+        .map(|(keyword, draft_4, latest, _)| {
+            outcomes(&union(keyword, draft_4, latest), &instances, None)
+                .into_iter()
+                .map(|(valid, errors)| (valid, errors.is_ok()))
+                .collect()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_union_of_types_records_the_branch_of_an_object_and_an_array() {
+    let schema: JsonSchema = schema(
+        r##"{
+            "$defs":{"union":{"anyOf":[{"type":"null"},{"type":"object"},{"type":"array"}]}},
+            "properties":{"a":{"$ref":"#/$defs/union"}},
+            "patternProperties":{"^p":{"$ref":"#/$defs/union"}},
+            "additionalProperties":{"items":{"$ref":"#/$defs/union"}}
+        }"##,
+    );
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<usize> = vec![0, 1, 1, 1, 2];
+    let actual: Vec<usize> = [
+        json!({"a": null, "p": null, "b": [null]}),
+        json!({"a": {}}),
+        json!({"a": []}),
+        json!({"p": {}}),
+        json!({"b": [{}, null, []]}),
+    ]
+    .iter()
+    .map(|instance| {
+        compiled
+            .validate_recording_at(&[compiled.root], instance)
+            .1
+            .len()
+    })
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_union_of_types_records_its_branch_for_each_way_of_reading_a_dynamic_scope() {
+    let schema: JsonSchema = schema(
+        r##"{
+            "$defs":{
+                "union":{"$dynamicAnchor":"T","oneOf":[{"type":"null"},{"type":"object"}]}
+            },
+            "properties":{
+                "direct":{"oneOf":[{"type":"null"},{"type":"object"}]},
+                "reference":{"$ref":"#/$defs/union"},
+                "dynamic":{"$dynamicRef":"#T"}
+            },
+            "additionalProperties":{"items":{"$ref":"#/$defs/union"}}
+        }"##,
+    );
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<(usize, usize)> = vec![(0, 0), (1, 1), (1, 1), (1, 1), (2, 2)];
+    let actual: Vec<(usize, usize)> = [
+        json!({"direct": null, "reference": null, "dynamic": null, "items": [null]}),
+        json!({"direct": {}}),
+        json!({"reference": {}}),
+        json!({"dynamic": {}}),
+        json!({"items": [{}, null, {}]}),
+    ]
+    .iter()
+    .map(|instance| {
+        let (_, recorded) = compiled.validate_recording_at(&[compiled.root], instance);
+        let mut chosen: UnionChoices = UnionChoices::default();
+        compiled.choose_in(compiled.root, &[], instance, &mut chosen);
+        (recorded.len(), chosen.len())
+    })
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_branch_with_a_rejecting_type_counts_towards_the_depth_limit() {
+    // The first branch starts with a `type` that rejects the instance, and neither is a leaf: at
+    // depth 1 the first is already too deep.
+    let schema: JsonSchema = schema(
+        r#"{"oneOf":[{"type":"object","properties":{"a":{}}},{"type":"integer","allOf":[{}]}]}"#,
+    );
+    let expected: Vec<(bool, Vec<String>)> =
+        vec![(false, vec!["/oneOf/0".to_string()]), (true, vec![])];
+    let actual: Vec<(bool, Vec<String>)> = (1..=2)
+        .map(|max_depth| {
+            let (valid, errors): (bool, ValidationResult) = built_outcomes(
+                &schema,
+                &CompiledSchema::builder().max_depth(Some(max_depth)),
+                &[json!(1)],
+            )
+            .remove(0);
+            let too_deep: Vec<String> = errors
+                .err()
+                .iter()
+                .flat_map(|errors| errors.iter())
+                .filter(|error| {
+                    matches!(error.kind(), ValidationErrorKind::DepthLimitExceeded { .. })
+                })
+                .map(|error| error.keyword_location().to_string())
+                .collect();
+            (valid, too_deep)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn string_leaves_give_the_verdicts_and_errors_of_the_general_path() {
+    let mut keywords: Vec<String> = [
+        r#""type":"string""#,
+        r#""type":["integer","null"]"#,
+        r#""enum":["ab","abcd",7]"#,
+        r#""const":"ab""#,
+        r#""pattern":"^a""#,
+        r#""format":"date""#,
+        r#""minimum":5"#,
+        r#""type":"string","minLength":2,"maxLength":3"#,
+        r#""type":"string","minLength":3,"maxLength":3,"pattern":"^a""#,
+        r#""type":["string","null"],"maxLength":4,"enum":["ab","abcde",null]"#,
+    ]
+    .map(String::from)
+    .to_vec();
+    for limit in 0..=9 {
+        keywords.push(format!(r#""minLength":{limit}"#));
+        keywords.push(format!(r#""maxLength":{limit}"#));
+    }
+    // Of one to four bytes a code point, so each limit is met and broken with the byte length
+    // deciding it and with the code points counted.
+    let mut instances: Vec<Value> = vec![json!({"a": 7}), json!({"a": null}), json!({"a": []})];
+    for character in ["a", "\u{e9}", "\u{20ac}", "\u{1f600}"] {
+        instances.extend((0..=9).map(|count| json!({"a": character.repeat(count)})));
+    }
+    instances.extend(
+        ["ab", "abc", "abcd", "abcde", "a\u{1f600}", "2024-02-30"].map(|s| json!({"a": s})),
+    );
+    for keywords in keywords {
+        let [expected, actual]: [Vec<(bool, ValidationResult)>; 2] =
+            [r#","maxProperties":1000"#, ""].map(|more| {
+                built_outcomes(
+                    &schema(&format!(r#"{{"properties":{{"a":{{{keywords}{more}}}}}}}"#)),
+                    &CompiledSchema::builder(),
+                    &instances,
+                )
+            });
+        assert_eq!(expected, actual, "{keywords}");
+    }
+}
+
+#[test]
+fn reference_leaf_under_unevaluated_items_keeps_annotations() {
+    let schema: JsonSchema = schema(
+        r##"{"$defs":{"ints":{"items":{"type":"integer"}}},"properties":{"a":{"allOf":[{"$ref":"#/$defs/ints"}],"unevaluatedItems":false}}}"##,
+    );
+    let expected: Vec<bool> = vec![true, false];
+    let compiled: CompiledSchema = compile(&schema);
+    let actual: Vec<bool> = [json!({"a": [1, 2]}), json!({"a": [1, "x"]})]
+        .iter()
+        .map(|instance| compiled.is_valid(instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 /// `levels` objects nested under `next`, the innermost holding `list`.
 fn nested_lists(levels: usize, list: &Value) -> Value {
     let mut value: Value = json!({"list": list});
@@ -6246,6 +6997,10 @@ fn union_discriminated_by_the_instance_reports_every_branch_for_a_non_string() {
 /// branch: the slow path the discriminator must agree with.
 fn without_discriminators(mut compiled: CompiledSchema) -> CompiledSchema {
     for node in &mut compiled.nodes {
+        // Only a discriminated union is a leaf, and what leads to one is again evaluated in full.
+        if !node.is_leaf() {
+            node.leaf_levels = 0;
+        }
         for keyword in &mut node.keywords {
             if let Keyword::AnyOf(union) | Keyword::OneOf(union) = keyword {
                 union.discriminator = None;
