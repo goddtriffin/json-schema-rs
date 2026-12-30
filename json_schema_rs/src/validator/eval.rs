@@ -415,7 +415,7 @@ pub(super) struct Context {
     ///
     /// In the collect modes also [`ValidationErrorKind::ErrorLimitReached`], which ends the
     /// evaluation the same way but follows the errors found instead of replacing them.
-    guard: Option<ValidationError>,
+    pub(super) guard: Option<ValidationError>,
     /// The trace mode's record, made on its first unit (`None` in the other modes, so their
     /// contexts stay a pointer larger than without the trace).
     trace: Option<Box<TraceRecord>>,
@@ -455,6 +455,9 @@ pub(super) struct Context {
     /// The addresses of the last union to fail the plan and of the value it failed on, so that
     /// building its errors does not try its branches again.
     failed_union: Option<(usize, usize)>,
+    /// Whether, since this was last unset, the plan found a `oneOf` to fail as two of its branches
+    /// passed: the errors then count every one that does.
+    pub(super) passed_twice: bool,
 }
 
 impl Context {
@@ -1011,7 +1014,7 @@ impl CompiledSchema {
     /// `self.validate(instance).is_ok()`.
     #[must_use]
     pub fn is_valid<I: Instance>(&self, instance: &I) -> bool {
-        let mut cx: Context = self.context_for(instance);
+        let mut cx: Context = self.context_for(&[self.root], instance);
         self.eval::<Verdict, _>(self.root, instance, &Location::ROOT, &mut cx, None)
             && cx.guard.is_none()
     }
@@ -1020,7 +1023,7 @@ impl CompiledSchema {
     /// [`CompiledSchema::with_entries`]): [`CompiledSchema::is_valid`] at each, stopping at the
     /// first that fails.
     pub(crate) fn is_valid_at<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
-        let mut cx: Context = self.context_for(instance);
+        let mut cx: Context = self.context_for(nodes, instance);
         nodes.iter().all(|id| {
             self.eval::<Verdict, _>(*id, instance, &Location::ROOT, &mut cx, None)
                 && cx.guard.is_none()
@@ -1165,7 +1168,7 @@ impl CompiledSchema {
         }
         // `validate_unlimited`'s body, written out: calling it measured up to 10% slower on
         // valid instances (`make benchmark`).
-        let mut cx: Context = self.context_for(instance);
+        let mut cx: Context = self.context_for(&[self.root], instance);
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
         if cx.guard.is_some() {
@@ -1183,7 +1186,7 @@ impl CompiledSchema {
     ///
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     pub(crate) fn validate_unlimited<I: Instance>(&self, instance: &I) -> ValidationResult {
-        let mut cx: Context = self.context_for(instance);
+        let mut cx: Context = self.context_for(&[self.root], instance);
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
         self.collected(&[self.root], instance, valid, cx)
@@ -1193,7 +1196,7 @@ impl CompiledSchema {
     fn validate_limited<I: Instance>(&self, instance: &I, limit: usize) -> ValidationResult {
         let mut cx: Context = Context {
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            ..self.context_for(instance)
+            ..self.context_for(&[self.root], instance)
         };
         let mut valid: bool =
             self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
@@ -1329,12 +1332,12 @@ impl CompiledSchema {
     /// [`CompiledSchema::context`] for `instance`, asking the plan where it may be (see
     /// [`plan`](super::plan)).
     #[inline]
-    fn context_for<I: Instance>(&self, instance: &I) -> Context {
+    fn context_for<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> Context {
         let asks: bool = <I::Object as InstanceObject<I>>::UNIQUE_NAMES
             && self
                 .plan
                 .as_ref()
-                .is_some_and(|plan| plan.fits(self, instance));
+                .is_some_and(|plan| nodes.iter().all(|node| plan.fits(self, *node, instance)));
         Context {
             asks,
             ..self.context()
@@ -1350,7 +1353,7 @@ impl CompiledSchema {
         nodes: &[NodeId],
         instance: &I,
     ) -> ValidationResult {
-        let mut cx: Context = self.context_for(instance);
+        let mut cx: Context = self.context_for(nodes, instance);
         let mut valid: bool = true;
         for id in nodes {
             valid &= self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
@@ -1628,20 +1631,48 @@ impl CompiledSchema {
     }
 
     /// For the collect mode, whether node `id` is nothing but a union that passes the plan, which
-    /// tries only the branches for the kind of `instance`. A `oneOf` without a discriminator
-    /// counts its passing branches for the error anyway.
+    /// tries only the branches for the kind of `instance`.
     #[inline]
     fn union_passes<I: Instance>(&self, id: NodeId, instance: &I, cx: &mut Context) -> bool {
-        let union: &Union = match &*self.node(id).keywords {
-            [Keyword::AnyOf(union)] => union,
-            [Keyword::OneOf(union)] if union.discriminator.is_some() => union,
-            _ => return false,
+        let [Keyword::AnyOf(union) | Keyword::OneOf(union)] = &*self.node(id).keywords else {
+            return false;
         };
+        if Self::union_failed::<Collect, _>(union, instance, cx) {
+            return false;
+        }
+        cx.passed_twice = false;
         let valid: Option<bool> = self.ask(id, instance, cx);
         if valid == Some(false) {
-            cx.failed_union = Some((union_address(union), std::ptr::from_ref(instance).addr()));
+            self.note_failed_union(id, instance, cx);
         }
         valid == Some(true)
+    }
+
+    /// Notes that no branch passes of the union that node `id`, or the one it refers to, is beside
+    /// a `type`. The plan has just failed it on `instance`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_failed_union<I: Instance>(
+        &self,
+        mut id: NodeId,
+        instance: &I,
+        cx: &mut Context,
+    ) {
+        if cx.passed_twice {
+            return;
+        }
+        // No loop of references stays at one value under a plan.
+        while let [Keyword::Ref { target, .. }] = &*self.node(id).keywords {
+            id = *target;
+        }
+        if let [Keyword::AnyOf(union) | Keyword::OneOf(union)]
+        | [
+            Keyword::Type { .. },
+            Keyword::AnyOf(union) | Keyword::OneOf(union),
+        ] = &*self.node(id).keywords
+        {
+            cx.failed_union = Some((union_address(union), std::ptr::from_ref(instance).addr()));
+        }
     }
 
     /// Whether `union` is known to fail on `instance` (see [`Context::failed_union`]).
@@ -1711,11 +1742,13 @@ impl CompiledSchema {
         let (before, after): (&[Keyword], &[Keyword]) = Plan::around(table, &node.keywords);
         let mut valid: bool = true;
         for keyword in before {
-            valid &= self.keyword::<Collect, _>(keyword, at, cx, None);
+            valid &= plan.passes::<I>(self, table, keyword, object)
+                || self.keyword::<Collect, _>(keyword, at, cx, None);
         }
         valid &= plan.members(self, table, object, at, cx);
         for keyword in after {
-            valid &= self.keyword::<Collect, _>(keyword, at, cx, None);
+            valid &= plan.passes::<I>(self, table, keyword, object)
+                || self.keyword::<Collect, _>(keyword, at, cx, None);
         }
         valid
     }
@@ -4574,12 +4607,12 @@ impl CompiledSchema {
         mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
         let nodes: &[NodeId] = &union.nodes;
+        if Self::union_failed::<M, _>(union, at.instance, cx) {
+            return self.one_of_failed::<M, _>(nodes, at, cx, 0, Vec::new());
+        }
         // As in `any_of`: only the discriminated branch can pass, so it is the one match.
         let pick: Pick = Self::pick(union, at.instance);
-        if pick != Pick::Undecided
-            && !M::TRACE
-            && !Self::union_failed::<M, _>(union, at.instance, cx)
-        {
+        if pick != Pick::Undecided && !M::TRACE {
             if let Pick::Branch(i) = pick {
                 let mut sub: Evaluated = Evaluated::default();
                 let wants: Option<&mut Evaluated> = evaluated.is_some().then_some(&mut sub);

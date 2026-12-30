@@ -5,6 +5,7 @@ use super::compiled::NodeId;
 use super::eval::NODES;
 use super::{
     CompiledSchema, CompiledSchemaBuilder, CustomKeyword, Output, OutputFormat, ValidationError,
+    ValidationResult,
 };
 use crate::json_schema::{FormatMode, JsonSchemaSettings, Registry, Schema};
 use serde_json::{Map, Value, json};
@@ -429,4 +430,93 @@ fn an_object_that_lacks_a_name_is_rejected_before_its_members_are_read() {
     let expected: (bool, usize) = (false, 1);
     let actual: (bool, usize) = (valid, NODES.with(std::cell::Cell::get) - before);
     assert_eq!(expected, actual);
+}
+
+/// The plan drops what cannot change a verdict, but the evaluator goes there and reaches the depth
+/// limit.
+#[test]
+fn a_branch_that_cannot_matter_still_reaches_the_depth_limit() {
+    let node: Value = json!({"properties": {"a": {"$ref": "#/$defs/node"}}});
+    let mut deep: Value = json!(1);
+    for _ in 0..40 {
+        deep = json!({"a": deep});
+    }
+    let instance: Value = json!({"a": deep, "b": 1});
+    for beside in [
+        json!({"anyOf": [{"$ref": "#/$defs/node"}, true]}),
+        json!({"allOf": [{"anyOf": [{"$ref": "#/$defs/node"}, true]}]}),
+        json!({"dependentSchemas": {"b": {"$ref": "#/$defs/node"}}}),
+        json!({"allOf": [{"$dynamicRef": "#node"}]}),
+        json!({"properties": {"a": {"$dynamicRef": "#node"}}}),
+        json!({"patternProperties": {"^a": {"$ref": "#/$defs/node"}}}),
+        json!({"additionalProperties": {"$ref": "#/$defs/node"}}),
+    ] {
+        let mut schema: Value = beside;
+        schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+        schema["$defs"] = json!({"node": node, "anchor": {
+            "$dynamicAnchor": "node", "$ref": "#/$defs/node"
+        }});
+        schema["type"] = json!("object");
+        let limited: CompiledSchemaBuilder = builder().max_depth(Some(30));
+        let mut with: CompiledSchema = compile(&schema, &limited).expect("compiles");
+        let mut without: CompiledSchema = compile(&schema, &limited).expect("compiles");
+        without.plan = None;
+        let expected: Answers = answers(&mut without, &instance);
+        let actual: Answers = answers(&mut with, &instance);
+        assert_eq!(expected, actual, "{schema}");
+        assert!(!actual.valid, "{schema}");
+    }
+}
+
+/// Large enough for verdicts to be remembered, which small instances never reach.
+#[test]
+fn large_instances_give_the_evaluators_answers() {
+    let schemas: [Value; 4] = [
+        json!({
+            "type": ["object", "array", "string", "number", "boolean", "null"],
+            "properties": {"a": {"$ref": "#"}, "b": {"$ref": "#"}, "kind": {"type": "string"}},
+            "additionalProperties": {"$ref": "#"},
+            "items": {"$ref": "#"}
+        }),
+        json!({
+            "oneOf": [
+                {"type": "object", "properties": {"kind": {"type": "integer"}},
+                 "additionalProperties": {"$ref": "#"}},
+                {"type": "object", "required": ["a", "kind"],
+                 "additionalProperties": {"$ref": "#"}},
+                {"type": "array", "items": {"$ref": "#"}},
+                {"type": ["string", "number", "boolean", "null"]}
+            ]
+        }),
+        json!({
+            "propertyNames": {"maxLength": 24, "not": {"const": "x-one"}},
+            "additionalProperties": {"anyOf": [
+                {"type": "object", "$ref": "#"},
+                {"type": "array", "items": {"$ref": "#"}},
+                {"enum": ["a", "b", 1, 2, null, true]}
+            ]}
+        }),
+        json!({
+            "allOf": [{"type": ["object", "array", "string", "number", "null"]}],
+            "properties": {"a": {"$ref": "#"}, "b": {"$ref": "#"}},
+            "patternProperties": {"^k|^n": {"$ref": "#"}},
+            "items": {"$ref": "#"}
+        }),
+    ];
+    let random: &mut Random = &mut Random(0x9E37_79B9_7F4A_7C15);
+    for schema in schemas {
+        let with: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+        let mut without: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+        without.plan = None;
+        for _ in 0..4 {
+            let instance: Value = (0..150)
+                .map(|n| (format!("n{n}"), value(random, 4)))
+                .collect::<Map<String, Value>>()
+                .into();
+            // Not every way to ask: the output formats repeat the instance at each level.
+            let [expected, actual]: [(bool, ValidationResult); 2] = [&without, &with]
+                .map(|schema| (schema.is_valid(&instance), schema.validate(&instance)));
+            assert_eq!(expected, actual, "{schema}\non {instance}");
+        }
+    }
 }

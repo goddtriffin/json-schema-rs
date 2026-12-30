@@ -57,6 +57,10 @@ const NO_OBJECT: u32 = u32::MAX;
 /// `enum` take memory in proportion to the schema.
 const MOST_COPIED: usize = 64;
 
+/// How many members of an object can wait until its required names are found (see
+/// [`Plan::has_required`]).
+const MOST_LATE: usize = 4;
+
 /// What decides a value whose kind is known. The numbers are positions in the lists of [`Plan`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Op {
@@ -158,6 +162,18 @@ struct Member {
     node: Option<NodeId>,
     /// Whether its check takes a time that only the schema bounds, on a short value.
     bounded: bool,
+    /// Whether its nodes lead to a cyclic one (see [`Plan::fits`]).
+    deep: bool,
+}
+
+/// Where a node may apply one that leads to a cyclic one (see [`Plan::fits`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Deep {
+    Nowhere,
+    /// To members the table does not list.
+    Unlisted,
+    /// By a keyword that is not about single members.
+    Beside,
 }
 
 /// The keywords of a node on an object.
@@ -175,8 +191,10 @@ struct Object {
     /// For a member that neither the table nor a pattern lists.
     extra: Check,
     patterns: Box<[(RegexId, Check)]>,
-    /// For each name, from `propertyNames`.
-    name: Op,
+    /// For each name, from `propertyNames`, unless it rejects none.
+    name: Option<Op>,
+    /// Which values besides the listed members may be deep.
+    deep: Deep,
     /// Whether an unlisted member passes whatever it is.
     open: bool,
     /// Whether verdicts are remembered here, if the schema does that (see [`recursion`]).
@@ -217,6 +235,39 @@ impl<'a> Members<'a> {
     fn of(object: &'a Object) -> Option<Self> {
         let collects: &Collects = object.collects.as_ref()?;
         Some(Members { object, collects })
+    }
+}
+
+/// The members of an object whose checks wait for its required names.
+struct Late<'a, I> {
+    members: [Option<(&'a Check, &'a I)>; MOST_LATE],
+    count: usize,
+    /// Whether every required name is known to be there, so that none waits any more.
+    found: bool,
+}
+
+impl<'a, I> Late<'a, I> {
+    #[inline]
+    fn new() -> Self {
+        Late {
+            members: [None; MOST_LATE],
+            count: 0,
+            found: false,
+        }
+    }
+
+    /// Whether the member waits.
+    #[inline]
+    fn hold(&mut self, check: &'a Check, value: &'a I) -> bool {
+        if self.found {
+            return false;
+        }
+        let Some(slot) = self.members.get_mut(self.count) else {
+            return false;
+        };
+        *slot = Some((check, value));
+        self.count += 1;
+        true
     }
 }
 
@@ -295,8 +346,8 @@ pub(crate) struct Plan {
     tagged: Vec<Tagged>,
     /// By node, the position of its own [`Object`], or [`NO_OBJECT`].
     tables: Vec<u32>,
-    /// Whether the collect mode may go from node to node here: not when verdicts are remembered
-    /// or a dynamic scope is kept, which [`CompiledSchema::eval`] does.
+    /// Whether the collect mode may go from node to node here: not when a dynamic scope is kept,
+    /// which [`CompiledSchema::eval`] does.
     direct: bool,
     /// [`Shape::segment`].
     segment: usize,
@@ -319,6 +370,10 @@ struct Builder<'a> {
     plan: Plan,
     kinds: Vec<Option<Kinds>>,
     cyclic: Vec<bool>,
+    /// The nodes that may lead to a cyclic one.
+    deep: Vec<bool>,
+    /// What [`recursion::static_targets`] gives.
+    targets: Vec<Vec<(usize, bool)>>,
     /// The node of each [`Array::items`].
     items: Vec<Option<NodeId>>,
     unlinked: Vec<Unlinked>,
@@ -411,11 +466,11 @@ fn push<T>(list: &mut Vec<T>, value: T) -> u32 {
     position(list.len() - 1)
 }
 
-/// The nodes that only the evaluator can decide: those from which a dynamic reference or a pattern
-/// that may exceed the memory limit can be reached.
+/// Per node, whether it holds a dynamic reference or a pattern that may exceed the memory limit:
+/// only the evaluator can decide it and what leads to it.
 fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
     let over_limit = |id: &RegexId| schema.pattern(*id).may_exceed_limit();
-    let mut found: Vec<bool> = schema
+    schema
         .nodes
         .iter()
         .map(|node| {
@@ -430,25 +485,7 @@ fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
                 _ => false,
             })
         })
-        .collect();
-    let mut open: Vec<usize> = (0..found.len()).filter(|node| found[*node]).collect();
-    if open.is_empty() {
-        return found;
-    }
-    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
-    for (node, targets) in recursion::static_targets(schema).iter().enumerate() {
-        for target in targets {
-            parents[*target].push(node);
-        }
-    }
-    while let Some(node) = open.pop() {
-        for parent in &parents[node] {
-            if !std::mem::replace(&mut found[*parent], true) {
-                open.push(*parent);
-            }
-        }
-    }
-    found
+        .collect()
 }
 
 impl Plan {
@@ -459,20 +496,39 @@ impl Plan {
         if 2 * segment > schema.max_depth {
             return None;
         }
+        let recursive: bool = cyclic.contains(&true);
         let unplanned: Vec<bool> = unplanned(schema);
+        // Most schemas need no look at what leads where.
+        let targets: Vec<Vec<(usize, bool)>> = if recursive || unplanned.contains(&true) {
+            recursion::static_targets(schema)
+        } else {
+            vec![Vec::new(); schema.nodes.len()]
+        };
+        let unplanned: Vec<bool> = recursion::leading_to(&targets, unplanned);
         if unplanned.iter().all(|unplanned| *unplanned) {
             return None;
         }
+        // A dynamic reference may lead anywhere.
+        let deep: Vec<bool> = recursion::leading_to(
+            &targets,
+            cyclic
+                .iter()
+                .zip(&unplanned)
+                .map(|(a, b)| *a || *b)
+                .collect(),
+        );
         let mut builder: Builder<'_> = Builder {
             schema,
             plan: Plan {
                 segment,
-                direct: !schema.remembers && !schema.uses_dynamic_scope,
-                recursive: cyclic.contains(&true),
+                direct: !schema.uses_dynamic_scope,
+                recursive,
                 tables: vec![NO_OBJECT; schema.nodes.len()],
                 ..Plan::default()
             },
             kinds: vec![None; schema.nodes.len()],
+            deep,
+            targets,
             cyclic,
             items: Vec::new(),
             unlinked: Vec::new(),
@@ -493,27 +549,71 @@ impl Plan {
         Some(Box::new(builder.plan))
     }
 
-    /// Whether no evaluation of `instance` can reach the depth limit, so that the plan, which
-    /// keeps no depth, gives the evaluator's verdicts.
+    /// Whether no evaluation of `instance` against `node` can reach the depth limit, so that the
+    /// plan, which keeps no depth, gives the evaluator's verdicts. Only a value for a node that
+    /// leads to a cyclic one adds more than the schema's own depth.
     #[inline]
-    pub(super) fn fits<I: Instance>(&self, schema: &CompiledSchema, instance: &I) -> bool {
+    pub(super) fn fits<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        node: NodeId,
+        instance: &I,
+    ) -> bool {
         // One segment is for the outermost value, and one for a name.
         let segments: usize = schema.max_depth / self.segment;
-        segments >= 2 && (!self.recursive || nests_within(instance, segments - 2))
+        segments >= 2 && (!self.recursive || self.nests_within(node, instance, segments - 2))
     }
+
+    /// Whether the values in `instance` for nodes that lead to a cyclic one nest at most `most`
+    /// arrays and objects. Looks past the others among the members of `instance` alone.
+    #[inline(never)]
+    fn nests_within<I: Instance>(&self, node: NodeId, instance: &I, most: usize) -> bool {
+        let InstanceRef::Object(members) = instance.view() else {
+            return nests_within(instance, most);
+        };
+        let Some(object) = self
+            .objects
+            .get(self.tables[node.index()] as usize)
+            .filter(|object| object.deep != Deep::Beside)
+        else {
+            return nests_within(instance, most);
+        };
+        let is_deep = |name: &str| {
+            object
+                .index
+                .find(name, |position| &object.names[position])
+                .map_or(object.deep == Deep::Unlisted, |position| {
+                    object.members[position].deep
+                })
+        };
+        most > 0
+            && members.iter().all(|(name, value)| {
+                is_scalar(value) || !is_deep(name) || nests_within(value, most - 1)
+            })
+    }
+}
+
+/// Whether `value` holds no others.
+#[inline(always)]
+#[expect(clippy::inline_always, reason = "spares most values a call")]
+fn is_scalar<I: Instance>(value: &I) -> bool {
+    !matches!(value.view(), InstanceRef::Array(_) | InstanceRef::Object(_))
 }
 
 /// Whether `instance` nests at most `most` arrays and objects.
 fn nests_within<I: Instance>(instance: &I, most: usize) -> bool {
     match instance.view() {
         InstanceRef::Array(items) => {
-            most > 0 && items.iter().all(|item| nests_within(item, most - 1))
+            most > 0
+                && items
+                    .iter()
+                    .all(|item| is_scalar(item) || nests_within(item, most - 1))
         }
         InstanceRef::Object(object) => {
             most > 0
                 && object
                     .iter()
-                    .all(|(_, value)| nests_within(value, most - 1))
+                    .all(|(_, value)| is_scalar(value) || nests_within(value, most - 1))
         }
         _ => true,
     }
@@ -932,6 +1032,7 @@ impl Builder<'_> {
                 bounded: applied
                     .iter()
                     .all(|node| schema.nodes[node.index()].bounded),
+                deep: applied.iter().any(|node| self.deep[node.index()]),
             });
             nodes.push(applied);
         }
@@ -979,7 +1080,8 @@ impl Builder<'_> {
                 .iter()
                 .map(|(pattern, _)| (*pattern, ANY))
                 .collect(),
-            name: Op::Any,
+            name: None,
+            deep: self.deep(id, draft),
             open: !draft.closed && draft.extra.is_none() && draft.patterns.is_empty(),
             remembers,
             collects,
@@ -988,6 +1090,25 @@ impl Builder<'_> {
         let position: u32 = push(&mut self.plan.objects, object);
         self.plan.tables[id.index()] = position;
         Op::Object(position)
+    }
+
+    /// [`Object::deep`] of the node `id`.
+    fn deep(&self, id: NodeId, draft: &Draft<'_>) -> Deep {
+        let mut unlisted = draft
+            .patterns
+            .iter()
+            .map(|(_, node)| *node)
+            .chain(draft.extra);
+        if self.targets[id.index()]
+            .iter()
+            .any(|(target, child)| !child && self.deep[*target])
+        {
+            Deep::Beside
+        } else if unlisted.any(|node| self.deep[node.index()]) {
+            Deep::Unlisted
+        } else {
+            Deep::Nowhere
+        }
     }
 
     /// What the collect mode needs of the node `id`; `None` when no keyword is about its members.
@@ -1066,7 +1187,7 @@ impl Builder<'_> {
             if let Some((node, by_evaluator)) = unlinked.name {
                 let op: Op = self.kinds(node)[STRING];
                 if self.is_text(op) {
-                    self.plan.objects[unlinked.object].name = op;
+                    self.plan.objects[unlinked.object].name = Some(op).filter(|op| *op != Op::Any);
                 } else {
                     let object: &mut Object = &mut self.plan.objects[unlinked.object];
                     let mut more: Vec<Op> = std::mem::take(&mut object.more).into_vec();
@@ -1229,6 +1350,7 @@ impl Plan {
                 for op in &self.lists[list as usize] {
                     if self.run(schema, *op, instance, cx) {
                         if passed {
+                            cx.passed_twice = true;
                             return false;
                         }
                         passed = true;
@@ -1363,7 +1485,7 @@ impl Plan {
         }
         // Looking each name up in a sorted map takes longer than a step of the walk.
         let by_name: bool = object.open
-            && object.name == Op::Any
+            && object.name.is_none()
             && if <I::Object as InstanceObject<I>>::SORTED_KEYS {
                 2 * object.names.len() <= count + 1
             } else {
@@ -1381,9 +1503,10 @@ impl Plan {
                 .all(|op| self.run(schema, *op, instance, cx))
     }
 
-    /// Whether `members` has every required name. Asked before the first member whose check may
-    /// take long: a union whose branches require different names would else walk the members of
-    /// every branch at every level.
+    /// Whether `members` has every required name. While one may be missing, no member is checked
+    /// that may take long: a union whose branches require different names would else walk the
+    /// members of every branch at every level. Such members wait, and this is asked when too many
+    /// do.
     #[inline(never)]
     fn has_required<I: Instance>(object: &Object, members: &I::Object) -> bool {
         object
@@ -1401,7 +1524,8 @@ impl Plan {
         members: &I::Object,
         cx: &mut Context,
     ) -> bool {
-        let mut unchecked: bool = !object.required.is_empty();
+        let mut missing: usize = object.required.len();
+        let mut late: Late<'_, I> = Late::new();
         for (name, member) in object.names.iter().zip(&object.members) {
             let Some(value) = members.get(name) else {
                 if member.required {
@@ -1409,17 +1533,21 @@ impl Plan {
                 }
                 continue;
             };
-            if unchecked && !(member.bounded && is_short(value)) {
-                if !Self::has_required::<I>(object, members) {
+            missing -= usize::from(member.required);
+            if missing != 0 && !(member.bounded && is_short(value)) {
+                if late.hold(&member.check, value) {
+                    continue;
+                }
+                if !late.found && !Self::has_required::<I>(object, members) {
                     return false;
                 }
-                unchecked = false;
+                late.found = true;
             }
             if !self.check(schema, &member.check, value, cx) {
                 return false;
             }
         }
-        true
+        late.count == 0 || self.late(schema, &late, cx)
     }
 
     /// Checks the members in their order, each looked up in `object`.
@@ -1431,41 +1559,66 @@ impl Plan {
         members: &I::Object,
         cx: &mut Context,
     ) -> bool {
-        let mut unchecked: bool = !object.required.is_empty();
-        let mut present: usize = 0;
+        let mut missing: usize = object.required.len();
+        let mut late: Late<'_, I> = Late::new();
         // Members mostly come in the order of the names.
         let mut next: usize = 0;
         for (name, value) in members.iter() {
-            if object.name != Op::Any && !self.text(schema, object.name, name) {
+            if let Some(op) = object.name
+                && !self.text(schema, op, name)
+            {
                 return false;
             }
             let found: Option<usize> = object
                 .index
                 .find_near(name, next, |position| &object.names[position]);
-            let bounded: bool = match found {
-                Some(position) => {
-                    let member: &Member = &object.members[position];
-                    next = position + 1;
-                    present += usize::from(member.required);
-                    member.bounded && is_short(value)
+            let Some(position) = found else {
+                if object.open {
+                    continue;
                 }
-                None => object.patterns.is_empty() && object.extra.kind == NO_KIND,
-            };
-            if unchecked && !bounded {
-                if present != object.required.len() && !Self::has_required::<I>(object, members) {
+                let bounded: bool = object.patterns.is_empty() && object.extra.kind == NO_KIND;
+                if missing != 0 && !bounded && !late.found {
+                    if !Self::has_required::<I>(object, members) {
+                        return false;
+                    }
+                    late.found = true;
+                }
+                if !self.unlisted(schema, object, name, value, cx) {
                     return false;
                 }
-                unchecked = false;
-            }
-            let valid: bool = match found {
-                Some(position) => self.check(schema, &object.members[position].check, value, cx),
-                None => self.unlisted(schema, object, name, value, cx),
+                continue;
             };
-            if !valid {
+            let member: &Member = &object.members[position];
+            next = position + 1;
+            missing -= usize::from(member.required);
+            if missing != 0 && !(member.bounded && is_short(value)) {
+                if late.hold(&member.check, value) {
+                    continue;
+                }
+                if !late.found && !Self::has_required::<I>(object, members) {
+                    return false;
+                }
+                late.found = true;
+            }
+            if !self.check(schema, &member.check, value, cx) {
                 return false;
             }
         }
-        !unchecked || present == object.required.len()
+        missing == 0 && (late.count == 0 || self.late(schema, &late, cx))
+    }
+
+    /// Checks the members that waited.
+    #[inline(never)]
+    fn late<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        late: &Late<'_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        late.members
+            .iter()
+            .flatten()
+            .all(|(check, value)| self.check(schema, check, *value, cx))
     }
 
     /// Checks a member that the table does not list.
@@ -1502,6 +1655,22 @@ impl Plan {
             &keywords[usize::from(collects.typed)..first],
             &keywords[last..],
         )
+    }
+
+    /// Whether `keyword`, one of [`Plan::around`], is known to pass: a `propertyNames` that every
+    /// name passes.
+    #[inline]
+    pub(super) fn passes<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        Members { object, .. }: Members<'_>,
+        keyword: &Keyword,
+        members: &I::Object,
+    ) -> bool {
+        matches!(keyword, Keyword::PropertyNames(_))
+            && object
+                .name
+                .is_some_and(|op| members.iter().all(|(name, _)| self.text(schema, op, name)))
     }
 
     /// The table of node `id`, when it has one that [`Plan::members`] can take.
@@ -1698,9 +1867,23 @@ impl Plan {
         location: &Location<'_>,
         cx: &mut Context,
     ) -> bool {
+        if schema.remembers {
+            if cx.remembers() && schema.node(node).remembers {
+                return schema.eval::<Collect, _>(node, value, location, cx, None);
+            }
+            CompiledSchema::count(1 + size(value), cx);
+        }
         let target: Option<NodeId> = match op {
             Op::Object(object) if self.direct => Some(self.objects[object as usize].node),
             Op::Array(array) if self.direct => Some(self.arrays[array as usize].node),
+            Op::AnyOf(_) | Op::OneOf(_) | Op::Tagged(_) if cx.guard.is_none() => {
+                cx.passed_twice = false;
+                if self.run(schema, op, value, cx) {
+                    return true;
+                }
+                schema.note_failed_union(node, value, cx);
+                None
+            }
             _ => None,
         };
         if let Some(target) = target {

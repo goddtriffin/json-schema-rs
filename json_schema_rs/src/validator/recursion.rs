@@ -546,9 +546,9 @@ pub(super) fn shape(schema: &CompiledSchema) -> Option<Shape> {
     })
 }
 
-/// Per node, the subschemas it applies by itself: `propertyNames` included, and no target of a
-/// dynamic reference.
-pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
+/// Per node, the subschemas it applies by itself, each with whether that is to members or items:
+/// `propertyNames` included, and no target of a dynamic reference.
+pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<(usize, bool)>> {
     let mut edges: Vec<Edge> = Vec::new();
     schema
         .nodes
@@ -559,16 +559,39 @@ pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
                 .keywords
                 .iter()
                 .filter_map(|keyword: &Keyword| match keyword {
-                    Keyword::PropertyNames(names) => Some(names.index()),
+                    Keyword::PropertyNames(names) => Some((names.index(), false)),
                     _ => None,
                 });
             edges
                 .drain(..)
-                .map(|edge: Edge| edge.target)
+                .map(|edge: Edge| (edge.target, edge.child))
                 .chain(names)
                 .collect()
         })
         .collect()
+}
+
+/// The nodes from which one of the `found` can be reached through
+/// `targets` (see [`static_targets`]), those included.
+pub(super) fn leading_to(targets: &[Vec<(usize, bool)>], mut found: Vec<bool>) -> Vec<bool> {
+    let mut open: Vec<usize> = (0..found.len()).filter(|node| found[*node]).collect();
+    if open.is_empty() {
+        return found;
+    }
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
+    for (node, targets) in targets.iter().enumerate() {
+        for (target, _) in targets {
+            parents[*target].push(node);
+        }
+    }
+    while let Some(node) = open.pop() {
+        for parent in &parents[node] {
+            if !std::mem::replace(&mut found[*parent], true) {
+                open.push(*parent);
+            }
+        }
+    }
+    found
 }
 
 /// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and returns whether

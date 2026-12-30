@@ -201,7 +201,7 @@ impl NameIndex {
         {
             return Some(near);
         }
-        self.find(name, name_at)
+        self.find_head(head, bytes, name_at)
     }
 
     /// The position of `name`, if the index has it; `name_at` gives the indexed name at a
@@ -213,7 +213,18 @@ impl NameIndex {
     )]
     pub(crate) fn find<'n>(&self, name: &str, name_at: impl Fn(usize) -> &'n str) -> Option<usize> {
         let bytes: &[u8] = name.as_bytes();
-        let head: Head = Head::of(bytes);
+        self.find_head(Head::of(bytes), bytes, name_at)
+    }
+
+    /// [`NameIndex::find`] for the name `bytes`, whose head is `head`.
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "as `find`")]
+    fn find_head<'n>(
+        &self,
+        head: Head,
+        bytes: &[u8],
+        name_at: impl Fn(usize) -> &'n str,
+    ) -> Option<usize> {
         let matches = |position: usize| {
             self.heads[position] == head
                 && (head.len <= INLINE_BYTES
