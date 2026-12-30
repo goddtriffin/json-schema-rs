@@ -65,6 +65,11 @@ thread_local! {
 /// first on such a thread.
 pub(crate) const DEPTH_LIMIT: usize = if cfg!(debug_assertions) { 512 } else { 2048 };
 
+/// How many errors one trace may drop, those of branches whose errors no output shows. They take
+/// no memory, but finding them can take time exponential in the schema's size, which evaluating
+/// the same branches for their verdict does not (DESIGN.md, *Error limits*).
+const DROPPED_ERROR_LIMIT: usize = if cfg!(test) { 10_000 } else { 1_000_000 };
+
 /// Where evaluation is: a linked list on the native stack, one frame per subschema entered, read
 /// (into an instance path and keyword locations) only when an error is created.
 #[derive(Clone, Copy)]
@@ -541,8 +546,11 @@ pub(crate) struct TraceRecord {
     /// `if`, `contains`, `propertyNames`, an `anyOf` / `oneOf` branch whose causes go unused),
     /// so they are not built.
     discard: bool,
-    /// Whether an error was found past the error limit. From then on no error is built, and each
-    /// subschema entered is evaluated for its verdict alone, so the verdict stays right.
+    /// Outside the verbose trace: how many errors were dropped (see [`DROPPED_ERROR_LIMIT`]).
+    dropped: usize,
+    /// Whether an error was found past the error limit, or too many were dropped. From then on no
+    /// error is built, and each subschema entered is evaluated for its verdict alone, so the
+    /// verdict stays right.
     pub(crate) full: bool,
     /// Whether only the subschemas that pass are recorded: each is evaluated for its verdict
     /// first, so a branch that fails builds no error and takes no longer than its verdict.
@@ -562,7 +570,17 @@ impl TraceRecord {
             return true;
         }
         self.failed = true;
+        if self.discard {
+            self.drop_errors(1);
+        }
         !self.discard
+    }
+
+    /// Counts errors that change no output, which ends the recording past
+    /// [`DROPPED_ERROR_LIMIT`].
+    fn drop_errors(&mut self, count: usize) {
+        self.dropped = self.dropped.saturating_add(count);
+        self.full |= self.dropped > DROPPED_ERROR_LIMIT;
     }
 
     /// Copies `name` into [`TraceRecord::names`] for a step.
@@ -4431,7 +4449,9 @@ impl CompiledSchema {
     #[inline]
     fn drop_causes<M: Mode>(cx: &mut Context, room: usize) {
         if M::TRACE && !cx.trace().verbose {
+            let dropped: usize = room - cx.room;
             cx.room = room;
+            cx.trace().drop_errors(dropped);
         }
     }
 

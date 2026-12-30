@@ -2,8 +2,8 @@
 //! so, and keeps the verdict.
 
 use super::{
-    CompiledSchema, CompiledSchemaBuilder, OutputFormat, ValidationError, ValidationErrorKind,
-    ValidationResult, best_match,
+    CompiledSchema, CompiledSchemaBuilder, Output, OutputFormat, ValidationError,
+    ValidationErrorKind, ValidationResult, best_match,
 };
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{Registry, Schema};
@@ -321,6 +321,111 @@ fn not_is_right_past_the_error_limit() {
             .evaluate(&json!(1), OutputFormat::Verbose)
             .is_valid(),
     ];
+    assert_eq!(expected, actual);
+}
+
+// --- Errors no output shows ---
+
+/// Schemas that accept `[1]` or `{"a": 1}`, each with a branch that refers to `definitions`
+/// mutually referring definitions and whose errors are dropped.
+fn dropping(definitions: usize) -> Vec<(Value, Value)> {
+    let costly: Value = json!({"$ref": "#/$defs/d0"});
+    let title: Value = json!({"title": "kept"});
+    let schemas: [(Value, Value); 6] = [
+        (json!({"not": costly, "title": "kept"}), json!([1])),
+        (json!({"if": costly, "else": title}), json!([1])),
+        (
+            json!({"contains": {"anyOf": [{"const": 2}, costly]}, "title": "kept"}),
+            json!([1, 2]),
+        ),
+        (
+            json!({"propertyNames": {"not": {"allOf": [costly]}}, "title": "kept"}),
+            json!({"a": 1}),
+        ),
+        (json!({"anyOf": [title, costly]}), json!([1])),
+        (json!({"oneOf": [title, costly]}), json!([1])),
+    ];
+    let mut defs: Value = mutual(definitions)["$defs"].take();
+    for definition in defs.as_object_mut().expect("object").values_mut() {
+        definition["allOf"][0] = json!({"type": "null"});
+    }
+    schemas
+        .into_iter()
+        .map(|(mut schema, instance)| {
+            schema["$defs"] = defs.clone();
+            (schema, instance)
+        })
+        .collect()
+}
+
+/// The errors of these branches are too many to find one by one with 20 definitions, few with 3.
+#[test]
+fn a_branch_whose_errors_are_dropped_cannot_take_exponential_time() {
+    for limit in [None, NonZeroUsize::new(1)] {
+        let builder: CompiledSchemaBuilder = CompiledSchema::builder()
+            .annotations(true)
+            .error_limit(limit);
+        for format in [OutputFormat::Basic, OutputFormat::Detailed] {
+            let outputs = |definitions: usize| -> Vec<Value> {
+                dropping(definitions)
+                    .iter()
+                    .map(|(schema, instance)| {
+                        let output: Output = compile(schema, &builder).evaluate(instance, format);
+                        serde_json::to_value(output).expect("output serializes")
+                    })
+                    .collect()
+            };
+            let expected: Vec<Value> = outputs(3);
+            let actual: Vec<Value> = outputs(20);
+            assert_eq!(expected, actual, "{format:?}, limit: {limit:?}");
+        }
+    }
+}
+
+/// `levels` definitions whose first branch evaluates the next one twice and fails, and whose
+/// second branch passes.
+fn matched(levels: usize) -> Value {
+    let mut defs: Map<String, Value> = (0..levels)
+        .map(|i| {
+            let next: Value = json!({"$ref": format!("#/$defs/t{}", i + 1)});
+            let branches: Value =
+                json!([{"allOf": [{"type": "string"}, next, next]}, {"title": "kept"}]);
+            (format!("t{i}"), json!({"anyOf": branches}))
+        })
+        .collect();
+    defs.insert(format!("t{levels}"), json!({"type": "string"}));
+    json!({"$ref": "#/$defs/t0", "$defs": defs})
+}
+
+/// Each union drops its first branch's errors, so few are held at a time.
+#[test]
+fn nested_unions_that_match_cannot_take_exponential_time() {
+    let annotations = |levels: usize| -> Result<usize, Vec<ValidationError>> {
+        compile(&matched(levels), &limited(100).annotations(true))
+            .annotations(&json!(1))
+            .map(|annotations| annotations.len())
+    };
+    let expected: [Result<usize, Vec<ValidationError>>; 2] = [Ok(1), Ok(1)];
+    let actual: [Result<usize, Vec<ValidationError>>; 2] = [annotations(3), annotations(60)];
+    assert_eq!(expected, actual);
+}
+
+/// Dropped errors do not count against the error limit, so the list is complete.
+#[test]
+fn dropped_errors_do_not_cut_the_error_list() {
+    let mut schema: Value = mutual(20);
+    schema["not"] = json!({"$ref": "#/$defs/d0"});
+    schema["$ref"] = json!("#/$defs/string");
+    schema["$defs"]["string"] = json!({"type": "string"});
+    let compiled: CompiledSchema = compile(&schema, &limited(1).annotations(true));
+    let expected: ValidationResult = Err(vec![ValidationError::new(
+        ValidationErrorKind::ExpectedString {
+            got: "number".to_string(),
+        },
+        JsonPointer::root(),
+        JsonPointer::from_segments(["$ref", "type"]),
+    )]);
+    let actual: ValidationResult = compiled.annotations(&json!(1)).map(|_| ());
     assert_eq!(expected, actual);
 }
 
