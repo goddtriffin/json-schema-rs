@@ -6,7 +6,7 @@
 //! anyone's, so here both end in a diagnostic.
 
 use super::generate::{Graph, NodeId};
-use crate::json_schema::{JsonSchema, schema_count};
+use crate::json_schema::{JsonSchema, content_size, schema_count};
 use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -29,8 +29,11 @@ const DEEP_STACK: usize = NESTING_LIMIT * 64 * 1024;
 /// few dozen types.
 pub(super) const COPIES_MIB: usize = 512;
 
-/// How many schemas may be copies: as many as fit in [`COPIES_MIB`].
-const COPIES_LIMIT: usize = (COPIES_MIB << 20) / size_of::<JsonSchema>();
+/// [`COPIES_MIB`] in bytes.
+const COPIES_LIMIT: usize = COPIES_MIB << 20;
+
+/// The bytes of a schema, without what it holds.
+const SCHEMA: usize = size_of::<JsonSchema>();
 
 /// Why a schema was not built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,14 +68,17 @@ struct Progress {
     types: Vec<(NodeId, usize)>,
     /// The deepest it may be.
     limit: usize,
-    /// The schemas written, copies included.
+    /// The bytes of the schemas written, copies included.
     written: usize,
-    /// How many of `written` are copies.
+    /// How many of `written` are of copies.
     copies: usize,
-    /// The generator's `twin_schemas` when it was last read.
-    twins: usize,
+    /// The generator's `twin_bytes` when it was last read.
+    twin_bytes: usize,
     /// Whether each node's schema was built before, by node and [`Place`].
     seen: Vec<bool>,
+    /// The [`content_size`] of a copy of each node's schema, once there is one, by node and
+    /// [`content_slot`]. Every copy holds the same, so it is counted once.
+    contents: Vec<Option<usize>>,
     /// Why the schema is not built to its end.
     exceeded: Option<Exceeded>,
 }
@@ -109,7 +115,7 @@ impl Guard {
             let depth: usize = progress.depth;
             progress.types.push((id, depth));
         }
-        progress.written += 1;
+        progress.written += SCHEMA;
         Some(progress.written)
     }
 
@@ -142,10 +148,14 @@ impl Guard {
         generator: &SchemaGenerator,
     ) {
         let mut progress: MutexGuard<'_, Progress> = self.progress();
-        let twins: usize = generator.twin_schemas - progress.twins;
-        progress.twins = generator.twin_schemas;
+        let twins: usize = generator.twin_bytes - progress.twin_bytes;
+        progress.twin_bytes = generator.twin_bytes;
         progress.copy(id, twins);
         if schema.ref_.is_some() {
+            // A `$ref` has a size only with something beside it, such as `examples`.
+            let content: usize = progress.content(id, place, schema, generator);
+            progress.written += content;
+            progress.copy(id, content);
             return;
         }
         let at: usize = id * 2 + place as usize;
@@ -157,26 +167,55 @@ impl Guard {
         }
         // The generator keeps a body that is the same everywhere, and copies it: one level was
         // entered, whatever the copy holds.
-        let now: usize = progress.written - entered + 1;
-        let more: usize = schema_count(schema).saturating_sub(now);
+        let now: usize = progress.written - entered + SCHEMA;
+        let size: usize =
+            schema_count(schema) * SCHEMA + progress.content(id, place, schema, generator);
+        let more: usize = size.saturating_sub(now);
         progress.written += more;
-        progress.copy(id, more + 1);
+        progress.copy(id, more + SCHEMA);
     }
 
     /// Counts the keys of node `id`, which every use walks again.
     pub(super) fn walked(&self, id: NodeId) {
-        self.progress().copy(id, 1);
+        self.progress().copy(id, SCHEMA);
     }
 }
 
 impl Progress {
-    /// Counts `copies` more copies, at node `id`.
-    fn copy(&mut self, id: NodeId, copies: usize) {
-        self.copies += copies;
+    /// The [`content_size`] of `schema`, a copy of node `id`'s at `place`.
+    fn content(
+        &mut self,
+        id: NodeId,
+        place: Place,
+        schema: &JsonSchema,
+        generator: &SchemaGenerator,
+    ) -> usize {
+        let at: usize = content_slot(id, place, schema, generator);
+        if self.contents.len() <= at {
+            self.contents.resize(at + 1, None);
+        }
+        *self.contents[at].get_or_insert_with(|| content_size(schema))
+    }
+
+    /// Counts `bytes` more of copies, at node `id`.
+    fn copy(&mut self, id: NodeId, bytes: usize) {
+        self.copies += bytes;
         if self.copies > COPIES_LIMIT && self.exceeded.is_none() {
             self.exceeded = Some(Exceeded::Copies(id));
         }
     }
+}
+
+/// What the content of node `id`'s schema depends on, as one index: where it is written, whether
+/// it is read from a buffered copy, and whether it is a `$ref`.
+fn content_slot(
+    id: NodeId,
+    place: Place,
+    schema: &JsonSchema,
+    generator: &SchemaGenerator,
+) -> usize {
+    let buffered: bool = generator.buffered();
+    id * 8 + place as usize * 4 + usize::from(buffered) * 2 + usize::from(schema.ref_.is_some())
 }
 
 /// The nesting the caller's stack holds.

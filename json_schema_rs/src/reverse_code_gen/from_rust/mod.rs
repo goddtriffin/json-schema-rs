@@ -283,11 +283,19 @@ pub fn rust_to_json_schema(
     let roots: Vec<RootCandidate> = root_candidates(&file);
     let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
-    let mut lowerer: Lowerer<'_, '_> =
-        Lowerer::new(&file, source.module_path, &models, &dropped, &roots);
-    let (root, text): (Option<_>, String) = if let Some(root) = options.root {
-        match parse_text::<syn::Type>(root) {
-            Ok(ty) => (Some(lowerer.lower_option(&ty)), root.trim().to_owned()),
+    let root_option: Option<(&str, syn::Result<syn::Type>)> =
+        options.root.map(|root: &str| (root, parse_text(root)));
+    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(
+        &file,
+        source.module_path,
+        &models,
+        &dropped,
+        &roots,
+        &options.settings,
+    );
+    let (root, text): (Option<_>, String) = if let Some((root, ty)) = &root_option {
+        match ty {
+            Ok(ty) => (Some(lowerer.lower_option(ty)), root.trim().to_owned()),
             Err(error) => {
                 lowerer.report_without_place(
                     DiagnosticKind::Syntax,
@@ -369,7 +377,8 @@ fn limit_diagnostic(graph: &Graph, root: &str, exceeded: Exceeded) -> SourceDiag
                 guard::COPIES_MIB,
                 graph.nodes[id].type_name
             ),
-            "turn `inline_subschemas` off, or use a field in place of a `#[serde(flatten)]`",
+            "turn `inline_subschemas` off, remove `#[json_schema(inline)]`, or use a field in \
+             place of a `#[serde(flatten)]`",
         ),
     };
     SourceDiagnostic {
@@ -520,7 +529,8 @@ pub(crate) fn item_root(
     };
     let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
-    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, &file_module, &models, &dropped, &[]);
+    let mut lowerer: Lowerer<'_, '_> =
+        Lowerer::new(&file, &file_module, &models, &dropped, &[], settings);
     let root = lowerer.lower_item_as(item, &arguments);
     let root_name: String = lowerer.type_name_of(root).to_owned();
     let Lowered {

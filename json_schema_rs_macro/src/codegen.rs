@@ -354,8 +354,12 @@ fn message(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{json_schema_to_rust_impl, manifest_relative, retrieved_path};
+    use super::{code, json_schema_to_rust_impl, manifest_relative, retrieved_path};
+    use crate::deserialize::expand_deserialize;
+    use json_schema_rs::diagnostics;
+    use json_schema_rs_reverse_core::codes;
     use proc_macro2::TokenStream;
+    use quote::ToTokens as _;
     use std::path::Path;
     use std::str::FromStr;
 
@@ -373,6 +377,73 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The codes, each once in a row, of the errors this crate's `Deserialize` and `json_schema_to_rust!` report for the Rust file
+    /// `source`.
+    fn source_codes(source: &str) -> Vec<String> {
+        let file: syn::File = syn::parse_file(source).expect("an example is Rust");
+        let mut found: Vec<String> = Vec::new();
+        for item in file.items {
+            let expanded: syn::Result<TokenStream> = match item {
+                syn::Item::Macro(item) if item.mac.path.is_ident("json_schema_to_rust") => {
+                    json_schema_to_rust_impl(item.mac.tokens).map_err(|error| {
+                        codes::coded(error, code(diagnostics::INVALID_MACRO_INPUT))
+                    })
+                }
+                item => syn::parse2::<syn::DeriveInput>(item.into_token_stream())
+                    .and_then(|input: syn::DeriveInput| {
+                        let derives: bool = input.attrs.iter().any(|attr: &syn::Attribute| {
+                            attr.path().is_ident("derive")
+                                && attr
+                                    .parse_args::<syn::Path>()
+                                    .is_ok_and(|path: syn::Path| path.is_ident("Deserialize"))
+                        });
+                        if derives {
+                            expand_deserialize(&input)
+                        } else {
+                            Ok(TokenStream::new())
+                        }
+                    })
+                    .map_err(|error| codes::coded(error, codes::INVALID_ATTRIBUTE)),
+            };
+            if let Err(errors) = expanded {
+                found.extend(errors.into_iter().map(|error: syn::Error| {
+                    codes::split(&error.to_string()).map_or_else(
+                        || format!("no code: {error}"),
+                        |(number, _): (u16, &str)| format!("JSRS{number:05}"),
+                    )
+                }));
+            }
+        }
+        found.dedup();
+        found
+    }
+
+    /// The registry's Rust examples of this crate's compile errors: the CLI's tests run the others
+    /// (reverse codegen's).
+    #[test]
+    fn registry_examples_report_their_diagnostic_and_their_fix_does_not() {
+        let mut expected: Vec<(&str, Vec<String>, Vec<String>)> = Vec::new();
+        let mut actual: Vec<(&str, Vec<String>, Vec<String>)> = Vec::new();
+        for diagnostic in diagnostics::ALL {
+            if diagnostic.area == diagnostics::Area::ReverseCodegen {
+                continue;
+            }
+            if let Some(diagnostics::Example::Rust { failing, fixed, .. }) = diagnostic.example() {
+                expected.push((
+                    diagnostic.code,
+                    vec![diagnostic.code.to_string()],
+                    Vec::new(),
+                ));
+                actual.push((diagnostic.code, source_codes(failing), source_codes(fixed)));
+            }
+        }
+        assert!(
+            !expected.is_empty(),
+            "the registry has examples of this crate's errors"
+        );
+        assert_eq!(expected, actual);
     }
 
     #[test]
@@ -550,6 +621,25 @@ mod tests {
     }
 
     #[test]
+    fn lenient_draft3_keywords_reads_a_draft4_keyword_in_draft3() {
+        let expected: [Vec<(String, usize, usize)>; 2] = [
+            Vec::new(),
+            vec![(
+                "[JSRS01003] invalid-keyword-value: invalid \"multipleOf\" value 0 at root: expected a number strictly greater than 0".to_string(),
+                1,
+                0,
+            )],
+        ];
+        let actual: [Vec<(String, usize, usize)>; 2] = ["", ", lenient_draft3_keywords = true"]
+            .map(|setting: &str| {
+                expansion_errors(&format!(
+                    r##"r#"{{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","multipleOf":0}}"#{setting}"##
+                ))
+            });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn every_unknown_key_is_its_own_error() {
         let expected: Vec<(String, usize, usize)> = vec![
             (r#"[JSRS01002] disallowed-unknown-keyword: unknown keyword "colour" at root"#.to_string(), 1, 0),
@@ -587,6 +677,19 @@ mod tests {
         ];
         let actual: Vec<(String, usize, usize)> =
             expansion_errors(r##"r#"{"minimum":"x"}"#, "missing.json", r#"{"maximum":"y"}"#"##);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft3_keyword_with_a_wrong_value_is_an_error() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS01003] invalid-keyword-value: invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0".to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1}"#"##,
+        );
         assert_eq!(expected, actual);
     }
 
@@ -643,6 +746,29 @@ mod tests {
         let expected: Vec<(String, usize, usize)> = Vec::new();
         let actual: Vec<(String, usize, usize)> = expansion_errors(
             r##"r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"string"}}}}"#, input_format = OpenApi"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_component_with_a_wrong_keyword_value_is_an_error_in_an_older_dialect() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "[JSRS01003] invalid-keyword-value: invalid \"minLength\" value -1 at /components/schemas/Pet: expected a non-negative integer".to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Pet":{"minLength":-1}}}}"#, input_format = OpenApi"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 6 has no `extends`, so its value there is not checked by draft 3's rules.
+    #[test]
+    fn a_resource_of_another_draft_below_pattern_properties_is_read_in_its_own() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","patternProperties":{"q":{"properties":{"z":{"$schema":"http://json-schema.org/draft-06/schema#","id":"http://example.com/a","extends":5}}}}}"#"##,
         );
         assert_eq!(expected, actual);
     }
@@ -717,9 +843,9 @@ mod tests {
             (
                 "[JSRS03039] unknown-macro-setting: unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
-                 `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, `extra_attrs`, \
+                 `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `coerce_types`, `remove_additional`, `apply_defaults`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
-                 `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
+                 `lenient_refs`, `lenient_booleans`, `lenient_draft3_keywords`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
                  `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                     .to_string(),
                 1,

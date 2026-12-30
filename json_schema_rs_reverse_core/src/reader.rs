@@ -12,11 +12,13 @@ use crate::codes::{self, Code};
 use crate::depth;
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
-    EnumValue, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel, Positional,
-    ReadsAbsent, Required, SchemaOf, Tagging, TakenKeys, TypeModel, TypeRef, VariantClosure,
-    VariantKeys, VariantModel, VariantReads, VariantShape,
+    EnumValue, ExtraKeywords, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel,
+    Omitted, Positional, ReadsAbsent, Required, SchemaOf, StructTag, Tagging, TakenKeys, TypeModel,
+    TypeRef, Validation, VariantClosure, VariantKeys, VariantModel, VariantReads, VariantShape,
+    WrittenOnly,
 };
-use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
+use crate::rename_rule::{RenameRule, rename_rule_from_attrs, written_rename_rule_from_attrs};
+use crate::validation::read_validation;
 use proc_macro2::TokenStream as TokenStream2;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,6 +28,7 @@ use std::rc::Rc;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::{
     Attribute, DeriveInput, Error, Expr, Field, Fields, Ident, Lit, LitStr, Meta,
     Result as SynResult, Token, Type, Variant, WherePredicate,
@@ -120,29 +123,57 @@ enum ValueKind {
     Number,
     /// `key = <literal>`, a string, boolean, integer or float literal.
     Default,
-    /// `key = <JSON literal>`, read by [`variant_value_tokens`].
+    /// `key = <JSON literal>` (see [`JsonSchemaMeta`]).
     Json,
+    /// `key("name" = <JSON literal>, ...)` (see [`extend_entries`]).
+    Extend,
     /// `key = <expression>`, not a string literal: a transform (see [`transform_value`]).
     Transform,
 }
 
-const CONTAINER_KEYS: [(&str, ValueKind); 7] = [
+const CONTAINER_KEYS: [(&str, ValueKind); 12] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("transform", ValueKind::Transform),
 ];
 
-const NEWTYPE_KEYS: [(&str, ValueKind); 15] = [
+const ENUM_KEYS: [(&str, ValueKind); 13] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
+    ("repr", ValueKind::Flag),
+    ("transform", ValueKind::Transform),
+];
+
+const NEWTYPE_KEYS: [(&str, ValueKind); 20] = [
+    ("crate", ValueKind::String),
+    ("bound", ValueKind::String),
+    ("id", ValueKind::String),
+    ("title", ValueKind::String),
+    ("description", ValueKind::String),
+    ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("minimum", ValueKind::Number),
     ("maximum", ValueKind::Number),
     ("exclusive_minimum", ValueKind::Number),
@@ -154,19 +185,24 @@ const NEWTYPE_KEYS: [(&str, ValueKind); 15] = [
     ("transform", ValueKind::Transform),
 ];
 
-const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 9] = [
+const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 14] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("rename", ValueKind::String),
+    ("inline", ValueKind::Flag),
+    ("deprecated", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("one_of", ValueKind::Flag),
     ("flatten_single_entry", ValueKind::Flag),
     ("transform", ValueKind::Transform),
 ];
 
-const FIELD_KEYS: [(&str, ValueKind); 18] = [
+const FIELD_KEYS: [(&str, ValueKind); 20] = [
     ("required", ValueKind::Flag),
     ("with", ValueKind::String),
     ("schema_with", ValueKind::String),
@@ -184,6 +220,8 @@ const FIELD_KEYS: [(&str, ValueKind); 18] = [
     ("min_items", ValueKind::Count),
     ("max_items", ValueKind::Count),
     ("unique_items", ValueKind::Flag),
+    ("example", ValueKind::Json),
+    ("extend", ValueKind::Extend),
     ("transform", ValueKind::Transform),
 ];
 
@@ -220,7 +258,8 @@ enum Position {
 impl Position {
     fn keys(self) -> &'static [(&'static str, ValueKind)] {
         match self {
-            Position::Struct | Position::Enum => &CONTAINER_KEYS,
+            Position::Struct => &CONTAINER_KEYS,
+            Position::Enum => &ENUM_KEYS,
             Position::Newtype => &NEWTYPE_KEYS,
             Position::UntaggedEnum => &UNTAGGED_ENUM_KEYS,
             Position::Forwarded => &[("crate", ValueKind::String), ("bound", ValueKind::String)],
@@ -267,6 +306,9 @@ fn places_taking(key: &str) -> Vec<&'static str> {
         }
         if takes(Position::UntaggedEnum) {
             places.push("untagged enums");
+        }
+        if takes(Position::Enum) {
+            places.push("enums without `#[serde(untagged)]`");
         }
     }
     if takes(Position::Field) {
@@ -368,17 +410,68 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
-/// The arguments of one `#[json_schema(...)]` attribute, parsed once per [`read_model`] call
-/// (see [`PARSED`]).
+/// One argument of a `#[json_schema(...)]` attribute. The value of `value = ...` and
+/// `example = ...` is JSON in `serde_json::json!` syntax (`{"a": null}` is no Rust expression),
+/// so its tokens up to the next top-level comma are kept as written, in an [`Expr::Verbatim`].
+struct JsonSchemaMeta(Meta);
+
+impl Parse for JsonSchemaMeta {
+    fn parse(input: ParseStream<'_>) -> SynResult<Self> {
+        let ahead = input.fork();
+        let json: bool = ahead
+            .call(Ident::parse_any)
+            .is_ok_and(|key: Ident| key == "value" || key == "example")
+            && ahead.peek(Token![=]);
+        if !json {
+            return input.parse().map(JsonSchemaMeta);
+        }
+        let key: Ident = input.call(Ident::parse_any)?;
+        let eq_token: Token![=] = input.parse()?;
+        let tokens: TokenStream2 = json_tokens(input)?;
+        if tokens.is_empty() {
+            return Err(Error::new_spanned(
+                &key,
+                codes::INVALID_ATTRIBUTE_VALUE
+                    .label(format!("json_schema({key} = ...) requires a JSON literal")),
+            ));
+        }
+        Ok(JsonSchemaMeta(Meta::NameValue(syn::MetaNameValue {
+            path: key.into(),
+            eq_token,
+            value: Expr::Verbatim(tokens),
+        })))
+    }
+}
+
+/// The tokens of `input` up to the next top-level comma.
 #[inline]
-fn json_schema_metas(attr: &Attribute) -> SynResult<Rc<Punctuated<Meta, Token![,]>>> {
+fn json_tokens(input: ParseStream<'_>) -> SynResult<TokenStream2> {
+    let mut tokens: TokenStream2 = TokenStream2::new();
+    while !input.is_empty() && !input.peek(Token![,]) {
+        tokens.extend(std::iter::once(input.parse::<proc_macro2::TokenTree>()?));
+    }
+    Ok(tokens)
+}
+
+/// The arguments of one `#[json_schema(...)]` attribute.
+#[inline]
+fn parse_json_schema_metas(attr: &Attribute) -> SynResult<Vec<Meta>> {
+    let metas: Punctuated<JsonSchemaMeta, Token![,]> =
+        attr.parse_args_with(Punctuated::parse_terminated)?;
+    Ok(metas
+        .into_iter()
+        .map(|JsonSchemaMeta(meta): JsonSchemaMeta| meta)
+        .collect())
+}
+
+/// [`parse_json_schema_metas`], parsed once per [`read_model`] call (see [`PARSED`]).
+#[inline]
+fn json_schema_metas(attr: &Attribute) -> SynResult<Rc<[Meta]>> {
     let key: usize = std::ptr::from_ref(attr) as usize;
     if let Some(known) = PARSED.with_borrow(|parsed| parsed.json_schema.get(&key).cloned()) {
         return known;
     }
-    let metas: SynResult<Rc<Punctuated<Meta, Token![,]>>> = attr
-        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        .map(Rc::new);
+    let metas: SynResult<Rc<[Meta]>> = parse_json_schema_metas(attr).map(Rc::from);
     PARSED.with_borrow_mut(|parsed| parsed.json_schema.insert(key, metas.clone()));
     metas
 }
@@ -423,7 +516,7 @@ fn ungrouped(mut expr: &Expr) -> &Expr {
 
 /// [`ungrouped`] for a type (`$t:ty`), also without the parentheses around it (`(Option<u8>)`).
 #[inline]
-fn ungrouped_type(mut ty: &Type) -> &Type {
+pub(crate) fn ungrouped_type(mut ty: &Type) -> &Type {
     while let Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) =
         ty
     {
@@ -538,9 +631,120 @@ fn check_value(meta: &Meta, key: &str, kind: ValueKind) -> SynResult<()> {
         ValueKind::Count => count_value(meta, key).map(drop),
         ValueKind::Number => number_value(meta, key).map(drop),
         ValueKind::Default => default_value(meta).map(drop),
-        ValueKind::Json => Ok(()),
+        ValueKind::Json => json_tokens_value(meta, key).map(drop),
+        ValueKind::Extend => extend_entries(meta).map(drop),
         ValueKind::Transform => transform_value(meta).map(drop),
     }
+}
+
+/// The tokens of `key = <JSON literal>`.
+#[inline]
+fn json_tokens_value(meta: &Meta, key: &str) -> SynResult<TokenStream2> {
+    if let Meta::NameValue(nv) = meta
+        && let Expr::Verbatim(tokens) = &nv.value
+    {
+        return Ok(tokens.clone());
+    }
+    Err(value_error(
+        meta,
+        format!("json_schema({key} = ...) requires a JSON literal"),
+    ))
+}
+
+/// The keywords of `extend("name" = <JSON literal>, ...)`, in order: at least one, each a string
+/// literal given once in the list, and none `$id`, which moves the base of every `$ref` in the
+/// schema.
+#[inline]
+fn extend_entries(meta: &Meta) -> SynResult<Vec<(LitStr, TokenStream2)>> {
+    let usage = || "json_schema(extend(...)) takes keywords as `\"name\" = <JSON literal>`, separated by commas";
+    let Meta::List(list) = meta else {
+        return Err(value_error(meta, usage()));
+    };
+    let entries: Vec<(LitStr, TokenStream2)> = list.parse_args_with(|input: ParseStream<'_>| {
+        let mut entries: Vec<(LitStr, TokenStream2)> = Vec::new();
+        while !input.is_empty() {
+            let invalid = |error: Error| {
+                Error::new(error.span(), codes::INVALID_ATTRIBUTE_VALUE.label(usage()))
+            };
+            let name: LitStr = input.parse().map_err(invalid)?;
+            input.parse::<Token![=]>().map_err(invalid)?;
+            let tokens: TokenStream2 = json_tokens(input)?;
+            if name.value() == "$id" {
+                return Err(Error::new_spanned(
+                    &name,
+                    codes::MISPLACED_ATTRIBUTE_KEY.label(
+                        "json_schema(extend(...)) does not take `$id`: the type's `$ref`s would no \
+                         longer resolve; use `#[json_schema(id = \"...\")]` on the type",
+                    ),
+                ));
+            }
+            if tokens.is_empty() {
+                return Err(Error::new_spanned(
+                    &name,
+                    codes::INVALID_ATTRIBUTE_VALUE.label(usage()),
+                ));
+            }
+            if entries
+                .iter()
+                .any(|(known, _)| known.value() == name.value())
+            {
+                return Err(Error::new_spanned(
+                    &name,
+                    codes::DUPLICATE_ATTRIBUTE_KEY.label(format!(
+                        "json_schema(extend(...)) sets `{}` twice",
+                        name.value()
+                    )),
+                ));
+            }
+            entries.push((name, tokens));
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(entries)
+    })?;
+    if entries.is_empty() {
+        return Err(value_error(meta, usage()));
+    }
+    Ok(entries)
+}
+
+/// The keywords `attrs` add with `example = ...` (one per example) and `extend(...)`, and
+/// whether they mark a container `deprecated`.
+#[inline]
+fn read_extras(attrs: &[Attribute], deprecated: bool) -> SynResult<ExtraKeywords> {
+    let mut examples: Vec<TokenStream2> = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("json_schema") {
+            continue;
+        }
+        for meta in json_schema_metas(attr)?.iter() {
+            if meta.path().is_ident("example") {
+                examples.push(json_tokens_value(meta, "example")?);
+            }
+        }
+    }
+    let extend: Vec<(LitStr, TokenStream2)> = json_schema_arg(attrs, "extend")?
+        .map_or_else(|| Ok(Vec::new()), |meta: Meta| extend_entries(&meta))?;
+    Ok(ExtraKeywords {
+        deprecated,
+        examples,
+        extend,
+    })
+}
+
+/// Whether an item with `attrs` is deprecated: by its `#[json_schema(deprecated)]` (`false` says
+/// no), else by Rust's own `#[deprecated]`.
+#[inline]
+fn is_deprecated(attrs: &[Attribute]) -> SynResult<bool> {
+    json_schema_arg(attrs, "deprecated")?.map_or_else(
+        || {
+            Ok(attrs
+                .iter()
+                .any(|attr: &Attribute| attr.path().is_ident("deprecated")))
+        },
+        |meta: Meta| flag_value(&meta, "deprecated"),
+    )
 }
 
 /// The expression of `transform = expr`: any expression whose value is a
@@ -589,7 +793,8 @@ fn push_error(errors: &mut Option<Error>, error: Error) {
 }
 
 /// Checks the `#[json_schema(...)]` attributes in `attrs` at `position`: each key is one the
-/// position takes (at its span otherwise), appears once, and has a value of its type.
+/// position takes (at its span otherwise), appears once (`example` may repeat), and has a value
+/// of its type.
 #[inline]
 fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Error>) {
     let mut seen: Vec<Ident> = Vec::new();
@@ -597,7 +802,7 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let metas: Rc<Punctuated<Meta, Token![,]>> = match json_schema_metas(attr) {
+        let metas: Rc<[Meta]> = match json_schema_metas(attr) {
             Ok(metas) => metas,
             Err(error) => {
                 push_error(errors, error);
@@ -625,7 +830,7 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
                 push_error(errors, unknown_key(key, position));
                 continue;
             };
-            if seen.contains(key) {
+            if name != "example" && seen.contains(key) {
                 push_error(
                     errors,
                     Error::new_spanned(
@@ -683,9 +888,7 @@ fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
             };
             check_attrs(&input.attrs, container, &mut errors);
             for variant in &data_enum.variants {
-                if let Err(error) = variant_value_tokens(variant) {
-                    push_error(&mut errors, error);
-                }
+                check_attrs(&variant.attrs, Position::Variant, &mut errors);
                 let field_position: Position = match &variant.fields {
                     Fields::Named(_) => Position::Field,
                     Fields::Unnamed(_) | Fields::Unit => Position::VariantField,
@@ -737,7 +940,7 @@ fn container_comment(attrs: &[Attribute]) -> SynResult<Option<String>> {
 
 /// Reads an integer or float literal, optionally negated (`-5`, `1.5`), as written.
 #[inline]
-fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
+pub(crate) fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
     let error = || {
         Error::new_spanned(
             expr,
@@ -789,6 +992,13 @@ fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
             let value: f64 = lit_float
                 .base10_parse()
                 .map_err(|error: Error| codes::coded(error, codes::INVALID_ATTRIBUTE_VALUE))?;
+            if !value.is_finite() {
+                return Err(Error::new_spanned(
+                    expr,
+                    codes::INVALID_ATTRIBUTE_VALUE
+                        .label(format!("json_schema({key} = ...) is out of an f64's range")),
+                ));
+            }
             Ok(NumericLiteral::Float(if negative { -value } else { value }))
         }
         _ => Err(error()),
@@ -853,12 +1063,6 @@ fn field_str_attr(field: &Field, key: &str) -> SynResult<Option<String>> {
 #[inline]
 fn field_pattern(field: &Field) -> SynResult<Option<String>> {
     field_str_attr(field, "pattern")
-}
-
-/// `#[json_schema(deprecated)]` (or `deprecated = true` / `false`) on a field.
-#[inline]
-fn field_deprecated(field: &Field) -> SynResult<bool> {
-    json_schema_flag(&field.attrs, "deprecated")
 }
 
 /// Extracts `default = <literal>` from a field's `#[json_schema(...)]` attribute (see
@@ -935,7 +1139,9 @@ fn serde_args(attrs: &[Attribute]) -> SynResult<Rc<[SerdeArg]>> {
     if let Some(known) = PARSED.with_borrow(|parsed| parsed.serde.get(&key).cloned()) {
         return known;
     }
-    let args: SynResult<Rc<[SerdeArg]>> = parse_serde_args(attrs).map(Rc::from);
+    let written: bool = reads_written();
+    let args: SynResult<Rc<[SerdeArg]>> = parse_serde_args(attrs)
+        .map(|args: Vec<SerdeArg>| Rc::from(if written { written_args(args) } else { args }));
     PARSED.with_borrow_mut(|parsed| parsed.serde.insert(key, args.clone()));
     args
 }
@@ -974,10 +1180,12 @@ struct Parsed {
     /// Each `#[serde(...)]` attribute list's arguments, by the list's address and length.
     serde: HashMap<(usize, usize), SynResult<Rc<[SerdeArg]>>, ByAddress>,
     /// Each `#[json_schema(...)]` attribute's arguments, by the attribute's address.
-    json_schema: HashMap<usize, SynResult<Rc<Punctuated<Meta, Token![,]>>>, ByAddress>,
+    json_schema: HashMap<usize, SynResult<Rc<[Meta]>>, ByAddress>,
     /// Whether the input is anyone's text ([`read_source_model`]), so that the types and paths in
     /// its strings are measured before they are parsed.
     untrusted: bool,
+    /// Whether the input is read as serde writes it (see [`written_args`]).
+    written: bool,
 }
 
 thread_local! {
@@ -992,9 +1200,10 @@ thread_local! {
 struct ParsedScope;
 
 impl ParsedScope {
-    fn new(untrusted: bool) -> Self {
+    fn new(untrusted: bool, written: bool) -> Self {
         PARSED.replace(Parsed {
             untrusted,
+            written,
             ..Parsed::default()
         });
         Self
@@ -1029,6 +1238,142 @@ fn parse_text<T: Parse>(text: &str) -> Result<T, (Code, Error)> {
     read_text(text, syn::parse_str)
 }
 
+/// The [`SerdeArg::name`] of the name `rename` gives what serde writes: that of the plain form, or
+/// its `serialize = "..."`.
+const WRITTEN_NAME: &str = "rename(serialize)";
+
+/// The [`SerdeArg::name`] of a `rename_all` or `rename_all_fields` with a rule for each direction.
+const RULES_BY_DIRECTION: &str = "rename_all(...)";
+
+/// Whether the running call reads the input as serde writes it.
+#[inline]
+fn reads_written() -> bool {
+    PARSED.with_borrow(|parsed: &Parsed| parsed.written)
+}
+
+/// The arguments with which serde would read what a type with `args` writes. The rest of the
+/// reader then describes a written value with the rules it has for a read one.
+#[inline]
+fn written_args(args: Vec<SerdeArg>) -> Vec<SerdeArg> {
+    let mut written: Vec<SerdeArg> = Vec::with_capacity(args.len());
+    for mut arg in args {
+        let name: &str = match arg.name.as_str() {
+            "rename" | "alias" | "default" | "from" | "try_from" | "deserialize_with"
+            | "skip_deserializing" | "other" => continue,
+            WRITTEN_NAME => {
+                written.push(arg.clone());
+                "rename"
+            }
+            "skip_serializing" => "skip",
+            "into" => "from",
+            "serialize_with" => "deserialize_with",
+            _ => {
+                written.push(arg);
+                continue;
+            }
+        };
+        arg.name = name.to_string();
+        written.push(arg);
+    }
+    written
+}
+
+/// Whether serde may write the type `input` in another shape than it reads. Often `true` for no
+/// more than an attribute that names both the same; never `false` when they differ.
+#[inline]
+fn written_differs(input: &DeriveInput) -> SynResult<bool> {
+    let attrs: &[Attribute] = &input.attrs;
+    let read_as: Option<String> = match serde_str(attrs, "from")? {
+        Some(from) => Some(from),
+        None => serde_str(attrs, "try_from")?,
+    };
+    let forwarded: bool = read_as.is_some();
+    if read_as != serde_str(attrs, "into")? {
+        return Ok(true);
+    }
+    if forwarded || json_schema_flag(attrs, "repr")? {
+        return Ok(false);
+    }
+    if serde_has(attrs, RULES_BY_DIRECTION)? {
+        return Ok(true);
+    }
+    match &input.data {
+        syn::Data::Struct(data) => {
+            if matches!(data.fields, Fields::Named(_)) && serde_has(attrs, "tag")? {
+                return Ok(true);
+            }
+            let transparent: bool = serde_has(attrs, "transparent")?;
+            for field in &data.fields {
+                if transparent && serde_has(&field.attrs, "default")? {
+                    return Ok(true);
+                }
+            }
+            fields_written_differ(&data.fields)
+        }
+        syn::Data::Enum(data) => {
+            for variant in &data.variants {
+                if attrs_written_differ(&variant.attrs)?
+                    || serde_has(&variant.attrs, RULES_BY_DIRECTION)?
+                    || (serde_has(&variant.attrs, "alias")?
+                        && matches!(variant.fields, Fields::Unit))
+                    || fields_written_differ(&variant.fields)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        syn::Data::Union(_) => Ok(false),
+    }
+}
+
+/// [`written_differs`] for the fields of a struct or variant.
+#[inline]
+fn fields_written_differ(fields: &Fields) -> SynResult<bool> {
+    let tuple: bool = matches!(fields, Fields::Unnamed(unnamed) if unnamed.unnamed.len() > 1);
+    for field in fields {
+        if attrs_written_differ(&field.attrs)?
+            || (tuple && serde_has(&field.attrs, "skip_serializing_if")?)
+            || required_without_null(field)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `field` is an `Option` that `#[json_schema(required)]` makes nullable to read and that
+/// serde writes only when it is `Some`.
+#[inline]
+fn required_without_null(field: &Field) -> SynResult<bool> {
+    Ok(field_omitted(field)? == Omitted::WhenNone
+        && json_schema_flag(&field.attrs, "required")?
+        && !serde_has(&field.attrs, "serialize_with")?
+        && !serde_has(&field.attrs, "with")?
+        && field_str_attr(field, "with")?.is_none()
+        && field_str_attr(field, "schema_with")?.is_none())
+}
+
+/// Whether serde only reads or only writes the field or variant with `attrs`, or names it
+/// differently.
+#[inline]
+fn attrs_written_differ(attrs: &[Attribute]) -> SynResult<bool> {
+    let one_way: bool = !serde_has(attrs, "skip")?
+        && serde_has(attrs, "skip_serializing")? != serde_has(attrs, "skip_deserializing")?;
+    Ok(one_way || serde_str(attrs, "rename")? != serde_str(attrs, WRITTEN_NAME)?)
+}
+
+/// The container's or variant's rule `key` (see [`rename_rule_from_attrs`]) for the keys the
+/// running call reads.
+#[inline]
+fn rename_rule(attrs: &[Attribute], key: &str) -> SynResult<Option<RenameRule>> {
+    if reads_written() {
+        written_rename_rule_from_attrs(attrs, key)
+    } else {
+        rename_rule_from_attrs(attrs, key)
+    }
+}
+
 /// The arguments of every `#[serde(...)]` attribute in `attrs`, parsed (see [`serde_args`]).
 #[inline]
 fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
@@ -1046,17 +1391,35 @@ fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
                 "rename" if meta.input.peek(syn::token::Paren) => {
                     return meta.parse_nested_meta(|inner| {
                         let written: String = serde_string(&inner, "rename")?;
-                        if inner.path.is_ident("deserialize") {
-                            args.push(SerdeArg {
-                                name: name.clone(),
-                                value: Some(written),
-                            });
-                        }
+                        let name: &str = if inner.path.is_ident("deserialize") {
+                            "rename"
+                        } else {
+                            WRITTEN_NAME
+                        };
+                        args.push(SerdeArg {
+                            name: name.to_string(),
+                            value: Some(written),
+                        });
                         Ok(())
                     });
                 }
                 "rename" | "alias" | "tag" | "content" | "from" | "try_from" => {
                     value = Some(serde_string(&meta, &name)?);
+                    if name == "rename" {
+                        args.push(SerdeArg {
+                            name: WRITTEN_NAME.to_string(),
+                            value: value.clone(),
+                        });
+                    }
+                }
+                "into" | "skip_serializing_if" if meta.input.peek(Token![=]) => {
+                    if let Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(lit),
+                        ..
+                    }) = meta.value()?.parse()?
+                    {
+                        value = Some(lit.value());
+                    }
                 }
                 // Flags take no value: one left unread is an error.
                 "flatten"
@@ -1073,6 +1436,12 @@ fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
                     let content;
                     syn::parenthesized!(content in meta.input);
                     let _: TokenStream2 = content.parse()?;
+                    if name == "rename_all" || name == "rename_all_fields" {
+                        args.push(SerdeArg {
+                            name: RULES_BY_DIRECTION.to_string(),
+                            value: None,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -1165,6 +1534,58 @@ fn required_tuple_len(read: &[&Field], container_default: bool) -> SynResult<usi
     Ok(required)
 }
 
+/// Whether serde may leave out each of the tuple fields `fields` when it writes them, if any and
+/// if the running call reads the input as serde writes it.
+#[inline]
+fn omitted_elements(fields: &[&Field]) -> SynResult<Vec<bool>> {
+    if !reads_written() {
+        return Ok(Vec::new());
+    }
+    let omitted: Vec<bool> = fields
+        .iter()
+        .map(|field: &&Field| serde_has(&field.attrs, "skip_serializing_if"))
+        .collect::<SynResult<Vec<bool>>>()?;
+    Ok(if omitted.contains(&true) {
+        omitted
+    } else {
+        Vec::new()
+    })
+}
+
+/// The type whose schema the element `field` of a tuple has: its own, or the inner type of an
+/// `Option` that serde writes only when it is `Some`.
+#[inline]
+fn element_type(field: &Field) -> SynResult<&Type> {
+    let never_null: bool = reads_written()
+        && field_omitted(field)? == Omitted::WhenNone
+        && strips_option(field, false, false)?;
+    Ok(if never_null {
+        optional_inner_type(&field.ty)
+    } else {
+        &field.ty
+    })
+}
+
+/// Whether serde leaves `field` out of the object it writes.
+#[inline]
+fn field_omitted(field: &Field) -> SynResult<Omitted> {
+    if !serde_has(&field.attrs, "skip_serializing_if")? {
+        return Ok(Omitted::Never);
+    }
+    let path: String = serde_str(&field.attrs, "skip_serializing_if")?.unwrap_or_default();
+    let path: String = path.split_whitespace().collect();
+    let path: &str = path.strip_prefix("::").unwrap_or(&path);
+    let is_none: bool = matches!(
+        path,
+        "Option::is_none" | "std::option::Option::is_none" | "core::option::Option::is_none"
+    );
+    Ok(if is_none && is_option_type(&field.ty) {
+        Omitted::WhenNone
+    } else {
+        Omitted::Sometimes
+    })
+}
+
 /// Whether `variant` is a newtype variant whose field serde never reads: `serde_derive` reads it as
 /// a unit variant (its `effective_style`). A newtype struct ignores `skip` on its field.
 #[inline]
@@ -1200,9 +1621,90 @@ fn field_property_key(field: &Field, rule: Option<RenameRule>) -> SynResult<Stri
     Ok(rule.map_or(name.clone(), |rule: RenameRule| rule.apply_to_field(&name)))
 }
 
+/// The name serde writes `field` by, under the container's `rename_all` rule for writing.
+#[inline]
+fn written_property_key(field: &Field, rule: Option<RenameRule>) -> SynResult<String> {
+    if let Some(renamed) = serde_str(&field.attrs, WRITTEN_NAME)? {
+        return Ok(renamed);
+    }
+    let name: String = field
+        .ident
+        .as_ref()
+        .map_or_else(String::new, |ident: &Ident| ident.unraw().to_string());
+    Ok(rule.map_or(name.clone(), |rule: RenameRule| rule.apply_to_field(&name)))
+}
+
+/// What serde writes for `field` beside a key it reads, if anything. `rules` are the container's
+/// `rename_all` for reading and writing.
+#[inline]
+fn field_written_only(field: &Field, rules: RenameRules) -> SynResult<Option<WrittenOnly>> {
+    if serde_has(&field.attrs, "skip")? || serde_has(&field.attrs, "skip_serializing")? {
+        return Ok(None);
+    }
+    let read: bool = !serde_skipped(&field.attrs)?;
+    if serde_has(&field.attrs, "flatten")? {
+        let as_its_type: bool = field_str_attr(field, "with")?.is_some()
+            || !(serde_has(&field.attrs, "serialize_with")? || serde_has(&field.attrs, "with")?);
+        return Ok((!(read && as_its_type)).then_some(WrittenOnly::Unknown));
+    }
+    let written: String = written_property_key(field, rules.written)?;
+    if read {
+        let key: String = field_property_key(field, rules.read)?;
+        let span: proc_macro2::Span = field.span();
+        if written == key
+            || serde_aliases(&field.attrs, &key, span)?
+                .iter()
+                .any(|alias: &LitStr| alias.value() == written)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(WrittenOnly::Key(LitStr::new(&written, field.span()))))
+}
+
+/// Whether serde writes the type as another one than it reads (`#[serde(into = "...")]`).
+#[inline]
+fn written_as_other(attrs: &[Attribute]) -> SynResult<bool> {
+    serde_has(attrs, "into")
+}
+
+/// Whether serde writes a variant of `data_enum` that it does not read (`skip_deserializing`), or
+/// writes one under a name it does not read it by. `rules` are the container's `rename_all` for
+/// reading and writing, and `untagged` says whether it is untagged.
+#[inline]
+fn writes_unread_variant(
+    data_enum: &syn::DataEnum,
+    rules: RenameRules,
+    untagged: bool,
+) -> SynResult<bool> {
+    for variant in &data_enum.variants {
+        let attrs: &[Attribute] = &variant.attrs;
+        if serde_has(attrs, "skip")? || serde_has(attrs, "skip_serializing")? {
+            continue;
+        }
+        if serde_skipped(attrs)? {
+            return Ok(true);
+        }
+        if untagged || serde_has(attrs, "untagged")? {
+            // Its name is not written.
+            continue;
+        }
+        let read: String = variant_external_name(variant, rules.read)?;
+        let written: String = variant_name(variant, WRITTEN_NAME, rules.written)?;
+        if written != read
+            && !serde_aliases(attrs, &read, variant.ident.span())?
+                .iter()
+                .any(|alias: &LitStr| alias.value() == written)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `ty` is a path whose last segment is `Option` (`Option<T>`, `std::option::Option<T>`).
 #[inline]
-fn is_option_type(ty: &Type) -> bool {
+pub(crate) fn is_option_type(ty: &Type) -> bool {
     last_segment_is(ty, "Option")
 }
 
@@ -1244,7 +1746,13 @@ fn last_segment_is(ty: &Type, name: &str) -> bool {
 /// container's `rename_all` rule.
 #[inline]
 fn variant_external_name(variant: &Variant, rule: Option<RenameRule>) -> SynResult<String> {
-    if let Some(renamed) = serde_str(&variant.attrs, "rename")? {
+    variant_name(variant, "rename", rule)
+}
+
+/// The name the serde argument `renamed` gives `variant`, else its identifier under `rule`.
+#[inline]
+fn variant_name(variant: &Variant, renamed: &str, rule: Option<RenameRule>) -> SynResult<String> {
+    if let Some(renamed) = serde_str(&variant.attrs, renamed)? {
         return Ok(renamed);
     }
     let name: String = variant.ident.unraw().to_string();
@@ -1253,58 +1761,20 @@ fn variant_external_name(variant: &Variant, rule: Option<RenameRule>) -> SynResu
     }))
 }
 
-/// The tokens of `#[json_schema(value = <JSON literal>)]` on an enum variant, if present.
-///
-/// The value is any JSON literal in `serde_json::json!` syntax (`"x"`, `1`, `-3`, `1.5`,
-/// `true`, `null`, `[1, 2]`, `{"a": 1}`), so the tokens up to the next top-level comma are
-/// kept as written and expanded through `json!` in the generated code. `value` is the only
-/// argument a variant takes; any other is an error, as is a second `value`.
+/// The tokens of `#[json_schema(value = <JSON literal>)]` on an enum variant, if present: any
+/// JSON literal in `serde_json::json!` syntax (`"x"`, `1`, `-3`, `1.5`, `true`, `null`, `[1, 2]`,
+/// `{"a": 1}`), expanded through `json!` in the generated code.
 #[inline]
 fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
-    let mut found: Option<TokenStream2> = None;
-    for attr in &variant.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        attr.parse_args_with(|input: syn::parse::ParseStream| {
-            while !input.is_empty() {
-                let key: Ident = input.call(Ident::parse_any)?;
-                if key != "value" {
-                    return Err(unknown_key(&key, Position::Variant));
-                }
-                if found.is_some() {
-                    return Err(Error::new_spanned(
-                        &key,
-                        codes::DUPLICATE_ATTRIBUTE_KEY.label("json_schema key `value` given twice"),
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let mut tokens: TokenStream2 = TokenStream2::new();
-                while !input.is_empty() && !input.peek(Token![,]) {
-                    tokens.extend(std::iter::once(input.parse::<proc_macro2::TokenTree>()?));
-                }
-                if tokens.is_empty() {
-                    return Err(Error::new_spanned(
-                        &key,
-                        codes::INVALID_ATTRIBUTE_VALUE
-                            .label("json_schema(value = ...) requires a JSON literal"),
-                    ));
-                }
-                found = Some(tokens);
-                if !input.is_empty() {
-                    input.parse::<Token![,]>()?;
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(found)
+    json_schema_arg(&variant.attrs, "value")?
+        .map(|meta: Meta| json_tokens_value(&meta, "value"))
+        .transpose()
 }
 
 /// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of
 /// `Option<T>` or `Cow<'static, T>`.
 #[inline]
-fn optional_inner_type(ty: &Type) -> &Type {
+pub(crate) fn optional_inner_type(ty: &Type) -> &Type {
     let Type::Path(type_path) = ungrouped_type(ty) else {
         return ty;
     };
@@ -1337,29 +1807,18 @@ pub fn crate_path(attrs: &[Attribute]) -> SynResult<syn::Path> {
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let mut found: Option<syn::Path> = None;
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("crate") {
-                let value: LitStr = string_literal(&meta)?;
-                found = Some(
-                    parse_text::<syn::Path>(&value.value()).map_err(|(code, _)| {
-                        Error::new(
-                            value.span(),
-                            code.label(format!("`{}` is not a Rust path", value.value())),
-                        )
-                    })?,
-                );
-            } else if meta.input.peek(Token![=]) {
-                let _: Expr = meta.value()?.parse()?;
-            } else if meta.input.peek(syn::token::Paren) {
-                let content;
-                syn::parenthesized!(content in meta.input);
-                let _: TokenStream2 = content.parse()?;
+        // Parsed without [`PARSED`]: other derives call this outside a [`read_model`] call.
+        for meta in parse_json_schema_metas(attr)? {
+            if !meta.path().is_ident("crate") {
+                continue;
             }
-            Ok(())
-        })?;
-        if let Some(path) = found {
-            return Ok(path);
+            let value: &LitStr = string_value(&meta, "crate")?;
+            return parse_text::<syn::Path>(&value.value()).map_err(|(code, _)| {
+                Error::new(
+                    value.span(),
+                    code.label(format!("`{}` is not a Rust path", value.value())),
+                )
+            });
         }
     }
     Ok(syn::parse_quote!(::json_schema_rs))
@@ -1516,13 +1975,16 @@ fn schema_type(field: &Field) -> SynResult<TypeRef<'_>> {
 /// type's schema. Only an optional field is stripped, where an absent key stands for `None`; a
 /// `#[json_schema(required)]` one (`is_required`) is not, nor a `deserialize_with` or `with` one
 /// without a default, which serde requires (it does not read an absent key as `None` through
-/// the function): there `None` is `null`.
+/// the function): there `None` is `null`. A required one is stripped when serde writes it only if
+/// it is `Some`.
 #[inline]
 fn strips_option(field: &Field, is_required: bool, container_default: bool) -> SynResult<bool> {
     let custom_deserializer: bool =
         serde_has(&field.attrs, "deserialize_with")? || serde_has(&field.attrs, "with")?;
     let has_default: bool = container_default || serde_has(&field.attrs, "default")?;
-    Ok(is_option_type(&field.ty) && !is_required && (has_default || !custom_deserializer))
+    let nullable: bool =
+        is_required && !(reads_written() && field_omitted(field)? == Omitted::WhenNone);
+    Ok(is_option_type(&field.ty) && !nullable && (has_default || !custom_deserializer))
 }
 
 /// The variants of `data_enum` serde reads (not `skip` or `skip_deserializing`).
@@ -1625,18 +2087,35 @@ pub fn one_of(names: &[&str]) -> String {
 /// `serde` attribute it cannot read, a shape serde cannot deserialize, or a union.
 #[inline]
 pub fn read_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
-    read_model_in(input, &ParsedScope::new(false))
+    let (mut model, differs): (TypeModel<'_>, bool) = {
+        let parsed: ParsedScope = ParsedScope::new(false, false);
+        (read_model_in(input, &parsed)?, written_differs(input)?)
+    };
+    if differs {
+        // An error here must not stop the derive of a type that is only read, and serde's own
+        // `Serialize` derive may accept the type: the schema of what it writes reports it.
+        model.written = Some(read_model_in(input, &ParsedScope::new(false, true)).map(Box::new));
+    }
+    Ok(model)
 }
 
-/// [`read_model`] for an input scanned from source text, which anyone may have written.
+/// The model of an input scanned from source text, which anyone may have written: as serde
+/// writes the type when `written`, else as it reads it. [`TypeModel::written`] is `None`.
 ///
 /// # Errors
 ///
 /// [`read_model`]'s, and a type, path or bound in a string that nests more than
 /// [`depth::SYNTAX_NESTING_LIMIT`] levels deep.
 #[cfg(feature = "source")]
-pub fn read_source_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
-    read_model_in(input, &ParsedScope::new(true))
+pub fn read_source_model(input: &DeriveInput, written: bool) -> SynResult<TypeModel<'_>> {
+    {
+        let parsed: ParsedScope = ParsedScope::new(true, false);
+        let model: TypeModel<'_> = read_model_in(input, &parsed)?;
+        if !written || !written_differs(input)? {
+            return Ok(model);
+        }
+    }
+    read_model_in(input, &ParsedScope::new(true, true))
 }
 
 /// The model of `input`, whose attributes are parsed once in `_parsed`.
@@ -1649,7 +2128,10 @@ fn read_model_in<'i>(input: &'i DeriveInput, parsed: &ParsedScope) -> SynResult<
 /// [`read_model_in`], syn's own errors still without a code.
 #[inline]
 fn read_uncoded<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<TypeModel<'i>> {
-    check_input_attrs(input)?;
+    // The first read has checked them, and an attribute may describe only what serde reads.
+    if !reads_written() {
+        check_input_attrs(input)?;
+    }
     let crate_path: syn::Path = crate_path(&input.attrs)?;
     let bound: Bound<'_> = read_bound(input)?;
     let body: Body<'_> = read_body(input)?;
@@ -1659,6 +2141,7 @@ fn read_uncoded<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<
         crate_path,
         bound,
         body,
+        written: None,
     })
 }
 
@@ -1713,14 +2196,32 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
     let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     Ok(match &data_struct.fields {
         Fields::Named(named) => {
-            let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
-            let spec: ObjectModel = read_object(
+            let rule: Option<RenameRule> = rename_rule(attrs, "rename_all")?;
+            let rules: RenameRules = RenameRules {
+                read: rule,
+                written: written_rename_rule_from_attrs(attrs, "rename_all")?,
+            };
+            let mut spec: ObjectModel = read_object(
                 &name.to_string(),
                 named.named.iter(),
-                rule,
+                rules,
                 serde_has(attrs, "default")?,
                 denies,
             )?;
+            // serde writes a struct's tag and ignores it when it reads.
+            if let Some(tag) = serde_str(attrs, "tag")? {
+                let key: LitStr = LitStr::new(&tag, name.span());
+                if reads_written() {
+                    let written: String =
+                        serde_str(attrs, "rename")?.unwrap_or_else(|| name.unraw().to_string());
+                    spec.tag = Some(StructTag {
+                        key,
+                        name: LitStr::new(&written, name.span()),
+                    });
+                } else {
+                    spec.written.push(WrittenOnly::Key(key));
+                }
+            }
             let keys: Option<TakenKeys> = struct_taken_keys(named.named.iter(), rule)?.map(
                 |(keys, alias_groups): StructKeys| TakenKeys {
                     keys,
@@ -1742,11 +2243,15 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
         Fields::Unnamed(unnamed) => {
             let read: Vec<&Field> = read_tuple_fields(unnamed.unnamed.iter())?;
             let required: usize = required_tuple_len(&read, serde_has(attrs, "default")?)?;
-            let items: Vec<&Type> = read.iter().map(|field: &&Field| &field.ty).collect();
+            let items: Vec<&Type> = read
+                .iter()
+                .map(|field: &&Field| element_type(field))
+                .collect::<SynResult<Vec<&Type>>>()?;
             Body::Tuple {
                 container,
                 items,
                 required,
+                omitted: omitted_elements(&read)?,
             }
         }
         // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
@@ -1755,7 +2260,8 @@ fn read_body(input: &DeriveInput) -> SynResult<Body<'_>> {
     })
 }
 
-/// Reads `title`, `description` (or doc comments), `comment` and `id` from a container.
+/// Reads a container's annotations: `title`, `description` (or doc comments), `comment`, `id`,
+/// `rename`, `inline`, `deprecated`, `example`, `extend` and `transform`.
 #[inline]
 fn read_container(attrs: &[Attribute]) -> SynResult<Container<'_>> {
     let id: Option<String> = container_id(attrs)?;
@@ -1764,8 +2270,48 @@ fn read_container(attrs: &[Attribute]) -> SynResult<Container<'_>> {
         description: container_description(attrs)?,
         comment: container_comment(attrs)?,
         id,
+        rename: container_rename(attrs)?,
+        inline: container_inline(attrs)?,
+        extras: read_extras(attrs, is_deprecated(attrs)?)?,
         transform: transform_attr(attrs)?,
+        written_as_other: written_as_other(attrs)?,
     })
+}
+
+/// The container's `#[json_schema(rename = "...")]`: the name of its definition.
+#[inline]
+fn container_rename(attrs: &[Attribute]) -> SynResult<Option<String>> {
+    let Some(name) = str_attr(attrs, "rename")? else {
+        return Ok(None);
+    };
+    if name.value().is_empty() {
+        return Err(Error::new_spanned(
+            &name,
+            codes::INVALID_ATTRIBUTE_VALUE
+                .label("json_schema(rename = \"...\") requires a name that is not empty"),
+        ));
+    }
+    Ok(Some(name.value()))
+}
+
+/// Whether the container is `#[json_schema(inline)]`. One with an `id` is a schema resource of
+/// its own, which is never written in place, so the two together are an error.
+#[inline]
+fn container_inline(attrs: &[Attribute]) -> SynResult<bool> {
+    let Some(meta) = json_schema_arg(attrs, "inline")? else {
+        return Ok(false);
+    };
+    let inline: bool = flag_value(&meta, "inline")?;
+    if inline && json_schema_arg(attrs, "id")?.is_some() {
+        return Err(Error::new_spanned(
+            meta.path(),
+            codes::MISPLACED_ATTRIBUTE_KEY.label(
+                "json_schema key `inline` does not apply to a type with an `id`: its schema is a \
+                 resource of its own, always referred to; remove one of the two",
+            ),
+        ));
+    }
+    Ok(inline)
 }
 
 /// A newtype (`struct Name(T);`), or a `transparent` struct read as `field`: `T` with the
@@ -1790,6 +2336,7 @@ fn read_newtype<'a>(
     let min_length: Option<u64> = u64_attr(attrs, "min_length")?;
     let max_length: Option<u64> = u64_attr(attrs, "max_length")?;
     let pattern: Option<String> = str_attr(attrs, "pattern")?.map(|lit: LitStr| lit.value());
+    let validation: Option<Validation> = field_validation(field, pattern.is_some(), false)?;
     Ok(NewtypeModel {
         ty,
         transparent,
@@ -1802,10 +2349,43 @@ fn read_newtype<'a>(
         min_length,
         max_length,
         pattern,
+        validation,
     })
 }
 
-/// The named fields `fields` of the struct or struct variant `label`, keys named by `rule`;
+/// The constraints of the `validator` and `garde` rules of `field`; `takes_required` is whether the one
+/// that an `Option` is `Some` has a place. None when another type than the field's own describes it
+/// (`with`, `schema_with`, and serde's functions): the rules check the Rust value, whose JSON is then
+/// unknown.
+#[inline]
+fn field_validation(
+    field: &Field,
+    own_pattern: bool,
+    takes_required: bool,
+) -> SynResult<Option<Validation>> {
+    let Some(mut validation) = read_validation(field, own_pattern) else {
+        return Ok(None);
+    };
+    validation.required &= takes_required;
+    let described_elsewhere: bool = serde_has(&field.attrs, "with")?
+        || serde_has(&field.attrs, "deserialize_with")?
+        || serde_has(&field.attrs, "serialize_with")?
+        || field_str_attr(field, "with")?.is_some()
+        || field_str_attr(field, "schema_with")?.is_some();
+    let says_something: bool = validation.required || !validation.levels.is_empty();
+    Ok((says_something && !described_elsewhere).then_some(validation))
+}
+
+/// A container's `rename_all` rules.
+#[derive(Clone, Copy)]
+struct RenameRules {
+    /// The rule of the keys serde reads.
+    read: Option<RenameRule>,
+    /// The rule of the keys serde writes.
+    written: Option<RenameRule>,
+}
+
+/// The named fields `fields` of the struct or struct variant `label`, keys named by `rules`;
 /// `container_default` is the container's `#[serde(default)]`, which makes every field optional.
 ///
 /// Fields serde never reads (`skip`, `skip_deserializing`) are left out; `#[serde(flatten)]`
@@ -1814,25 +2394,40 @@ fn read_newtype<'a>(
 fn read_object<'a>(
     label: &str,
     fields: impl Iterator<Item = &'a Field>,
-    rule: Option<RenameRule>,
+    rules: RenameRules,
     container_default: bool,
     denies: bool,
 ) -> SynResult<ObjectModel<'a>> {
     let mut field_models: Vec<FieldModel<'a>> = Vec::new();
     let mut flattens: Vec<FlattenModel<'a>> = Vec::new();
+    let mut written: Vec<WrittenOnly> = Vec::new();
     for field in fields {
+        if !reads_written() {
+            written.extend(field_written_only(field, rules)?);
+        }
         if serde_skipped(&field.attrs)? {
             continue;
         }
         if serde_has(&field.attrs, "flatten")? {
             // A flattened field's keys merge into the enclosing object: there is no schema of
-            // the field's own to rewrite, so a `transform` there would do nothing.
-            if let Some(meta) = json_schema_arg(&field.attrs, "transform")? {
-                return Err(Error::new_spanned(
-                    meta.path(), codes::MISPLACED_ATTRIBUTE_KEY.label("json_schema key `transform` does not apply to a `#[serde(flatten)]` field: \
-                     its keys merge into the enclosing object, which has no schema of the \
-                     field's own; put `transform` on the flattened type or on this struct"),
-                ));
+            // the field's own to change, so these keys would do nothing.
+            for key in ["example", "extend", "transform"] {
+                if let Some(meta) = json_schema_arg(&field.attrs, key)? {
+                    // An example describes a whole value, so a flattened type's is left out.
+                    let place: &str = if key == "example" {
+                        "this struct"
+                    } else {
+                        "the flattened type or on this struct"
+                    };
+                    return Err(Error::new_spanned(
+                        meta.path(),
+                        codes::MISPLACED_ATTRIBUTE_KEY.label(format!(
+                            "json_schema key `{key}` does not apply to a `#[serde(flatten)]` \
+                             field: its keys merge into the enclosing object, which has no schema \
+                             of the field's own; put `{key}` on {place}"
+                        )),
+                    ));
+                }
             }
             let ty: TypeRef<'a> = match field_str_attr(field, "with")? {
                 Some(with) => {
@@ -1852,16 +2447,19 @@ fn read_object<'a>(
             flattens.push(FlattenModel {
                 field: field_name,
                 ty,
+                omitted: serde_has(&field.attrs, "skip_serializing_if")?,
             });
             continue;
         }
-        field_models.push(read_field(field, rule, container_default)?);
+        field_models.push(read_field(field, rules.read, container_default)?);
     }
     Ok(ObjectModel {
         label: label.to_string(),
         fields: field_models,
         flattens,
         denies,
+        written,
+        tag: None,
     })
 }
 
@@ -1967,16 +2565,30 @@ fn read_field(
     let max_length: Option<u64> = field_max_length(field)?;
     let unique_items: bool = json_schema_flag(&field.attrs, "unique_items")?;
     let pattern: Option<LitStr> = field_pattern(field)?.map(|p: String| LitStr::new(&p, span));
-    let deprecated: bool = field_deprecated(field)?;
+    let deprecated: bool = is_deprecated(&field.attrs)?;
     let aliases: Vec<LitStr> = serde_aliases(&field.attrs, &key, span)?;
     let default: Option<DefaultValue> = field_default(field)?;
+    // The field's `deprecated` is a keyword of its own above.
+    let extras: ExtraKeywords = read_extras(&field.attrs, false)?;
     let transform: Option<Expr> = transform_attr(&field.attrs)?;
+    let explicit_option: bool = !own_schema
+        && is_option_type(ty)
+        && !serde_has(&field.attrs, "with")?
+        && !serde_has(&field.attrs, "serialize_with")?;
+    // `#[json_schema(required = false)]` wins over the rule. Where the `Option` stays, the key's value
+    // may be `null` for another reason.
+    let takes_required: bool =
+        strip_option && (is_required || json_schema_arg(&field.attrs, "required")?.is_none());
+    let validation: Option<Validation> =
+        field_validation(field, pattern.is_some(), takes_required)?;
     Ok(FieldModel {
         key: key_lit,
         aliases,
         schema,
         required,
         positional,
+        omitted: field_omitted(field)?,
+        explicit_option,
         doc,
         minimum,
         maximum,
@@ -1991,7 +2603,9 @@ fn read_field(
         pattern,
         deprecated,
         default,
+        extras,
         transform,
+        validation,
     })
 }
 
@@ -2007,12 +2621,23 @@ fn read_enum<'a>(
     attrs: &'a [Attribute],
     data_enum: &'a syn::DataEnum,
 ) -> SynResult<Body<'a>> {
-    let container: Container = read_container(attrs)?;
-    let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
-    let fields_rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all_fields")?;
+    let mut container: Container = read_container(attrs)?;
+    if json_schema_flag(attrs, "repr")? {
+        return read_repr_enum(name, attrs, data_enum, container);
+    }
+    let rule: Option<RenameRule> = rename_rule(attrs, "rename_all")?;
+    let rules: RenameRules = RenameRules {
+        read: rule,
+        written: written_rename_rule_from_attrs(attrs, "rename_all")?,
+    };
+    let fields_rules: RenameRules = RenameRules {
+        read: rename_rule(attrs, "rename_all_fields")?,
+        written: written_rename_rule_from_attrs(attrs, "rename_all_fields")?,
+    };
     let tag: Option<String> = serde_str(attrs, "tag")?;
     let content: Option<String> = serde_str(attrs, "content")?;
     let untagged: bool = serde_has(attrs, "untagged")?;
+    container.written_as_other |= writes_unread_variant(data_enum, rules, untagged)?;
     let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     let one_of: bool = json_schema_flag(attrs, "one_of")?;
     let flatten_single_entry: bool = json_schema_flag(attrs, "flatten_single_entry")?;
@@ -2034,7 +2659,7 @@ fn read_enum<'a>(
         name,
         data_enum,
         &variants,
-        (rule, fields_rule, denies),
+        (rule, fields_rules, denies),
         (tag.as_deref(), content.as_deref()),
         untagged,
     )?;
@@ -2055,7 +2680,7 @@ fn read_enum<'a>(
             &variants,
             Tagging::External,
             rule,
-            (fields_rule, denies),
+            (fields_rules, denies),
         )?;
         return Ok(Body::ValueEnum {
             container,
@@ -2082,12 +2707,156 @@ fn read_enum<'a>(
             ));
         }
     }
-    let spec: EnumModel = read_enum_spec(name, &variants, tagging, rule, (fields_rule, denies))?;
+    let spec: EnumModel = read_enum_spec(name, &variants, tagging, rule, (fields_rules, denies))?;
     Ok(Body::Enum {
         container,
         spec,
         keys,
     })
+}
+
+/// The integer types of `#[repr(...)]` whose every value is a JSON number of ours.
+const REPR_INTEGERS: [&str; 10] = [
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
+];
+
+/// The enum `name` with `#[json_schema(repr)]`: its values are its discriminants, as `serde_repr`
+/// (or an impl like it) reads and writes them.
+///
+/// A derive cannot see which impl of serde's traits a type has, so what `serde_repr` takes is
+/// checked here: a `#[repr(...)]` of an integer type, and unit variants only. It reads no serde
+/// attribute but `#[serde(other)]`, so an attribute here means serde's own derive, or does nothing;
+/// `other` makes every integer valid, which a list of values does not say.
+#[inline]
+fn read_repr_enum<'a>(
+    name: &Ident,
+    attrs: &[Attribute],
+    data_enum: &'a syn::DataEnum,
+    container: Container<'a>,
+) -> SynResult<Body<'a>> {
+    if !has_integer_repr(attrs)? {
+        return Err(Error::new_spanned(
+            name,
+            codes::INVALID_REPR.label(format!(
+                "json_schema(repr) requires `#[repr(...)]` with an integer type of at most 64 bits: {}",
+                one_of(&REPR_INTEGERS)
+            )),
+        ));
+    }
+    if data_enum.variants.is_empty() {
+        return Err(Error::new_spanned(
+            name,
+            codes::INVALID_REPR.label("json_schema(repr) requires at least one variant"),
+        ));
+    }
+    let serde_attr = |attrs: &[Attribute]| -> Option<Attribute> {
+        attrs
+            .iter()
+            .find(|attr: &&Attribute| attr.path().is_ident("serde"))
+            .cloned()
+    };
+    let no_serde: &str = "json_schema(repr) takes no `#[serde(...)]` attribute: `serde_repr` \
+                          ignores it, and serde's own derive reads names, not integers";
+    if let Some(attr) = serde_attr(attrs) {
+        return Err(Error::new_spanned(
+            attr,
+            codes::INVALID_REPR.label(no_serde),
+        ));
+    }
+    for variant in &data_enum.variants {
+        if !matches!(variant.fields, Fields::Unit) {
+            return Err(Error::new_spanned(
+                variant,
+                codes::INVALID_REPR
+                    .label("json_schema(repr) applies to an enum of unit variants only"),
+            ));
+        }
+        if serde_has(&variant.attrs, "other")? {
+            return Err(Error::new_spanned(
+                variant,
+                codes::INVALID_REPR.label(
+                    "json_schema(repr) does not support `#[serde(other)]`, which makes \
+                     every integer valid; use `schema_with` where the enum is used, or implement `ToJsonSchema`",
+                ),
+            ));
+        }
+        if let Some(attr) = serde_attr(&variant.attrs) {
+            return Err(Error::new_spanned(
+                attr,
+                codes::INVALID_REPR.label(no_serde),
+            ));
+        }
+        if let Some(meta) = json_schema_arg(&variant.attrs, "value")? {
+            return Err(Error::new_spanned(
+                &meta,
+                codes::INVALID_REPR.label(
+                    "json_schema(repr) takes each value from the variant's \
+                     discriminant, so `value` does not apply",
+                ),
+            ));
+        }
+    }
+    Ok(Body::Repr {
+        container,
+        variants: data_enum.variants.iter().collect(),
+    })
+}
+
+/// Whether a `#[repr(...)]` in `attrs` names one of [`REPR_INTEGERS`].
+#[inline]
+fn has_integer_repr(attrs: &[Attribute]) -> SynResult<bool> {
+    let mut found: bool = false;
+    for attr in attrs {
+        if !attr.path().is_ident("repr") {
+            continue;
+        }
+        let metas: Punctuated<Meta, Token![,]> =
+            attr.parse_args_with(Punctuated::parse_terminated)?;
+        found |= metas.iter().any(|meta: &Meta| {
+            REPR_INTEGERS
+                .iter()
+                .any(|name: &&str| meta.path().is_ident(name))
+        });
+    }
+    Ok(found)
+}
+
+/// The value of a discriminant that is an integer or byte literal, or a constant `constant` knows,
+/// optionally negated, in any number of parentheses; `None` for any other expression.
+#[inline]
+pub fn discriminant_value(
+    expr: &Expr,
+    constant: impl FnOnce(&Ident) -> Option<i128>,
+) -> Option<i128> {
+    let mut expr: &Expr = expr;
+    let mut negative: bool = false;
+    loop {
+        match expr {
+            Expr::Group(group) => expr = &group.expr,
+            Expr::Paren(paren) => expr = &paren.expr,
+            Expr::Unary(syn::ExprUnary {
+                op: syn::UnOp::Neg(_),
+                expr: inner,
+                ..
+            }) => {
+                negative = !negative;
+                expr = inner;
+            }
+            _ => break,
+        }
+    }
+    let value: i128 = match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: Lit::Int(lit), ..
+        }) => lit.base10_parse().ok()?,
+        Expr::Lit(syn::ExprLit {
+            lit: Lit::Byte(lit),
+            ..
+        }) => i128::from(lit.value()),
+        Expr::Path(path) if path.qself.is_none() => constant(path.path.get_ident()?)?,
+        _ => return None,
+    };
+    Some(if negative { -value } else { value })
 }
 
 /// The keys of the enum `name` (`data_enum`, of which serde reads `variants`) under
@@ -2100,7 +2869,7 @@ fn read_enum_keys<'a>(
     name: &Ident,
     data_enum: &syn::DataEnum,
     variants: &[&'a Variant],
-    (rule, fields_rule, denies): (Option<RenameRule>, Option<RenameRule>, bool),
+    (rule, fields_rules, denies): (Option<RenameRule>, RenameRules, bool),
     (tag, content): (Option<&str>, Option<&str>),
     untagged: bool,
 ) -> SynResult<EnumKeys<'a>> {
@@ -2141,7 +2910,7 @@ fn read_enum_keys<'a>(
             variants,
             internal_tag,
             untagged,
-            fields_rule,
+            fields_rules,
             denies,
         )?,
         closures: variant_closures(variants, internal_tag, untagged, denies)?,
@@ -2171,7 +2940,7 @@ fn buffered_variant_tag(
 
 /// Each variant of the enum `name` that serde reads from a buffered copy of the map under
 /// `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a struct variant
-/// with a flattened field (named by `fields_rule`, `deny_unknown_fields` when `denies`), or a
+/// with a flattened field (named by `fields_rules`, `deny_unknown_fields` when `denies`), or a
 /// newtype variant (its payload, `Option`s stripped, may flatten one). The struct variant of an
 /// enum with no other is there too, for the keys it always reads. An internally tagged variant
 /// reads the copy without the tag, an untagged one reads it whole, and an externally or
@@ -2182,7 +2951,7 @@ fn buffered_variant_keys<'a>(
     variants: &[&'a Variant],
     internal_tag: Option<&str>,
     untagged: bool,
-    fields_rule: Option<RenameRule>,
+    fields_rules: RenameRules,
     denies: bool,
 ) -> SynResult<Vec<VariantKeys<'a>>> {
     let mut found: Vec<VariantKeys<'a>> = Vec::new();
@@ -2204,7 +2973,7 @@ fn buffered_variant_keys<'a>(
                     name,
                     variant,
                     named,
-                    (fields_rule, denies),
+                    (fields_rules, denies),
                 )?)
             }
             Fields::Unnamed(unnamed)
@@ -2250,20 +3019,23 @@ fn variant_closures<'a>(
 }
 
 /// The struct variant `variant` (fields `named`) of the enum `name`, its fields named by its own
-/// `rename_all`, else the enum's `rename_all_fields` rule `fields_rule`.
+/// `rename_all`, else the enum's `rename_all_fields` rules `fields_rules`.
 #[inline]
 fn read_variant_object<'a>(
     name: &Ident,
     variant: &Variant,
     named: &'a syn::FieldsNamed,
-    (fields_rule, denies): (Option<RenameRule>, bool),
+    (fields_rules, denies): (RenameRules, bool),
 ) -> SynResult<ObjectModel<'a>> {
-    let variant_rule: Option<RenameRule> =
-        rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rule);
+    let variant_rules: RenameRules = RenameRules {
+        read: rename_rule(&variant.attrs, "rename_all")?.or(fields_rules.read),
+        written: written_rename_rule_from_attrs(&variant.attrs, "rename_all")?
+            .or(fields_rules.written),
+    };
     read_object(
         &format!("{name}::{}", variant.ident),
         named.named.iter(),
-        variant_rule,
+        variant_rules,
         serde_has(&variant.attrs, "default")?,
         denies,
     )
@@ -2300,7 +3072,7 @@ fn read_enum_spec<'a>(
     variants: &[&'a Variant],
     tagging: Tagging,
     rule: Option<RenameRule>,
-    (fields_rule, denies): (Option<RenameRule>, bool),
+    (fields_rules, denies): (RenameRules, bool),
 ) -> SynResult<EnumModel<'a>> {
     let mut models: Vec<VariantModel<'a>> = Vec::new();
     for variant in variants {
@@ -2324,17 +3096,27 @@ fn read_enum_spec<'a>(
                 let read: Vec<&Field> = read_tuple_fields(unnamed.unnamed.iter())?;
                 // serde takes no `default` on an enum, so only a field's own counts.
                 let required: usize = required_tuple_len(&read, false)?;
+                let omitted: Vec<bool> = omitted_elements(&read)?;
                 let items: Vec<TypeRef<'a>> = read
                     .into_iter()
-                    .map(schema_type)
+                    .map(|field: &Field| {
+                        Ok(match schema_type(field)? {
+                            TypeRef::Written(_) => TypeRef::Written(element_type(field)?),
+                            parsed @ TypeRef::Parsed(_) => parsed,
+                        })
+                    })
                     .collect::<SynResult<Vec<TypeRef<'a>>>>()?;
-                VariantShape::Tuple { items, required }
+                VariantShape::Tuple {
+                    items,
+                    required,
+                    omitted,
+                }
             }
             Fields::Named(named) => VariantShape::Struct(read_variant_object(
                 name,
                 variant,
                 named,
-                (fields_rule, denies),
+                (fields_rules, denies),
             )?),
         };
         let untagged: bool = serde_has(&variant.attrs, "untagged")?;
@@ -2463,11 +3245,11 @@ mod tests {
             deep_inputs()
                 .iter()
                 .map(|input: &syn::DeriveInput| {
-                    super::read_source_model(input)
+                    super::read_source_model(input, false)
                         .is_err_and(|error: syn::Error| error.to_string().contains("128 levels"))
                 })
                 .collect(),
-            super::read_source_model(&flat).is_ok(),
+            super::read_source_model(&flat, false).is_ok(),
         );
         assert_eq!(expected, actual);
     }

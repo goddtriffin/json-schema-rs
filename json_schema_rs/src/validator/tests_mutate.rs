@@ -14,7 +14,8 @@ fn parse(json: &str, version: SpecVersion) -> Schema {
 }
 
 /// Validates `instance` against `json` (Draft 2020-12 unless it names one) with `builder`'s
-/// settings through `validate_mut`: the verdict and the instance as it was left.
+/// settings through `validate_mut`: the verdict and the instance as it was left. The root type
+/// generated for `json` with the same settings must give both too.
 fn run_in(
     builder: &CompiledSchemaBuilder,
     json: &str,
@@ -24,7 +25,22 @@ fn run_in(
     let schema: Schema = parse(json, version);
     let registry: Registry<'_> = Registry::new(&schema).expect("build registry");
     let compiled: CompiledSchema = builder.build(&registry).expect("compile schema");
+    #[cfg(feature = "codegen")]
+    let generated: Option<(bool, Value)> = crate::code_gen::mutation_check_tests::root_type_outcome(
+        &schema,
+        &JsonSchemaSettings::builder()
+            .default_spec_version(version)
+            .build(),
+        compiled.mutations,
+        &instance,
+    );
     let verdict: bool = compiled.validate_mut(&mut instance).is_ok();
+    #[cfg(feature = "codegen")]
+    assert_eq!(
+        Some((verdict, instance.clone())),
+        generated,
+        "the generated type of {json}"
+    );
     (verdict, instance)
 }
 

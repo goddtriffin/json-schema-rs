@@ -182,6 +182,9 @@ pub struct Settings {
     /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas before draft 6.
     #[serde(default)]
     pub lenient_booleans: bool,
+    /// [`JsonSchemaSettings::lenient_draft3_keywords`]: apply draft 4's keywords in draft 3.
+    #[serde(default)]
+    pub lenient_draft3_keywords: bool,
     /// [`InstanceSettings::reject_duplicate_keys`]: refuse an instance that repeats a key.
     #[serde(default)]
     pub reject_duplicate_keys: bool,
@@ -198,7 +201,8 @@ impl Settings {
     pub fn schema_settings(self) -> JsonSchemaSettings {
         let mut builder: JsonSchemaSettingsBuilder = JsonSchemaSettings::builder()
             .lenient_refs(self.lenient_refs)
-            .lenient_booleans(self.lenient_booleans);
+            .lenient_booleans(self.lenient_booleans)
+            .lenient_draft3_keywords(self.lenient_draft3_keywords);
         if let Some(version) = self.dialect.spec_version() {
             builder = if self.force_dialect {
                 builder.forced_spec_version(version)

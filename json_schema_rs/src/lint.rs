@@ -15,7 +15,7 @@
 //! | `JSRS02006` | `items-array` | error | `{"items": [{}, {}]}` (2020-12) | 2020-12 writes a tuple as `prefixItems`. |
 //! | `JSRS02007` | `enum-with-const` | warning | `{"enum": [1, 2], "const": 1}` | `const` alone decides; `enum` is redundant or contradicts it. |
 //! | `JSRS02008` | `empty-combinator` | error | `{"anyOf": []}` | No draft allows an empty `allOf`, `anyOf` or `oneOf`. |
-//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 4 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
+//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 3 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
 //! | `JSRS02010` | `dependent-required-undeclared` | warning | `{"dependentRequired": {"a": ["b"]}, "properties": {"a": {}}, "additionalProperties": false}` | An object with `a` needs `b`, which is forbidden. |
 //! | `JSRS02011` | `required-unevaluated` | error | `{"required": ["b"], "unevaluatedProperties": false}` | The property is required, and nothing evaluates it, so it is forbidden: no object is valid. |
 //! | `JSRS02012` | `inapplicable-format` | warning | `{"type": "integer", "format": "email"}` | The format describes a type that `type` excludes, so it never applies. |
@@ -59,8 +59,7 @@ use crate::json_schema::json_schema::opens_embedded_resource;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
 use crate::json_schema::{
     DEFAULT_BASE_URI, InputFormat, JsonSchemaSettings, NullableRef, OpenApiError, OpenApiKeywords,
-    SchemaObjects, SpecVersion, enum_allows_null, is_reference_schema, schema_objects,
-    type_and_enum_allow_null,
+    SchemaObjects, SpecVersion, enum_allows_null, schema_objects,
 };
 use crate::number::json_equal;
 use crate::shown::shown_key;
@@ -94,7 +93,7 @@ pub enum LintRule {
     EnumWithConst,
     /// An empty `allOf`, `anyOf` or `oneOf`.
     EmptyCombinator,
-    /// A keyword beside a `$ref` whose siblings are ignored: drafts 4 to 7, unless
+    /// A keyword beside a `$ref` whose siblings are ignored: drafts 3 to 7, unless
     /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
     /// a keyword a reference points into and one that only restates the target's are not reported.
     /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` whose target, in the same document, surely
@@ -246,7 +245,8 @@ impl fmt::Display for LintFinding {
 /// (`forced_spec_version`, then the root's `$schema`, then `default_spec_version`, then
 /// 2020-12); an embedded resource with its own `$schema` is read in that draft. Where the
 /// draft is not known (an unrecognised `$schema`, which may name a custom metaschema with
-/// keywords of its own, or drafts 0 to 3), the rules that depend on it (`unknown-keyword`,
+/// keywords of its own, or drafts 0 to 2, or draft 3 with
+/// [`JsonSchemaSettings::lenient_draft3_keywords`]), the rules that depend on it (`unknown-keyword`,
 /// `other-draft-keyword`, `items-array`, `ignored-ref-sibling`, `required-unevaluated` and
 /// `unreachable-definition`) do not run. Only the schema positions the draft defines are walked:
 /// values of unknown keywords and data (`enum`, `const`, `default`) are not schemas. Where a
@@ -337,6 +337,9 @@ struct Schemas<'a> {
     nodes: Vec<SchemaNode<'a>>,
     /// Index in `nodes` by the object's address.
     by_map: HashMap<*const Map<String, Value>, usize>,
+    /// Index in `nodes` of the first schema object of the document's own resource: the document
+    /// itself, unless that is an `OpenAPI` one.
+    of_document: Option<usize>,
 }
 
 impl<'a> Schemas<'a> {
@@ -348,6 +351,9 @@ impl<'a> Schemas<'a> {
                 .enumerate()
                 .map(|(index, node)| (std::ptr::from_ref(node.map), index))
                 .collect(),
+            of_document: nodes
+                .iter()
+                .position(|node: &SchemaNode<'a>| std::ptr::eq(node.resource.start, document)),
             nodes,
         }
     }
@@ -357,6 +363,16 @@ impl<'a> Schemas<'a> {
         let map: &Map<String, Value> = value.as_object()?;
         let index: usize = *self.by_map.get(&std::ptr::from_ref(map))?;
         self.nodes.get(index)
+    }
+
+    /// A schema object whose draft and resource apply at `start`, a resource's start, and below it
+    /// down to the next schema object.
+    fn node_of_resource(&self, start: &Value) -> Option<&SchemaNode<'a>> {
+        if std::ptr::eq(start, self.document) {
+            self.nodes.get(self.of_document?)
+        } else {
+            self.node(start)
+        }
     }
 }
 
@@ -447,19 +463,36 @@ impl<'a> Surroundings<'a> {
             .pointer(fragment_pointer(reference)?.as_str())
     }
 
-    /// What `reference`, written in `resource`, names.
-    fn resolve(&self, reference: &str, resource: &Resource<'a>) -> RefEnd<'a> {
-        let found = |value: Option<&'a Value>| value.map_or(RefEnd::Nowhere, RefEnd::Schema);
+    /// What `reference`, written in `resource`, names, and the nearest schema object on the way to
+    /// it, itself included, whose draft and resource apply there. That depends only on where the
+    /// value is, never on which schema refers to it.
+    fn resolve(
+        &self,
+        reference: &str,
+        resource: &Resource<'a>,
+    ) -> (RefEnd<'a>, Option<&'a SchemaNode<'a>>) {
+        let found = |start: &'a Value, pointer: &JsonPointer| {
+            let mut value: &'a Value = start;
+            let mut near: Option<&'a SchemaNode<'a>> = self.schemas.node_of_resource(start);
+            for segment in pointer.segments() {
+                let Some(child) = child_at(value, segment) else {
+                    return (RefEnd::Nowhere, None);
+                };
+                value = child;
+                near = self.schemas.node(value).or(near);
+            }
+            (RefEnd::Schema(value), near)
+        };
         if reference.starts_with('#')
             && let Some(pointer) = fragment_pointer(reference)
         {
-            return found(resource.start.pointer(pointer.as_str()));
+            return found(resource.start, &pointer);
         }
         let Some(base) = &resource.uri else {
-            return RefEnd::Unsure;
+            return (RefEnd::Unsure, None);
         };
         let Ok(uri) = resolve_ref(base, reference, true) else {
-            return RefEnd::Nowhere;
+            return (RefEnd::Nowhere, None);
         };
         let pointer: Option<JsonPointer> = fragment_pointer(uri.as_str());
         let name: &str = if pointer.is_some() {
@@ -468,12 +501,9 @@ impl<'a> Surroundings<'a> {
             uri.as_str()
         };
         match self.named.get(name) {
-            None => RefEnd::Nowhere,
-            Some(None) => RefEnd::Unsure,
-            Some(Some(value)) => found(match pointer {
-                Some(pointer) => value.pointer(pointer.as_str()),
-                None => Some(value),
-            }),
+            None => (RefEnd::Nowhere, None),
+            Some(None) => (RefEnd::Unsure, None),
+            Some(Some(value)) => found(value, &pointer.unwrap_or_else(JsonPointer::root)),
         }
     }
 
@@ -493,14 +523,17 @@ impl<'a> Surroundings<'a> {
             // Until the end is known, so a circle ends here.
             self.ends.insert(map, RefEnd::Nowhere);
             passed.push(map);
-            let end: RefEnd<'a> = self.resolve(reference, &context.resource);
-            let RefEnd::Schema(value @ Value::Object(target)) = end else {
+            let (end, near) = self.resolve(reference, &context.resource);
+            let RefEnd::Schema(Value::Object(target)) = end else {
                 break end;
             };
-            context = self.schemas.node(value).unwrap_or(context);
             if !target.get("$ref").is_some_and(Value::is_string) {
                 break end;
             }
+            let Some(near) = near else {
+                break RefEnd::Unsure;
+            };
+            context = near;
             if context.dialect.ref_siblings != RefSiblings::Ignored {
                 // Both its own keywords and those behind its `$ref` apply.
                 break RefEnd::Unsure;
@@ -743,29 +776,27 @@ fn root_dialect(schema_uri: Option<&str>, settings: &JsonSchemaSettings) -> (Dia
         .default_spec_version
         .unwrap_or(SpecVersion::Draft202012);
     let (version, known): (SpecVersion, bool) = match (settings.forced_spec_version, schema_uri) {
-        (Some(version), _) => (version, judges_keywords(version)),
+        (Some(version), _) => (version, true),
         (None, Some(uri)) => {
-            SpecVersion::from_schema_uri(uri).map_or((fallback, false), |v| (v, judges_keywords(v)))
+            SpecVersion::from_schema_uri(uri).map_or((fallback, false), |v| (v, true))
         }
-        (None, None) => (fallback, judges_keywords(fallback)),
+        (None, None) => (fallback, true),
     };
-    (
-        settings
-            .dialect_settings()
-            .apply_overrides(Dialect::for_spec_version(version)),
-        known,
-    )
+    let dialect: Dialect = settings
+        .dialect_settings()
+        .apply_overrides(Dialect::for_spec_version(version));
+    (dialect, known && judges_keywords(dialect))
 }
 
-/// Whether the keyword rules judge `version`: drafts 4 to 2020-12. Drafts 0 to 2 are read with
-/// draft 4's keyword table, which does not describe them, and `other-draft-keyword` names only
-/// drafts 4 to 2020-12, so draft 3's own keywords (`extends`, `disallow`, `divisibleBy`) would
-/// read as unknown or as another draft's.
-const fn judges_keywords(version: SpecVersion) -> bool {
-    !matches!(
-        version,
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 | SpecVersion::Draft03
-    )
+/// Whether the keyword rules judge a schema read in `dialect`: drafts 3 to 2020-12. The others are
+/// read with a keyword table no draft describes: drafts 0 to 2 with draft 4's, and draft 3 with
+/// [`JsonSchemaSettings::lenient_draft3_keywords`] with its own and draft 4's.
+fn judges_keywords(dialect: Dialect) -> bool {
+    match dialect.spec_version {
+        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 => false,
+        SpecVersion::Draft03 => dialect.strict_draft3(),
+        _ => true,
+    }
 }
 
 /// One schema object the walk reached.
@@ -911,12 +942,10 @@ fn embedded(
         return (parent, parent_known);
     }
     SpecVersion::from_schema_uri(uri).map_or((parent, false), |version: SpecVersion| {
-        (
-            settings
-                .dialect_settings()
-                .apply_overrides(Dialect::for_spec_version(version)),
-            judges_keywords(version),
-        )
+        let dialect: Dialect = settings
+            .dialect_settings()
+            .apply_overrides(Dialect::for_spec_version(version));
+        (dialect, judges_keywords(dialect))
     })
 }
 
@@ -934,10 +963,8 @@ fn lint_node<'a>(
         return;
     }
     // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though drafts 0 to 2 are read
-    // with draft 4's keyword table.
-    let defined = |key: &str| {
-        judges_keywords(node.dialect.spec_version) && node.dialect.keyword(key).is_some()
-    };
+    // with draft 4's keyword table, and draft 3 may be.
+    let defined = |key: &str| judges_keywords(node.dialect) && node.dialect.keyword(key).is_some();
     if node.known
         && let Some(Value::Array(_)) = node.map.get("items")
         && node.dialect.keyword("items").and_then(|k| k.subschemas)
@@ -1102,34 +1129,21 @@ fn ignored_ref_siblings<'a>(
             rule: LintRule::IgnoredRefSibling,
             location: node.at.push(key),
             message: if is_nullable {
-                ignored_nullable_message(end)
+                IGNORED_NULLABLE_MESSAGE.to_string()
             } else {
                 format!(
-                    "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"allOf\""
+                    "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"{}\"",
+                    node.dialect.all_of_keyword()
                 )
             },
         });
     }
 }
 
-/// The message for a `nullable` beside a `$ref` that ends at `end`. The rewrite it gives allows
-/// `null` whatever the `$ref` names. `nullable` on that schema would not: it needs a `type` beside
-/// it, and leaves `enum`, `allOf`, `anyOf` and `oneOf` as they are. The setting is left out where
-/// it may not help: it takes a schema whose `type` and `enum` allow `null`, or a reference to one,
-/// to allow it already.
-fn ignored_nullable_message(end: RefEnd<'_>) -> String {
-    let setting: &'static str = match end {
-        RefEnd::Schema(Value::Object(map))
-            if type_and_enum_allow_null(map) || is_reference_schema(map) =>
-        {
-            ""
-        }
-        _ => ", or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"",
-    };
-    format!(
-        "\"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {{\"enum\": [null]}}{setting}"
-    )
-}
+/// The message for a `nullable` beside a `$ref`. Both ways it gives allow `null` whatever the
+/// `$ref` names. `nullable` on that schema would not: it needs a `type` beside it, and leaves
+/// `enum`, `allOf`, `anyOf` and `oneOf` as they are.
+const IGNORED_NULLABLE_MESSAGE: &str = "\"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {\"enum\": [null]}, or read the document with \"openapi_nullable_ref\" as \"AllowsNull\"";
 
 /// What `dialect` writes in place of `key`, another draft's keyword, when it has one.
 fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
@@ -1146,6 +1160,10 @@ fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
         "$dynamicAnchor" => "\"$recursiveAnchor\"",
         "dependentRequired" | "dependentSchemas" => "\"dependencies\"",
         "const" => "a one-value \"enum\"",
+        "allOf" => "\"extends\"",
+        "anyOf" => "an array \"type\" of schemas",
+        "not" => "\"disallow\"",
+        "multipleOf" => "\"divisibleBy\"",
         _ => return None,
     };
     // Only a replacement this draft has: `$dynamicRef` in draft 7 has none.
@@ -1156,6 +1174,9 @@ fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
         "additionalItems" => "prefixItems",
         "prefixItems" => "items",
         "const" => "enum",
+        "allOf" | "anyOf" => "extends",
+        "not" => "disallow",
+        "multipleOf" => "divisibleBy",
         "$recursiveRef" => "$dynamicRef",
         "$recursiveAnchor" => "$dynamicAnchor",
         "$dynamicRef" => "$recursiveRef",
@@ -1819,7 +1840,7 @@ impl<'a> Walk<'a> {
             })
             .map(|node: &SchemaNode<'a>| (node.value, Some(node)));
         let resources: Vec<(&'a Value, Option<&'a SchemaNode<'a>>)> =
-            std::iter::once((schemas.document, schemas.node(schemas.document)))
+            std::iter::once((schemas.document, schemas.node_of_resource(schemas.document)))
                 .chain(embedded)
                 .collect();
         Walk {
@@ -1886,7 +1907,8 @@ impl<'a> Walk<'a> {
     }
 
     /// Passes every value on the way from `base` along `pointer`, and reads what `pointer` ends
-    /// at. `context` applies until a schema object is on the way.
+    /// at. `context` applies when no schema object is on the way and the document has none of its
+    /// own.
     fn follow_from(
         &mut self,
         base: &'a Value,
@@ -1894,17 +1916,10 @@ impl<'a> Walk<'a> {
         mut context: &'a SchemaNode<'a>,
     ) {
         let mut value: &'a Value = base;
+        context = self.schemas.node_of_resource(base).unwrap_or(context);
         for segment in pointer.segments() {
             context = self.schemas.node(value).unwrap_or(context);
-            let child: Option<&'a Value> = match value {
-                Value::Object(map) => map.get(segment),
-                Value::Array(items) => segment
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index: usize| items.get(index)),
-                _ => None,
-            };
-            let Some(child) = child else {
+            let Some(child) = child_at(value, segment) else {
                 return;
             };
             value = child;
@@ -1999,6 +2014,15 @@ fn references_in(map: &Map<String, Value>, dialect: Dialect) -> impl Iterator<It
 fn fragment_pointer(reference: &str) -> Option<JsonPointer> {
     let (_, fragment) = reference.split_once('#')?;
     JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
+}
+
+/// The entry of `value`, an object or array, a JSON Pointer's `segment` names.
+fn child_at<'a>(value: &'a Value, segment: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map.get(segment),
+        Value::Array(items) => items.get(segment.parse::<usize>().ok()?),
+        _ => None,
+    }
 }
 
 /// `uri` up to its `#`.
@@ -2355,7 +2379,54 @@ mod tests {
     }
 
     #[test]
-    fn draft_3_is_not_judged_for_keywords() {
+    fn draft_3_reports_the_keywords_it_does_not_define() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "extends": {},
+            "required": true,
+            "allOf": [],
+            "anyOf": [],
+            "oneOf": [],
+            "not": {},
+            "multipleOf": 2,
+            "minProperties": 1,
+            "maxProperties": 2,
+            "definitions": {},
+            "const": 1
+        });
+        let expected: Vec<(String, &str)> = [
+            "/allOf",
+            "/anyOf",
+            "/const",
+            "/definitions",
+            "/maxProperties",
+            "/minProperties",
+            "/multipleOf",
+            "/not",
+            "/oneOf",
+        ]
+        .into_iter()
+        .map(|path: &str| (path.to_string(), "other-draft-keyword"))
+        .collect();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// `definitions` a `$ref` points into is where the schema keeps its shared parts.
+    #[test]
+    fn draft_3_definitions_in_use_have_no_finding() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "definitions": {"a": {"type": "string"}},
+            "properties": {"b": {"$ref": "#/definitions/a"}}
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_draft_3_is_not_judged_for_keywords() {
         let schema = json!({
             "$schema": "http://json-schema.org/draft-03/schema#",
             "extends": {},
@@ -2366,7 +2437,12 @@ mod tests {
             "const": 1
         });
         let expected: Vec<(String, &str)> = Vec::new();
-        let actual: Vec<(String, &str)> = found(&schema);
+        let actual: Vec<(String, &str)> = found_with(
+            &schema,
+            &JsonSchemaSettings::builder()
+                .lenient_draft3_keywords(true)
+                .build(),
+        );
         assert_eq!(expected, actual);
     }
 
@@ -2780,30 +2856,20 @@ mod tests {
     }
 
     #[test]
-    fn the_setting_named_for_a_nullable_ref_allows_null() {
+    fn the_setting_for_a_nullable_ref_allows_null() {
         let pet = json!({"$ref": "#/components/schemas/Name", "nullable": true});
         let expected: Vec<serde_json::Value> = Vec::new();
         let actual: Vec<serde_json::Value> = nullable_ref_targets()
             .into_iter()
             .map(|(target, _)| target)
             .filter(|target: &serde_json::Value| {
-                nullable_message(target).is_some_and(|m: String| m.contains("AllowsNull"))
-                    && !accepts_null(
-                        &target_document(target, &pet),
-                        "Pet",
-                        NullableRef::AllowsNull,
-                    )
+                !accepts_null(
+                    &target_document(target, &pet),
+                    "Pet",
+                    NullableRef::AllowsNull,
+                )
             })
             .collect();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn the_setting_is_not_named_where_it_does_not_allow_null() {
-        let expected: Option<String> = Some("/components/schemas/Pet/nullable: \"nullable\" beside \"$ref\" is ignored; to allow null, put the \"$ref\" in an \"anyOf\" with {\"enum\": [null]} [ignored-ref-sibling]".to_string());
-        let actual: Option<String> = nullable_message(
-            &json!({"type": "string", "nullable": true, "allOf": [{"type": "string"}]}),
-        );
         assert_eq!(expected, actual);
     }
 
@@ -2893,13 +2959,22 @@ mod tests {
             3 => json!({}),
             4..=6 => {
                 let name: usize = names[random.below(4)];
-                json!({"$ref": format!("#/components/schemas/S{name}")})
+                let target: String = format!("#/components/schemas/S{name}");
+                match random.below(4) {
+                    0 => json!({"$ref": target, "nullable": true}),
+                    _ => json!({"$ref": target}),
+                }
             }
             kind => {
                 let parts: Vec<serde_json::Value> = (0..=random.below(3))
                     .map(|_| random_schema(random, names, depth - 1))
                     .collect();
-                json!({["allOf", "allOf", "anyOf", "oneOf"][kind % 4]: parts})
+                let key: &str = ["allOf", "allOf", "anyOf", "oneOf"][kind % 4];
+                match random.below(4) {
+                    0 => json!({"type": "string", "nullable": true, key: parts}),
+                    1 => json!({"nullable": true, key: parts}),
+                    _ => json!({key: parts}),
+                }
             }
         }
     }
@@ -2966,6 +3041,25 @@ mod tests {
                     .filter(|name: &usize| {
                         reports[*name]
                             && accepts_null(&document, &format!("P{name}"), NullableRef::Ignored)
+                    })
+                    .map(|name: usize| (seed, name)),
+            );
+        }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_setting_allows_null_beside_every_ref_on_circular_schemas_too() {
+        let names: [usize; 4] = [0, 1, 2, 3];
+        let expected: Vec<(u64, usize)> = Vec::new();
+        let mut actual: Vec<(u64, usize)> = Vec::new();
+        for seed in 1..=2000 {
+            let document: serde_json::Value = random_document(seed, names);
+            actual.extend(
+                names
+                    .into_iter()
+                    .filter(|name: &usize| {
+                        !accepts_null(&document, &format!("P{name}"), NullableRef::AllowsNull)
                     })
                     .map(|name: usize| (seed, name)),
             );
@@ -3643,6 +3737,84 @@ mod tests {
             ("/properties/x/minProperties", "ignored-ref-sibling"),
         ]);
         let actual: Found = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// `x-s/n`, which is no schema of the draft, names `#/definitions/t` of the document, whichever
+    /// schema refers to it first. The embedded resource's own `t` is another schema, which nothing
+    /// refers to.
+    #[test]
+    fn a_ref_outside_the_schemas_leads_to_the_same_place_from_every_resource() {
+        let reference = json!({"$ref": "http://example.com/root#/x-s/n", "minLength": 1});
+        let embedded = json!({
+            "$id": "http://example.com/embedded",
+            "definitions": {"t": {"minLength": 2}},
+            "properties": {"r": reference}
+        });
+        let schema = |first: &serde_json::Value, last: &serde_json::Value| {
+            json!({
+                "$schema": DRAFT7,
+                "$id": "http://example.com/root",
+                "definitions": {"t": {"minLength": 1}},
+                "properties": {"a": first, "b": last},
+                "x-s": {"n": {"$ref": "#/definitions/t"}}
+            })
+        };
+        let expected: [Found; 2] = [
+            pairs(&[("/properties/a/definitions/t", "unreachable-definition")]),
+            pairs(&[("/properties/b/definitions/t", "unreachable-definition")]),
+        ];
+        let actual: [Found; 2] = [
+            found(&schema(&embedded, &reference)),
+            found(&schema(&reference, &embedded)),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_outside_the_schemas_of_an_openapi_document_leads_to_the_same_place_from_every_resource()
+     {
+        let reference =
+            json!({"$ref": "http://example.com/api#/components/x-s/n", "nullable": true});
+        let embedded = json!({
+            "id": "http://example.com/embedded",
+            "components": {"schemas": {"T": {"enum": [null]}}},
+            "properties": {"r": reference}
+        });
+        let document = |first: &serde_json::Value, last: &serde_json::Value| {
+            json!({
+                "openapi": "3.0.3",
+                "paths": {},
+                "components": {
+                    "schemas": {"A": first, "B": last, "T": {"type": "string"}},
+                    "x-s": {"n": {"$ref": "#/components/schemas/T"}}
+                }
+            })
+        };
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_document_uri("http://example.com/api".to_string())
+            .build();
+        let expected: [Found; 2] = [
+            pairs(&[
+                (
+                    "/components/schemas/A/properties/r/nullable",
+                    "ignored-ref-sibling",
+                ),
+                ("/components/schemas/B/nullable", "ignored-ref-sibling"),
+            ]),
+            pairs(&[
+                ("/components/schemas/A/nullable", "ignored-ref-sibling"),
+                (
+                    "/components/schemas/B/properties/r/nullable",
+                    "ignored-ref-sibling",
+                ),
+            ]),
+        ];
+        let actual: [Found; 2] = [
+            found_with(&document(&embedded, &reference), &settings),
+            found_with(&document(&reference, &embedded), &settings),
+        ];
         assert_eq!(expected, actual);
     }
 

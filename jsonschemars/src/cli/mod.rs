@@ -70,7 +70,7 @@ const SPEC_VERSIONS: [(&str, SpecVersion); 10] = [
 ];
 
 /// JSON Schema Settings (`jss-`) arguments shared by every subcommand that reads a schema.
-fn jss_args() -> [Arg; 17] {
+fn jss_args() -> [Arg; 18] {
     [
         Arg::new("jss-disallow-unknown-fields")
             .long("jss-disallow-unknown-fields")
@@ -89,6 +89,12 @@ fn jss_args() -> [Arg; 17] {
             .action(clap::ArgAction::SetTrue)
             .help(
                 "JSON Schema Settings: in drafts before 6, read a boolean where a schema goes as a schema: true as {} and false as {\"not\": {}} (default: an error)",
+            ),
+        Arg::new("jss-lenient-draft3-keywords")
+            .long("jss-lenient-draft3-keywords")
+            .action(clap::ArgAction::SetTrue)
+            .help(
+                "JSON Schema Settings: in draft 3, apply the draft 4 keywords it does not define: allOf, anyOf, oneOf, not, minProperties, maxProperties, multipleOf and definitions (default: ignored, as in the specification)",
             ),
         Arg::new("jss-forced-spec-version")
             .long("jss-forced-spec-version")
@@ -169,7 +175,8 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     let mut builder = JsonSchemaSettings::builder()
         .disallow_unknown_fields(matches.get_flag("jss-disallow-unknown-fields"))
         .lenient_refs(matches.get_flag("jss-lenient-refs"))
-        .lenient_booleans(matches.get_flag("jss-lenient-booleans"));
+        .lenient_booleans(matches.get_flag("jss-lenient-booleans"))
+        .lenient_draft3_keywords(matches.get_flag("jss-lenient-draft3-keywords"));
     if let Some(spec_version) = spec_version(matches, "jss-forced-spec-version") {
         builder = builder.forced_spec_version(spec_version);
     }
@@ -266,16 +273,18 @@ fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
 }
 
 /// The `jss-` arguments `lint` takes: the ones that pick how a schema is read (its draft, an
-/// `OpenAPI` document's schemas, whether the keywords beside a `$ref` apply), and the leniencies,
-/// so the flags another command needs for a schema are not an error here. Lint refuses no value
-/// and reads references leniently, so those change no finding.
-const LINT_JSS_ARGS: [&str; 6] = [
+/// `OpenAPI` document's schemas, whether the keywords beside a `$ref` apply, whether draft 3 has
+/// draft 4's keywords), and the other leniencies, so the flags another command needs for a schema
+/// are not an error here. Lint refuses no value and reads references leniently, so those change
+/// no finding.
+const LINT_JSS_ARGS: [&str; 7] = [
     "jss-forced-spec-version",
     "jss-default-spec-version",
     "jss-input-format",
     "jss-ref-siblings",
     "jss-lenient-refs",
     "jss-lenient-booleans",
+    "jss-lenient-draft3-keywords",
 ];
 
 /// The arguments of `lint`.
@@ -515,6 +524,26 @@ fn generate_args(command: Command) -> Command {
                 .help("Codegen Settings: what a required property marked readOnly or writeOnly (OpenAPI: sent only in responses / only in requests) becomes: follow-required = a required field, as `required` says; optional = an Option field, so one type holds both requests and responses (validate() still checks `required`) (default: follow-required)"),
         )
         .arg(
+            Arg::new("cgs-coerce-types")
+                .long("cgs-coerce-types")
+                .value_name("MODE")
+                .value_parser(["scalars", "arrays"])
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first convert each value to a type its schema asks for, as `validate --coerce-types` does (a plain from_str or from_value never changes a value); needs --cgs-self-validating true (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-remove-additional")
+                .long("cgs-remove-additional")
+                .value_name("MODE")
+                .value_parser(["disallowed", "undeclared"])
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first remove members, as `validate --remove-additional` does (a plain from_str or from_value never changes a value): disallowed = those its schema forbids; undeclared = also those it does not declare, in an object where it declares some; needs --cgs-self-validating true (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-apply-defaults")
+                .long("cgs-apply-defaults")
+                .action(clap::ArgAction::SetTrue)
+                .help("Codegen Settings: TryFrom<serde_json::Value> and Validated<T> of a generated type first insert the `default` of every missing property, as `validate --apply-defaults` does (a plain from_str or from_value never changes a value); needs --cgs-self-validating true (default: off)"),
+        )
+        .arg(
             Arg::new("cgs-derive")
                 .long("cgs-derive")
                 .value_name("PATH")
@@ -667,7 +696,7 @@ fn validate_args(command: Command) -> Command {
                 .value_name("MODE")
                 .value_parser(["disallowed", "undeclared"])
                 .conflicts_with("output")
-                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those no properties or patternProperties declares), and print the payload as changed to stdout when it conforms"),
+                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those it does not declare, in an object where it declares some), and print the payload as changed to stdout when it conforms"),
         )
         .arg(
             Arg::new("apply-defaults")
@@ -871,7 +900,8 @@ pub fn run() {
                 .map_or_default(|it| it.cloned().collect());
             let mut settings = JsonSchemaSettings::builder()
                 .lenient_refs(lint_m.get_flag("jss-lenient-refs"))
-                .lenient_booleans(lint_m.get_flag("jss-lenient-booleans"));
+                .lenient_booleans(lint_m.get_flag("jss-lenient-booleans"))
+                .lenient_draft3_keywords(lint_m.get_flag("jss-lenient-draft3-keywords"));
             if let Some(version) = spec_version(lint_m, "jss-forced-spec-version") {
                 settings = settings.forced_spec_version(version);
             }

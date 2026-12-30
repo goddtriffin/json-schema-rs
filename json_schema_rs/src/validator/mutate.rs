@@ -57,6 +57,13 @@ pub(crate) struct Mutations {
     pub(crate) apply_defaults: bool,
 }
 
+impl Mutations {
+    /// Whether any change is asked for.
+    pub(crate) const fn any(self) -> bool {
+        self.coerce_types.is_some() || self.remove_additional.is_some() || self.apply_defaults
+    }
+}
+
 /// The members a set of schemas may evaluate (or declare): those its `properties` name or its
 /// `patternProperties` match, or every member when one of them has an `additionalProperties`
 /// or `unevaluatedProperties` schema or a dynamic reference whose target is not known.
@@ -145,12 +152,13 @@ impl CompiledSchema {
     ///
     /// Returns `Err(errors)` when the changed instance does not conform to the schema.
     pub fn validate_mut(&self, instance: &mut Value) -> ValidationResult {
-        self.mutate(instance);
+        self.mutate_at(&[self.root], instance);
         self.validate(instance)
     }
 
-    /// Makes the changes [`validate_mut`](Self::validate_mut) makes.
-    fn mutate(&self, instance: &mut Value) {
+    /// Makes the changes [`validate_mut`](Self::validate_mut) makes, to an instance `nodes`
+    /// apply to: the root, or the schemas of a generated type.
+    pub(crate) fn mutate_at(&self, nodes: &[NodeId], instance: &mut Value) {
         let mutations: Mutations = self.mutations;
         let defaults: bool = mutations.apply_defaults && !self.defaults.is_empty();
         if mutations.coerce_types.is_none() && mutations.remove_additional.is_none() && !defaults {
@@ -159,7 +167,7 @@ impl CompiledSchema {
         // Each value still to visit, with the schemas that apply to it. The stack holds
         // disjoint borrows of the values themselves, so reaching one costs nothing however deep
         // it sits.
-        let mut stack: Vec<(&mut Value, Vec<NodeId>)> = vec![(instance, vec![self.root])];
+        let mut stack: Vec<(&mut Value, Vec<NodeId>)> = vec![(instance, nodes.to_vec())];
         let mut endless: HashSet<EndlessWrap> = HashSet::new();
         while let Some((value, nodes)) = stack.pop() {
             let closure: Vec<NodeId> = self.in_place_closure_of(&nodes);
@@ -512,7 +520,7 @@ impl CompiledSchema {
     }
 
     /// The `default` of `node`, or else of the first schema it applies in place that has one.
-    fn default_in_place(&self, node: NodeId) -> Option<&Value> {
+    pub(super) fn default_in_place(&self, node: NodeId) -> Option<&Value> {
         if let Some(default) = self.defaults.get(&node) {
             return Some(default);
         }

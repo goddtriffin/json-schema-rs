@@ -13,7 +13,9 @@ use super::CustomizationError;
 use super::GenerateRustOutput;
 use super::doc_text;
 use super::input::{CachingRetriever, CodeGenInput};
-use super::rust_validators::{self, BufferValidators, EmbeddedSet, Entry, UnionEntries};
+use super::rust_validators::{
+    self, BufferValidators, EmbeddedSet, Entry, UnionEntries, ValidatedItems,
+};
 use super::schema_defaults::schema_defaults;
 use super::settings::{CodeGenSettings, DedupeMode, MapType, TypePatch, UniqueItemsType};
 use super::type_graph::passes;
@@ -25,13 +27,14 @@ use super::type_graph::{
 use super::variant_names::lint_clean_variant_names;
 use crate::error_list::ErrorList;
 use crate::json_schema::{
-    IntegerSemantics, JsonSchemaSettings, Registry, Schema, check_unparsed_model,
+    IntegerSemantics, JsonSchemaSettings, Registry, Schema, read_unparsed_model,
 };
 use crate::number;
 use crate::sanitizers::{
     RenameRule, enum_variant_name_from_value, is_rust_keyword, sanitize_field_name,
     sanitize_struct_name, to_pascal_case, unique_idents,
 };
+use crate::validator::Mutations;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -48,22 +51,34 @@ impl CodeGenBackend for RustBackend {
         input: &CodeGenInput<'_>,
         settings: &CodeGenSettings,
     ) -> CodeGenResult<GenerateRustOutput> {
-        let schemas: Vec<&Schema> = input.schemas().collect();
         // A schema read with serde's `Deserialize` (or built in code) skipped the keyword-value
-        // check parsing does; a parsed one has nothing left for it.
-        for (index, schema) in schemas.iter().enumerate() {
-            check_unparsed_model(schema).map_err(|errors| CodeGenError::Batch {
-                index,
-                source: Box::new(CodeGenError::InvalidSchema(errors)),
-            })?;
-        }
+        // check parsing does, and its reading of draft 3's own forms; a parsed one has nothing
+        // left for either.
+        let read: Vec<Option<Schema>> = input
+            .schemas()
+            .enumerate()
+            .map(|(index, schema)| {
+                let Some(root) = schema.as_object() else {
+                    return Ok(None);
+                };
+                read_unparsed_model(root, None).map_err(|errors| CodeGenError::Batch {
+                    index,
+                    source: Box::new(CodeGenError::InvalidSchema(errors)),
+                })
+            })
+            .collect::<CodeGenResult<Vec<Option<Schema>>>>()?;
+        let schemas: Vec<&Schema> = input
+            .schemas()
+            .zip(&read)
+            .map(|(given, read)| read.as_ref().unwrap_or(given))
+            .collect();
         let retriever: CachingRetriever<'_> = input.caching_retriever();
         let registries: Vec<Registry<'_>> = schemas
             .iter()
             .enumerate()
             .map(|(index, schema)| {
                 input
-                    .registry_builder(index, &retriever)
+                    .registry_builder(index, &schemas, &retriever)
                     .build(*schema)
                     .map_err(|e| CodeGenError::Batch {
                         index,
@@ -71,6 +86,13 @@ impl CodeGenBackend for RustBackend {
                     })
             })
             .collect::<CodeGenResult<Vec<Registry<'_>>>>()?;
+        // A custom metaschema based on draft 3 is known only to the registry, which then read the
+        // root itself.
+        let schemas: Vec<&Schema> = registries
+            .iter()
+            .zip(schemas)
+            .map(|(registry, given)| registry.owned_root().unwrap_or(given))
+            .collect();
         let (mut graph, sets, _): (TypeGraph, Option<Vec<EmbeddedSet>>, Vec<TypeId>) =
             prepare_graph(&schemas, &registries, input.retrieval_settings(), settings)?;
         let mut plan: Plan = Plan::new(&mut graph, settings)?;
@@ -79,7 +101,11 @@ impl CodeGenBackend for RustBackend {
             let sets: &[EmbeddedSet] = if let Some(sets) = &sets {
                 sets
             } else {
-                read = rust_validators::embedded_sets(&registries, input.retrieval_settings())?;
+                read = rust_validators::embedded_sets(
+                    &registries,
+                    input.retrieval_settings(),
+                    settings.mutations(),
+                )?;
                 &read
             };
             plan.defaults = schema_defaults(&graph, sets, plan.items.keys().copied());
@@ -122,6 +148,7 @@ pub(crate) fn prepare_graph(
         Some(rust_validators::embedded_sets(
             registries,
             retrieval_settings,
+            settings.mutations(),
         )?)
     } else {
         None
@@ -134,6 +161,8 @@ pub(crate) fn prepare_graph(
         }
         _ => Vec::new(),
     };
+    passes::record_variant_targets(&mut graph);
+    passes::flatten_options(&mut graph);
     let merged: Vec<TypeId> = passes::dedup(&mut graph, &local, &validation_keys);
     passes::name_option_inners(&mut graph);
     passes::name_container_cycles(&mut graph);
@@ -279,17 +308,22 @@ enum ItemKey {
     RootAlias(usize),
 }
 
-/// The path a buffer imports the `ToJsonSchema` derive through (`{macros}::ToJsonSchema`), or
-/// `None` when an item or root alias is named `ToJsonSchema`: the import would clash with it, so
-/// every derive keeps the full path.
-fn derive_import(placed: &Placement, macros: &str) -> Option<String> {
+/// How a derive names `ToJsonSchema`: bare, through the buffer's import, or by its path under
+/// `macros` when an item or root alias is named `ToJsonSchema`, which the import would clash with.
+/// (The `Deserialize` derive is always imported. [`RESERVED_NAMES`] keeps the name from every item
+/// but one a patch renames, and that one compiles: the import brings in only a macro.)
+fn to_json_schema_derive(placed: &Placement, macros: &str) -> String {
     let clashes: bool = placed
         .items
         .values()
         .map(|(_, name)| name)
         .chain(placed.root_aliases.iter().flatten())
         .any(|name: &String| name == "ToJsonSchema");
-    (!clashes).then(|| format!("{macros}::ToJsonSchema"))
+    if clashes {
+        format!("{macros}::ToJsonSchema")
+    } else {
+        "ToJsonSchema".to_string()
+    }
 }
 
 /// Where every item goes and what it is called.
@@ -325,10 +359,8 @@ struct Plan {
     runtime: String,
     /// The path the generated code reaches the derive macros through (`macro_crate_path`).
     macros: String,
-    /// The path a buffer imports the `ToJsonSchema` derive through once (`{macros}::ToJsonSchema`),
-    /// so its derives name it bare; `None`, the full path in every derive, when an item or root
-    /// alias is named `ToJsonSchema` (see [`derive_import`]).
-    derive_import: Option<String>,
+    /// How a derive names `ToJsonSchema` (see [`to_json_schema_derive`]).
+    to_json_schema: String,
     /// The `#[json_schema(crate = ...)]` attribute every derived item carries when the library
     /// is reached through another path, so the derives find it there too.
     crate_attr: Option<String>,
@@ -395,6 +427,8 @@ impl Plan {
             }
         };
         let wanted: Vec<(String, Home)> = cede_root_names(graph, &candidates, wanted, &clash);
+        // Before the root unions get their suffixes back, so that a spare name costs none its own.
+        let wanted: Vec<(String, Home)> = cede_spare_names(&candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = keep_root_union_suffixes(wanted, suffixed, &clash);
         let wanted: Vec<(String, Home)> = cede_default_root_names(&candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = qualify_collisions(&wanted, &candidates, &clash);
@@ -424,7 +458,7 @@ impl Plan {
         let ord_items: BTreeSet<TypeId> = ord_items(graph, &set_item);
         let eq_nodes: Vec<bool> = eq_nodes(graph);
         let (runtime, macros, crate_attr) = crate_paths(settings);
-        let derive_import: Option<String> = derive_import(&placed, &macros);
+        let to_json_schema: String = to_json_schema_derive(&placed, &macros);
         Ok(Plan {
             items: placed.items,
             root_aliases: placed.root_aliases,
@@ -444,7 +478,7 @@ impl Plan {
             header: settings.header.clone(),
             runtime,
             macros,
-            derive_import,
+            to_json_schema,
             crate_attr,
             defaults: HashMap::new(),
             extra_derives: settings.extra_derives.clone(),
@@ -608,6 +642,19 @@ fn apply_patches<'s>(
     };
     check_derives(&settings.extra_derives, &mut problems);
     check_attrs(&settings.extra_attrs, &mut problems);
+    if !settings.self_validating {
+        let mutations: Mutations = settings.mutations();
+        problems.extend(
+            [
+                ("coerce_types", mutations.coerce_types.is_some()),
+                ("remove_additional", mutations.remove_additional.is_some()),
+                ("apply_defaults", mutations.apply_defaults),
+            ]
+            .into_iter()
+            .filter(|&(_, on)| on)
+            .map(|(setting, _)| CustomizationError::ChangeWithoutValidation { setting }),
+        );
+    }
     if let Some(ref name) = settings.root_name {
         if !is_rust_identifier(name) {
             problems.push(CustomizationError::InvalidRootName { name: name.clone() });
@@ -864,41 +911,81 @@ fn cede_root_names(
 }
 
 /// `wanted` with each default root name (`Root`, [`NameTier::Root`]) that a `$defs` /
-/// `definitions` key it `clash`es with also wants renamed to the first free `{name}0`,
-/// `{name}1`, ...: the key is the name the schema author wrote, so it keeps it, as an `OpenAPI`
-/// component named `Root` does beside the empty root of a document without `openapi_schema`.
+/// `definitions` key it `clash`es with also wants renamed ([`cede_names`]): the key is the name the
+/// schema author wrote, so it keeps it, as an `OpenAPI` component named `Root` does beside the
+/// empty root of a document without `openapi_schema`.
 fn cede_default_root_names(
+    candidates: &[Candidate],
+    wanted: Vec<(String, Home)>,
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<(String, Home)> {
+    cede_names(
+        candidates,
+        wanted,
+        clash,
+        |proposal| proposal.tier == NameTier::Root,
+        |proposal| proposal.tier == NameTier::Definition,
+    )
+}
+
+/// `wanted` with each key that names its type only because nothing else does
+/// ([`NameTier::SpareDefinition`]) renamed ([`cede_names`]) when a definition named after its own
+/// key or a schema's root (titled or not) wants the same name: adding a definition nothing refers
+/// to renames neither.
+fn cede_spare_names(
+    candidates: &[Candidate],
+    wanted: Vec<(String, Home)>,
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<(String, Home)> {
+    cede_names(
+        candidates,
+        wanted,
+        clash,
+        |proposal| proposal.tier == NameTier::SpareDefinition,
+        // The empty pointer is the root's.
+        |proposal| proposal.tier == NameTier::Definition || proposal.origin.1.is_empty(),
+    )
+}
+
+/// `wanted` with each item that `cedes` its name, when one that `keeps` it `clash`es with it and
+/// wants the same, renamed to the first free `{name}0`, `{name}1`, ...
+fn cede_names(
     candidates: &[Candidate],
     mut wanted: Vec<(String, Home)>,
     clash: &impl Fn(Home, Home) -> bool,
+    cedes: impl Fn(&NameProposal) -> bool,
+    keeps: impl Fn(&NameProposal) -> bool,
 ) -> Vec<(String, Home)> {
+    // Looked up by name, as a schema may have many definitions nothing refers to.
+    let mut kept: HashMap<&str, Vec<Home>> = HashMap::new();
+    for ((proposal, _, _), (name, home)) in candidates.iter().zip(&wanted) {
+        if keeps(proposal) {
+            kept.entry(name).or_default().push(*home);
+        }
+    }
     let ceding: Vec<usize> = (0..candidates.len())
-        .filter(|&root| {
-            candidates[root].0.tier == NameTier::Root
-                && candidates
-                    .iter()
-                    .enumerate()
-                    .any(|(other, (proposal, _, _))| {
-                        proposal.tier == NameTier::Definition
-                            && wanted[other].0 == wanted[root].0
-                            && clash(wanted[root].1, wanted[other].1)
-                    })
+        .filter(|&item| {
+            let (name, home): &(String, Home) = &wanted[item];
+            cedes(&candidates[item].0)
+                && kept
+                    .get(name.as_str())
+                    .is_some_and(|homes| homes.iter().any(|&other| clash(*home, other)))
         })
         .collect();
-    for root in ceding {
-        let home: Home = wanted[root].1;
+    for item in ceding {
+        let home: Home = wanted[item].1;
         let taken = |name: &str| -> bool {
             wanted
                 .iter()
                 .enumerate()
                 .any(|(other, (base, other_home))| {
-                    other != root && base == name && clash(home, *other_home)
+                    other != item && base == name && clash(home, *other_home)
                 })
         };
-        let base: String = wanted[root].0.clone();
+        let base: String = wanted[item].0.clone();
         // At most `wanted.len()` names are taken, so one of the first `wanted.len() + 1`
         // numbers is free.
-        wanted[root].0 = (0..=wanted.len())
+        wanted[item].0 = (0..=wanted.len())
             .map(|n: usize| format!("{base}{n}"))
             .find(|candidate: &String| !taken(candidate))
             .expect("some numbered name is free");
@@ -996,7 +1083,7 @@ fn item_base_name(proposal: &NameProposal) -> String {
 /// drops it unless another item wants the bare name ([`keep_root_union_suffixes`]).
 fn union_suffix(graph: &TypeGraph, id: TypeId, proposal: &NameProposal) -> Option<&'static str> {
     match (graph.node(id), proposal.tier) {
-        (_, NameTier::Given | NameTier::Definition) => None,
+        (_, NameTier::Given | NameTier::Definition | NameTier::SpareDefinition) => None,
         (TypeNode::Union(u), _) => match u.kind {
             UnionKind::AnyOf => Some("AnyOf"),
             UnionKind::OneOf => Some("OneOf"),
@@ -1020,7 +1107,7 @@ impl KeepRank {
     fn of(tier: NameTier) -> KeepRank {
         match tier {
             NameTier::Given => KeepRank::Given,
-            NameTier::Definition => KeepRank::Definition,
+            NameTier::Definition | NameTier::SpareDefinition => KeepRank::Definition,
             _ => KeepRank::Derived,
         }
     }
@@ -1056,7 +1143,7 @@ fn qualify_collisions<K>(
         if !collides[i] && !RESERVED_NAMES.contains(&base.as_str()) {
             continue;
         }
-        if candidates[i].0.tier == NameTier::Definition
+        if candidates[i].0.tier.is_definition_key()
             && written[base.as_str()] == 1
             && !RESERVED_NAMES.contains(&base.as_str())
         {
@@ -1232,9 +1319,11 @@ struct Imports {
     shared: BTreeSet<String>,
     /// The `deserialize_some` helper is needed.
     deserialize_some: bool,
-    /// The code names `serde::Deserialize` (a derive, an impl or a bound), so it is imported.
+    /// An item derives the macro crate's `Deserialize`, so the derive is imported. (Code naming
+    /// serde's trait writes its path, so the bare name always means the derive.)
     deserialize: bool,
-    /// An item derives `ToJsonSchema`, so with [`Plan::derive_import`] the derive is imported.
+    /// An item derives `ToJsonSchema`, so the derive is imported if [`Plan::to_json_schema`] is
+    /// the bare name.
     to_json_schema: bool,
     /// The set types `uniqueItems` fields use (each gets a `UniqueSet` impl).
     unique_sets: BTreeSet<SetKind>,
@@ -1250,6 +1339,8 @@ struct Imports {
     /// [`render_builder`]).
     builders: String,
     builder_uses: BTreeSet<&'static str>,
+    /// The items that validate through the buffer's statics.
+    validated: ValidatedItems,
 }
 
 /// A set type a `uniqueItems` field can be.
@@ -2706,13 +2797,9 @@ fn derive_block(
             out.push_str(", ");
         }
         match t.strip_prefix("json_schema_rs_macro::") {
-            Some(name @ "ToJsonSchema") if plan.derive_import.is_some() => out.push_str(name),
-            Some(name) => {
-                out.push_str(&plan.macros);
-                out.push_str("::");
-                out.push_str(name);
-            }
-            None => out.push_str(t),
+            Some(name @ "Deserialize") => out.push_str(name),
+            Some("ToJsonSchema") => out.push_str(&plan.to_json_schema),
+            _ => out.push_str(t),
         }
     }
     out.push_str(")]\n");
@@ -2961,6 +3048,7 @@ fn render_struct(
         };
     let (derive, dropped_eq): (String, bool) =
         item_derive(plan, id, default, true, manual_eq, serde_attrs);
+    imports.deserialize = true;
     imports.to_json_schema = true;
     out.push_str(&derive);
     out.push_str(&description_attr(stated.as_ref()));
@@ -3155,18 +3243,13 @@ fn render_newtype(
         let _ = writeln!(out, "#[json_schema({})]", schema_args.join(", "));
     }
     let _ = writeln!(out, "{} struct {name}({inner});\n", plan.vis);
-    let Entry { validators, index } = entry;
-    let call: String = match inner {
-        "String" => format!("string, {name}, {validators}, {index}"),
-        _ if matches!(node, TypeNode::String { format, .. } if *format != StringFormat::Plain) => {
-            format!("parsed, {name}, {inner}, {validators}, {index}")
-        }
-        _ if matches!(node, TypeNode::Integer(_, IntegerSemantics::Numeric)) => {
-            format!("integer, {name}, {inner}, {validators}, {index}")
-        }
-        _ => format!("scalar, {name}, {inner}, {validators}, {index}"),
+    let kind: &str = match node {
+        _ if string => "string",
+        TypeNode::String { format, .. } if *format != StringFormat::Plain => "parsed",
+        TypeNode::Integer(_, IntegerSemantics::Numeric) => "integer",
+        _ => "scalar",
     };
-    let _ = writeln!(out, "{}::constrained_newtype!({call});\n", plan.runtime);
+    imports.validated.push_newtype(kind, name, inner, entry);
     out
 }
 
@@ -3300,7 +3383,6 @@ fn render_value_newtype(
     entry: Option<&Entry>,
     imports: &mut Imports,
 ) -> String {
-    imports.deserialize = true;
     let mut traits: Vec<&str> = vec!["Debug", "Clone", "PartialEq"];
     if plan.ord_items.contains(&id) {
         traits.extend(["Eq", "Hash", "PartialOrd", "Ord"]);
@@ -3309,7 +3391,7 @@ fn render_value_newtype(
     }
     traits.extend([
         "Serialize",
-        "Deserialize",
+        "serde::Deserialize",
         "json_schema_rs_macro::ToJsonSchema",
     ]);
     let (mut out, dropped_eq): (String, bool) = derive_block(
@@ -3341,11 +3423,7 @@ fn render_value_newtype(
         out.push_str(&manual_eq_impl(name, false));
     }
     if let Some(entry) = entry {
-        out.push_str(&rust_validators::render_item_impls(
-            &plan.runtime,
-            name,
-            entry,
-        ));
+        imports.validated.push_type(name, entry);
     }
     out
 }
@@ -3383,6 +3461,7 @@ fn render_enum(
     let (mut out, stated): (String, Option<String>) = item_docs(&e.annotations);
     imports.to_json_schema = true;
     if e.is_string_enum() {
+        imports.deserialize = true;
         out.push_str(
             &derive_block(
                 plan,
@@ -3421,7 +3500,6 @@ fn render_enum(
     }
     // Values of other JSON types: serde goes through `serde_json::Value` and compares by JSON
     // Schema equality (`1` equals `1.0`).
-    imports.deserialize = true;
     out.push_str(
         &derive_block(
             plan,
@@ -3453,12 +3531,12 @@ fn render_enum(
         );
     }
     out.push_str("        };\n        value.serialize(serializer)\n    }\n}\n\n");
-    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(out, "impl<'de> serde::Deserialize<'de> for {name} {{");
     out.push_str(
         "    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {\n",
     );
     out.push_str(
-        "        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;\n",
+        "        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;\n",
     );
     for (value, variant) in e.values.iter().zip(&variants) {
         let _ = writeln!(
@@ -3644,8 +3722,6 @@ fn render_union(
         out.push_str(&manual_eq_impl(name, false));
     }
     if let Some(entries) = validated {
-        // Only an arm reading through serde's own `Deserialize` names the trait.
-        imports.deserialize |= variants.iter().any(|variant| !variant.integers);
         out.push_str(&rust_validators::render_union_deserialize(
             &plan.runtime,
             name,
@@ -3882,16 +3958,21 @@ fn render_buffer(
             let _ = writeln!(body, "{}::flattened!({name});\n", plan.runtime);
         }
         if let Some(entry) = entry {
-            body.push_str(&rust_validators::render_item_impls(
-                &plan.runtime,
-                name,
-                &entry,
-            ));
+            imports.validated.push_type(name, &entry);
         }
         push_schema_default(&mut body, plan, id, name);
     }
+    // Rendered here for the lists above the statics, written last.
+    let root_alias: Option<String> = match home {
+        Home::Schema(s) => plan.root_aliases[s].as_ref().map(|alias| {
+            let entry: Option<Entry> =
+                root_newtype.and_then(|id| validators.as_ref().and_then(|v| v.item(id)));
+            render_root_alias(graph, plan, s, alias, entry.as_ref(), &mut imports)
+        }),
+        Home::Shared => None,
+    };
     if let (Some(validators), Some(sets)) = (&validators, sets) {
-        body.push_str(&validators.render(&plan.runtime, sets)?);
+        body.push_str(&validators.render(&plan.runtime, sets, &imports.validated)?);
     }
     if !imports.builders.is_empty() {
         let _ = writeln!(
@@ -3908,15 +3989,11 @@ fn render_buffer(
         body.push_str(&imports.builders);
         body.push_str("}\n\n");
     }
+    if let Some(root_alias) = root_alias {
+        body.push_str(&root_alias);
+    }
     if let Home::Schema(s) = home {
         let roots = &graph.schemas[s];
-        if let Some(ref alias) = plan.root_aliases[s] {
-            let entry: Option<Entry> =
-                root_newtype.and_then(|id| validators.as_ref().and_then(|v| v.item(id)));
-            let root: String =
-                render_root_alias(graph, plan, s, alias, entry.as_ref(), &mut imports);
-            body.push_str(&root);
-        }
         // A schema's own root and definitions are reachable from its module even when shared.
         for id in std::iter::once(roots.root).chain(roots.definitions.iter().map(|(_, id)| *id)) {
             let id: TypeId = graph.peel(id);
@@ -3944,22 +4021,23 @@ fn render_buffer(
     // buffer holding just a type alias or re-exports of shared items needs no import.
     let serde_import: bool =
         !items.is_empty() || root_newtype.is_some() || imports.deserialize_some;
-    if serde_import && (imports.deserialize || imports.deserialize_some) {
-        writeln!(out, "use serde::{{Deserialize, Serialize}};")?;
-    } else if serde_import {
+    if serde_import {
         writeln!(out, "use serde::Serialize;")?;
     }
-    let derive_import: Option<&String> = plan
-        .derive_import
-        .as_ref()
-        .filter(|_| imports.to_json_schema);
-    if let Some(path) = derive_import {
-        writeln!(out, "use {path};")?;
+    let to_json_schema: bool = imports.to_json_schema && plan.to_json_schema == "ToJsonSchema";
+    let derives: Option<&str> = match (imports.deserialize, to_json_schema) {
+        (true, true) => Some("{Deserialize, ToJsonSchema}"),
+        (true, false) => Some("Deserialize"),
+        (false, true) => Some("ToJsonSchema"),
+        (false, false) => None,
+    };
+    if let Some(derives) = derives {
+        writeln!(out, "use {}::{derives};", plan.macros)?;
     }
     for path in &imports.uses {
         writeln!(out, "use {path};")?;
     }
-    if serde_import || derive_import.is_some() || !imports.uses.is_empty() {
+    if serde_import || derives.is_some() || !imports.uses.is_empty() {
         writeln!(out)?;
     }
     if !imports.shared.is_empty() {
@@ -4027,7 +4105,7 @@ const DESERIALIZE_SOME: &str =
     "fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
@@ -4390,6 +4468,47 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Draft 3's own keywords are read as unknown keys when a schema is not parsed; their values
+    /// are checked all the same, alone, beside another keyword and inside one another.
+    #[test]
+    fn an_unparsed_draft3_schema_with_wrong_values_of_its_own_keywords_is_refused() {
+        let expected: Vec<Vec<String>> = vec![
+            vec![
+                "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+                    .to_string(),
+            ],
+            vec![
+                "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+                    .to_string(),
+            ],
+            vec![
+                "invalid \"divisibleBy\" value -1 at /extends/0: expected a number strictly greater than 0"
+                    .to_string(),
+            ],
+            Vec::new(),
+        ];
+        let actual: Vec<Vec<String>> = vec![
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1}"#,
+                &default_settings(),
+            ),
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1,"not":{}}"#,
+                &default_settings(),
+            ),
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","extends":{"divisibleBy":-1}}"#,
+                &default_settings(),
+            ),
+            // Every value is right in draft 3.
+            unparsed_input_errors(
+                r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":2,"extends":{"dependencies":{"a":"b"}}}"#,
+                &default_settings(),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
     /// The defaults with self-validation off: these goldens show the shape of the generated
     /// types; the self-validating output has its own tests (see *Self-validating types*).
     fn default_settings() -> CodeGenSettings {
@@ -4462,10 +4581,10 @@ mod tests {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Bee")]
 pub struct Bee {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
@@ -4481,12 +4600,12 @@ pub struct Bee {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Bee;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<Bee>,
@@ -4526,10 +4645,10 @@ pub use super::shared::Bee;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Thing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<String>,
@@ -4544,12 +4663,12 @@ pub struct Thing {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Thing;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t: Option<Thing>,
@@ -4596,10 +4715,10 @@ pub type Root = String;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Parent")]
 pub struct Parent {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4608,7 +4727,7 @@ pub struct Parent {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Child")]
 pub struct Child {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4657,10 +4776,10 @@ pub use super::shared::Child;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Bee")]
 pub struct Bee {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
@@ -4669,7 +4788,7 @@ pub struct Bee {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<Bee>,
@@ -4710,10 +4829,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<String>,
@@ -4791,10 +4910,10 @@ pub type Bee = String;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "http://example.com/schema")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4817,10 +4936,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "http://example.com/schema")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4843,10 +4962,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -4963,6 +5082,144 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
+    /// `false` in one `allOf` branch wins over the type another gives the unnamed keys: no map.
+    #[test]
+    fn all_of_denied_keys_beside_typed_keys_deny() {
+        let actual: String = generate_default(
+            r#"{"allOf":[{"additionalProperties":{"type":"integer"}},{"additionalProperties":false}]}"#,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+}
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// The same with the branches in the other order and a named property in each.
+    #[test]
+    fn all_of_typed_keys_beside_denied_keys_deny() {
+        let actual: String = generate_default(
+            r#"{"allOf":[{"properties":{"b":{"type":"string"}},"additionalProperties":false},{"properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"integer"}}]}"#,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+    #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
+    pub a: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<String>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `patternProperties` beside the denied keys.
+    #[test]
+    fn all_of_denied_keys_beside_typed_keys_deny_with_pattern_properties() {
+        let actual: String = generate_default(
+            r#"{"allOf":[{"additionalProperties":{"type":"integer"}},{"patternProperties":{"^x-":{"type":"integer"}},"additionalProperties":false}]}"#,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use std::collections::BTreeMap;
+
+pub type Root = BTreeMap<String, i64>;
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// The two branches as definitions, for a nested object.
+    #[test]
+    fn ref_to_denied_keys_beside_typed_keys_denies() {
+        let actual: String = generate_default(
+            r##"{"type":"object","properties":{"q":{"allOf":[{"$ref":"#/$defs/typed"},{"$ref":"#/$defs/closed"}]}},"$defs":{"typed":{"properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"integer"}},"closed":{"properties":{"a":true},"additionalProperties":false}}}"##,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Q {
+    #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
+    pub a: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q: Option<Q>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Closed {
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub a: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Typed {
+    #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
+    pub a: Option<i64>,
+    #[serde(flatten, deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub additional: BTreeMap<String, i64>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `unevaluatedProperties: false` denies nothing `additionalProperties` types, so the map stays.
+    #[test]
+    fn unevaluated_properties_false_beside_typed_keys_keeps_the_map() {
+        let actual: String = generate_default(
+            r#"{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"integer"},"unevaluatedProperties":false}"#,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
+    pub a: Option<i64>,
+    #[serde(flatten, deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub additional: BTreeMap<String, i64>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn additional_properties_false_emits_deny_unknown_fields() {
         let json = r#"{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}"#;
@@ -4973,9 +5230,9 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4996,11 +5253,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[deprecated]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Old")]
 pub struct Old {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5010,7 +5267,7 @@ pub struct Old {
 }
 
 #[deprecated]
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Item")]
 pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5040,11 +5297,11 @@ impl ::core::cmp::Eq for Item {}
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[deprecated]
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Node")]
 pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5073,10 +5330,10 @@ impl ::core::cmp::Eq for Node {}
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[deprecated]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5099,10 +5356,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     /// Use 'new' instead
     #[deprecated = "Use 'new' instead"]
@@ -5126,10 +5383,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -5151,10 +5408,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5177,10 +5434,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub name: json_schema_rs::Nullable<String>,
@@ -5204,10 +5461,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub name: json_schema_rs::Nullable<String>,
@@ -5239,7 +5496,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -5326,7 +5583,7 @@ pub enum Multi {
 
 json_schema_rs::deserialize_untagged!(Multi { Number(f64), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "Renamed-Key")]
     pub renamed_key: bool,
@@ -5362,7 +5619,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -5374,7 +5631,7 @@ pub enum Id {
 
 json_schema_rs::deserialize_untagged!(Id { Integer(i64 = with(json_schema_rs::integer::deserialize)), String(String) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Id>,
@@ -5399,19 +5656,19 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub anything: Option<serde_json::Value>,
@@ -5436,10 +5693,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5462,10 +5719,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<serde_json::Value>>,
@@ -5489,10 +5746,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5516,10 +5773,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5543,10 +5800,10 @@ pub type Root = Option<RootInner>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5569,10 +5826,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(pattern = "^[a-z]+$")]
@@ -5595,10 +5852,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: String,
     #[serde(flatten)]
@@ -5630,17 +5887,17 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Address {
     pub city: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub address: Address,
     #[serde(flatten)]
@@ -5691,19 +5948,19 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub a: Option<serde_json::Value>,
@@ -5727,10 +5984,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct D2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -5738,7 +5995,7 @@ pub struct D2 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<D2>,
@@ -5764,10 +6021,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct D2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -5775,7 +6032,7 @@ pub struct D2 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<D2>,
@@ -5801,10 +6058,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootString {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub string: i64,
@@ -5838,10 +6095,10 @@ json_schema_rs::deserialize_untagged!(Root { String(String), Variant1(RootString
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Two")]
 pub struct D2 {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5850,7 +6107,7 @@ pub struct D2 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<D2>,
@@ -5872,10 +6129,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Closed,
@@ -5884,7 +6141,7 @@ pub enum Status {
 
 json_schema_rs::string_enum!(Status);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub status: Status,
     #[serde(flatten)]
@@ -5905,10 +6162,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Key {
     #[serde(rename = "only")]
     Only,
@@ -5916,7 +6173,7 @@ pub enum Key {
 
 json_schema_rs::string_enum!(Key);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub key: Key,
     #[serde(flatten)]
@@ -6009,10 +6266,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6022,7 +6279,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Dog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bark: Option<bool>,
@@ -6122,7 +6379,7 @@ pub type Root = serde_json::Value;
         let settings: CodeGenSettings = CodeGenSettings::builder()
             .discriminators(crate::Discriminators::Tagged)
             .build();
-        let expected: &str = "json_schema_rs::deserialize_union!(Pet, TYPE_VALIDATORS, OneOf, Some(2), [0, 1], |value| {";
+        let expected: &str = "json_schema_rs::deserialize_validated!(Pet, TYPE_VALIDATORS, OneOf, Some(2), [0, 1], {";
         let actual: String = generate_openapi(
             &pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#),
             &settings,
@@ -6372,19 +6629,19 @@ pub type Root = serde_json::Value;
     fn openapi_30_nullable_root_properties_and_components_golden() {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Color {
     #[serde(rename = "red")]
     Red,
@@ -6392,7 +6649,7 @@ pub enum Color {
 
 json_schema_rs::string_enum!(Color);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Cat,
@@ -6401,7 +6658,7 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Loose {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -6409,7 +6666,7 @@ pub struct Loose {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6417,7 +6674,7 @@ pub struct Owner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub age: json_schema_rs::Nullable<i64>,
@@ -6467,10 +6724,10 @@ pub type Root = Option<Pet>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6488,6 +6745,23 @@ pub struct Root {
     }
 
     #[test]
+    fn openapi_nullable_reference_is_the_same_option_when_draft3_is_forced() {
+        let document: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object","properties":{"name":{"type":"string"}}},"Tag":{"type":"string","nullable":true},"Pet":{"type":"object","properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true},"tag":{"$ref":"#/components/schemas/Tag","nullable":true}}}}}}"##;
+        let expected: String = generate_allowing_null_references(document);
+        let settings: crate::json_schema::JsonSchemaSettings =
+            crate::json_schema::JsonSchemaSettings::builder()
+                .input_format(crate::json_schema::InputFormat::OpenApi)
+                .openapi_nullable_ref(crate::json_schema::NullableRef::AllowsNull)
+                .forced_spec_version(crate::json_schema::SpecVersion::Draft03)
+                .build();
+        let schema: Schema = Schema::new_from_str(document, &settings).unwrap();
+        let output: super::GenerateRustOutput =
+            generate_rust(&[schema], &default_settings()).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn openapi_nullable_reference_is_an_option() {
         let actual: String = generate_allowing_null_references(
             r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object","properties":{"name":{"type":"string"}}},"Pet":{"type":"object","required":["owner"],"properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true}}}}}}"##,
@@ -6495,10 +6769,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6506,7 +6780,7 @@ pub struct Owner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
@@ -6522,6 +6796,150 @@ pub type Root = serde_json::Value;
     }
 
     #[test]
+    fn openapi_nullable_reference_to_a_component_not_known_to_allow_null_is_one_option() {
+        let actual: String = generate_allowing_null_references(
+            r##"{"openapi":"3.0.3","components":{"schemas":{"O":{"type":"object","properties":{"o":{"type":"object","nullable":true,"properties":{"id":{"type":"string"}}},"x":{"type":"string","nullable":true}}},"Address":{"type":"object","nullable":true,"allOf":[{"$ref":"#/components/schemas/O/properties/o"},{"properties":{"zip":{"type":"string"}}}]},"Code":{"type":"string","nullable":true,"not":{"enum":[null]}},"Pet":{"type":"object","required":["home","code","x"],"properties":{"home":{"$ref":"#/components/schemas/Address","nullable":true},"work":{"$ref":"#/components/schemas/Address","nullable":true},"code":{"$ref":"#/components/schemas/Code","nullable":true},"x":{"$ref":"#/components/schemas/O/properties/x","nullable":true}}}}}}"##,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Address {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct O0 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct O {
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub o: json_schema_rs::Nullable<O0>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub x: json_schema_rs::Nullable<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Pet {
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[json_schema(required)]
+    pub code: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[json_schema(required)]
+    pub home: Option<Address>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub work: json_schema_rs::Nullable<Address>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[json_schema(required)]
+    pub x: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = serde_json::Value;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A property of each kind whose type is "`X` or null" for an `X` that allows null itself:
+    /// a field (required, optional, with a default), array items, map values, a recursive type
+    /// and a chain of such unions.
+    const NULLABLE_OF_NULLABLE: &str = r##"{"type":"object","required":["one","list","map"],"properties":{"one":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]},"two":{"oneOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]},"with_default":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}],"default":"a"},"list":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]}},"map":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]}},"node":{"anyOf":[{"$ref":"#/$defs/Node"},{"type":"null"}]},"deep":{"anyOf":[{"$ref":"#/$defs/Twice"},{"type":"null"}]}},"$defs":{"Name":{"type":["string","null"]},"Twice":{"anyOf":[{"$ref":"#/$defs/Name"},{"type":"null"}]},"Node":{"type":["object","null"],"properties":{"next":{"anyOf":[{"$ref":"#/$defs/Node"},{"type":"null"}]}}}}}"##;
+
+    #[test]
+    fn nullable_union_of_a_nullable_type_is_one_option() {
+        let schema: Schema = Schema::new_from_str(
+            NULLABLE_OF_NULLABLE,
+            &crate::json_schema::JsonSchemaSettings::default(),
+        )
+        .unwrap();
+        let output: super::GenerateRustOutput =
+            generate_rust(&[schema], &default_settings()).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Node {
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub next: json_schema_rs::Nullable<Box<Node>>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub deep: json_schema_rs::Nullable<String>,
+    pub list: Vec<Option<String>>,
+    pub map: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub node: json_schema_rs::Nullable<Node>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[json_schema(required)]
+    pub one: Option<String>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub two: json_schema_rs::Nullable<String>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    #[json_schema(default = "a")]
+    pub with_default: json_schema_rs::Nullable<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+impl Root {
+    /// The field's value, or its schema `default` when the key is absent.
+    #[must_use]
+    pub fn with_default_or_default(&self) -> Option<&str> {
+        self.with_default.as_deref().or_absent(Some("a"))
+    }
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_union_of_a_nullable_type_is_one_option_without_dedupe() {
+        let expected: Vec<String> = Vec::new();
+        let schema: Schema = Schema::new_from_str(
+            NULLABLE_OF_NULLABLE,
+            &crate::json_schema::JsonSchemaSettings::default(),
+        )
+        .unwrap();
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .dedupe_mode(DedupeMode::Disabled)
+            .build();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual: Vec<String> = String::from_utf8(output.per_schema[0].clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("Option<Option<") || line.contains("Nullable<Option<"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn openapi_nullable_reference_to_a_nullable_component_is_one_option() {
         let actual: String = generate_allowing_null_references(
             r##"{"openapi":"3.0.3","components":{"schemas":{"NullOwner":{"type":"object","nullable":true,"properties":{"name":{"type":"string"}}},"Pet":{"type":"object","required":["owner"],"properties":{"owner":{"$ref":"#/components/schemas/NullOwner","nullable":true}}}}}}"##,
@@ -6529,10 +6947,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct NullOwner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6540,11 +6958,37 @@ pub struct NullOwner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
     pub owner: Option<NullOwner>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = serde_json::Value;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_nullable_reference_to_a_component_whose_all_of_rejects_null_is_an_option() {
+        let actual: String = generate_allowing_null_references(
+            r##"{"openapi":"3.0.3","components":{"schemas":{"Name":{"type":"string","nullable":true,"allOf":[{"type":"string"}]},"Pet":{"type":"object","required":["name"],"properties":{"name":{"$ref":"#/components/schemas/Name","nullable":true}}}}}}"##,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Pet {
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[json_schema(required)]
+    pub name: Option<String>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
@@ -6563,10 +7007,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6574,7 +7018,7 @@ pub struct Owner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
@@ -6607,17 +7051,17 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct CreatePetRequest {
     pub name: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6625,7 +7069,7 @@ pub struct Pet {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct CreatePetResponse201 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Pet>,
@@ -6649,10 +7093,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -6660,7 +7104,7 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<Root>,
@@ -6685,10 +7129,10 @@ pub type Root0 = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct PetName0 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -6696,7 +7140,7 @@ pub struct PetName0 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct PetName1 {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub b: Option<i64>,
@@ -6719,10 +7163,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -6745,10 +7189,10 @@ pub type Root0 = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -6756,7 +7200,7 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root0 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r: Option<Root>,
@@ -6787,10 +7231,10 @@ pub struct Root0 {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6798,7 +7242,7 @@ pub struct Owner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6825,10 +7269,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -6854,17 +7298,17 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct ShapeRadius {
     pub radius: f64,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct ShapeSide {
     pub side: f64,
     #[serde(flatten)]
@@ -6883,7 +7327,7 @@ json_schema_rs::deserialize_untagged!(Shape { Radius(ShapeRadius), Side(ShapeSid
 
 json_schema_rs::flattened!(Shape);
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub name: String,
     #[serde(flatten)]
@@ -6952,10 +7396,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct FooObject {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub x: Option<i64>,
@@ -6972,7 +7416,7 @@ pub enum FooAnyOf {
 
 json_schema_rs::deserialize_untagged!(FooAnyOf { String(String), Object(FooObject) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foo: Option<FooAnyOf>,
@@ -6994,10 +7438,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootA {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -7005,7 +7449,7 @@ pub struct RootA {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootB {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub b: Option<i64>,
@@ -7036,10 +7480,10 @@ json_schema_rs::deserialize_untagged!(Root { A(RootA), B(RootB) });
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct FooObject {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub x: Option<i64>,
@@ -7057,7 +7501,7 @@ pub enum FooOneOf {
 
 json_schema_rs::deserialize_untagged!(FooOneOf { String(String), Object(FooObject) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foo: Option<FooOneOf>,
@@ -7079,10 +7523,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootA {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -7090,7 +7534,7 @@ pub struct RootA {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootB {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub b: Option<i64>,
@@ -7122,10 +7566,10 @@ json_schema_rs::deserialize_untagged!(Root { A(RootA), B(RootB) });
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     High,
@@ -7135,7 +7579,7 @@ pub enum Level {
 
 json_schema_rs::string_enum!(Level);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<Level>,
@@ -7157,10 +7601,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum A {
     X,
@@ -7169,7 +7613,7 @@ pub enum A {
 
 json_schema_rs::string_enum!(A);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub a: A,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7192,10 +7636,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum T {
     #[serde(rename = "A")]
     A0,
@@ -7205,7 +7649,7 @@ pub enum T {
 
 json_schema_rs::string_enum!(T);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub t: T,
     #[serde(flatten)]
@@ -7226,10 +7670,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Kind {
     #[serde(rename = "OPT_ONE")]
     One,
@@ -7241,7 +7685,7 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub kind: Kind,
     #[serde(flatten)]
@@ -7262,10 +7706,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Kind {
     #[serde(rename = "ONE_OPT")]
     One,
@@ -7277,7 +7721,7 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub kind: Kind,
     #[serde(flatten)]
@@ -7298,10 +7742,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Shape {
     #[serde(rename = "rank_1st")]
     Rank1st,
@@ -7315,7 +7759,7 @@ pub enum Shape {
 
 json_schema_rs::string_enum!(Shape);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub shape: Shape,
     #[serde(flatten)]
@@ -7336,10 +7780,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Tier {
     #[serde(rename = "foo")]
     Foo0,
@@ -7351,7 +7795,7 @@ pub enum Tier {
 
 json_schema_rs::string_enum!(Tier);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub tier: Tier,
     #[serde(flatten)]
@@ -7372,10 +7816,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Rank {
     #[serde(rename = "rank_1st")]
@@ -7386,7 +7830,7 @@ pub enum Rank {
 
 json_schema_rs::string_enum!(Rank);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub rank: Rank,
     #[serde(flatten)]
@@ -7407,10 +7851,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "CatPet")]
 pub struct CatPet {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7419,7 +7863,7 @@ pub struct CatPet {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "DogPet")]
 pub struct DogPet {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7428,7 +7872,7 @@ pub struct DogPet {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "BirdPet")]
 pub struct BirdPet {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7448,7 +7892,7 @@ pub enum PetOneOf {
 
 json_schema_rs::deserialize_untagged!(PetOneOf { Cat(CatPet), Dog(DogPet), Bird(BirdPet) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub pet: PetOneOf,
     #[serde(flatten)]
@@ -7469,10 +7913,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "PetCat")]
 pub struct PetCat {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7481,7 +7925,7 @@ pub struct PetCat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "PetDog")]
 pub struct PetDog {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7501,7 +7945,7 @@ pub enum Pet {
 
 json_schema_rs::deserialize_untagged!(Pet { Cat(PetCat), Dog(PetDog), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub pet: Pet,
     #[serde(flatten)]
@@ -7522,10 +7966,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum T {
     #[serde(rename = "A")]
     A0,
@@ -7535,7 +7979,7 @@ pub enum T {
 
 json_schema_rs::string_enum!(T);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub t: T,
     #[serde(flatten)]
@@ -7556,10 +8000,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Id {
     #[serde(rename = "/8633")]
     E8633,
@@ -7569,7 +8013,7 @@ pub enum Id {
 
 json_schema_rs::string_enum!(Id);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: Id,
     #[serde(flatten)]
@@ -7590,10 +8034,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "toddGriffin")]
     pub todd_griffin: String,
@@ -7615,10 +8059,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "ValerieHunter")]
 pub struct ValerieHunter {
     #[serde(rename = "toddGriffin", skip_serializing_if = "Option::is_none")]
@@ -7636,7 +8080,7 @@ impl ValerieHunter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub person: ValerieHunter,
     #[serde(flatten)]
@@ -7657,8 +8101,8 @@ pub struct Root {
         let actual = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -7682,9 +8126,9 @@ impl Serialize for Tag {
     }
 }
 
-impl<'de> Deserialize<'de> for Tag {
+impl<'de> serde::Deserialize<'de> for Tag {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("foo")) {
             return Ok(Self::Foo);
         }
@@ -7698,7 +8142,7 @@ impl<'de> Deserialize<'de> for Tag {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub tag: Tag,
     #[serde(flatten)]
@@ -7848,8 +8292,8 @@ pub struct Root {
         let actual = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -7867,9 +8311,9 @@ impl Serialize for Big {
     }
 }
 
-impl<'de> Deserialize<'de> for Big {
+impl<'de> serde::Deserialize<'de> for Big {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!(-3_000_000_000_i64)) {
             return Ok(Self::NMinus3000000000);
         }
@@ -7904,9 +8348,9 @@ impl Serialize for Tag {
     }
 }
 
-impl<'de> Deserialize<'de> for Tag {
+impl<'de> serde::Deserialize<'de> for Tag {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!(-9_223_372_036_854_775_808_i64)) {
             return Ok(Self::NMinus9223372036854775808);
         }
@@ -7926,7 +8370,7 @@ impl<'de> Deserialize<'de> for Tag {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub big: Big,
     pub tag: Tag,
@@ -8013,10 +8457,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub count: i64,
@@ -8038,10 +8482,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
@@ -8064,10 +8508,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub value: f64,
     #[serde(flatten)]
@@ -8088,10 +8532,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
@@ -8113,10 +8557,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub byte: u8,
@@ -8138,10 +8582,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub n: u8,
@@ -8163,10 +8607,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub n: u8,
@@ -8188,10 +8632,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub n: u64,
@@ -8213,10 +8657,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub n: i64,
@@ -8238,14 +8682,14 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum N {
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub n: N,
     #[serde(flatten)]
@@ -8266,10 +8710,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub n: u8,
@@ -8291,10 +8735,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub n: f64,
     #[serde(flatten)]
@@ -8315,10 +8759,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub n: f64,
     #[serde(flatten)]
@@ -8339,10 +8783,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     #[json_schema(default = 18446744073709551615)]
@@ -8373,10 +8817,10 @@ impl Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
@@ -8398,10 +8842,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
@@ -8424,10 +8868,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub value: f64,
     #[serde(flatten)]
@@ -8448,10 +8892,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub value: f64,
     #[serde(flatten)]
@@ -8472,10 +8916,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub enabled: bool,
     #[serde(flatten)]
@@ -8496,10 +8940,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag: Option<bool>,
@@ -8521,10 +8965,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     /// Is it enabled?
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8547,10 +8991,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub flags: Vec<bool>,
     #[serde(flatten)]
@@ -8571,10 +9015,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub flags: Vec<bool>,
@@ -8597,10 +9041,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(default = true)]
@@ -8631,10 +9075,10 @@ impl Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub tags: Vec<String>,
     #[serde(flatten)]
@@ -8655,10 +9099,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub tags: Vec<String>,
@@ -8680,10 +9124,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub tags: Vec<String>,
     #[serde(flatten)]
@@ -8710,7 +9154,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -8863,7 +9307,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(unique_items)]
@@ -8902,7 +9346,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -8980,7 +9424,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -9006,7 +9450,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use indexmap::IndexSet;
 use std::collections::BTreeMap;
 
@@ -9084,7 +9528,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -9107,10 +9551,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -9118,7 +9562,7 @@ pub struct Item {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub items: Vec<Item>,
@@ -9140,10 +9584,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(min_items = 2, max_items = 5)]
     pub tags: Vec<String>,
@@ -9165,10 +9609,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(min_items = 1)]
     pub tags: Vec<String>,
@@ -9191,10 +9635,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
@@ -9216,10 +9660,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub counts: Vec<i64>,
@@ -9241,10 +9685,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -9252,7 +9696,7 @@ pub struct Item {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub items: Vec<Item>,
     #[serde(flatten)]
@@ -9273,10 +9717,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub matrix: Vec<Vec<String>>,
     #[serde(flatten)]
@@ -9297,10 +9741,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
@@ -9325,10 +9769,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
@@ -9363,10 +9807,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
@@ -9376,7 +9820,7 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
@@ -9416,10 +9860,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
@@ -9433,7 +9877,7 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
@@ -9508,10 +9952,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "foo-bar", skip_serializing_if = "Option::is_none")]
     pub foo_bar: Option<String>,
@@ -9535,9 +9979,9 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Root {
     pub log_level: String,
@@ -9562,10 +10006,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "logLevel", skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
@@ -9591,10 +10035,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Root {
     #[serde(rename = "foo-bar")]
@@ -9625,10 +10069,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Team {
     #[serde(rename = "team_1")]
     Team1,
@@ -9640,7 +10084,7 @@ pub enum Team {
 
 json_schema_rs::string_enum!(Team);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub team: Team,
     #[serde(flatten)]
@@ -9663,10 +10107,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Level {
     Info,
@@ -9678,7 +10122,7 @@ pub enum Level {
 
 json_schema_rs::string_enum!(Level);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub level: Level,
     #[serde(flatten)]
@@ -9701,10 +10145,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Level {
     Error,
@@ -9716,7 +10160,7 @@ pub enum Level {
 
 json_schema_rs::string_enum!(Level);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub level: Level,
     #[serde(flatten)]
@@ -9754,10 +10198,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "FooBar")]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9766,7 +10210,7 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
@@ -9793,10 +10237,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -9809,10 +10253,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<String>,
@@ -9855,10 +10299,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -9871,10 +10315,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -9906,10 +10350,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -9922,10 +10366,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -9956,10 +10400,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10004,10 +10448,10 @@ pub use super::shared::Root;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -10040,10 +10484,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -10056,10 +10500,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<String>,
@@ -10100,16 +10544,14 @@ pub struct Root {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Ip(std::net::Ipv4Addr);
 
-json_schema_rs::constrained_newtype!(parsed, Ip, std::net::Ipv4Addr, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<Ip>,
@@ -10117,7 +10559,13 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Root,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => parsed Ip(std::net::Ipv4Addr),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -10156,7 +10604,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
                 r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -10164,9 +10612,7 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 1)]
 pub struct Street(String);
 
-json_schema_rs::constrained_newtype!(string, Street, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Address")]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10175,7 +10621,13 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Address, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Address,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Street(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -10199,12 +10651,12 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
                 r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Address;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10215,7 +10667,9 @@ pub struct Order {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Order, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Order,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -10236,12 +10690,12 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
                 r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Address;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Customer")]
 pub struct Customer {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10252,7 +10706,9 @@ pub struct Customer {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Customer, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Customer,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -10287,7 +10743,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
                 r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -10295,9 +10751,7 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 1)]
 pub struct Street(String);
 
-json_schema_rs::constrained_newtype!(string, Street, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Home {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub street: Option<Street>,
@@ -10305,9 +10759,7 @@ pub struct Home {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Home, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<Home>,
@@ -10317,7 +10769,14 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 2);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Home,
+    2 => Root,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Street(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -10364,10 +10823,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Addr1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub street: Option<String>,
@@ -10375,7 +10834,7 @@ pub struct Addr1 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addr1: Option<Addr1>,
@@ -10402,11 +10861,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// A root type
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10428,12 +10887,12 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Line one
 /// Line two
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -10456,10 +10915,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -10482,10 +10941,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -10507,11 +10966,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Inner type
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Nested {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v: Option<String>,
@@ -10519,7 +10978,7 @@ pub struct Nested {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     /// Inner type
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10542,10 +11001,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     /// User full name
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10568,11 +11027,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Issue status
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Closed,
@@ -10581,7 +11040,7 @@ pub enum Status {
 
 json_schema_rs::string_enum!(Status);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     /// Issue status
     pub status: Status,
@@ -10611,11 +11070,11 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// First
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10663,11 +11122,11 @@ pub use super::shared::Root;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// First
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10680,11 +11139,11 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Second
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10716,10 +11175,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10766,10 +11225,10 @@ pub use super::shared::Root;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10782,10 +11241,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -10810,11 +11269,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Configures the `WidgetPool`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "Configures the WidgetPool.")]
 pub struct Root {
     /// Written as \<n\>.
@@ -10842,7 +11301,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -10850,7 +11309,7 @@ use std::collections::BTreeMap;
 /// ```json
 /// {"x":"foo"}
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub struct Root {
     pub x: String,
@@ -10872,7 +11331,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -10881,7 +11340,7 @@ use std::collections::BTreeMap;
 /// "a"
 /// 1
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub struct Root {
     pub x: String,
@@ -10903,7 +11362,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -10911,7 +11370,7 @@ use std::collections::BTreeMap;
 /// ```json
 /// "open"
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub enum Status {
     #[serde(rename = "open")]
@@ -10920,7 +11379,7 @@ pub enum Status {
 
 json_schema_rs::string_enum!(Status);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub status: Status,
     #[serde(flatten)]
@@ -10941,10 +11400,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub x: String,
     #[serde(flatten)]
@@ -10973,7 +11432,7 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -10981,7 +11440,7 @@ use std::collections::BTreeMap;
 /// ```json
 /// 1
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10995,7 +11454,7 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -11003,7 +11462,7 @@ use std::collections::BTreeMap;
 /// ```json
 /// 2
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11036,7 +11495,7 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -11044,7 +11503,7 @@ use std::collections::BTreeMap;
 /// ```json
 /// 1
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11092,10 +11551,10 @@ pub use super::shared::Root;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "http://example.com/a")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11109,10 +11568,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "http://example.com/b")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11145,10 +11604,10 @@ pub struct Root {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "http://example.com/a")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11259,11 +11718,11 @@ pub use super::shared::Root;
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: Uuid,
     #[serde(flatten)]
@@ -11285,11 +11744,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -11312,11 +11771,11 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub ids: Vec<Uuid>,
     #[serde(flatten)]
@@ -11439,9 +11898,9 @@ pub type Root = serde_json::Value;
         let expected: &str = "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Root {
 }
 
@@ -11473,9 +11932,9 @@ pub type Root = serde_json::Value;
                 "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Root {
 }
 
@@ -11552,7 +12011,7 @@ json_schema_rs::deserialize_untagged!(Root {});
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -11562,7 +12021,7 @@ pub enum AAnyOf {
 
 json_schema_rs::deserialize_untagged!(AAnyOf {});
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<AAnyOf>,
@@ -11585,10 +12044,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum X {
     #[serde(rename = "same")]
     Same,
@@ -11596,7 +12055,7 @@ pub enum X {
 
 json_schema_rs::string_enum!(X);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<X>,
@@ -11619,14 +12078,14 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum X {
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<X>,
@@ -11649,10 +12108,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(pattern = "^[a-z]+$")]
@@ -11676,14 +12135,14 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum K {
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k: Option<K>,
@@ -11706,14 +12165,14 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum K {
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub k: K,
     #[serde(flatten)]
@@ -11735,9 +12194,9 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Root {
 }
 
@@ -11756,10 +12215,10 @@ pub enum Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum S {
     B,
@@ -11768,7 +12227,7 @@ pub enum S {
 
 json_schema_rs::string_enum!(S);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<S>,
@@ -11791,14 +12250,14 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum S {
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<S>,
@@ -11821,10 +12280,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<u8>,
@@ -11847,14 +12306,14 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum N {
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<N>,
@@ -11878,14 +12337,14 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum N {
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<N>,
@@ -11909,9 +12368,9 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Big {
     pub f0: serde_json::Value,
@@ -11925,7 +12384,7 @@ pub struct Big {
     pub f8: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Fits {
     pub f0: serde_json::Value,
@@ -11938,7 +12397,7 @@ pub struct Fits {
     pub f7: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub big: Box<Big>,
@@ -11962,9 +12421,9 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Big {
     pub f0: serde_json::Value,
@@ -12002,10 +12461,10 @@ json_schema_rs::deserialize_untagged!(Root { Big(Box<Big>), String(String) });
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Big {
     pub f0: serde_json::Value,
@@ -12037,9 +12496,9 @@ pub type Root = BTreeMap<String, Big>;
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Big {
     pub f0: serde_json::Value,
@@ -12053,7 +12512,7 @@ pub struct Big {
     pub f8: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mid {
     pub big: Box<Big>,
@@ -12066,7 +12525,7 @@ pub struct Mid {
     pub f6: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub mid: Mid,
@@ -12087,10 +12546,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Node")]
 pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12117,10 +12576,10 @@ pub struct Node {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "https://example.com/inner")]
 pub struct Inner {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12129,7 +12588,7 @@ pub struct Inner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(id = "https://example.com/root")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12157,10 +12616,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<Box<Node>>,
@@ -12170,7 +12629,7 @@ pub struct Node {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<Node>,
@@ -12193,10 +12652,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct A {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<Box<B>>,
@@ -12204,7 +12663,7 @@ pub struct A {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct B {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<A>,
@@ -12228,10 +12687,10 @@ pub struct B {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Node")]
 pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12260,10 +12719,10 @@ pub struct Node {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Base {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -12287,10 +12746,10 @@ pub struct Base {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Thing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -12314,10 +12773,10 @@ pub struct Thing {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct P {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -12327,7 +12786,7 @@ pub struct P {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p: Option<P>,
@@ -12335,7 +12794,7 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Base {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -12358,10 +12817,10 @@ pub struct Base {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Item")]
 pub struct Item0 {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12370,7 +12829,7 @@ pub struct Item0 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Item")]
 pub struct Item1 {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
@@ -12379,7 +12838,7 @@ pub struct Item1 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first: Option<Item0>,
@@ -12403,10 +12862,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LineKind {
     C,
@@ -12415,7 +12874,7 @@ pub enum LineKind {
 
 json_schema_rs::string_enum!(LineKind);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Line")]
 pub struct Line {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12424,7 +12883,7 @@ pub struct Line {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PointKind {
     A,
@@ -12433,7 +12892,7 @@ pub enum PointKind {
 
 json_schema_rs::string_enum!(PointKind);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Point")]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12442,7 +12901,7 @@ pub struct Point {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<Line>,
@@ -12464,35 +12923,29 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuthKey {
     pub key: String,
 }
 
-json_schema_rs::self_validating!(AuthKey, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuthRole {
     pub role: String,
 }
 
-json_schema_rs::self_validating!(AuthRole, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum AuthAnonymous {
     #[serde(rename = "anonymous")]
     Anonymous,
 }
 
 json_schema_rs::string_enum!(AuthAnonymous);
-
-json_schema_rs::self_validating!(AuthAnonymous, TYPE_VALIDATORS, 2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -12503,15 +12956,13 @@ pub enum AuthOneOf {
     Anonymous(AuthAnonymous),
 }
 
-json_schema_rs::deserialize_union!(AuthOneOf, TYPE_VALIDATORS, OneOf, Some(3), [0, 1, 2], |value| {
-    0 => <AuthKey as Deserialize>::deserialize(value).map(Self::Key),
-    1 => <AuthRole as Deserialize>::deserialize(value).map(Self::Role),
-    _ => <AuthAnonymous as Deserialize>::deserialize(value).map(Self::Anonymous),
+json_schema_rs::deserialize_validated!(AuthOneOf, TYPE_VALIDATORS, OneOf, Some(3), [0, 1, 2], {
+    0 => Key(AuthKey),
+    1 => Role(AuthRole),
+    _ => Anonymous(AuthAnonymous),
 });
 
-json_schema_rs::self_validating!(AuthOneOf, TYPE_VALIDATORS, 3);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthOneOf>,
@@ -12519,7 +12970,13 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 4);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => AuthKey,
+    1 => AuthRole,
+    2 => AuthAnonymous,
+    3 => AuthOneOf,
+    4 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -12551,26 +13008,24 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct PVariant0 {
     pub a: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
-
-json_schema_rs::self_validating!(PVariant0, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -12580,14 +13035,12 @@ pub enum POneOf {
     String(String),
 }
 
-json_schema_rs::deserialize_union!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], |value| {
-    0 => <Option<PVariant0> as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+json_schema_rs::deserialize_validated!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], {
+    0 => Variant0(Option<PVariant0>),
+    _ => String(String),
 });
 
-json_schema_rs::self_validating!(POneOf, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub p: Option<POneOf>,
@@ -12595,7 +13048,11 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 3);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => PVariant0,
+    1 => POneOf,
+    3 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -12631,10 +13088,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct N {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -12642,7 +13099,7 @@ pub struct N {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum E {
     X,
@@ -12651,7 +13108,7 @@ pub enum E {
 
 json_schema_rs::string_enum!(E);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Zobj {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<bool>,
@@ -12659,7 +13116,7 @@ pub struct Zobj {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub p: json_schema_rs::Nullable<N>,
@@ -12683,26 +13140,24 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct N {
     pub a: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
-
-json_schema_rs::self_validating!(N, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -12712,14 +13167,12 @@ pub enum POneOf {
     String(String),
 }
 
-json_schema_rs::deserialize_union!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], |value| {
-    0 => <Option<N> as Deserialize>::deserialize(value).map(Self::N),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+json_schema_rs::deserialize_validated!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], {
+    0 => N(Option<N>),
+    _ => String(String),
 });
 
-json_schema_rs::self_validating!(POneOf, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub p: Option<POneOf>,
@@ -12727,7 +13180,11 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 3);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => N,
+    1 => POneOf,
+    3 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -12819,14 +13276,14 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
                 )
                 .unwrap();
                 let code: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
-                (name, code.contains("], nullable [0], |value|"))
+                (name, code.contains("], nullable [0], {"))
             })
             .collect();
         assert_eq!(expected, actual);
     }
 
     /// An item named `ToJsonSchema` would clash with an imported derive of that name, so its
-    /// buffer names the derive by its full path, as it names `Deserialize`.
+    /// buffer names that derive by its full path and imports only `Deserialize`.
     #[test]
     fn item_named_to_json_schema_keeps_the_derive_path() {
         let json: &str =
@@ -12838,9 +13295,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
+use json_schema_rs_macro::Deserialize;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
 #[json_schema(title = "ToJsonSchema")]
 pub struct ToJsonSchema {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12863,10 +13321,10 @@ pub struct ToJsonSchema {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "String")]
 pub struct RootString {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12875,7 +13333,7 @@ pub struct RootString {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<RootString>,
@@ -12899,10 +13357,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "fooBar", skip_serializing_if = "Option::is_none")]
     pub foo_bar0: Option<String>,
@@ -12927,10 +13385,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -12938,7 +13396,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Dog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bark: Option<bool>,
@@ -12955,7 +13413,7 @@ pub enum PetAnyOf {
 
 json_schema_rs::deserialize_untagged!(PetAnyOf { Cat(Cat), Dog(Dog) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<PetAnyOf>,
@@ -12979,10 +13437,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -12990,7 +13448,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Dog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bark: Option<bool>,
@@ -13008,7 +13466,7 @@ pub enum PetOneOf {
 
 json_schema_rs::deserialize_untagged!(PetOneOf { Cat(Cat), Dog(Dog) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<PetOneOf>,
@@ -13031,10 +13489,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13069,10 +13527,10 @@ json_schema_rs::deserialize_untagged!(Root { Object(RootObject) });
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13095,10 +13553,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13134,10 +13592,10 @@ json_schema_rs::deserialize_untagged!(Root { Object(RootObject) });
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13160,10 +13618,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13189,10 +13647,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13216,10 +13674,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13235,7 +13693,7 @@ pub enum PetAnyOf {
 
 json_schema_rs::deserialize_untagged!(PetAnyOf { Cat(Cat) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<PetAnyOf>,
@@ -13262,10 +13720,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13273,7 +13731,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Cat>,
@@ -13296,10 +13754,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13316,7 +13774,7 @@ pub enum PetOneOf {
 
 json_schema_rs::deserialize_untagged!(PetOneOf { Cat(Cat) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<PetOneOf>,
@@ -13343,10 +13801,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13354,7 +13812,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Cat>,
@@ -13378,10 +13836,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13389,7 +13847,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Cat>,
@@ -13416,10 +13874,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13427,7 +13885,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Cat>,
@@ -13453,19 +13911,19 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub p: Option<serde_json::Value>,
@@ -13492,14 +13950,14 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum P {
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p: Option<P>,
@@ -13526,10 +13984,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13537,7 +13995,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Cat>,
@@ -13564,10 +14022,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -13595,10 +14053,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -13606,7 +14064,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Dog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bark: Option<bool>,
@@ -13623,7 +14081,7 @@ pub enum PetAnyOf {
 
 json_schema_rs::deserialize_untagged!(PetAnyOf { Cat(Cat), Dog(Dog) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<PetAnyOf>,
@@ -13649,10 +14107,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub name: json_schema_rs::Nullable<String>,
@@ -13678,10 +14136,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Named")]
 pub struct Named {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -13690,7 +14148,7 @@ pub struct Named {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p: Option<Named>,
@@ -13714,10 +14172,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
@@ -13741,10 +14199,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub name: json_schema_rs::Nullable<String>,
@@ -13767,7 +14225,7 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, ToJsonSchema)]
@@ -13781,7 +14239,7 @@ pub enum V {
 
 json_schema_rs::deserialize_untagged!(V { Boolean(bool), Integer(i64 = with(json_schema_rs::integer::deserialize)), Number(f64), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub v: V,
     #[serde(flatten)]
@@ -13803,8 +14261,8 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -13828,9 +14286,9 @@ impl Serialize for Level {
     }
 }
 
-impl<'de> Deserialize<'de> for Level {
+impl<'de> serde::Deserialize<'de> for Level {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
             return Ok(Self::N1);
         }
@@ -13844,7 +14302,7 @@ impl<'de> Deserialize<'de> for Level {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub level: Level,
     #[serde(flatten)]
@@ -13866,8 +14324,8 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -13885,9 +14343,9 @@ impl Serialize for Version {
     }
 }
 
-impl<'de> Deserialize<'de> for Version {
+impl<'de> serde::Deserialize<'de> for Version {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!(2)) {
             return Ok(Self::N2);
         }
@@ -13895,7 +14353,7 @@ impl<'de> Deserialize<'de> for Version {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub version: Version,
     #[serde(flatten)]
@@ -13917,10 +14375,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
@@ -13944,10 +14402,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: String,
     #[serde(flatten, deserialize_with = "json_schema_rs::integer::deserialize")]
@@ -13969,10 +14427,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<BTreeMap<String, String>>,
@@ -13995,10 +14453,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub data: serde_json::Value,
     #[serde(flatten)]
@@ -14020,19 +14478,19 @@ pub struct Root {
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
@@ -14056,10 +14514,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub x: Option<i64>,
@@ -14083,9 +14541,9 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14125,10 +14583,10 @@ pub type B = BTreeMap<String, serde_json::Value>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k: Option<String>,
@@ -14151,7 +14609,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -14163,7 +14621,7 @@ pub enum XAnyOf {
 
 json_schema_rs::deserialize_untagged!(XAnyOf { String0(String), String1(String) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "B")]
 pub struct B {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14205,7 +14663,7 @@ pub type Root = BTreeMap<String, serde_json::Value>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// # Examples
@@ -14215,7 +14673,7 @@ use std::collections::BTreeMap;
 /// {"x":"b"}
 /// {"x":"c"}
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(description = "")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14239,11 +14697,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[deprecated]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -14266,10 +14724,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[deprecated]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14293,11 +14751,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// From the branch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Named")]
 pub struct Named {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14321,11 +14779,11 @@ pub struct Named {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Outer text.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Outer")]
 pub struct Outer {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14351,10 +14809,10 @@ pub struct Outer {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Base {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -14362,7 +14820,7 @@ pub struct Base {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Root")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14393,10 +14851,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Base {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -14404,7 +14862,7 @@ pub struct Base {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Root")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14433,11 +14891,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Base text.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct A {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -14445,7 +14903,7 @@ pub struct A {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Root")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14472,10 +14930,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -14499,10 +14957,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -14526,9 +14984,9 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14551,10 +15009,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -14655,9 +15113,9 @@ pub type Root = BTreeMap<String, RootValueAnyOf>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14679,10 +15137,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -14724,10 +15182,10 @@ pub type Root = BTreeMap<String, bool>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row: Option<Vec<serde_json::Value>>,
@@ -14750,10 +15208,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row: Option<Vec<String>>,
@@ -14783,10 +15241,10 @@ pub struct Root {
             r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{{Deserialize, ToJsonSchema}};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {{
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row: Option<Vec<{element}>>,
@@ -14883,9 +15341,9 @@ pub struct Root {{
         let enum_a: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum A {
     #[serde(rename = "a")]
     A,
@@ -14914,10 +15372,10 @@ json_schema_rs::string_enum!(A);
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Six {
     #[serde(rename = "a")]
     A,
@@ -14925,7 +15383,7 @@ pub enum Six {
 
 json_schema_rs::string_enum!(Six);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub four: serde_json::Value,
     pub six: Six,
@@ -14985,7 +15443,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -15096,7 +15554,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "unique_items::optional_integer", skip_serializing_if = "Option::is_none")]
     #[json_schema(unique_items)]
@@ -15130,10 +15588,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list: Option<Vec<i64>>,
@@ -15160,11 +15618,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -15193,10 +15651,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -15231,11 +15689,11 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -15260,10 +15718,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub at: chrono::DateTime<chrono::FixedOffset>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -15290,10 +15748,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub v4: std::net::Ipv4Addr,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -15318,10 +15776,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Ipv4Addr {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub x: Option<i64>,
@@ -15329,7 +15787,7 @@ pub struct Ipv4Addr {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<Ipv4Addr>,
@@ -15359,10 +15817,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
@@ -15387,21 +15845,23 @@ pub struct Root {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Ip(std::net::Ipv4Addr);
 
-json_schema_rs::constrained_newtype!(parsed, Ip, std::net::Ipv4Addr, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub ip: Ip,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => parsed Ip(std::net::Ipv4Addr),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -15456,14 +15916,14 @@ pub type Root = Vec<std::net::Ipv6Addr>;
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
@@ -15477,7 +15937,7 @@ pub enum SharedAnyOf {
 
 json_schema_rs::deserialize_untagged!(SharedAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub a: Option<serde_json::Value>,
@@ -15507,10 +15967,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -15533,10 +15993,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -15544,7 +16004,7 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Unused {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub z: Option<bool>,
@@ -15601,10 +16061,10 @@ pub struct Unused {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Point")]
 pub struct Point0 {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
@@ -15613,7 +16073,7 @@ pub struct Point0 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Point")]
 pub struct Point1 {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
@@ -15622,7 +16082,7 @@ pub struct Point1 {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<Point0>,
@@ -15649,10 +16109,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub name: String,
     #[serde(flatten)]
@@ -15678,10 +16138,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub name: String,
     #[serde(flatten)]
@@ -15707,9 +16167,9 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub name: String,
 }
@@ -15732,9 +16192,9 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub name: String,
 }
@@ -15757,9 +16217,9 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub name: String,
@@ -15780,10 +16240,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "additional")]
     pub additional0: String,
@@ -15806,10 +16266,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(pattern = "^(?=[\\s\\S]*?(?:^[a-z]+$))(?=[\\s\\S]*?(?:^[0-9]+$))")]
@@ -15833,14 +16293,14 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum N {
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub n: N,
     #[serde(flatten)]
@@ -15863,10 +16323,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub n: u8,
@@ -15889,10 +16349,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct FooValue {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub x: Option<i64>,
@@ -15900,7 +16360,7 @@ pub struct FooValue {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foo: Option<BTreeMap<String, FooValue>>,
@@ -15923,10 +16383,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootValue {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub x: Option<i64>,
@@ -15951,10 +16411,10 @@ pub type Root = BTreeMap<String, RootValue>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct ShapeR {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r: Option<f64>,
@@ -15962,7 +16422,7 @@ pub struct ShapeR {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct ShapeW {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub w: Option<f64>,
@@ -15979,7 +16439,7 @@ pub enum Shape {
 
 json_schema_rs::deserialize_untagged!(Shape { R(ShapeR), W(ShapeW) });
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<Shape>,
@@ -16002,10 +16462,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct ShapeR {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r: Option<f64>,
@@ -16013,7 +16473,7 @@ pub struct ShapeR {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct ShapeW {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub w: Option<f64>,
@@ -16045,10 +16505,10 @@ json_schema_rs::deserialize_untagged!(Shape { R(ShapeR), W(ShapeW) });
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Tree")]
 pub struct Tree {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16073,10 +16533,10 @@ pub struct Tree {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct B {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r: Option<Box<Root>>,
@@ -16084,7 +16544,7 @@ pub struct B {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<Box<Root>>,
@@ -16123,19 +16583,19 @@ pub type Root = serde_json::Value;
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub a: Option<serde_json::Value>,
@@ -16158,10 +16618,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     #[json_schema(default = 300)]
@@ -16217,11 +16677,11 @@ impl Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(default = "00000000-0000-0000-0000-000000000000")]
@@ -16246,10 +16706,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(default = "00000000-0000-0000-0000-000000000000")]
@@ -16280,10 +16740,10 @@ impl Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(default = "x")]
     pub a: String,
@@ -16307,10 +16767,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     #[json_schema(default = -3)]
@@ -16349,10 +16809,10 @@ impl Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct O {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k: Option<String>,
@@ -16360,7 +16820,7 @@ pub struct O {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<Vec<String>>,
@@ -16385,10 +16845,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(default = 1e+300)]
@@ -16441,7 +16901,7 @@ impl Root {
         let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[deprecated]
@@ -16450,10 +16910,8 @@ use std::collections::BTreeMap;
 #[json_schema(title = "Level", minimum = 1)]
 pub struct Level(i64);
 
-json_schema_rs::constrained_newtype!(integer, Level, i64, TYPE_VALIDATORS, 0);
-
 #[deprecated]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Old")]
 pub struct Old {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
@@ -16472,9 +16930,7 @@ impl Old {
     }
 }
 
-json_schema_rs::self_validating!(Old, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Plain")]
 pub struct Plain {
     #[expect(deprecated)]
@@ -16496,7 +16952,14 @@ impl Plain {
     }
 }
 
-json_schema_rs::self_validating!(Plain, TYPE_VALIDATORS, 2);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Old,
+    2 => Plain,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => integer Level(i64),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -16529,10 +16992,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Foo {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     #[json_schema(default = 2)]
@@ -16549,7 +17012,7 @@ impl Foo {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct FooBar {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     #[json_schema(default = 1)]
@@ -16581,8 +17044,8 @@ pub type Root = serde_json::Value;
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -16606,9 +17069,9 @@ impl Serialize for E {
     }
 }
 
-impl<'de> Deserialize<'de> for E {
+impl<'de> serde::Deserialize<'de> for E {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a\u{1}b")) {
             return Ok(Self::AB);
         }
@@ -16622,7 +17085,7 @@ impl<'de> Deserialize<'de> for E {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "T\u{1}")]
 pub struct T {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16648,10 +17111,10 @@ pub struct T {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "!!")]
 pub struct Z {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16660,7 +17123,7 @@ pub struct Z {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<Root>>,
@@ -16697,7 +17160,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -16775,7 +17238,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tag {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -16783,7 +17246,7 @@ pub struct Tag {
     pub additional: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16794,7 +17257,7 @@ pub struct Point {
     pub y: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -16813,7 +17276,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -16891,7 +17354,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tag {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -16899,7 +17362,7 @@ pub struct Tag {
     pub additional: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16910,7 +17373,7 @@ pub struct Point {
     pub y: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -16930,7 +17393,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use indexmap::IndexSet;
 use std::collections::BTreeMap;
 
@@ -17008,7 +17471,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tag {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -17016,7 +17479,7 @@ pub struct Tag {
     pub additional: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -17027,7 +17490,7 @@ pub struct Point {
     pub y: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -17046,10 +17509,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tag {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -17057,7 +17520,7 @@ pub struct Tag {
     pub additional: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -17068,7 +17531,7 @@ pub struct Point {
     pub y: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub points: Vec<Point>,
@@ -17087,7 +17550,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -17165,7 +17628,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Color {
     Green,
@@ -17174,7 +17637,7 @@ pub enum Color {
 
 json_schema_rs::string_enum!(Color);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -17194,7 +17657,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -17282,7 +17745,7 @@ pub enum IdOneOf {
 
 json_schema_rs::deserialize_untagged!(IdOneOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -17303,8 +17766,8 @@ pub struct Root {
         let actual: String = generate_with_unique_items(schema_json, UniqueItemsType::HashSet);
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -17325,9 +17788,9 @@ impl Serialize for CodeVariant1 {
     }
 }
 
-impl<'de> Deserialize<'de> for CodeVariant1 {
+impl<'de> serde::Deserialize<'de> for CodeVariant1 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
             return Ok(Self::A);
         }
@@ -17347,7 +17810,7 @@ pub enum CodeAnyOf {
 
 json_schema_rs::deserialize_untagged!(CodeAnyOf { Integer(i64 = with(json_schema_rs::integer::deserialize)), Variant1(CodeVariant1) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub codes: Vec<CodeAnyOf>,
@@ -17368,8 +17831,8 @@ pub struct Root {
         let actual: String = generate_with_unique_items(schema_json, UniqueItemsType::HashSet);
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -17465,9 +17928,9 @@ impl Serialize for CodeVariant1 {
     }
 }
 
-impl<'de> Deserialize<'de> for CodeVariant1 {
+impl<'de> serde::Deserialize<'de> for CodeVariant1 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
             return Ok(Self::A);
         }
@@ -17487,7 +17950,7 @@ pub enum CodeAnyOf {
 
 json_schema_rs::deserialize_untagged!(CodeAnyOf { Integer(i64 = with(json_schema_rs::integer::deserialize)), Variant1(CodeVariant1) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -17509,8 +17972,8 @@ pub struct Root {
         let actual: String = generate_with_unique_items(schema_json, UniqueItemsType::HashSet);
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -17603,9 +18066,9 @@ impl Serialize for K {
     }
 }
 
-impl<'de> Deserialize<'de> for K {
+impl<'de> serde::Deserialize<'de> for K {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
             return Ok(Self::N1);
         }
@@ -17613,7 +18076,7 @@ impl<'de> Deserialize<'de> for K {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pair {
     pub k: K,
@@ -17630,7 +18093,7 @@ pub enum PairAnyOf {
 
 json_schema_rs::deserialize_untagged!(PairAnyOf { Pair(Pair), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -17650,16 +18113,16 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reading {
     pub value: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub readings: Vec<Reading>,
@@ -17679,10 +18142,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Loose {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -17690,7 +18153,7 @@ pub struct Loose {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub loose: Vec<Loose>,
@@ -17716,15 +18179,15 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Loose {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub loose: Vec<Loose>,
@@ -17743,7 +18206,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -17821,7 +18284,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
     #[serde(deserialize_with = "unique_items::required")]
@@ -17829,7 +18292,7 @@ pub struct Group {
     pub tags: HashSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub groups: Vec<Group>,
@@ -17849,7 +18312,7 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -17927,14 +18390,14 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub children: Vec<Node>,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -17957,11 +18420,11 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub ids: Vec<Uuid>,
@@ -18007,10 +18470,10 @@ pub struct Root {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -18018,7 +18481,9 @@ pub struct Root {
     pub additional: BTreeMap<String, i64>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18038,6 +18503,133 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         assert_eq!(expected, actual);
     }
 
+    /// Every change setting at its strongest.
+    fn changing_settings() -> CodeGenSettings {
+        CodeGenSettings::builder()
+            .coerce_types(crate::CoerceTypes::Arrays)
+            .remove_additional(crate::RemoveAdditional::Undeclared)
+            .apply_defaults(true)
+            .build()
+    }
+
+    /// With settings that change values, the static says so, embeds the defaults it inserts, and
+    /// gives the newtypes the `TryFrom<serde_json::Value>` that changes a value.
+    #[test]
+    fn changing_settings_golden() {
+        let settings: CodeGenSettings = CodeGenSettings {
+            schema_defaults: true,
+            ..changing_settings()
+        };
+        let schemas: Vec<Schema> = schemas_of(&[serde_json::json!({
+            "title": "Page",
+            "type": "object",
+            "properties": {"page": {"type": "integer", "minimum": 1, "maximum": 9, "default": 1}},
+            "additionalProperties": false
+        })]);
+        let actual: String = buffers(generate_rust(&schemas, &settings).expect("generate"))
+            .1
+            .remove(0);
+        let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+#[json_schema(minimum = 1, maximum = 9)]
+pub struct Page1(u8);
+
+json_schema_rs::schema_default!(Page1, "1");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(title = "Page")]
+#[serde(deny_unknown_fields)]
+pub struct Page0 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[json_schema(default = 1)]
+    pub page: Option<Page1>,
+}
+
+impl Page0 {
+    /// The field's value, or its schema `default` when the key is absent.
+    #[must_use]
+    pub fn page_or_default(&self) -> u8 {
+        self.page.map_or(1, Page1::into_inner)
+    }
+}
+
+json_schema_rs::schema_default!(Page0, "{\"page\":1}");
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Page0,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => integer Page1(u8),
+});
+
+json_schema_rs::newtypes_from_json!(TYPE_VALIDATORS {
+    0 => Page1,
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r#"{"additionalProperties":false,"properties":{"page":{"default":1,"maximum":9,"minimum":1,"type":"integer"}},"type":"object"}"#,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#/properties/page"],
+        &["#"],
+    ],
+)
+.changing(Some(json_schema_rs::CoerceTypes::Arrays), Some(json_schema_rs::RemoveAdditional::Undeclared), true);
+
+"##;
+        assert_eq!(expected, actual);
+    }
+
+    /// Without them, the code neither changes values nor embeds a `default`.
+    #[test]
+    fn change_settings_left_off_write_nothing() {
+        let actual: Vec<bool> = [
+            r#"{"type":"object","properties":{"a":{"type":"string","minLength":1,"default":"x"}}}"#,
+            r#"{"title":"T","type":"integer","minimum":3}"#,
+        ]
+        .iter()
+        .map(|json| {
+            let code: String = generate_default(json);
+            code.contains("chang") || code.contains(r#""default""#)
+        })
+        .collect();
+        let expected: Vec<bool> = vec![false; 2];
+        assert_eq!(expected, actual);
+    }
+
+    /// Changing values needs validating types: each setting left without them is reported, also
+    /// when constrained newtypes validate.
+    #[test]
+    fn change_settings_without_self_validation_are_errors() {
+        let settings: CodeGenSettings = CodeGenSettings {
+            self_validating: false,
+            ..changing_settings()
+        };
+        let expected: Vec<crate::CustomizationError> =
+            ["coerce_types", "remove_additional", "apply_defaults"]
+                .into_iter()
+                .map(|setting| crate::CustomizationError::ChangeWithoutValidation { setting })
+                .collect();
+        let schemas: Vec<Schema> = schemas_of(&[serde_json::json!({"type": "object"})]);
+        let actual: Vec<crate::CustomizationError> = match generate_rust(&schemas, &settings) {
+            Err(CodeGenError::Customization(problems)) => problems.into_iter().collect(),
+            other => panic!("generated: {other:?}"),
+        };
+        assert_eq!(expected, actual);
+    }
+
     /// A root array is a newtype that validates itself: no parent checks its `maxItems`.
     #[test]
     fn self_validating_root_array_is_newtype_golden() {
@@ -18050,8 +18642,12 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         .remove(0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18067,11 +18663,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Root(pub Vec<String>);
-
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 "##;
         assert_eq!(expected, actual);
@@ -18089,9 +18683,13 @@ json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
         .remove(0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18107,11 +18705,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Root(#[serde(deserialize_with = "json_schema_rs::integer::deserialize")] pub BTreeMap<String, i64>);
-
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 "##;
         assert_eq!(expected, actual);
@@ -18144,7 +18740,7 @@ json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -18156,7 +18752,7 @@ pub enum VAnyOf {
 
 json_schema_rs::deserialize_untagged!(VAnyOf { Integer0(i64 = with(json_schema_rs::integer::deserialize)), Integer1(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -18166,7 +18762,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18198,9 +18796,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     Debug,
@@ -18209,7 +18807,9 @@ pub enum Level {
 
 json_schema_rs::string_enum!(Level);
 
-json_schema_rs::self_validating!(Level, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Level,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18242,16 +18842,18 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[json_schema(min_length = 2)]
     pub name: String,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18293,12 +18895,14 @@ pub enum Root {
     Large(i64),
 }
 
-json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
-    0 => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Small),
-    _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Large),
+json_schema_rs::deserialize_validated!(Root, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], {
+    0 => Small(i64 = with(json_schema_rs::integer::deserialize)),
+    _ => Large(i64 = with(json_schema_rs::integer::deserialize)),
 });
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18332,7 +18936,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         .remove(0);
         let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -18342,12 +18946,10 @@ pub enum RootVariant0AnyOf {
     Root(Box<Root>),
 }
 
-json_schema_rs::deserialize_union!(RootVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
-    0 => <String as Deserialize>::deserialize(value).map(Self::String),
-    _ => <Box<Root> as Deserialize>::deserialize(value).map(Self::Root),
+json_schema_rs::deserialize_validated!(RootVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], {
+    0 => String(String),
+    _ => Root(Box<Root>),
 }, in_place_loop);
-
-json_schema_rs::self_validating!(RootVariant0AnyOf, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -18356,12 +18958,15 @@ pub enum Root {
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(2), [0, 3], |value| {
-    0 => <RootVariant0AnyOf as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
+json_schema_rs::deserialize_validated!(Root, TYPE_VALIDATORS, AnyOf, Some(2), [0, 3], {
+    0 => Variant0(RootVariant0AnyOf),
+    _ => Integer(i64 = with(json_schema_rs::integer::deserialize)),
 }, in_place_loop);
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 2);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => RootVariant0AnyOf,
+    2 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18384,6 +18989,612 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         assert_eq!(expected, actual);
     }
 
+    /// Two or more definitions that name each other at the same value, and what they generate
+    /// without self-validation.
+    fn union_loop_code(definitions: &serde_json::Value, entry: &str) -> String {
+        let settings: CodeGenSettings = CodeGenSettings::builder().self_validating(false).build();
+        let root: serde_json::Value =
+            serde_json::json!({"$ref": format!("#/$defs/{entry}"), "$defs": definitions});
+        buffers(generate_rust(&schemas_of(&[root]), &settings).expect("generate"))
+            .1
+            .remove(0)
+    }
+
+    #[test]
+    fn union_whose_branches_are_all_false_is_an_enum_without_variants_golden() {
+        let settings: CodeGenSettings = CodeGenSettings::builder().self_validating(false).build();
+        let actual: String = buffers(
+            generate_rust(
+                &schemas_of(&[serde_json::json!({"anyOf": [false, false]})]),
+                &settings,
+            )
+            .expect("generate"),
+        )
+        .1
+        .remove(0);
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum Root {
+}
+
+json_schema_rs::deserialize_untagged!(Root {});
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn child_that_names_its_base_is_one_struct_with_both_golden() {
+        let actual: String = union_loop_code(
+            &serde_json::json!({
+                "Pet": {
+                    "type": "object",
+                    "properties": {"kind": {"type": "string"}},
+                    "required": ["kind"],
+                    "oneOf": [{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}]
+                },
+                "Cat": {"allOf": [
+                    {"$ref": "#/$defs/Pet"},
+                    {"type": "object", "properties": {"lives": {"type": "integer"}}, "required": ["lives"]}
+                ]},
+                "Dog": {"allOf": [
+                    {"$ref": "#/$defs/Pet"},
+                    {"type": "object", "properties": {"bark": {"type": "string"}}, "required": ["bark"]}
+                ]}
+            }),
+            "Pet",
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct PetVariant0 {
+    pub kind: String,
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub lives: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct PetVariant1 {
+    pub bark: String,
+    pub kind: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(one_of)]
+pub enum Pet {
+    PetVariant0(PetVariant0),
+    PetVariant1(PetVariant1),
+}
+
+json_schema_rs::deserialize_untagged!(Pet { PetVariant0(PetVariant0), PetVariant1(PetVariant1) });
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_reference_in_a_nullable_union_is_decided_as_the_bare_reference_golden() {
+        let actual: String = union_loop_code(
+            &serde_json::json!({"D1": {"type": "object", "properties": {"p1": {"type": "string"}}, "anyOf": [{"anyOf": [{"$ref": "#/$defs/D2"}, {"type": "null"}]}, {"anyOf": [{"$ref": "#/$defs/D3"}, {"type": "null"}]}]}, "D2": {"type": "object", "properties": {"p2": {"type": "string"}}, "anyOf": [{"anyOf": [{"$ref": "#/$defs/D1"}, {"type": "null"}]}, {"anyOf": [{"$ref": "#/$defs/D3"}, {"type": "null"}]}]}, "D3": {"type": "object", "properties": {"p3": {"type": "string"}}, "anyOf": [{"anyOf": [{"$ref": "#/$defs/D1"}, {"type": "null"}]}, {"anyOf": [{"$ref": "#/$defs/D2"}, {"type": "null"}]}]}}),
+            "D1",
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Variant0 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Variant2 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p3: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D1 {
+    D1Variant0(D1Variant0),
+    D1Variant2(D1Variant2),
+}
+
+json_schema_rs::deserialize_untagged!(D1 { D1Variant0(D1Variant0), D1Variant2(D1Variant2) });
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D2Variant2 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p3: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D2 {
+    D1Variant0(D1Variant0),
+    D2Variant2(D2Variant2),
+}
+
+json_schema_rs::deserialize_untagged!(D2 { D1Variant0(D1Variant0), D2Variant2(D2Variant2) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D3 {
+    D1Variant2(D1Variant2),
+    D2Variant2(D2Variant2),
+}
+
+json_schema_rs::deserialize_untagged!(D3 { D1Variant2(D1Variant2), D2Variant2(D2Variant2) });
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn the_way_out_of_an_inner_schema_comes_before_the_variant_that_takes_every_value_golden() {
+        let actual: String = union_loop_code(
+            &serde_json::json!({"D0": {"type": "object", "properties": {"p0": {"type": "string"}}, "anyOf": [{"$ref": "#/$defs/D1"}]}, "D1": {"type": "object", "properties": {"p1": {"type": "string"}}, "anyOf": [{"$ref": "#/$defs/D2"}, {"type": "object", "properties": {"ex": {"type": "integer"}}, "required": ["ex"]}]}, "D2": {"type": "object", "properties": {"p2": {"type": "string"}}, "anyOf": [{"$ref": "#/$defs/D0"}, {"$ref": "#/$defs/Leaf"}]}, "Leaf": {"type": "object", "properties": {"leaf": {"type": "integer"}}, "required": ["leaf"]}}),
+            "D0",
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D0Variant0Variant0Variant1 {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p0: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D0Variant0Variant0Ex {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub ex: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p0: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Variant0Variant0Variant3 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p0: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D0Variant0Variant0AnyOf {
+    D0Variant0Variant0Variant1(D0Variant0Variant0Variant1),
+    Ex(D0Variant0Variant0Ex),
+    Variant2(D1Variant0Variant0Variant3),
+}
+
+json_schema_rs::deserialize_untagged!(D0Variant0Variant0AnyOf { D0Variant0Variant0Variant1(D0Variant0Variant0Variant1), Ex(D0Variant0Variant0Ex), Variant2(D1Variant0Variant0Variant3) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D0Variant0Ex {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub ex: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p0: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D0Variant0AnyOf {
+    D0Variant0Variant0AnyOf(D0Variant0Variant0AnyOf),
+    Ex(D0Variant0Ex),
+}
+
+json_schema_rs::deserialize_untagged!(D0Variant0AnyOf { D0Variant0Variant0AnyOf(D0Variant0Variant0AnyOf), Ex(D0Variant0Ex) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D0 {
+    D0Variant0AnyOf(D0Variant0AnyOf),
+}
+
+json_schema_rs::deserialize_untagged!(D0 { D0Variant0AnyOf(D0Variant0AnyOf) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D2Variant0Variant0AnyOf {
+    Ex(D0Variant0Variant0Ex),
+    D0Variant0Variant0Variant1(D0Variant0Variant0Variant1),
+    Variant2(D1Variant0Variant0Variant3),
+}
+
+json_schema_rs::deserialize_untagged!(D2Variant0Variant0AnyOf { Ex(D0Variant0Variant0Ex), D0Variant0Variant0Variant1(D0Variant0Variant0Variant1), Variant2(D1Variant0Variant0Variant3) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Variant0Variant1 {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D1Variant0AnyOf {
+    D2Variant0Variant0AnyOf(D2Variant0Variant0AnyOf),
+    D1Variant0Variant1(D1Variant0Variant1),
+}
+
+json_schema_rs::deserialize_untagged!(D1Variant0AnyOf { D2Variant0Variant0AnyOf(D2Variant0Variant0AnyOf), D1Variant0Variant1(D1Variant0Variant1) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Ex {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub ex: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D1 {
+    D1Variant0AnyOf(D1Variant0AnyOf),
+    Ex(D1Ex),
+}
+
+json_schema_rs::deserialize_untagged!(D1 { D1Variant0AnyOf(D1Variant0AnyOf), Ex(D1Ex) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D2Variant0AnyOf {
+    D2Variant0Variant0AnyOf(D2Variant0Variant0AnyOf),
+}
+
+json_schema_rs::deserialize_untagged!(D2Variant0AnyOf { D2Variant0Variant0AnyOf(D2Variant0Variant0AnyOf) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D2Variant1 {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D2 {
+    D2Variant0AnyOf(D2Variant0AnyOf),
+    D2Variant1(D2Variant1),
+}
+
+json_schema_rs::deserialize_untagged!(D2 { D2Variant0AnyOf(D2Variant0AnyOf), D2Variant1(D2Variant1) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Leaf {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn definitions_whose_unions_name_each_other_are_structs_of_two_golden() {
+        let actual: String = union_loop_code(
+            &serde_json::json!({
+                "D1": {
+                    "type": "object",
+                    "properties": {"p1": {"type": "string"}},
+                    "anyOf": [{"$ref": "#/$defs/D2"}, {"$ref": "#/$defs/D3"}]
+                },
+                "D2": {
+                    "type": "object",
+                    "properties": {"p2": {"type": "string"}},
+                    "anyOf": [{"$ref": "#/$defs/D1"}, {"$ref": "#/$defs/D3"}]
+                },
+                "D3": {
+                    "type": "object",
+                    "properties": {"p3": {"type": "string"}},
+                    "anyOf": [{"$ref": "#/$defs/D1"}, {"$ref": "#/$defs/D2"}]
+                }
+            }),
+            "D1",
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Variant0 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D1Variant1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p3: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D1 {
+    D1Variant0(D1Variant0),
+    D1Variant1(D1Variant1),
+}
+
+json_schema_rs::deserialize_untagged!(D1 { D1Variant0(D1Variant0), D1Variant1(D1Variant1) });
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct D2Variant1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p3: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D2 {
+    D1Variant0(D1Variant0),
+    D2Variant1(D2Variant1),
+}
+
+json_schema_rs::deserialize_untagged!(D2 { D1Variant0(D1Variant0), D2Variant1(D2Variant1) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum D3 {
+    D1Variant1(D1Variant1),
+    D2Variant1(D2Variant1),
+}
+
+json_schema_rs::deserialize_untagged!(D3 { D1Variant1(D1Variant1), D2Variant1(D2Variant1) });
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn answered_union_with_a_branch_off_its_loop_ends_in_the_union_itself_golden() {
+        let actual: String = self_validating_buffers(&[serde_json::json!({
+            "$ref": "#/$defs/A",
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "anyOf": [{"$ref": "#/$defs/B"}, {"$ref": "#/$defs/Leaf"}]
+                },
+                "B": {
+                    "type": "object",
+                    "properties": {"b": {"type": "string"}},
+                    "anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/Leaf"}]
+                },
+                "Leaf": {
+                    "type": "object",
+                    "properties": {"leaf": {"type": "integer"}},
+                    "required": ["leaf"]
+                }
+            }
+        })])
+        .1
+        .remove(0);
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct BVariant0Variant1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<String>,
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct BVariant0Variant2 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum AVariant0AnyOf {
+    BVariant0Variant1(BVariant0Variant1),
+    Variant1(BVariant0Variant2),
+}
+
+json_schema_rs::deserialize_validated!(AVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(2), [3, 2], {
+    0 => BVariant0Variant1(BVariant0Variant1),
+    _ => Variant1(BVariant0Variant2),
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct AVariant1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum A {
+    AVariant0AnyOf(AVariant0AnyOf),
+    AVariant1(AVariant1),
+}
+
+json_schema_rs::deserialize_validated!(A, TYPE_VALIDATORS, AnyOf, Some(5), [2, 4], {
+    0 => AVariant0AnyOf(AVariant0AnyOf),
+    _ => AVariant1(AVariant1),
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum BVariant0AnyOf {
+    BVariant0Variant1(BVariant0Variant1),
+    Variant1(BVariant0Variant2),
+}
+
+json_schema_rs::deserialize_validated!(BVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(1), [3, 1], {
+    0 => BVariant0Variant1(BVariant0Variant1),
+    _ => Variant1(BVariant0Variant2),
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct BVariant1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<String>,
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum B {
+    BVariant0AnyOf(BVariant0AnyOf),
+    BVariant1(BVariant1),
+}
+
+json_schema_rs::deserialize_validated!(B, TYPE_VALIDATORS, AnyOf, Some(7), [1, 6], {
+    0 => BVariant0AnyOf(BVariant0AnyOf),
+    _ => BVariant1(BVariant1),
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Leaf {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub leaf: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => BVariant0Variant1,
+    1 => BVariant0Variant2,
+    2 => AVariant0AnyOf,
+    4 => AVariant1,
+    5 => A,
+    1 => BVariant0AnyOf,
+    6 => BVariant1,
+    7 => B,
+    3 => Leaf,
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"A":{"anyOf":[{"$ref":"#/$defs/B"},{"$ref":"#/$defs/Leaf"}],"properties":{"a":{"type":"string"}},"type":"object"},"B":{"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/Leaf"}],"properties":{"b":{"type":"string"}},"type":"object"},"Leaf":{"properties":{"leaf":{"type":"integer"}},"required":["leaf"],"type":"object"}}}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#/$defs/B", "#/$defs/A", "#/$defs/Leaf"],
+        &["#/$defs/B", "#/$defs/A"],
+        &["#/$defs/A", "#/$defs/B"],
+        &["#/$defs/Leaf"],
+        &["#/$defs/A", "#/$defs/Leaf"],
+        &["#/$defs/A"],
+        &["#/$defs/B", "#/$defs/Leaf"],
+        &["#/$defs/B"],
+    ],
+);
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn union_in_union_without_a_loop_is_not_marked_golden() {
         let actual: String = self_validating_buffers(&[serde_json::json!({
@@ -18396,7 +19607,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         .remove(0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -18406,12 +19617,10 @@ pub enum RootVariant0AnyOf {
     Boolean(bool),
 }
 
-json_schema_rs::deserialize_union!(RootVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
-    0 => <String as Deserialize>::deserialize(value).map(Self::String),
-    _ => <bool as Deserialize>::deserialize(value).map(Self::Boolean),
+json_schema_rs::deserialize_validated!(RootVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], {
+    0 => String(String),
+    _ => Boolean(bool),
 });
-
-json_schema_rs::self_validating!(RootVariant0AnyOf, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -18420,12 +19629,15 @@ pub enum Root {
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(3), [0, 4], |value| {
-    0 => <RootVariant0AnyOf as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
+json_schema_rs::deserialize_validated!(Root, TYPE_VALIDATORS, AnyOf, Some(3), [0, 4], {
+    0 => Variant0(RootVariant0AnyOf),
+    _ => Integer(i64 = with(json_schema_rs::integer::deserialize)),
 });
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 3);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => RootVariant0AnyOf,
+    3 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18471,7 +19683,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -18484,7 +19696,7 @@ pub enum XOneOf {
 
 json_schema_rs::deserialize_untagged!(XOneOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub x: json_schema_rs::Nullable<XOneOf>,
@@ -18507,7 +19719,7 @@ pub struct Root {
         .remove(0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -18518,12 +19730,14 @@ pub enum RootInner {
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(RootInner, TYPE_VALIDATORS, OneOf, Some(0), [1, 2], |value| {
-    0 => <String as Deserialize>::deserialize(value).map(Self::String),
-    _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
+json_schema_rs::deserialize_validated!(RootInner, TYPE_VALIDATORS, OneOf, Some(0), [1, 2], {
+    0 => String(String),
+    _ => Integer(i64 = with(json_schema_rs::integer::deserialize)),
 });
 
-json_schema_rs::self_validating!(RootInner, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => RootInner,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18559,11 +19773,11 @@ pub type Root = Option<RootInner>;
         .remove(0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ParserVariant0 {
     Babel,
@@ -18579,14 +19793,12 @@ pub enum ParserAnyOf {
     String(String),
 }
 
-json_schema_rs::deserialize_union!(ParserAnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2, 3], |value| {
-    0 | 1 => <ParserVariant0 as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+json_schema_rs::deserialize_validated!(ParserAnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2, 3], {
+    0 | 1 => Variant0(ParserVariant0),
+    _ => String(String),
 });
 
-json_schema_rs::self_validating!(ParserAnyOf, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parser: Option<ParserAnyOf>,
@@ -18594,7 +19806,10 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 4);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => ParserAnyOf,
+    4 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18628,11 +19843,11 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         .remove(0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum XVariant0 {
     A,
@@ -18649,14 +19864,12 @@ pub enum XOneOf {
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(XOneOf, TYPE_VALIDATORS, OneOf, Some(0), [1, 2, 3], |value| {
-    0 | 1 => <XVariant0 as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
+json_schema_rs::deserialize_validated!(XOneOf, TYPE_VALIDATORS, OneOf, Some(0), [1, 2, 3], {
+    0 | 1 => Variant0(XVariant0),
+    _ => Integer(i64 = with(json_schema_rs::integer::deserialize)),
 });
 
-json_schema_rs::self_validating!(XOneOf, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<XOneOf>,
@@ -18664,7 +19877,10 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 4);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => XOneOf,
+    4 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18703,28 +19919,24 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub z: Option<String>,
 }
 
-json_schema_rs::self_validating!(Item, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct B {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub z: Option<String>,
 }
 
-json_schema_rs::self_validating!(B, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<Item>,
@@ -18734,7 +19946,11 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 2);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Item,
+    1 => B,
+    2 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18809,16 +20025,18 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: Option<String> = Some(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Thing {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
 }
 
-json_schema_rs::self_validating!(Thing, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Thing,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18868,16 +20086,18 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: Option<String> = Some(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Thing {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
 }
 
-json_schema_rs::self_validating!(Thing, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Thing,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18916,6 +20136,41 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
             .expect_err("invalid pattern")
             .to_string();
         let expected: &str = r#"schema at index 0: the schema cannot be embedded for self-validating types: /properties/a/pattern: invalid regular expression "(": Unbalanced parenthesis"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `a` and `b` have one shape, so deduplication compiles them before the rest of the schema;
+    /// the pattern of `c`, which it does not compile, is reported with theirs.
+    #[test]
+    fn invalid_patterns_outside_types_of_one_shape_are_reported() {
+        let schema: Vec<Schema> = schemas_of(&[serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "patternProperties": {"(": {"type": "string"}}},
+                "b": {"type": "object", "patternProperties": {")": {"type": "string"}}},
+                "c": {"type": "string", "pattern": "["}
+            }
+        })]);
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(true)
+            .constrained_newtypes(false)
+            .build();
+        let error: String = generate_rust(&schema, &settings)
+            .expect_err("invalid patterns")
+            .to_string();
+        let mut actual: Vec<&str> = error
+            .strip_prefix(
+                "schema at index 0: the schema cannot be embedded for self-validating types: ",
+            )
+            .expect("a schema that cannot be embedded")
+            .lines()
+            .collect();
+        actual.sort_unstable();
+        let expected: Vec<&str> = vec![
+            r#"/properties/a/patternProperties/(: invalid regular expression "(": Unbalanced parenthesis"#,
+            r#"/properties/b/patternProperties/): invalid regular expression ")": Unbalanced parenthesis"#,
+            r#"/properties/c/pattern: invalid regular expression "[": Unbalanced bracket"#,
+        ];
         assert_eq!(expected, actual);
     }
 
@@ -18970,10 +20225,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub age: Option<u8>,
@@ -19003,20 +20258,22 @@ pub struct Root {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(min_length = 1, max_length = 10, pattern = "^[A-Z]")]
 pub struct Name(String);
 
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub name: Name,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19058,28 +20315,29 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(pattern = "^[A-Z]{2}$")]
 pub struct Billing(String);
 
-json_schema_rs::constrained_newtype!(string, Billing, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(max_length = 2, pattern = "^[A-Z]{2}$")]
 pub struct Shipping(String);
 
-json_schema_rs::constrained_newtype!(string, Shipping, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub billing: Billing,
     pub shipping: Shipping,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Billing(String),
+    1 => string Shipping(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19113,20 +20371,22 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(multiple_of = 12)]
 pub struct N(i64);
 
-json_schema_rs::constrained_newtype!(integer, N, i64, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub n: N,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => integer N(i64),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19159,20 +20419,22 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(multiple_of = 1.5)]
 pub struct N(f64);
 
-json_schema_rs::constrained_newtype!(scalar, N, f64, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub n: N,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => scalar N(f64),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19205,20 +20467,22 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(minimum = 0, maximum = 100, multiple_of = 5)]
 pub struct Percent(u8);
 
-json_schema_rs::constrained_newtype!(integer, Percent, u8, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub percent: Percent,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => integer Percent(u8),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19254,20 +20518,22 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(maximum = 1, exclusive_minimum = 0)]
 pub struct Ratio(f64);
 
-json_schema_rs::constrained_newtype!(scalar, Ratio, f64, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub ratio: Ratio,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => scalar Ratio(f64),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19306,9 +20572,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(deserialize_with = \"json_schema_rs::integer::deserialize\")]
@@ -19337,7 +20603,7 @@ pub struct Root {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 /// A five-digit code.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -19345,9 +20611,7 @@ use json_schema_rs_macro::ToJsonSchema;
 #[json_schema(pattern = "^[0-9]{5}$")]
 pub struct PostalCode(String);
 
-json_schema_rs::constrained_newtype!(string, PostalCode, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19355,6 +20619,10 @@ pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<PostalCode>,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string PostalCode(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19397,7 +20665,9 @@ use json_schema_rs_macro::ToJsonSchema;
 #[json_schema(title = "Port", minimum = 1, maximum = 65535)]
 pub struct Port(u16);
 
-json_schema_rs::constrained_newtype!(integer, Port, u16, TYPE_VALIDATORS, 0);
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => integer Port(u16),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19435,23 +20705,19 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(min_length = 1)]
 pub struct Label(String);
 
-json_schema_rs::constrained_newtype!(string, Label, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(minimum = 1, maximum = 5)]
 pub struct Level(u8);
 
-json_schema_rs::constrained_newtype!(integer, Level, u8, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19475,6 +20741,11 @@ impl Root {
         self.level.map_or(3, Level::into_inner)
     }
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Label(String),
+    1 => integer Level(u8),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19511,19 +20782,21 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Word(String);
 
-json_schema_rs::constrained_newtype!(string, Word, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub word: Word,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Word(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19563,20 +20836,22 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Email(String);
 
-json_schema_rs::constrained_newtype!(string, Email, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub email: Email,
     pub note: String,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Email(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19616,20 +20891,22 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Doc(String);
 
-json_schema_rs::constrained_newtype!(string, Doc, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub blob: String,
     pub doc: Doc,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Doc(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19667,9 +20944,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub doc: String,
@@ -19695,22 +20972,26 @@ pub struct Root {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(min_length = 2)]
 pub struct Name(String);
 
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub name: Name,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Root,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19745,7 +21026,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -19753,13 +21034,15 @@ use uuid::Uuid;
 #[json_schema(pattern = "^[0-9a-f-]+$")]
 pub struct Id(Uuid);
 
-json_schema_rs::constrained_newtype!(parsed, Id, Uuid, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub id: Id,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => parsed Id(Uuid),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -19855,10 +21138,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -19880,10 +21163,10 @@ pub type Root = Option<RootInner>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Person")]
 pub struct PersonInner {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
@@ -19907,10 +21190,10 @@ pub type Person = Option<PersonInner>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Foo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -20240,10 +21523,10 @@ pub type Root = Option<Foo>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
@@ -20574,6 +21857,196 @@ pub type Root = serde_json::Value;
                 "type": "object",
                 "properties": {"owner": {"allOf": [{"$ref": "#/definitions/Person"}, {"required": ["id"]}]}},
                 "definitions": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The names of a schema whose definitions are `definitions` beside `A`, an object, and that
+    /// refers to none of them.
+    fn unreferenced_names(definitions: &serde_json::Value) -> Vec<String> {
+        let mut schema: serde_json::Value = serde_json::json!({"$defs": {
+            "A": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        }});
+        for (key, definition) in definitions.as_object().unwrap() {
+            schema["$defs"][key] = definition.clone();
+        }
+        names_and_variants(&schema, &default_settings())
+    }
+
+    #[test]
+    fn unreferenced_definition_is_named_after_its_key_in_every_form() {
+        let b: serde_json::Value =
+            serde_json::json!({"properties": {"b": {"type": "integer"}}, "required": ["b"]});
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "B::A(A)", "B::B(BB)", "BB", "Root"]),
+            strings(&["A", "B", "B::A(A)", "B::B(BB)", "BB", "Root"]),
+            strings(&[
+                "A",
+                "B",
+                "B::B(BB)",
+                "B::BVariant0(BVariant0)",
+                "BB",
+                "BVariant0",
+                "Root",
+            ]),
+            strings(&["A", "B", "Root"]),
+            strings(&["A", "B", "Root"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"allOf": [{"$ref": "#/$defs/A"}, b]}),
+            serde_json::json!({"$ref": "#/$defs/A", "required": ["c"], "properties": {"c": {}}}),
+            serde_json::json!({"allOf": [b, {"properties": {"c": {"type": "string"}}}]}),
+            serde_json::json!({"anyOf": [{"$ref": "#/$defs/A"}, b]}),
+            serde_json::json!({"oneOf": [{"$ref": "#/$defs/A"}, b]}),
+            serde_json::json!({"allOf": [{"anyOf": [{"$ref": "#/$defs/A"}, b]}, {"properties": {"c": {}}}]}),
+            serde_json::json!({"anyOf": [{"allOf": [{"$ref": "#/$defs/A"}, b]}, {"type": "null"}]}),
+            serde_json::json!({"enum": ["x", "y"]}),
+        ]
+        .into_iter()
+        .map(|definition| unreferenced_names(&serde_json::json!({"B": definition})))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unreferenced_array_definition_names_its_items_after_the_singular_of_its_key() {
+        let item: serde_json::Value =
+            serde_json::json!({"type": "object", "properties": {"t": {}}});
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["A", "Root", "Tag"]),
+            strings(&["A", "Root", "Tag", "TagsTag"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"Tags": {"type": "array", "items": item}}),
+            serde_json::json!({
+                "Tags": {"type": "array", "items": item},
+                "Tag": {"type": "object", "properties": {"u": {}}}
+            }),
+        ]
+        .iter()
+        .map(unreferenced_names)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// As the keys of any other definitions that differ only in case.
+    #[test]
+    fn unreferenced_definitions_whose_keys_give_one_name_are_numbered() {
+        let conjunction = |key: &str| -> serde_json::Value {
+            serde_json::json!({"allOf": [{"$ref": "#/$defs/A"}, {"required": [key], "properties": {key: {}}}]})
+        };
+        let expected: Vec<String> = strings(&["A", "BX0", "BX1", "Root"]);
+        let actual: Vec<String> = unreferenced_names(
+            &serde_json::json!({"b_x": conjunction("p"), "B-x": conjunction("q")}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Neither the root nor a definition named after its own key is renamed for a definition whose
+    /// key is only a spare name.
+    #[test]
+    fn unreferenced_definition_cedes_its_key_to_the_root_and_to_another_definition() {
+        let conjunction: serde_json::Value = serde_json::json!({"allOf": [{"$ref": "#/$defs/A"}, {"required": ["c"], "properties": {"c": {}}}]});
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["A", "Root", "Root0"]),
+            strings(&["A", "FooBar", "FooBar0", "Root"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"Root": conjunction}),
+            serde_json::json!({
+                "foo_bar": conjunction,
+                "FooBar": {"type": "object", "properties": {"u": {}}}
+            }),
+        ]
+        .iter()
+        .map(unreferenced_names)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A definition whose key is a spare name leaves the root its title, a root union without a
+    /// suffix included.
+    #[test]
+    fn unreferenced_all_of_definition_cedes_its_key_to_a_titled_root() {
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["Cfg", "Cfg0", "Person"]),
+            strings(&["Cfg", "Cfg0", "CfgInner", "Person"]),
+            strings(&[
+                "Cfg",
+                "Cfg0",
+                "Cfg::Boolean(bool)",
+                "Cfg::String(String)",
+                "Person",
+            ]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"type": "object", "properties": {"x": {"type": "integer"}}}),
+            serde_json::json!({"type": ["object", "null"], "properties": {"x": {"type": "integer"}}}),
+            serde_json::json!({"oneOf": [{"type": "string"}, {"type": "boolean"}]}),
+        ]
+        .into_iter()
+        .map(|mut schema: serde_json::Value| {
+            schema["title"] = serde_json::json!("Cfg");
+            schema["$defs"] = serde_json::json!({
+                "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                "Cfg": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}
+            });
+            names_and_variants(&schema, &default_settings())
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A definition named after its own key keeps it, and a titled root is numbered.
+    #[test]
+    fn plain_definition_keeps_its_key_over_a_titled_root() {
+        let expected: Vec<String> = strings(&["Cfg", "Cfg0"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "title": "Cfg",
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "$defs": {"Cfg": {"type": "object", "properties": {"y": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unreferenced_definition_keeps_its_key_over_a_property() {
+        let expected: Vec<String> = strings(&["B", "Person", "Root", "RootB"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {"b": {"type": "object", "properties": {"n": {"type": "integer"}}}},
+                "definitions": {
+                    "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "B": {"allOf": [{"$ref": "#/definitions/Person"}, {"required": ["id"]}]}
+                }
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_definition_a_property_refers_to_is_named_after_the_property() {
+        let expected: Vec<String> = strings(&["Owner", "Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"$ref": "#/$defs/B"}},
+                "$defs": {
+                    "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "B": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}
+                }
             }),
             &default_settings(),
         );
@@ -20974,10 +22447,10 @@ pub type Root = serde_json::Value;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<String>,
@@ -20985,7 +22458,7 @@ pub struct RootInner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootInner0 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<RootInner>,
@@ -21026,10 +22499,10 @@ pub type Root = Option<RootInner0>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, Hash)]
 #[non_exhaustive]
 pub struct RootInner {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21068,10 +22541,10 @@ pub type Root = Option<RootInner>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, Hash)]
 #[json_schema(title = "Same")]
 pub struct SameInner {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21116,10 +22589,10 @@ pub struct SameInner {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     A,
@@ -21128,14 +22601,14 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 pub struct Veg {
     pub name: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
@@ -21171,10 +22644,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 #[doc(alias = "x")]
 #[serde(rename_all = "lowercase")]
@@ -21185,7 +22658,7 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 #[doc(alias = "x")]
 pub struct Veg {
@@ -21194,7 +22667,7 @@ pub struct Veg {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 #[doc(alias = "x")]
 pub struct Root {
@@ -21233,8 +22706,8 @@ pub struct Root {
         let actual: String = deny_unknown_everywhere(None);
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -21248,7 +22721,7 @@ pub enum ChoiceAnyOf {
 
 json_schema_rs::deserialize_untagged!(ChoiceAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 #[serde(rename_all = "lowercase")]
@@ -21278,9 +22751,9 @@ impl Serialize for Mixed {
     }
 }
 
-impl<'de> Deserialize<'de> for Mixed {
+impl<'de> serde::Deserialize<'de> for Mixed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
             return Ok(Self::A);
         }
@@ -21291,7 +22764,7 @@ impl<'de> Deserialize<'de> for Mixed {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct Shut {
@@ -21299,7 +22772,7 @@ pub struct Shut {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21325,8 +22798,8 @@ pub struct Root {
         let actual: String = deny_unknown_everywhere(Some(UnknownProperties::Drop));
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -21339,7 +22812,7 @@ pub enum ChoiceAnyOf {
 
 json_schema_rs::deserialize_untagged!(ChoiceAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 #[serde(rename_all = "lowercase")]
@@ -21369,9 +22842,9 @@ impl Serialize for Mixed {
     }
 }
 
-impl<'de> Deserialize<'de> for Mixed {
+impl<'de> serde::Deserialize<'de> for Mixed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
             return Ok(Self::A);
         }
@@ -21382,7 +22855,7 @@ impl<'de> Deserialize<'de> for Mixed {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct Shut {
@@ -21390,7 +22863,7 @@ pub struct Shut {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Root {
@@ -21415,8 +22888,8 @@ pub struct Root {
         let actual: String = deny_unknown_everywhere(Some(UnknownProperties::Capture));
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -21430,7 +22903,7 @@ pub enum ChoiceAnyOf {
 
 json_schema_rs::deserialize_untagged!(ChoiceAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 #[serde(rename_all = "lowercase")]
@@ -21460,9 +22933,9 @@ impl Serialize for Mixed {
     }
 }
 
-impl<'de> Deserialize<'de> for Mixed {
+impl<'de> serde::Deserialize<'de> for Mixed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
             return Ok(Self::A);
         }
@@ -21473,7 +22946,7 @@ impl<'de> Deserialize<'de> for Mixed {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 pub struct Shut {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21482,7 +22955,7 @@ pub struct Shut {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[non_exhaustive]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21521,10 +22994,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     A,
@@ -21533,7 +23006,7 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename = "Vegetable")]
 pub struct Veg {
     pub name: String,
@@ -21541,7 +23014,7 @@ pub struct Veg {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
@@ -21661,10 +23134,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     A,
@@ -21673,14 +23146,14 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Vegetable {
     pub name: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
@@ -21709,10 +23182,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema, Default)]
 #[non_exhaustive]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -21722,14 +23195,14 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 pub struct Veg {
     pub name: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
@@ -21772,7 +23245,7 @@ pub type Root = String;
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema, schemars::JsonSchema)]
@@ -21780,15 +23253,17 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 2)]
 pub struct Code(String);
 
-json_schema_rs::constrained_newtype!(string, Code, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<Code>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Code(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -21889,10 +23364,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Veg {
     A,
@@ -21901,14 +23376,14 @@ pub enum Veg {
 
 json_schema_rs::string_enum!(Veg);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Kind {
     pub name: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<Veg>,
@@ -22056,8 +23531,8 @@ pub struct Root {
     fn rename_extra_attr_is_kept_on_every_serde_item() {
         let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -22071,7 +23546,7 @@ pub enum ChoiceOneOf {
 
 json_schema_rs::deserialize_untagged!(ChoiceOneOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename = "R")]
 #[serde(deny_unknown_fields)]
 pub struct Closed {
@@ -22079,7 +23554,7 @@ pub struct Closed {
     pub last_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename = "R")]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -22107,9 +23582,9 @@ impl Serialize for Mixed {
     }
 }
 
-impl<'de> Deserialize<'de> for Mixed {
+impl<'de> serde::Deserialize<'de> for Mixed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
             return Ok(Self::A);
         }
@@ -22120,7 +23595,7 @@ impl<'de> Deserialize<'de> for Mixed {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename = "R")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -22173,14 +23648,14 @@ pub struct Root {
             Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 mod converted_schemas {
     json_schema_rs::schema_marker!(Decimal, r#"{"format":"decimal","type":"string"}"#);
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(with = "Vec<converted_schemas::Decimal>")]
@@ -22247,7 +23722,7 @@ json_schema_rs::deserialize_untagged!(Root { Decimal(rust_decimal::Decimal), Int
         );
         let expected: Result<String, String> = Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
 mod converted_schemas {
@@ -22261,12 +23736,14 @@ pub enum Root {
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
-    0 => <rust_decimal::Decimal as Deserialize>::deserialize(value).map(Self::Decimal),
-    _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
+json_schema_rs::deserialize_validated!(Root, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], {
+    0 => Decimal(rust_decimal::Decimal),
+    _ => Integer(i64 = with(json_schema_rs::integer::deserialize)),
 });
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -22300,14 +23777,14 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: Result<String, String> = Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 mod converted_schemas {
     json_schema_rs::schema_marker!(Decimal, r#"{"format":"decimal","type":"string"}"#);
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(with = "converted_schemas::Decimal")]
@@ -22316,7 +23793,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -22362,17 +23841,18 @@ pub type Root = rust_decimal::Decimal;
             r#"{"type":"object","properties":{"price":{"type":"string","format":"decimal"}}}"#,
             &settings,
         );
-        let expected: Result<String, String> = Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 mod converted_schemas {
     json_schema_rs::schema_marker!(Decimal0, r#"{"format":"decimal","type":"string"}"#);
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(with = "converted_schemas::Decimal0")]
@@ -22381,7 +23861,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"##.to_string());
+"##
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22397,10 +23878,11 @@ pub struct Root {
             r#"{"type":"object","properties":{"price":{"type":"string","format":"decimal"},"cost":{"type":"number","format":"decimal"}}}"#,
             &settings,
         );
-        let expected: Result<String, String> = Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 mod converted_schemas {
@@ -22408,7 +23890,7 @@ mod converted_schemas {
     json_schema_rs::schema_marker!(Decimal1, r#"{"format":"decimal","type":"number"}"#);
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(with = "converted_schemas::Decimal1")]
@@ -22420,7 +23902,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"##.to_string());
+"##
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22432,13 +23915,14 @@ pub struct Root {
             r#"{"type":"object","properties":{"price":{"type":"string","format":"decimal","maxLength":3}}}"#,
             &settings,
         );
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[json_schema(max_length = 3)]
@@ -22447,7 +23931,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22491,10 +23976,10 @@ pub struct Root {
         let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Inner {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
@@ -22502,7 +23987,7 @@ pub struct Inner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inner: Option<Inner>,
@@ -22591,13 +24076,14 @@ pub struct Root {
     fn rust_type_of_a_listed_crate_at_a_matching_version_is_used() {
         let actual: Result<String, String> =
             converted(RUST_TYPE_SCHEMA, &with_crate("1.4.0", None));
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<::my_types::Thing>,
@@ -22605,7 +24091,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22615,10 +24102,10 @@ pub struct Root {
         let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Thing {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
@@ -22626,7 +24113,7 @@ pub struct Thing {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<Thing>,
@@ -22641,13 +24128,14 @@ pub struct Root {
     #[test]
     fn rust_type_of_a_crate_at_any_version_is_used() {
         let actual: Result<String, String> = converted(RUST_TYPE_SCHEMA, &with_crate("*", None));
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<::my_types::Thing>,
@@ -22655,7 +24143,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22673,10 +24162,10 @@ pub struct Root {
         let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Thing {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
@@ -22684,7 +24173,7 @@ pub struct Thing {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<Thing>,
@@ -22700,13 +24189,14 @@ pub struct Root {
     fn rust_type_of_a_renamed_crate_uses_the_new_name() {
         let actual: Result<String, String> =
             converted(RUST_TYPE_SCHEMA, &with_crate("1.2", Some("types-v1")));
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<::types_v1::Thing>,
@@ -22714,7 +24204,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22725,10 +24216,10 @@ pub struct Root {
         let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Thing {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
@@ -22736,7 +24227,7 @@ pub struct Thing {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<Thing>,
@@ -22754,13 +24245,14 @@ pub struct Root {
             RUST_TYPE_SCHEMA,
             &with_unknown_crates(crate::UnknownCrates::Allow),
         );
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<::my_types::Thing>,
@@ -22768,7 +24260,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22791,10 +24284,10 @@ pub struct Root {
         let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Left")]
 pub struct Left {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
@@ -22803,7 +24296,7 @@ pub struct Left {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair: Option<::my_types::Pair<Left, serde_json::Value, Vec<String>>>,
@@ -22841,13 +24334,14 @@ pub type Root = ::my_types::Thing;
             r#"{"type":"object","properties":{"price":{"type":"string","format":"decimal","x-rust-type":{"crate":"my-types","version":"*","path":"my_types::Price"}}}}"#,
             &settings,
         );
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<::my_types::Price>,
@@ -22855,7 +24349,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22868,10 +24363,10 @@ pub struct Root {
         let expected: Result<String, String> = Ok(r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thing: Option<::my_types::Thing>,
@@ -22879,7 +24374,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -22915,13 +24412,14 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
             r#"{"type":"object","properties":{"a":{"type":"string","x-rust-type":5}}}"#,
             &customized_settings(|b| b),
         );
-        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+        let expected: Result<String, String> =
+            Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -22929,7 +24427,8 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-"#.to_string());
+"#
+            .to_string());
         assert_eq!(expected, actual);
     }
 
@@ -22962,10 +24461,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub labels: Option<HashMap<String, i64>>,
@@ -22986,10 +24485,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use indexmap::IndexMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub labels: Option<IndexMap<String, i64>>,
@@ -23028,7 +24527,7 @@ pub type Root = HashMap<String, String>;
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -23106,7 +24605,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tag {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -23114,7 +24613,7 @@ pub struct Tag {
     pub additional: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23125,7 +24624,7 @@ pub struct Point {
     pub y: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -23147,10 +24646,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tag {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -23158,7 +24657,7 @@ pub struct Tag {
     pub additional: HashMap<String, bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23169,7 +24668,7 @@ pub struct Point {
     pub y: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub points: Vec<Point>,
@@ -23193,10 +24692,10 @@ pub struct Root {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub rows: Vec<HashMap<String, String>>,
@@ -23233,10 +24732,10 @@ pub struct Root {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Origin {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
@@ -23244,7 +24743,7 @@ pub struct Origin {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     pub name: String,
@@ -23287,9 +24786,9 @@ pub mod builder {
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23297,7 +24796,9 @@ pub struct Root {
     pub name: Option<String>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -23332,9 +24833,9 @@ pub mod builder {
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
 }
@@ -23381,27 +24882,27 @@ pub type Root = String;
         );
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct A(pub Vec<A>);
 
 json_schema_rs::schema_default!(A, "[[]]");
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct B(pub Vec<B>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct M(pub BTreeMap<String, M>);
 
 json_schema_rs::schema_default!(M, "{\"x\":{}}");
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<A>,
@@ -23417,6 +24918,271 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
+    /// A union whose variants are all the union itself holds no value, so no default fits it.
+    #[test]
+    fn schema_defaults_skip_default_of_any_of_only_itself() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"default":1,"anyOf":[{"$ref":"#"},{"$ref":"#"}]}"##,
+            false,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum Root {
+    Root0(Box<Root>),
+    Root1(Box<Root>),
+}
+
+json_schema_rs::deserialize_untagged!(Root { Root0(Box<Root>), Root1(Box<Root>) });
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// The same for `oneOf`.
+    #[test]
+    fn schema_defaults_skip_default_of_one_of_only_itself() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"default":1,"oneOf":[{"$ref":"#"},{"$ref":"#"}]}"##,
+            false,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(one_of)]
+pub enum Root {
+    Root0(Box<Root>),
+    Root1(Box<Root>),
+}
+
+json_schema_rs::deserialize_untagged!(Root { Root0(Box<Root>), Root1(Box<Root>) });
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// Each union reaches the others many ways; the last variant of the last one takes the default.
+    #[test]
+    fn schema_defaults_union_of_unions_that_name_each_other() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"$ref":"#/$defs/a","$defs":{"a":{"default":"x","anyOf":[{"$ref":"#/$defs/b"},{"$ref":"#/$defs/c"},{"$ref":"#/$defs/b"}]},"b":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/c"},{"$ref":"#/$defs/a"}]},"c":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/b"},{"type":"string"}]}}}"##,
+            false,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum C {
+    A(Box<A>),
+    B(Box<B>),
+    String(String),
+}
+
+json_schema_rs::deserialize_untagged!(C { A(Box<A>), B(Box<B>), String(String) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum B {
+    A0(Box<A>),
+    C(C),
+    A1(Box<A>),
+}
+
+json_schema_rs::deserialize_untagged!(B { A0(Box<A>), C(C), A1(Box<A>) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum A {
+    B0(B),
+    C(C),
+    B1(B),
+}
+
+json_schema_rs::deserialize_untagged!(A { B0(B), C(C), B1(B) });
+
+json_schema_rs::schema_default!(A, "\"x\"");
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A nested value is asked about each type once too: here every level has two ways down.
+    #[test]
+    fn schema_defaults_union_that_names_itself_below_a_property() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"default":{"a":{"a":{"a":{"x":1}}}},"type":"object","properties":{"a":{"anyOf":[{"$ref":"#"},{"$ref":"#"}]}}}"##,
+            false,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum AAnyOf {
+    Root0(Box<Root>),
+    Root1(Box<Root>),
+}
+
+json_schema_rs::deserialize_untagged!(AAnyOf { Root0(Box<Root>), Root1(Box<Root>) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<AAnyOf>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+json_schema_rs::schema_default!(Root, "{\"a\":{\"a\":{\"a\":{\"x\":1}}}}");
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A struct that holds a union checks its own fields against the default too: `"nope"` is no address,
+    /// so there is no impl.
+    #[test]
+    fn schema_defaults_check_the_fields_beside_a_held_union() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"default":{"ip":"nope","k":1},"type":"object","properties":{"ip":{"type":"string","format":"ipv4"}},"$ref":"#/$defs/u","$defs":{"u":{"anyOf":[{"type":"object","properties":{"k":{"type":"integer"}},"required":["k"]},{"type":"object","properties":{"j":{"type":"string"}},"required":["j"]}]}}}"##,
+            false,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct UK {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub k: i64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct UJ {
+    pub j: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum U {
+    K(UK),
+    J(UJ),
+}
+
+json_schema_rs::deserialize_untagged!(U { K(UK), J(UJ) });
+
+json_schema_rs::flattened!(U);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<std::net::Ipv4Addr>,
+    #[serde(flatten)]
+    pub u: U,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// The defaults `generated` implements `Default` from, with their types.
+    fn written_defaults(generated: &str) -> Vec<&str> {
+        generated
+            .lines()
+            .filter(|line| line.starts_with("json_schema_rs::schema_default!"))
+            .collect()
+    }
+
+    /// However many variants come before the one that takes the default, it is found.
+    #[test]
+    fn schema_defaults_union_whose_last_of_many_variants_takes_the_default() {
+        let variants: Vec<serde_json::Value> = (0..17_000)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {format!("k{i}"): {"type": "integer"}},
+                    "additionalProperties": false
+                })
+            })
+            .collect();
+        let schema: serde_json::Value = serde_json::json!({
+            "title": "Wide",
+            "type": "object",
+            "properties": {"u": {"default": {"k16999": 1}, "anyOf": variants}}
+        });
+        let generated: String = generate_with_schema_defaults(&schema.to_string(), false);
+        let expected: Vec<&str> = vec![
+            r#"json_schema_rs::schema_default!(UAnyOf, "{\"k16999\":1}");"#,
+            r#"json_schema_rs::schema_default!(Wide, "{\"u\":{\"k16999\":1}}");"#,
+        ];
+        let actual: Vec<&str> = written_defaults(&generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// An object whose default is `{"u": 7}`, where `u` is the first of `length` unions, each a
+    /// variant of the one before: only the last one's variant is an integer.
+    fn chain_of_unions(length: usize) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = (0..length)
+            .map(|i| {
+                let union: serde_json::Value = serde_json::json!({
+                    "anyOf": [{"$ref": format!("#/$defs/u{}", i + 1)}, {"type": "string"}]
+                });
+                (format!("u{i}"), union)
+            })
+            .collect();
+        definitions.insert(format!("u{length}"), serde_json::json!({"type": "integer"}));
+        serde_json::json!({
+            "title": "Deep",
+            "type": "object",
+            "properties": {"u": {"$ref": "#/$defs/u0"}},
+            "default": {"u": 7},
+            "$defs": definitions
+        })
+    }
+
+    /// The search follows a chain of types without recursing, so a long one does not overflow the
+    /// stack. The longer default here is not written only because the validator, which checks it
+    /// too, stops at its own depth limit.
+    #[test]
+    fn schema_defaults_long_chain_of_unions() {
+        let expected: Vec<Vec<String>> = vec![
+            vec![r#"json_schema_rs::schema_default!(Deep, "{\"u\":7}");"#.to_string()],
+            Vec::new(),
+        ];
+        let actual: Vec<Vec<String>> = [100, 5_000]
+            .into_iter()
+            .map(|length| {
+                let generated: String =
+                    generate_with_schema_defaults(&chain_of_unions(length).to_string(), true);
+                written_defaults(&generated)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// The root itself a recursive array newtype keeps its `default` too.
     #[test]
     fn schema_defaults_recursive_root_array_newtype() {
@@ -23426,10 +25192,10 @@ pub struct Root {
         );
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Tree(pub Vec<Tree>);
 
@@ -23449,10 +25215,10 @@ json_schema_rs::schema_default!(Tree, "[[]]");
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23479,10 +25245,10 @@ json_schema_rs::schema_default!(Veg, "{\"name\":\"carrot\",\"weight\":3}");
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23518,10 +25284,10 @@ json_schema_rs::schema_default!(Veg, "{\"name\":\"carrot\"}");
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
@@ -23547,10 +25313,10 @@ json_schema_rs::schema_default!(Veg, "{\"name\":null}");
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23574,10 +25340,10 @@ pub struct Veg {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Mixed")]
 pub struct Mixed {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23613,10 +25379,10 @@ json_schema_rs::schema_default!(Mixed, "{\"a\":\"x\"}");
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Top")]
 pub struct Top {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23650,10 +25416,10 @@ json_schema_rs::schema_default!(Top, "{\"x\":\"y\"}");
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23687,10 +25453,10 @@ impl Veg {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23716,11 +25482,11 @@ pub struct Veg {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23744,10 +25510,10 @@ pub struct Veg {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
@@ -23770,9 +25536,9 @@ pub struct Veg {
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Veg {
     #[serde(rename = "pea")]
     Pea,
@@ -23825,7 +25591,7 @@ json_schema_rs::schema_default!(Size, "\"large\"");
         let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -23833,11 +25599,9 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 2)]
 pub struct Name(String);
 
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 0);
-
 json_schema_rs::schema_default!(Name, "\"pea\"");
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23846,7 +25610,13 @@ pub struct Veg {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Veg, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Veg,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -23877,7 +25647,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -23885,9 +25655,7 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 2)]
 pub struct Name(String);
 
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Veg {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23896,9 +25664,15 @@ pub struct Veg {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Veg, TYPE_VALIDATORS, 1);
-
 json_schema_rs::schema_default!(Veg, "{\"name\":\"pea\"}");
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Veg,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -23947,10 +25721,10 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23959,7 +25733,9 @@ pub struct Config {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Config, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Config,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -23991,19 +25767,17 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         );
         let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Config0 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
-
-json_schema_rs::self_validating!(Config0, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -24013,12 +25787,15 @@ pub enum Config {
     Config0(Config0),
 }
 
-json_schema_rs::deserialize_union!(Config, TYPE_VALIDATORS, OneOf, Some(1), [2, 0], |value| {
-    0 => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
-    _ => <Config0 as Deserialize>::deserialize(value).map(Self::Config0),
+json_schema_rs::deserialize_validated!(Config, TYPE_VALIDATORS, OneOf, Some(1), [2, 0], {
+    0 => Integer(i64 = with(json_schema_rs::integer::deserialize)),
+    _ => Config0(Config0),
 });
 
-json_schema_rs::self_validating!(Config, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Config0,
+    1 => Config,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -24123,8 +25900,8 @@ pub type Names = Vec<String>;
         );
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use crate::facade::jsr_macro::ToJsonSchema;
+use serde::Serialize;
+use crate::facade::jsr_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -24203,7 +25980,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, crate::facade::jsr_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(crate = "crate::facade::jsr")]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -24212,8 +25989,6 @@ pub enum Kind {
 }
 
 crate::facade::jsr::string_enum!(Kind);
-
-crate::facade::jsr::self_validating!(Kind, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
 #[json_schema(crate = "crate::facade::jsr")]
@@ -24234,9 +26009,9 @@ impl Serialize for Level {
     }
 }
 
-impl<'de> Deserialize<'de> for Level {
+impl<'de> serde::Deserialize<'de> for Level {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if crate::facade::jsr::json_equal(&value, &serde_json::json!("x")) {
             return Ok(Self::X);
         }
@@ -24247,15 +26022,11 @@ impl<'de> Deserialize<'de> for Level {
     }
 }
 
-crate::facade::jsr::self_validating!(Level, TYPE_VALIDATORS, 1);
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[json_schema(crate = "crate::facade::jsr")]
 #[serde(transparent)]
 #[json_schema(min_length = 1)]
 pub struct Name(String);
-
-crate::facade::jsr::constrained_newtype!(string, Name, TYPE_VALIDATORS, 2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[json_schema(crate = "crate::facade::jsr")]
@@ -24265,14 +26036,12 @@ pub enum SizeAnyOf {
     String(String),
 }
 
-crate::facade::jsr::deserialize_union!(SizeAnyOf, TYPE_VALIDATORS, AnyOf, Some(3), [4, 5], |value| {
-    0 => crate::facade::jsr::integer::deserialize::<_, i64>(value).map(Self::Integer),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+crate::facade::jsr::deserialize_validated!(SizeAnyOf, TYPE_VALIDATORS, AnyOf, Some(3), [4, 5], {
+    0 => Integer(i64 = with(crate::facade::jsr::integer::deserialize)),
+    _ => String(String),
 });
 
-crate::facade::jsr::self_validating!(SizeAnyOf, TYPE_VALIDATORS, 3);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, crate::facade::jsr_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(crate = "crate::facade::jsr")]
 pub struct Root {
     #[serde(default, deserialize_with = "unique_items::optional_integer", skip_serializing_if = "Option::is_none")]
@@ -24291,7 +26060,16 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-crate::facade::jsr::self_validating!(Root, TYPE_VALIDATORS, 6);
+crate::facade::jsr::self_validating_types!(TYPE_VALIDATORS {
+    0 => Kind,
+    1 => Level,
+    3 => SizeAnyOf,
+    6 => Root,
+});
+
+crate::facade::jsr::constrained_newtypes!(TYPE_VALIDATORS {
+    2 => string Name(String),
+});
 
 static TYPE_VALIDATORS: crate::facade::jsr::TypeValidators<'static> = crate::facade::jsr::TypeValidators::new(
     None,
@@ -24348,11 +26126,11 @@ pub mod builder {
         );
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Kind {
     A,
@@ -24361,14 +26139,10 @@ pub(crate) enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-json_schema_rs::self_validating!(Kind, TYPE_VALIDATORS, 0);
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(min_length = 1)]
 pub(crate) struct Name(String);
-
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -24377,14 +26151,12 @@ pub(crate) enum SizeAnyOf {
     String(String),
 }
 
-json_schema_rs::deserialize_union!(SizeAnyOf, TYPE_VALIDATORS, AnyOf, Some(2), [3, 4], |value| {
-    0 => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+json_schema_rs::deserialize_validated!(SizeAnyOf, TYPE_VALIDATORS, AnyOf, Some(2), [3, 4], {
+    0 => Integer(i64 = with(json_schema_rs::integer::deserialize)),
+    _ => String(String),
 });
 
-json_schema_rs::self_validating!(SizeAnyOf, TYPE_VALIDATORS, 2);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub(crate) struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<Kind>,
@@ -24395,7 +26167,15 @@ pub(crate) struct Root {
     pub(crate) additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 5);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Kind,
+    2 => SizeAnyOf,
+    5 => Root,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    1 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -24456,8 +26236,12 @@ pub(crate) use super::shared::Root;
         );
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -24473,17 +26257,19 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub(crate) struct Root(pub(crate) Vec<String>);
-
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 // ---
 //! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -24499,11 +26285,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub(crate) struct Root(pub(crate) Vec<String>);
-
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 "##;
         assert_eq!(expected, actual);
@@ -24523,10 +26307,10 @@ json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
         let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -24534,7 +26318,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -24581,10 +26367,10 @@ pub use crate::models::common::Root;
 //! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -24592,7 +26378,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -24636,6 +26424,618 @@ pub use super::shared::Root;
         String::from_utf8(output.per_schema[0].clone()).unwrap()
     }
 
+    /// The first buffer generated for `json` with [`CodeGenSettings::default`].
+    fn generate_validating(json: &str) -> String {
+        let schema: Schema = Schema::try_from(json).unwrap();
+        let output: super::GenerateRustOutput =
+            generate_rust(&[schema], &CodeGenSettings::default()).unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// How many schemas generating `document` compiles.
+    fn compiled_schemas(document: &serde_json::Value) -> usize {
+        let count = || crate::validator::COMPILED_NODES.with(std::cell::Cell::get);
+        let before: usize = count();
+        generate_validating(&document.to_string());
+        count() - before
+    }
+
+    /// `n` object definitions that each reach the next through a conjunction of two schemas. Every
+    /// one holds a `$dynamicRef`.
+    fn definitions_with_a_dynamic_reference_each(n: usize) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| {
+                let definition: serde_json::Value = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "x": {"$dynamicRef": "#T"},
+                        "n": {"allOf": [
+                            {"$ref": format!("#/$defs/d{}", (i + 1) % n)},
+                            {"maxProperties": 3}
+                        ]},
+                        "m": {"$ref": format!("#/$defs/d{}", (7 * i + 3) % n), "minProperties": 1}
+                    }
+                });
+                (format!("d{i}"), definition)
+            })
+            .collect();
+        definitions.insert(
+            "T".to_string(),
+            serde_json::json!({"$dynamicAnchor": "T", "type": "string"}),
+        );
+        serde_json::json!({"$ref": "#/$defs/d0", "$defs": definitions})
+    }
+
+    /// `n` object definitions that each reach the next through a described wrapper. Only the last
+    /// one holds a `$dynamicRef`.
+    fn wrappers_above_one_dynamic_reference(n: usize) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| {
+                let definition: serde_json::Value = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "n": {
+                            "allOf": [{"$ref": format!("#/$defs/d{}", i + 1)}],
+                            "description": "d"
+                        }
+                    }
+                });
+                (format!("d{i}"), definition)
+            })
+            .collect();
+        definitions.insert(
+            format!("d{n}"),
+            serde_json::json!({"type": "object", "properties": {"x": {"$dynamicRef": "#T"}}}),
+        );
+        definitions.insert(
+            "T".to_string(),
+            serde_json::json!({"$dynamicAnchor": "T", "type": "string"}),
+        );
+        serde_json::json!({"$ref": "#/$defs/d0", "$defs": definitions})
+    }
+
+    /// Codegen compiles each schema a fixed number of times, not once per conjunction that reaches
+    /// it: as many more schemas from 40 to 60 definitions as from 20 to 40.
+    #[test]
+    fn schemas_compiled_grow_linearly_with_dynamic_references() {
+        let shapes: [fn(usize) -> serde_json::Value; 2] = [
+            definitions_with_a_dynamic_reference_each,
+            wrappers_above_one_dynamic_reference,
+        ];
+        let expected: [usize; 2] =
+            shapes.map(|shape| 2 * compiled_schemas(&shape(40)) - compiled_schemas(&shape(20)));
+        let actual: [usize; 2] = shapes.map(|shape| compiled_schemas(&shape(60)));
+        assert_eq!(expected, actual);
+    }
+
+    /// The validation targets in `generated`.
+    fn validation_targets(generated: &str) -> Vec<&str> {
+        generated
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("&[\""))
+            .collect()
+    }
+
+    /// A schema that only a sibling of a draft-07 `$ref` names is not evaluated there, so the
+    /// property validates at it too.
+    #[test]
+    fn schema_named_beside_a_ref_that_ignores_its_siblings_stays_a_target() {
+        let generated: String = generate_validating(
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"$ref":"old"}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"old":{"$id":"old","$schema":"http://json-schema.org/draft-07/schema#","maxProperties":5,"type":"object","allOf":[{"$ref":"A","allOf":[{"$ref":"B"}]}]},"A":{"$id":"A","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"##,
+        );
+        let expected: Vec<&str> = vec![
+            r#"&["https://x.test/old#", "https://x.test/B#"],"#,
+            r##"&["#"],"##,
+            r#"&["https://x.test/A#"],"#,
+            r#"&["https://x.test/B#"],"#,
+            r#"&["https://x.test/old#"],"#,
+        ];
+        let actual: Vec<&str> = validation_targets(&generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// The code for `schema`, whose `$schema` or a definition's is `https://x.test/meta`: 2020-12
+    /// with only the core vocabulary and `vocabularies`.
+    fn generate_with_vocabularies(
+        schema: &str,
+        vocabularies: &[&str],
+        settings: &CodeGenSettings,
+    ) -> String {
+        let active: serde_json::Map<String, serde_json::Value> = ["core"]
+            .iter()
+            .chain(vocabularies)
+            .map(|name| {
+                (
+                    format!("https://json-schema.org/draft/2020-12/vocab/{name}"),
+                    serde_json::json!(true),
+                )
+            })
+            .collect();
+        let meta: serde_json::Value = serde_json::json!({
+            "$id": "https://x.test/meta",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": active,
+        });
+        let documents: std::collections::BTreeMap<String, serde_json::Value> =
+            std::collections::BTreeMap::from([("https://x.test/meta".to_string(), meta)]);
+        let schema: Schema = Schema::try_from(schema).unwrap();
+        let input: CodeGenInput<'_> = CodeGenInput::new().schema(&schema).retriever(documents);
+        let output: super::GenerateRustOutput = generate_rust(input, settings).unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// What `generate_with_vocabularies` gives for each `(evaluated, schema)`, and for a schema
+    /// with only the evaluated keywords.
+    fn with_and_without_ignored_keywords(
+        vocabularies: &[&str],
+        cases: &[(&str, &str)],
+    ) -> (Vec<String>, Vec<String>) {
+        let generate = |keywords: &str| {
+            let schema: String = format!(
+                r#"{{"$schema":"https://x.test/meta","title":"Root"{}{keywords}}}"#,
+                if keywords.is_empty() { "" } else { "," }
+            );
+            generate_with_vocabularies(&schema, vocabularies, &default_settings())
+        };
+        cases
+            .iter()
+            .map(|(evaluated, all)| (generate(evaluated), generate(all)))
+            .unzip()
+    }
+
+    /// Without the applicator vocabulary the subschemas of a root count for nothing.
+    #[test]
+    fn applicators_out_of_force_do_not_shape_a_root() {
+        let (expected, actual): (Vec<String>, Vec<String>) = with_and_without_ignored_keywords(
+            &["validation"],
+            &[
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","properties":{"a":{"type":"string"}}"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","additionalProperties":false"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","patternProperties":{"a":{"type":"string"}},"additionalProperties":false"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","if":true,"then":{"properties":{"a":{"type":"string"}}}"#,
+                ),
+                (
+                    r#""type":"array""#,
+                    r#""type":"array","items":{"type":"string"}"#,
+                ),
+                (
+                    r#""type":"object""#,
+                    r#""type":"object","allOf":[{"required":["a"]}]"#,
+                ),
+                ("", r#""anyOf":[{"type":"string"},{"type":"integer"}]"#),
+                ("", r#""oneOf":[{"type":"string"}]"#),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Without the validation vocabulary the assertions of a root count for nothing.
+    #[test]
+    fn assertions_out_of_force_do_not_shape_a_root() {
+        let (expected, actual): (Vec<String>, Vec<String>) = with_and_without_ignored_keywords(
+            &["applicator"],
+            &[
+                ("", r#""type":"string""#),
+                ("", r#""enum":["a","b"]"#),
+                ("", r#""const":"a""#),
+                ("", r#""minimum":0,"maximum":10"#),
+                ("", r#""minLength":2,"pattern":"^a""#),
+                ("", r#""minItems":1,"uniqueItems":true"#),
+                (
+                    r#""properties":{"a":{}}"#,
+                    r#""properties":{"a":{"type":"string"}},"required":["a"]"#,
+                ),
+                (
+                    r#""items":{}"#,
+                    r#""items":{"type":"string"},"uniqueItems":true"#,
+                ),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema whose dialect evaluates no `allOf` does not reach the schema named there, so a
+    /// property that names both is validated at both.
+    #[test]
+    fn schema_beside_one_whose_all_of_is_not_evaluated_is_a_target() {
+        let generated: String = generate_with_vocabularies(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","properties":{"p":{"allOf":[{"$ref":"plain"},{"$ref":"B"}]}},"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://x.test/meta","type":"object","maxProperties":5,"allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"a":{"type":"integer"}}}}}"#,
+            &["validation"],
+            &CodeGenSettings::default(),
+        );
+        let expected: Vec<&str> = vec![
+            r#"&["https://x.test/plain#", "https://x.test/B#"],"#,
+            r##"&["#"],"##,
+            r#"&["https://x.test/B#"],"#,
+        ];
+        let actual: Vec<&str> = validation_targets(&generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// A dialect without the applicator vocabulary evaluates no `allOf`, so a schema named only
+    /// there stays a target too.
+    #[test]
+    fn schema_named_in_an_all_of_its_dialect_ignores_stays_a_target() {
+        let generated: String = generate_with_vocabularies(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","type":"object","allOf":[{"properties":{"p":{"allOf":[{"$ref":"plain"}],"maxProperties":5}}},{"properties":{"p":{"$ref":"B"}}}],"$defs":{"T":{"$dynamicAnchor":"T"},"plain":{"$id":"plain","$schema":"https://x.test/meta","allOf":[{"$ref":"B"}]},"B":{"$id":"B","$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","maxProperties":1,"properties":{"b":{"type":"integer"}}}}}"#,
+            &["validation"],
+            &CodeGenSettings::default(),
+        );
+        let expected: Vec<&str> = vec![
+            r##"&["#/allOf/0/properties/p", "https://x.test/B#"],"##,
+            r##"&["#"],"##,
+            r#"&["https://x.test/B#"],"#,
+        ];
+        let actual: Vec<&str> = validation_targets(&generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// The root redirects the `$dynamicRef` of the schema it names, so it has a type of its own that
+    /// validates at `#`, not at `list`.
+    #[test]
+    fn root_ref_redirecting_a_dynamic_reference_validates_at_the_root() {
+        let actual: String = generate_validating(
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+        );
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+pub struct T(String);
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Root,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string T(String),
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$defs":{"T":{"$dynamicAnchor":"T"}},"$id":"list","items":{"$dynamicRef":"#T"},"type":"array"}},"$id":"https://x.test/root","$ref":"list"}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#/$defs/T"],
+        &["#"],
+    ],
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+pub struct Root(pub Vec<serde_json::Value>);
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
+    /// The same through `allOf`, with an object: `List` keeps its own type and target.
+    #[test]
+    fn root_all_of_redirecting_a_dynamic_reference_validates_at_the_root() {
+        let actual: String = generate_validating(
+            r##"{"$id":"https://x.test/root","allOf":[{"$ref":"list"}],"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":"object","properties":{"v":{"$dynamicRef":"#T"},"next":{"$ref":"#"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+        );
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "list")]
+pub struct List {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<List>>,
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://x.test/root")]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<List>,
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+pub struct T(String);
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => List,
+    1 => Root,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    2 => string T(String),
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$defs":{"T":{"$dynamicAnchor":"T"}},"$id":"list","properties":{"next":{"$ref":"#"},"v":{"$dynamicRef":"#T"}},"type":"object"}},"$id":"https://x.test/root","allOf":[{"$ref":"list"}]}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["https://x.test/list#"],
+        &["#"],
+        &["#/$defs/T"],
+    ],
+);
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema between the root and the one that shapes it redirects the `$dynamicRef`.
+    #[test]
+    fn root_ref_through_a_redirecting_schema_validates_at_the_root() {
+        let actual: String = generate_validating(
+            r##"{"$id":"https://x.test/root","$ref":"mid","$defs":{"mid":{"$id":"mid","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},"list":{"$id":"list","type":"array","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+        );
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"list":{"$defs":{"T":{"$dynamicAnchor":"T"}},"$id":"list","items":{"$dynamicRef":"#T"},"type":"array"},"mid":{"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}},"$id":"mid","$ref":"list"}},"$id":"https://x.test/root","$ref":"mid"}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#"],
+    ],
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+pub struct Root(pub Vec<serde_json::Value>);
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 2019-09: `"$recursiveAnchor": true` at the root redirects the `$recursiveRef`.
+    #[test]
+    fn root_ref_redirecting_a_recursive_reference_validates_at_the_root() {
+        let actual: String = generate_validating(
+            r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://x.test/root","$recursiveAnchor":true,"$ref":"tree","$defs":{"tree":{"$id":"tree","$recursiveAnchor":true,"type":"object","properties":{"v":{"$recursiveRef":"#"}}}}}"##,
+        );
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://x.test/root")]
+pub struct Root {
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "tree")]
+pub struct Tree {
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+    1 => Tree,
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"tree":{"$id":"tree","$recursiveAnchor":true,"properties":{"v":{"$recursiveRef":"#"}},"type":"object"}},"$id":"https://x.test/root","$recursiveAnchor":true,"$ref":"tree","$schema":"https://json-schema.org/draft/2019-09/schema"}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#"],
+        &["https://x.test/tree#"],
+    ],
+);
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
+    /// A nullable root: the inner type validates at the root.
+    #[test]
+    fn nullable_root_ref_redirecting_a_dynamic_reference_validates_at_the_root() {
+        let actual: String = generate_validating(
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$id":"list","type":["object","null"],"properties":{"v":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+        );
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://x.test/root")]
+pub struct RootInner {
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+pub struct T(String);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "list")]
+pub struct List {
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => RootInner,
+    2 => List,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    1 => string T(String),
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"list":{"$defs":{"T":{"$dynamicAnchor":"T"}},"$id":"list","properties":{"v":{"$dynamicRef":"#T"}},"type":["null","object"]}},"$id":"https://x.test/root","$ref":"list"}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#"],
+        &["#/$defs/T"],
+        &["https://x.test/list#"],
+    ],
+);
+
+pub type Root = Option<RootInner>;
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
+    /// No resource on the way declares the anchor, so the root is the type it names.
+    #[test]
+    fn root_ref_redirecting_nothing_shares_the_type_it_names() {
+        let actual: String = generate_validating(
+            r##"{"$id":"https://x.test/root","$ref":"list","$defs":{"T":{"$dynamicAnchor":"U","type":"string"},"list":{"$id":"list","type":"object","properties":{"v":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+        );
+        let expected: &str = r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(id = "list")]
+pub struct List {
+    #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
+    pub v: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+pub struct T(String);
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => List,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    1 => string T(String),
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"T":{"$dynamicAnchor":"U","type":"string"},"list":{"$defs":{"T":{"$dynamicAnchor":"T"}},"$id":"list","properties":{"v":{"$dynamicRef":"#T"}},"type":"object"}},"$id":"https://x.test/root"}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["https://x.test/list#"],
+        &["#/$defs/T"],
+    ],
+);
+
+"###;
+        assert_eq!(expected, actual);
+    }
+
     /// A root array of itself is a cycle with no struct: it becomes a recursive newtype
     /// (`type Root = Vec<Root>` is not valid Rust), and generation terminates.
     #[test]
@@ -24643,10 +27043,10 @@ pub use super::shared::Root;
         let actual: String = generate_default(r##"{"type":"array","items":{"$ref":"#"}}"##);
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Root(pub Vec<Root>);
 
@@ -24662,15 +27062,15 @@ pub struct Root(pub Vec<Root>);
         );
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct A(pub Vec<A>);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<A>,
@@ -24691,11 +27091,11 @@ pub struct Root {
         );
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct A(pub BTreeMap<String, A>);
 
@@ -24712,11 +27112,11 @@ pub struct A(pub BTreeMap<String, A>);
         );
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct A(pub Vec<BTreeMap<String, A>>);
 
@@ -24733,15 +27133,15 @@ pub struct A(pub Vec<BTreeMap<String, A>>);
         );
         let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct A(pub Vec<Option<A>>);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub x: json_schema_rs::Nullable<A>,
@@ -24761,10 +27161,10 @@ pub struct Root {
             generate_default(r##"{"type":["array","null"],"items":{"$ref":"#"}}"##);
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct RootInner(pub Vec<Option<RootInner>>);
 
@@ -24783,10 +27183,10 @@ pub type Root = Option<RootInner>;
         );
         let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Root(pub Vec<Option<Root>>);
 
@@ -24835,7 +27235,7 @@ pub type Root = Vec<UnnamedAnyOf>;
             .build();
         let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
         let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
-        let expected: &str = "#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]\n#[serde(transparent)]\npub struct A(pub Vec<A>);\n";
+        let expected: &str = "#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize, ToJsonSchema)]\n#[serde(transparent)]\npub struct A(pub Vec<A>);\n";
         assert!(actual.contains(expected), "{actual}");
         assert!(actual.contains("pub s: Option<BTreeSet<A>>,"), "{actual}");
     }
@@ -24851,7 +27251,9 @@ pub type Root = Vec<UnnamedAnyOf>;
         let expected: (bool, bool, bool) = (true, true, true);
         let actual_flags: (bool, bool, bool) = (
             actual.contains("#[serde(transparent)]\npub struct Root(pub Vec<Root>);"),
-            actual.contains("json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);"),
+            actual.contains(
+                "json_schema_rs::self_validating_types!(TYPE_VALIDATORS {\n    0 => Root,\n});",
+            ),
             actual
                 .contains(r###"json: r##"{"items":{"$ref":"#"},"maxItems":2,"type":"array"}"##"###),
         );

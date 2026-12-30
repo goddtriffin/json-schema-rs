@@ -10,6 +10,20 @@ ADMIT ?= $(shell command -v admit >/dev/null 2>&1 && echo admit)
 BENCHMARK_ADMIT_FLAGS ?= --timeout 4h --force-mem 16G
 BENCHMARK_ADMIT := $(if $(strip $(ADMIT)),$(ADMIT) $(BENCHMARK_ADMIT_FLAGS))
 
+# mbx (https://github.com/jdx/mr-boxington) is a build cache shared by every checkout. Optional: where `mbx setup` has
+# installed its `cargo` shim, recipes put the shim first on PATH. Turn it off with MBX_SHIM=.
+ifeq ($(origin MBX_SHIM),undefined)
+MBX_SHIM := $(shell for dir in "$${XDG_DATA_HOME:-$$HOME/.local/share}/mbx/bin" "$$HOME/Library/Application Support/mbx/bin"; do \
+	if [ -x "$$dir/cargo" ] && [ -x "$$(head -n 1 "$$dir/mbx-target" 2>/dev/null)" ]; then echo "$$dir"; break; fi; done)
+else ifeq ($(MBX_SHIM),)
+export MBX_DISABLE := 1
+endif
+ifneq ($(MBX_SHIM),)
+export PATH := $(MBX_SHIM):$(PATH)
+endif
+# Whatever measures time builds without mbx, even when the caller's PATH has the shim.
+benchmark benchmark_reverse benchmark_full test_codegen_linear: export MBX_DISABLE := 1
+
 .PHONY: help
 help: # Prints out help
 	@printf "%-30s %s\n" "target" "help"
@@ -163,8 +177,13 @@ research_clone: ## clone or update competitor repos into research/repos/<lang>/<
 	@./research/scripts/clone-competitors.sh
 
 .PHONY: harvest
-harvest: ## generate Rust from every test schema of the competitors' code generators (research/repos/, make research_clone); known failures and skipped files are listed in json_schema_rs/tests/harvest.json
+harvest: ## generate Rust from every test schema of the competitors' code generators, cloned or moved to the commits in research/harvest-pins.txt first; known failures and skipped files are listed in json_schema_rs/tests/harvest.json
+	@./research/scripts/clone-competitors.sh pinned
 	$(ADMIT) cargo test -p json-schema-rs --test harvest -- --ignored
+
+.PHONY: harvest_update
+harvest_update: ## move the competitors' code generators and research/harvest-pins.txt to their latest upstream commits; then run make harvest and review what changed
+	@./research/scripts/clone-competitors.sh repin
 
 .PHONY: benchmark
 benchmark: ## quick benchmark for every PR that can change performance or generated output; our library and CLI on main vs the working tree in one session; prints the PR's Performance section

@@ -1,5 +1,6 @@
 //! Integration test: the `jsonschemars` binary.
 
+use json_schema_rs::diagnostics::{Area, Example, ExampleFile};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -26,6 +27,137 @@ fn output_with_stdin(command: &mut Command, payload: &str) -> std::process::Outp
         .stdin(Stdio::from(stdin_file))
         .output()
         .expect("run jsonschemars")
+}
+
+/// The arguments of a registry example's command line after `jsonschemars`: split at spaces, except inside
+/// single quotes, as a shell does.
+fn example_arguments(command: &str) -> Vec<String> {
+    let line: &str = command
+        .strip_prefix("jsonschemars ")
+        .unwrap_or_else(|| panic!("an example runs jsonschemars: {command}"));
+    let mut arguments: Vec<String> = vec![String::new()];
+    let mut quoted: bool = false;
+    for c in line.chars() {
+        match (c, arguments.last_mut()) {
+            ('\'', _) => quoted = !quoted,
+            (' ', _) if !quoted => arguments.push(String::new()),
+            (_, Some(argument)) => argument.push(c),
+            (_, None) => unreachable!("the list starts with one argument"),
+        }
+    }
+    arguments
+}
+
+/// Whether a command line succeeded, and the codes it reported.
+type Outcome = (bool, Vec<String>);
+
+/// Whether an example's command line succeeds among `files`, and the distinct codes it reports, in order, but
+/// for a closing line's (`input-failed`, `schema-unusable`, `payloads-invalid`, `lint-findings`,
+/// `generation-failed`), which only counts the errors above it.
+fn example_outcome(command: &str, files: &[(&str, &str)]) -> Outcome {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    for (path, text) in files {
+        let path: PathBuf = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("a file's directory")).expect("create directory");
+        fs::write(path, text).expect("write file");
+    }
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .args(example_arguments(command))
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsonschemars");
+    let mut codes: Vec<String> = Vec::new();
+    for line in String::from_utf8(output.stderr)
+        .expect("utf-8 stderr")
+        .lines()
+    {
+        let code: Option<&str> = line
+            .strip_prefix("error[")
+            .or_else(|| line.strip_prefix("warning["))
+            .and_then(|rest: &str| rest.split_once(']'))
+            .map(|(code, _): (&str, &str)| code);
+        if let Some(code) = code
+            && !matches!(
+                code,
+                "JSRS08006" | "JSRS08007" | "JSRS08008" | "JSRS08009" | "JSRS08010"
+            )
+            && !codes.iter().any(|seen: &String| seen == code)
+        {
+            codes.push(code.to_string());
+        }
+    }
+    (output.status.success(), codes)
+}
+
+/// The registry's command line examples, and its Rust ones that `generate json-schema` reads (the macro
+/// crate's tests run the others): the failing one reports its entry and nothing else, and the fixed
+/// one succeeds and reports nothing. The pages on jsonschemars.com show these.
+#[test]
+fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
+    let mut expected: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
+    let mut actual: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
+    let mut rust_examples: usize = 0;
+    for diagnostic in json_schema_rs::diagnostics::ALL {
+        let (failing, fixed): (Outcome, Outcome) = match diagnostic.example() {
+            Some(Example::Command {
+                files,
+                failing,
+                fixed,
+                ..
+            }) => {
+                let files: Vec<(&str, &str)> = files
+                    .iter()
+                    .map(|file: &ExampleFile| (file.path, file.text))
+                    .collect();
+                (
+                    example_outcome(failing, &files),
+                    example_outcome(fixed, &files),
+                )
+            }
+            Some(Example::File {
+                command,
+                files,
+                path,
+                failing,
+                fixed,
+                ..
+            }) => {
+                let mut files: Vec<(&str, &str)> = files
+                    .iter()
+                    .map(|file: &ExampleFile| (file.path, file.text))
+                    .collect();
+                files.push((path, failing));
+                let failing: Outcome = example_outcome(command, &files);
+                files.pop();
+                files.push((path, fixed));
+                (failing, example_outcome(command, &files))
+            }
+            Some(Example::Rust { failing, fixed, .. })
+                if diagnostic.area == Area::ReverseCodegen =>
+            {
+                rust_examples += 1;
+                let command: &str = "jsonschemars generate json-schema types.rs";
+                (
+                    example_outcome(command, &[("types.rs", failing)]),
+                    example_outcome(command, &[("types.rs", fixed)]),
+                )
+            }
+            _ => continue,
+        };
+        expected.push((
+            diagnostic.code,
+            vec![diagnostic.code.to_string()],
+            (true, Vec::new()),
+        ));
+        actual.push((diagnostic.code, failing.1, fixed));
+    }
+    assert!(
+        !expected.is_empty(),
+        "the registry has examples the CLI runs"
+    );
+    assert_ne!(rust_examples, 0, "no Rust example ran");
+    assert_eq!(expected, actual);
 }
 
 /// `--version` and `-V` print the package version (installers and package managers check it).
@@ -90,10 +222,10 @@ fn cli_generate_rust_single_file_to_output_dir() {
     let expected = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: String,
     #[serde(flatten)]
@@ -146,17 +278,17 @@ fn cli_generate_rust_defs_ref() {
     let expected = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Address {
     pub city: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub address: Address,
     #[serde(flatten)]
@@ -176,10 +308,10 @@ fn cli_generate_rust_enum_property() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Closed,
@@ -188,7 +320,7 @@ pub enum Status {
 
 json_schema_rs::string_enum!(Status);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub status: Status,
     #[serde(flatten)]
@@ -209,7 +341,7 @@ fn cli_generate_rust_wide_integer_enum_emits_suffixed_literals() {
         true,
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -233,9 +365,9 @@ impl Serialize for Wide {
     }
 }
 
-impl<'de> Deserialize<'de> for Wide {
+impl<'de> serde::Deserialize<'de> for Wide {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!(-3_000_000_000_i64)) {
             return Ok(Self::NMinus3000000000);
         }
@@ -264,10 +396,10 @@ fn cli_generate_rust_enum_collision() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum T {
     #[serde(rename = "A")]
     A0,
@@ -277,7 +409,7 @@ pub enum T {
 
 json_schema_rs::string_enum!(T);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub t: T,
     #[serde(flatten)]
@@ -299,10 +431,10 @@ fn cli_generate_rust_enum_dedupe() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum A {
     X,
@@ -311,7 +443,7 @@ pub enum A {
 
 json_schema_rs::string_enum!(A);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub a: A,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -335,10 +467,10 @@ fn cli_generate_rust_enum_duplicate_values() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum T {
     #[serde(rename = "A")]
     A0,
@@ -348,7 +480,7 @@ pub enum T {
 
 json_schema_rs::string_enum!(T);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub t: T,
     #[serde(flatten)]
@@ -370,10 +502,10 @@ fn cli_generate_rust_enum_non_rust_compliant() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Id {
     #[serde(rename = "/8633")]
     E8633,
@@ -383,7 +515,7 @@ pub enum Id {
 
 json_schema_rs::string_enum!(Id);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: Id,
     #[serde(flatten)]
@@ -428,10 +560,10 @@ fn cli_generate_rust_integer_property() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub count: i64,
@@ -474,10 +606,10 @@ fn cli_generate_rust_optional_integer() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
@@ -520,10 +652,10 @@ fn cli_generate_rust_integer_with_min_max_emits_u8() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub byte: u8,
@@ -566,10 +698,10 @@ fn cli_generate_rust_integer_with_exclusive_bounds_emits_u8() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub byte: u8,
@@ -612,10 +744,10 @@ fn cli_generate_rust_number_with_min_max_emits_f64() {
     let expected = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub value: f64,
     #[serde(flatten)]
@@ -658,10 +790,10 @@ fn cli_generate_rust_float_property() {
     let expected = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub value: f64,
     #[serde(flatten)]
@@ -703,10 +835,10 @@ fn cli_generate_rust_optional_float() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
@@ -749,10 +881,10 @@ fn cli_generate_rust_boolean_property() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -796,10 +928,10 @@ fn cli_generate_rust_type_array_with_null() {
     let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub name: json_schema_rs::Nullable<String>,
@@ -841,19 +973,19 @@ fn cli_generate_rust_boolean_subschemas() {
     let actual: String = std::fs::read_to_string(&out_path).expect("read output");
     let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub anything: Option<serde_json::Value>,
@@ -898,10 +1030,10 @@ fn cli_generate_rust_array_required() {
     let expected = r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub tags: Vec<String>,
     #[serde(flatten)]
@@ -922,10 +1054,10 @@ fn cli_generate_rust_array_optional() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
@@ -951,10 +1083,10 @@ fn cli_generate_rust_flatten_single_entry_combinators_flag() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -962,7 +1094,7 @@ pub struct Cat {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<Cat>,
@@ -988,20 +1120,22 @@ fn cli_generate_rust_constrained_newtypes_flag() {
         r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
 #[serde(transparent)]
 #[json_schema(max_length = 3)]
 pub struct Code(String);
 
-json_schema_rs::constrained_newtype!(string, Code, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub code: Code,
 }
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Code(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -1048,7 +1182,7 @@ fn cli_generate_rust_validating_types_by_default_with_machine_independent_uri() 
         r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
 /// # Examples
 ///
@@ -1060,17 +1194,21 @@ use json_schema_rs_macro::ToJsonSchema;
 #[json_schema(description = "", min_length = 2)]
 pub struct Name(String);
 
-json_schema_rs::constrained_newtype!(string, Name, TYPE_VALIDATORS, 0);
-
 /// A person
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Person")]
 #[serde(deny_unknown_fields)]
 pub struct Person {
     pub name: Name,
 }
 
-json_schema_rs::self_validating!(Person, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Person,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Name(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -1157,10 +1295,10 @@ fn cli_generate_rust_single_entry_any_of_without_flatten_flag_emits_union() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Cat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meow: Option<bool>,
@@ -1176,7 +1314,7 @@ pub enum PetAnyOf {
 
 json_schema_rs::deserialize_untagged!(PetAnyOf { Cat(Cat) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet: Option<PetAnyOf>,
@@ -1200,10 +1338,10 @@ fn cli_generate_rust_map_type_hash_map_flag() {
     let expected: (bool, String) = (true, "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = \"json_schema_rs::integer::deserialize\", skip_serializing_if = \"Option::is_none\")]
     pub labels: Option<HashMap<String, i64>>,
@@ -1225,9 +1363,9 @@ fn cli_generate_rust_builders_flag() {
     let expected: (bool, String) = (true, "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub name: String,
@@ -1247,6 +1385,199 @@ pub mod builder {
     assert_eq!(expected, actual);
 }
 
+/// `--cgs-schema-defaults`: a default on a union whose variants are all the union itself ends the search
+/// for a fitting variant, and gets no `Default`.
+#[test]
+fn cli_generate_rust_schema_defaults_of_a_union_of_itself() {
+    let actual: (bool, String) = cli_generate_single(
+        r##"{"default":1,"anyOf":[{"$ref":"#"},{"$ref":"#"}]}"##,
+        &["--cgs-schema-defaults"],
+    );
+    let expected: (bool, String) = (
+        true,
+        "//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
+#[serde(untagged)]
+pub enum Root {
+    Root0(Box<Root>),
+    Root1(Box<Root>),
+}
+
+json_schema_rs::deserialize_untagged!(Root { Root0(Box<Root>), Root1(Box<Root>) });
+
+"
+        .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// Keys one `allOf` branch types and another denies are denied: `deny_unknown_fields` and no map.
+#[test]
+fn cli_generate_rust_denied_keys_beside_typed_keys() {
+    let actual: (bool, String) = cli_generate_single(
+        r#"{"allOf":[{"additionalProperties":{"type":"integer"}},{"additionalProperties":false}]}"#,
+        &[],
+    );
+    let expected: (bool, String) = (
+        true,
+        "//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+}
+
+"
+        .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A root that redirects a `$dynamicRef` of the schema it names validates at the root (`#`).
+#[test]
+fn cli_generate_rust_root_redirecting_a_dynamic_reference() {
+    let actual: (bool, String) = cli_generate_single(
+        r##"{"$id":"https://x.test/root","$ref":"name","$defs":{"T":{"$dynamicAnchor":"T","minLength":2},"name":{"$id":"name","type":"string","$dynamicRef":"#T","$defs":{"T":{"$dynamicAnchor":"T"}}}}}"##,
+        &["--cgs-constrained-newtypes", "true"],
+    );
+    let expected: (bool, String) = (true, r###"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+#[json_schema(id = "https://x.test/root")]
+pub struct Root(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+#[json_schema(min_length = 2)]
+pub struct T(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
+#[serde(transparent)]
+#[json_schema(id = "name")]
+pub struct Name(String);
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Root(String),
+    1 => string T(String),
+    2 => string Name(String),
+});
+
+static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {
+            uri: "file:///schema.json",
+            json: r##"{"$defs":{"T":{"$dynamicAnchor":"T","minLength":2},"name":{"$defs":{"T":{"$dynamicAnchor":"T"}},"$dynamicRef":"#T","$id":"name","type":"string"}},"$id":"https://x.test/root","$ref":"name"}"##,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        },
+    ],
+    &[
+        &["#"],
+        &["#/$defs/T"],
+        &["https://x.test/name#"],
+    ],
+);
+
+"###.to_string());
+    assert_eq!(expected, actual);
+}
+
+/// An `allOf` definition nothing refers to is named after its key.
+#[test]
+fn cli_generate_rust_unreferenced_all_of_definition() {
+    let expected: (bool, String) = (
+        true,
+        r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct A {
+    pub id: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct B {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub b: i64,
+    pub id: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = serde_json::Value;
+
+"#
+        .to_string(),
+    );
+    let actual: (bool, String) = cli_generate_single(
+        r##"{"$defs":{"A":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"B":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}},"required":["b"]}]}}}"##,
+        &[],
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The root keeps its title over an unreferenced `allOf` definition keyed the same.
+#[test]
+fn cli_generate_rust_unreferenced_all_of_definition_keyed_like_the_root_title() {
+    let expected: (bool, String) = (
+        true,
+        r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(title = "Doc")]
+pub struct Doc {
+    #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
+    pub d: Option<i64>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct A {
+    pub id: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Doc0 {
+    #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
+    pub c: i64,
+    pub id: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#
+        .to_string(),
+    );
+    let actual: (bool, String) = cli_generate_single(
+        r##"{"title":"Doc","type":"object","properties":{"d":{"type":"integer"}},"$defs":{"A":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"Doc":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"c":{"type":"integer"}},"required":["c"]}]}}}"##,
+        &[],
+    );
+    assert_eq!(expected, actual);
+}
+
 /// `--cgs-schema-defaults`: a struct whose properties have defaults implements `Default` with them.
 #[test]
 fn cli_generate_rust_schema_defaults_flag() {
@@ -1259,9 +1590,9 @@ fn cli_generate_rust_schema_defaults_flag() {
         "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     #[serde(skip_serializing_if = \"Option::is_none\")]
@@ -1292,12 +1623,14 @@ fn cli_generate_rust_string_enum_impls_off_flag() {
         r#"{"enum":["pea","sweet potato"]}"#,
         &["--cgs-string-enum-impls", "false"],
     );
-    let expected: (bool, String) = (true, "//! Generated by json-schema-rs. Do not edit manually.
+    let expected: (bool, String) = (
+        true,
+        "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Root {
     #[serde(rename = \"pea\")]
     Pea,
@@ -1305,7 +1638,9 @@ pub enum Root {
     SweetPotato,
 }
 
-".to_string());
+"
+        .to_string(),
+    );
     assert_eq!(expected, actual);
 }
 
@@ -1316,10 +1651,10 @@ fn cli_generate_rust_map_type_index_map_flag() {
     let expected: (bool, String) = (true, "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use indexmap::IndexMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = \"json_schema_rs::integer::deserialize\", skip_serializing_if = \"Option::is_none\")]
     pub labels: Option<IndexMap<String, i64>>,
@@ -1341,7 +1676,7 @@ fn cli_generate_rust_unique_items_hash_set_flag() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -1419,7 +1754,7 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -1444,7 +1779,7 @@ fn cli_generate_rust_unique_items_btree_set_closed_struct_items() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -1522,14 +1857,14 @@ mod unique_items {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
     pub x: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "unique_items::required")]
     #[json_schema(unique_items)]
@@ -1571,10 +1906,10 @@ fn cli_generate_rust_array_unique_items_true() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(unique_items)]
     pub tags: Vec<String>,
@@ -1597,10 +1932,10 @@ fn cli_generate_rust_array_min_items_max_items() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(min_items = 2, max_items = 5)]
     pub tags: Vec<String>,
@@ -1623,10 +1958,10 @@ fn cli_generate_rust_string_min_length_max_length() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[json_schema(min_length = 2, max_length = 50)]
     pub name: String,
@@ -1671,9 +2006,9 @@ fn cli_generate_rust_string_pattern() {
         concat!(
             "//! Generated by json-schema-rs. Do not edit manually.\n\n",
             "use serde::Serialize;\n",
-            "use json_schema_rs_macro::ToJsonSchema;\n",
+            "use json_schema_rs_macro::{Deserialize, ToJsonSchema};\n",
             "use std::collections::BTreeMap;\n\n",
-            "#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]\n",
+            "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]\n",
             "pub struct Root {\n",
             "    #[json_schema(pattern = \"^[a-z]+$\")]\n",
             "    pub name: String,\n",
@@ -2099,10 +2434,10 @@ fn cli_generate_rust_optional_string() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -2145,11 +2480,11 @@ fn cli_generate_rust_description() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 /// Root type
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     /// User name
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2171,10 +2506,10 @@ fn cli_generate_rust_nested_object() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
@@ -2184,7 +2519,7 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
@@ -2229,10 +2564,10 @@ fn cli_generate_rust_hyphenated_property_key() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "foo-bar", skip_serializing_if = "Option::is_none")]
     pub foo_bar: Option<String>,
@@ -2275,10 +2610,10 @@ fn cli_generate_rust_digit_led_and_punctuation_keys() {
     let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(rename = "!!", skip_serializing_if = "Option::is_none")]
     pub empty0: Option<String>,
@@ -2374,7 +2709,7 @@ fn cli_generate_rust_dedupe_self_validating_types_across_documents() {
     let expected: &str = r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToJsonSchema)]
@@ -2382,9 +2717,7 @@ use std::collections::BTreeMap;
 #[json_schema(min_length = 1)]
 pub struct Street(String);
 
-json_schema_rs::constrained_newtype!(string, Street, TYPE_VALIDATORS, 0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Address")]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2393,7 +2726,13 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Address, TYPE_VALIDATORS, 1);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    1 => Address,
+});
+
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => string Street(String),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -2504,10 +2843,10 @@ fn cli_generate_rust_model_name_source_property_key() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "FooBar")]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2516,7 +2855,7 @@ pub struct Address {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
@@ -2599,10 +2938,10 @@ fn cli_generate_rust_nullable_struct_root_emits_option_alias() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct RootInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -2644,26 +2983,24 @@ fn cli_generate_rust_nullable_union_branch_validates_its_inner_type() {
         true,
         r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct PVariant0 {
     pub a: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
-
-json_schema_rs::self_validating!(PVariant0, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
@@ -2673,14 +3010,12 @@ pub enum POneOf {
     String(String),
 }
 
-json_schema_rs::deserialize_union!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], |value| {
-    0 => <Option<PVariant0> as Deserialize>::deserialize(value).map(Self::Variant0),
-    _ => <String as Deserialize>::deserialize(value).map(Self::String),
+json_schema_rs::deserialize_validated!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [0, 2], nullable [0], {
+    0 => Variant0(Option<PVariant0>),
+    _ => String(String),
 });
 
-json_schema_rs::self_validating!(POneOf, TYPE_VALIDATORS, 1);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, deserialize_with = "deserialize_some", skip_serializing_if = "Option::is_none")]
     pub p: Option<POneOf>,
@@ -2688,7 +3023,11 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 3);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => PVariant0,
+    1 => POneOf,
+    3 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -2790,10 +3129,10 @@ fn cli_generate_rust_self_reference_root() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Node")]
 pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2822,10 +3161,10 @@ fn cli_generate_rust_self_reference_defs() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Tree {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<Tree>>,
@@ -2850,9 +3189,9 @@ fn cli_generate_rust_large_value_boxed() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Big {
     pub f0: serde_json::Value,
@@ -2866,7 +3205,7 @@ pub struct Big {
     pub f8: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Fits {
     pub f0: serde_json::Value,
@@ -2879,7 +3218,7 @@ pub struct Fits {
     pub f7: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub big: Box<Big>,
@@ -2903,10 +3242,10 @@ fn cli_generate_rust_mutual_recursion_defs() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Company {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ceo: Option<Box<Person>>,
@@ -2915,7 +3254,7 @@ pub struct Company {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Person {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub employer: Option<Company>,
@@ -2924,7 +3263,7 @@ pub struct Person {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub person: Person,
     #[serde(flatten)]
@@ -2946,16 +3285,16 @@ fn cli_generate_rust_anyof_ref_and_string_union() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Cat {
     pub meow: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Dog {
     #[serde(deserialize_with = "json_schema_rs::integer::deserialize")]
@@ -2972,7 +3311,7 @@ pub enum PetAnyOf {
 
 json_schema_rs::deserialize_untagged!(PetAnyOf { Cat(Cat), Dog(Dog), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub pets: Vec<PetAnyOf>,
     #[serde(flatten)]
@@ -2994,10 +3333,10 @@ fn cli_generate_rust_oneof_const_discriminated() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum CircleKind {
     #[serde(rename = "circle")]
     Circle,
@@ -3005,7 +3344,7 @@ pub enum CircleKind {
 
 json_schema_rs::string_enum!(CircleKind);
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Circle")]
 pub struct Circle {
     pub kind: CircleKind,
@@ -3014,7 +3353,7 @@ pub struct Circle {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum SquareKind {
     #[serde(rename = "square")]
     Square,
@@ -3022,7 +3361,7 @@ pub enum SquareKind {
 
 json_schema_rs::string_enum!(SquareKind);
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Square")]
 pub struct Square {
     pub kind: SquareKind,
@@ -3041,7 +3380,7 @@ pub enum ShapeOneOf {
 
 json_schema_rs::deserialize_untagged!(ShapeOneOf { Circle(Circle), Square(Square) });
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub shapes: Vec<ShapeOneOf>,
     #[serde(flatten)]
@@ -3063,10 +3402,10 @@ fn cli_generate_rust_nullable_anyof_option() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
@@ -3090,7 +3429,7 @@ fn cli_generate_rust_type_array_integer_number() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, ToJsonSchema)]
@@ -3102,7 +3441,7 @@ pub enum Amount {
 
 json_schema_rs::deserialize_untagged!(Amount { Integer(i64 = with(json_schema_rs::integer::deserialize)), Number(f64) });
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub amount: Amount,
     #[serde(flatten)]
@@ -3124,10 +3463,10 @@ fn cli_generate_rust_nullable_absent_vs_null() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub optional_nullable: json_schema_rs::Nullable<String>,
@@ -3152,8 +3491,8 @@ fn cli_generate_rust_non_string_enum() {
         true,
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToJsonSchema)]
@@ -3180,9 +3519,9 @@ impl Serialize for Level {
     }
 }
 
-impl<'de> Deserialize<'de> for Level {
+impl<'de> serde::Deserialize<'de> for Level {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
         if json_schema_rs::json_equal(&value, &serde_json::json!("high")) {
             return Ok(Self::High);
         }
@@ -3199,7 +3538,7 @@ impl<'de> Deserialize<'de> for Level {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(deserialize_with = "Option::deserialize")]
     #[json_schema(required)]
@@ -3225,9 +3564,9 @@ fn cli_generate_rust_unknown_properties_drop_omits_additional_field() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: String,
 }
@@ -3248,10 +3587,10 @@ fn cli_generate_rust_unknown_properties_capture_overrides_additional_properties_
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: String,
     #[serde(flatten)]
@@ -3307,11 +3646,11 @@ fn cli_generate_rust_uuid_property() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: Uuid,
     #[serde(flatten)]
@@ -3333,7 +3672,7 @@ fn cli_generate_rust_integer_reads_zero_fraction_numbers() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -3345,7 +3684,7 @@ pub enum Either {
 
 json_schema_rs::deserialize_untagged!(Either { Integer(i64 = with(json_schema_rs::integer::deserialize)), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub either: Option<Either>,
@@ -3374,7 +3713,7 @@ fn cli_generate_rust_draft4_integer_stays_lexical() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -3386,7 +3725,7 @@ pub enum Either {
 
 json_schema_rs::deserialize_untagged!(Either { Integer(i64), String(String) });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub either: Option<Either>,
@@ -3415,11 +3754,11 @@ fn cli_generate_rust_uuid_format_typed_by_default_in_annotation_dialect() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -3442,10 +3781,10 @@ fn cli_generate_rust_ip_formats_are_std_net_types() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v4: Option<std::net::Ipv4Addr>,
@@ -3471,10 +3810,10 @@ fn cli_generate_rust_chrono_formats_are_chrono_types() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<chrono::DateTime<chrono::FixedOffset>>,
@@ -3500,10 +3839,10 @@ fn cli_generate_rust_format_types_follow_dialect_keeps_annotated_uuid_string() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -3589,6 +3928,106 @@ fn cli_generate_rust_read_write_only_defaults_to_follow_required() {
     assert_eq!(expected, actual);
 }
 
+/// What `generate rust` with `flags` gives for a `Page` counted from 1 and nothing else: whether
+/// it succeeds, the static its types validate and change values through, and the error output.
+fn cli_page_static(flags: &[&str]) -> (bool, String, String) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schema: PathBuf = dir.path().join("page.json");
+    std::fs::write(
+        &schema,
+        r#"{"title":"Page","type":"object","properties":{"page":{"type":"integer","default":1}},"additionalProperties":false}"#,
+    )
+    .expect("write schema");
+    let out: PathBuf = dir.path().join("out");
+    let output = Command::new(jsonschemars_bin())
+        .args(["generate", "rust", "-o"])
+        .arg(&out)
+        .args(flags)
+        .arg(&schema)
+        .output()
+        .expect("run jsonschemars");
+    let generated: String = std::fs::read_to_string(out.join("page.rs")).unwrap_or_default();
+    let at: usize = generated.find("static ").unwrap_or(generated.len());
+    (
+        output.status.success(),
+        generated[at..].to_string(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_generate_rust_change_flags_make_the_static_change_values() {
+    let documents = |json: &str| -> String {
+        format!(
+            "static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+    None,
+    &[
+        json_schema_rs::EmbeddedDocument {{
+            uri: \"file:///page.json\",
+            json: r#\"{json}\"#,
+            kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+        }},
+    ],
+    &[
+        &[\"#\"],
+    ],
+)"
+        )
+    };
+    let plain: String = documents(
+        r#"{"additionalProperties":false,"properties":{"page":{"type":"integer"}},"type":"object"}"#,
+    );
+    let with_default: String = documents(
+        r#"{"additionalProperties":false,"properties":{"page":{"default":1,"type":"integer"}},"type":"object"}"#,
+    );
+    let changing = |arguments: &str| -> String { format!("\n.changing({arguments});\n\n") };
+    let expected: Vec<(bool, String, String)> = [
+        format!("{plain};\n\n"),
+        plain.clone() + &changing("Some(json_schema_rs::CoerceTypes::Scalars), None, false"),
+        plain + &changing("None, Some(json_schema_rs::RemoveAdditional::Disallowed), false"),
+        with_default + &changing(
+            "Some(json_schema_rs::CoerceTypes::Arrays), Some(json_schema_rs::RemoveAdditional::Undeclared), true",
+        ),
+    ]
+    .into_iter()
+    .map(|text| (true, text, String::new()))
+    .collect();
+    let actual: Vec<(bool, String, String)> = [
+        &[][..],
+        &["--cgs-coerce-types", "scalars"],
+        &["--cgs-remove-additional", "disallowed"],
+        &[
+            "--cgs-coerce-types",
+            "arrays",
+            "--cgs-remove-additional",
+            "undeclared",
+            "--cgs-apply-defaults",
+        ],
+    ]
+    .into_iter()
+    .map(cli_page_static)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_change_flags_without_self_validation_are_reported() {
+    let expected: (bool, String, String) = (
+        false,
+        String::new(),
+        "error[JSRS03045] change-without-validation: the settings cannot be applied: `coerce_types` changes a value before validating it, so it needs `self_validating`\nerror[JSRS03045] change-without-validation: the settings cannot be applied: `apply_defaults` changes a value before validating it, so it needs `self_validating`\nFor more information about JSRS03045, see https://jsonschemars.com/diagnostics/jsrs03045-change-without-validation\n"
+            .to_string(),
+    );
+    let actual: (bool, String, String) = cli_page_static(&[
+        "--cgs-self-validating",
+        "false",
+        "--cgs-coerce-types",
+        "scalars",
+        "--cgs-apply-defaults",
+    ]);
+    assert_eq!(expected, actual);
+}
+
 #[cfg(feature = "uuid")]
 #[test]
 fn cli_generate_rust_format_types_follow_dialect_types_asserted_uuid() {
@@ -3607,11 +4046,11 @@ fn cli_generate_rust_format_types_follow_dialect_types_asserted_uuid() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -3634,9 +4073,9 @@ fn cli_generate_rust_additional_properties_false() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub id: String,
@@ -3657,10 +4096,10 @@ fn cli_generate_rust_additional_properties_schema() {
         r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     pub id: String,
     #[serde(flatten)]
@@ -3700,19 +4139,19 @@ fn cli_generate_rust_then_only_property_accepts_any_value() {
         true,
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -3752,7 +4191,7 @@ fn cli_generate_rust_then_else_shared_property_with_validating_types() {
         r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
@@ -3764,7 +4203,7 @@ pub enum VAnyOf {
 
 json_schema_rs::deserialize_untagged!(VAnyOf { Integer0(i64 = with(json_schema_rs::integer::deserialize)), Integer1(i64 = with(json_schema_rs::integer::deserialize)) });
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -3774,7 +4213,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -3818,8 +4259,12 @@ fn cli_generate_rust_root_array_with_validating_types_is_newtype() {
         true,
         r##"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use json_schema_rs_macro::ToJsonSchema;
+
+json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -3835,11 +4280,9 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(transparent)]
 pub struct Root(pub Vec<String>);
-
-json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 "##
         .to_string(),
@@ -3874,10 +4317,10 @@ fn cli_generate_rust_pattern_properties_lift_additional_properties_false() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
@@ -3900,10 +4343,10 @@ fn cli_generate_rust_pattern_properties_type_unnamed_keys() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -3995,10 +4438,10 @@ fn cli_generate_rust_deprecated_property_emits_deprecated_attr() {
     let expected = r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Root {
     #[deprecated]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5098,9 +5541,9 @@ pub type Root = serde_json::Value;
         "//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Root {
 }
 
@@ -5276,12 +5719,12 @@ pub use super::shared::Customer;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Customer;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     pub customer: Customer,
@@ -5297,10 +5740,10 @@ pub struct Order {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Customer")]
 pub struct Customer {
     pub name: String,
@@ -5333,12 +5776,12 @@ fn cli_generate_rust_sibling_file_fragment_ref_resolves_into_defs() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Thing;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Catalog")]
 pub struct Catalog {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5359,12 +5802,12 @@ pub struct Catalog {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 pub use super::shared::Thing;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     pub item: Thing,
@@ -5380,10 +5823,10 @@ pub struct Order {
                 r"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Thing {
     pub sku: String,
     #[serde(flatten)]
@@ -5428,10 +5871,10 @@ pub use super::shared::Parent;
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Tree")]
 pub struct Tree {
     pub name: String,
@@ -5441,7 +5884,7 @@ pub struct Tree {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Parent")]
 pub struct Parent {
     pub label: String,
@@ -5488,10 +5931,10 @@ fn cli_generate_rust_sibling_file_not_an_input_is_read_from_the_file_root() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Customer")]
 pub struct Customer {
     pub name: String,
@@ -5499,7 +5942,7 @@ pub struct Customer {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     pub customer: Customer,
@@ -5628,10 +6071,10 @@ fn cli_generate_rust_allow_remote_refs_retrieves_http_document() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Customer")]
 pub struct Customer {
     pub name: String,
@@ -5639,7 +6082,7 @@ pub struct Customer {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     pub customer: Customer,
@@ -5764,7 +6207,9 @@ use json_schema_rs_macro::ToJsonSchema;
 #[serde(transparent)]
 pub struct Root(std::net::Ipv4Addr);
 
-json_schema_rs::constrained_newtype!(parsed, Root, std::net::Ipv4Addr, TYPE_VALIDATORS, 0);
+json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+    0 => parsed Root(std::net::Ipv4Addr),
+});
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -6504,35 +6949,40 @@ fn cli_bundle_rejects_both_schema_forms() {
 
 // --- dereference ---
 
-/// A 3.1 document read as draft 7, where `$defs` is not a keyword, whose two operations share a
-/// response, beside a component that is not a schema.
-const SHARED_RESPONSE_DRAFT_7: &str = r##"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Bad":null},"responses":{"R":{"content":{"a/b":{"schema":{"type":"string"}}}}}},"paths":{"/a":{"get":{"operationId":"a","responses":{"200":{"$ref":"#/components/responses/R"}}}},"/b":{"get":{"operationId":"b","responses":{"200":{"$ref":"#/components/responses/R"}}}}}}"##;
+/// A 3.1 document in a dialect of its own, whose two operations share a response, beside a
+/// component that is not a schema. Read as draft 7, its definitions are not checked.
+const SHARED_RESPONSE_OWN_DIALECT: &str = r##"{"openapi":"3.1.0","jsonSchemaDialect":"https://example.com/dialect","components":{"schemas":{"Bad":null},"responses":{"R":{"content":{"a/b":{"schema":{"type":"string"}}}}}},"paths":{"/a":{"get":{"operationId":"a","responses":{"200":{"$ref":"#/components/responses/R"}}}},"/b":{"get":{"operationId":"b","responses":{"200":{"$ref":"#/components/responses/R"}}}}}}"##;
 
 #[test]
 fn cli_transforms_keep_each_use_of_a_shared_response_beside_a_non_schema() {
     let (_dir, path): (tempfile::TempDir, PathBuf) =
-        cross_file_dir(&[("api.json", SHARED_RESPONSE_DRAFT_7)]);
-    let args: [&str; 5] = [
+        cross_file_dir(&[("api.json", SHARED_RESPONSE_OWN_DIALECT)]);
+    let args: [&str; 7] = [
         "api.json",
         "--jss-input-format",
         "openapi",
         "--jss-openapi-operation-schemas",
         "included",
+        "--jss-default-spec-version",
+        "draft-07",
     ];
     let written: serde_json::Value = serde_json::json!({
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "$defs": {"AResponse200": {"type": "string"}, "BResponse200": {"type": "string"}, "Bad": null},
+        "$schema": "https://example.com/dialect",
+        "definitions": {"AResponse200": {"type": "string"}, "BResponse200": {"type": "string"}, "Bad": null},
     });
-    let expected: [(i32, serde_json::Value, String); 3] =
-        std::array::from_fn(|_| (0, written.clone(), String::new()));
-    let actual: [(i32, serde_json::Value, String); 3] = [
+    // Every reference is written out, so `dereference` keeps no definitions.
+    let dereferenced: serde_json::Value =
+        serde_json::json!({"$schema": "https://example.com/dialect"});
+    let expected: [(i32, serde_json::Value); 3] =
+        [(0, written.clone()), (0, written), (0, dereferenced)];
+    let actual: [(i32, serde_json::Value); 3] = [
         cli_bundle_from(&path, &args),
         cli_canonicalize_from(&path, &args),
         cli_dereference_from(&path, &args),
     ]
-    .map(|(code, stdout, stderr)| {
+    .map(|(code, stdout, _warning)| {
         let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
-        (code, printed, stderr)
+        (code, printed)
     });
     assert_eq!(expected, actual);
 }
@@ -7565,10 +8015,10 @@ fn cli_generate_rust_derives_attrs_and_patch_customize_the_types() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema, Hash)]
 #[must_use]
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
@@ -7576,7 +8026,7 @@ pub struct Vegetable {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema, schemars::JsonSchema)]
 #[must_use]
 #[json_schema(title = "Basket")]
 pub struct Basket {
@@ -7614,16 +8064,16 @@ fn cli_generate_rust_deny_unknown_fields_attr_is_left_off_structs() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Veg {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Basket")]
 pub struct Basket {
     pub veg: Veg,
@@ -7687,17 +8137,17 @@ fn cli_generate_rust_rename_attr_is_kept() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename = "Crate")]
 #[serde(deny_unknown_fields)]
 pub struct Veg {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename = "Crate")]
 #[json_schema(title = "Basket")]
 pub struct Basket {
@@ -7770,14 +8220,14 @@ fn cli_generate_rust_convert_and_replace_use_the_users_types() {
                 r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 mod converted_schemas {
     json_schema_rs::schema_marker!(Decimal, r#"{"format":"decimal","type":"string"}"#);
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     #[json_schema(with = "converted_schemas::Decimal")]
@@ -7837,10 +8287,10 @@ fn cli_generate_rust_crate_uses_the_listed_crates_types() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7886,10 +8336,10 @@ fn cli_generate_rust_unknown_crates_allow_uses_every_crates_types() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7957,10 +8407,10 @@ fn cli_generate_rust_typify_crate_migration_example_works_as_written() {
                 r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Order")]
 pub struct Order {
     pub item: ::my_types::Item,
@@ -8016,9 +8466,9 @@ fn cli_generate_rust_root_name_flag() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -8044,9 +8494,9 @@ fn cli_generate_rust_visibility_crate_flag() {
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Veg {
@@ -8078,9 +8528,9 @@ fn cli_generate_rust_header_flag() {
 //! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use json_schema_rs_macro::ToJsonSchema;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(title = "Veg")]
 #[serde(deny_unknown_fields)]
 pub struct Veg {
@@ -8190,10 +8640,10 @@ fn cli_generate_rust_crate_path_flags() {
         r##"//! Generated by json-schema-rs. Do not edit manually.
 
 use serde::Serialize;
-use crate::facade::jsr_macro::ToJsonSchema;
+use crate::facade::jsr_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, crate::facade::jsr_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 #[json_schema(crate = "crate::facade::jsr")]
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8202,7 +8652,9 @@ pub struct Root {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-crate::facade::jsr::self_validating!(Root, TYPE_VALIDATORS, 0);
+crate::facade::jsr::self_validating_types!(TYPE_VALIDATORS {
+    0 => Root,
+});
 
 static TYPE_VALIDATORS: crate::facade::jsr::TypeValidators<'static> = crate::facade::jsr::TypeValidators::new(
     None,
@@ -9833,19 +10285,19 @@ fn cli_generate_openapi_30_nullable_root_properties_and_components() {
         true,
         r#"//! Generated by json-schema-rs. Do not edit manually.
 
-use serde::{Deserialize, Serialize};
-use json_schema_rs_macro::ToJsonSchema;
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
 use std::collections::BTreeMap;
 
 fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 pub enum Color {
     #[serde(rename = "red")]
     Red,
@@ -9853,7 +10305,7 @@ pub enum Color {
 
 json_schema_rs::string_enum!(Color);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Cat,
@@ -9862,7 +10314,7 @@ pub enum Kind {
 
 json_schema_rs::string_enum!(Kind);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Loose {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -9870,7 +10322,7 @@ pub struct Loose {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -9878,7 +10330,7 @@ pub struct Owner {
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
 pub struct Pet {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
     pub age: json_schema_rs::Nullable<i64>,
@@ -10063,6 +10515,69 @@ fn cli_validate_openapi_nullable_ref_allows_null_with_the_flag() {
     );
     let expected: (i32, String) = (0, String::new());
     assert_eq!(expected, actual);
+}
+
+/// A 3.0 document whose `Pet.name` is `nullable` beside a `$ref` to a component that is `nullable`
+/// itself, but whose `allOf` rejects `null`.
+const NULLABLE_REF_TO_ALL_OF_30: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Name":{"type":"string","nullable":true,"allOf":[{"type":"string"}]},"Pet":{"type":"object","properties":{"name":{"$ref":"#/components/schemas/Name","nullable":true}},"required":["name"]}}}}"##;
+
+#[test]
+fn cli_validate_openapi_nullable_ref_allows_null_where_the_component_does_not() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        NULLABLE_REF_TO_ALL_OF_30,
+        r#"{"name":null}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+            "--jss-openapi-nullable-ref",
+            "allows-null",
+        ],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+/// A 3.0 document whose `Pet.home` and `Pet.work` are `nullable` beside a `$ref` to `Address`, which
+/// allows `null` itself and whose `allOf` holds a `$ref` to [`NULLABLE_BASE_30`].
+const NULLABLE_REF_ACROSS_FILES_30: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Address":{"type":"object","nullable":true,"allOf":[{"$ref":"common.json#/components/schemas/Base"},{"properties":{"zip":{"type":"string"}}}]},"Pet":{"type":"object","required":["home"],"properties":{"home":{"$ref":"#/components/schemas/Address","nullable":true},"work":{"$ref":"#/components/schemas/Address","nullable":true}}}}}}"##;
+
+/// The `common.json` that [`NULLABLE_REF_ACROSS_FILES_30`] refers to.
+const NULLABLE_BASE_30: &str = r#"{"openapi":"3.0.3","components":{"schemas":{"Base":{"type":"object","nullable":true,"properties":{"id":{"type":"string"}}}}}}"#;
+
+#[test]
+fn cli_generate_openapi_nullable_ref_to_a_nullable_component_across_files_is_one_option() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("api.json", NULLABLE_REF_ACROSS_FILES_30),
+        ("common.json", NULLABLE_BASE_30),
+    ]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) = cli_generate_from(
+        &path,
+        &["api.json"],
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-nullable-ref",
+            "allows-null",
+        ],
+    );
+    let rust: String = files.get("api.rs").cloned().unwrap_or_default();
+    let fields: Vec<&str> = rust
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("pub home:") || line.starts_with("pub work:"))
+        .collect();
+    let expected: (bool, Vec<&str>, &str) = (
+        true,
+        vec![
+            "pub home: Option<Address>,",
+            "pub work: json_schema_rs::Nullable<Address>,",
+        ],
+        "",
+    );
+    let actual: (bool, Vec<&str>, &str) = (success, fields, &stderr);
+    assert_eq!(expected, actual, "{rust}");
 }
 
 #[test]
@@ -10785,16 +11300,52 @@ fn cli_generate_json_schema_writes_output_file() {
 /// Every `--rcgs-*` setting reaches the generator: the output equals the library's with the
 /// same settings.
 #[test]
+#[expect(clippy::too_many_lines, reason = "one case per setting")]
 fn cli_generate_json_schema_settings_match_the_library() {
     use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
     use json_schema_rs::{
-        FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings, RustSource,
-        TargetDialect, rust_to_json_schema,
+        AdditionalProperties, Contract, FromRustOptions, MetaSchema, NumberFormats,
+        ReverseCodeGenSettings, RustSource, TargetDialect, ValidationAttributes,
+        rust_to_json_schema,
     };
     let root: PathBuf = repo_root();
     let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
         .expect("reads the example");
-    let cases: [(&[&str], ReverseCodeGenSettings); 5] = [
+    let text: String = format!(
+        "{text}\n#[derive(ToJsonSchema)]\n#[serde(untagged)]\nenum Either {{ Number(u8), Text(String) }}\n\
+         #[derive(ToJsonSchema)]\nstruct Event {{ #[serde(default)] #[garde(range(min = 1))] id: u8 }}\n"
+    );
+    let cases: [(&[&str], ReverseCodeGenSettings); 10] = [
+        (
+            &["--root", "Event", "--rcgs-validation-attributes", "read"],
+            ReverseCodeGenSettings::builder()
+                .validation_attributes(ValidationAttributes::Read)
+                .build(),
+        ),
+        (
+            &["--root", "Event", "--rcgs-contract", "serialize"],
+            ReverseCodeGenSettings::builder()
+                .contract(Contract::Serialize)
+                .build(),
+        ),
+        (
+            &["--root", "Event", "--rcgs-contract", "deserialize"],
+            ReverseCodeGenSettings::builder()
+                .contract(Contract::Deserialize)
+                .build(),
+        ),
+        (
+            &["--rcgs-additional-properties", "deny"],
+            ReverseCodeGenSettings::builder()
+                .additional_properties(AdditionalProperties::Deny)
+                .build(),
+        ),
+        (
+            &["--root", "Either", "--rcgs-untagged-enum-variant-titles"],
+            ReverseCodeGenSettings::builder()
+                .untagged_enum_variant_titles(true)
+                .build(),
+        ),
         (
             &["--rcgs-inline-subschemas"],
             ReverseCodeGenSettings::builder()
@@ -10855,7 +11406,7 @@ fn cli_generate_json_schema_settings_match_the_library() {
     ];
     for (args, settings) in cases {
         let options: FromRustOptions<'_> = FromRustOptions {
-            root: None,
+            root: args.strip_prefix(&["--root"]).map(|rest: &[&str]| rest[0]),
             settings,
         };
         let generated = rust_to_json_schema(&RustSource::new(&text), &options)
@@ -11517,6 +12068,42 @@ fn cli_validate_lenient_booleans_flag_reads_false_as_a_schema() {
     assert_eq!(expected, actual);
 }
 
+const DRAFT_3_ALL_OF: &str =
+    r#"{"$schema":"http://json-schema.org/draft-03/schema#","allOf":[{"type":"string"}]}"#;
+
+#[test]
+fn cli_validate_ignores_a_draft_4_keyword_in_draft_3() {
+    let (_, actual): (String, (i32, String)) = run_cli_validate(DRAFT_3_ALL_OF, "5", &[]);
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_lenient_draft3_keywords_flag_applies_a_draft_4_keyword() {
+    let (_, actual): (String, (i32, String)) =
+        run_cli_validate(DRAFT_3_ALL_OF, "5", &["--jss-lenient-draft3-keywords"]);
+    let expected: (i32, String) = (
+        1,
+        "error[JSRS04001] type: root: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_lenient_draft3_keywords_flag_accepts_a_draft_4_keyword() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("schema.json"), DRAFT_3_ALL_OF).expect("write schema");
+    let expected: Vec<i32> = vec![1, 0];
+    let actual: Vec<i32> = [
+        ["schema.json"].as_slice(),
+        ["--jss-lenient-draft3-keywords", "schema.json"].as_slice(),
+    ]
+    .into_iter()
+    .map(|args| cli_lint_from(dir.path(), args, "").0)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_lint_findings_are_the_same_with_each_lenient_flag() {
     // Lint reads references leniently and refuses no value, so it accepts both flags and finds the
@@ -11944,5 +12531,92 @@ fn cli_lint_help_says_that_referenced_documents_are_not_loaded() {
     let actual: bool = String::from_utf8(output.stdout)
         .expect("utf8 stdout")
         .contains("one that a `$ref` names is not loaded");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_component_with_a_wrong_value_is_refused_in_an_older_dialect() {
+    let (_dir, work_dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "api.json",
+            r#"{"openapi":"3.1.0","jsonSchemaDialect":"http://json-schema.org/draft-07/schema#","components":{"schemas":{"Pet":{"minLength":-1}}}}"#,
+        ),
+        ("p.json", "1"),
+    ]);
+    let refused: &str = "error[JSRS01003] invalid-keyword-value: api.json: invalid \"minLength\" value -1 at /components/schemas/Pet: expected a non-negative integer";
+    let expected: Vec<(&str, i32, String)> = vec![
+        ("validate -s api.json -p p.json", 2, refused.to_string()),
+        ("generate rust -o out api.json", 1, refused.to_string()),
+        ("bundle api.json", 2, refused.to_string()),
+    ];
+    let actual: Vec<(&str, i32, String)> = expected
+        .iter()
+        .map(|&(args, _, _)| {
+            let (code, line): (i32, String) =
+                first_error(&work_dir, &format!("{args} --jss-input-format openapi"));
+            (args, code, line)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Draft 6 has no `extends`, so its value there is not checked by draft 3's rules.
+#[test]
+fn cli_generates_from_a_resource_of_another_draft_below_pattern_properties() {
+    let (_dir, work_dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[(
+        "s.json",
+        r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","patternProperties":{"q":{"properties":{"z":{"$schema":"http://json-schema.org/draft-06/schema#","id":"http://example.com/a","extends":5}}}}}"#,
+    )]);
+    let expected: (i32, String) = (0, String::new());
+    let actual: (i32, String) = first_error(&work_dir, "generate rust -o out s.json");
+    assert_eq!(expected, actual);
+}
+
+/// Runs `jsonschemars <args>` from `work_dir`: its exit code and the first line it writes to
+/// stderr, without the folder `generate` names files in.
+fn first_error(work_dir: &Path, args: &str) -> (i32, String) {
+    let output: std::process::Output = Command::new(jsonschemars_bin())
+        .current_dir(work_dir)
+        .args(args.split(' '))
+        .output()
+        .expect("run jsonschemars");
+    let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
+    (
+        output.status.code().expect("exit code"),
+        stderr
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .replace(&format!("{}/", work_dir.display()), ""),
+    )
+}
+
+/// Every command that loads a schema refuses one with the same diagnostic; `lint` reads the
+/// document as written and refuses no keyword's value, in any draft.
+#[test]
+fn cli_draft3_keyword_with_a_wrong_value_is_refused_by_every_command_that_loads_it() {
+    let (_dir, work_dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","divisibleBy":-1}"#,
+        ),
+        ("p.json", "1"),
+    ]);
+    let refused: &str = "error[JSRS01003] invalid-keyword-value: s.json: invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0";
+    let expected: Vec<(&str, i32, String)> = vec![
+        ("validate -s s.json -p p.json", 2, refused.to_string()),
+        ("generate rust -o out s.json", 1, refused.to_string()),
+        ("canonicalize s.json", 2, refused.to_string()),
+        ("bundle s.json", 2, refused.to_string()),
+        ("dereference s.json", 2, refused.to_string()),
+        ("lint s.json", 0, String::new()),
+    ];
+    let actual: Vec<(&str, i32, String)> = expected
+        .iter()
+        .map(|&(args, _, _)| {
+            let (code, line): (i32, String) = first_error(&work_dir, args);
+            (args, code, line)
+        })
+        .collect();
     assert_eq!(expected, actual);
 }

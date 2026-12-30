@@ -141,11 +141,19 @@ name = "from_rust"
 required-features = ["from-rust"]
 
 [[test]]
+name = "from_rust_additional_properties"
+required-features = ["from-rust"]
+
+[[test]]
 name = "from_rust_limits"
 required-features = ["from-rust"]
 
 [[test]]
 name = "from_rust_parity"
+required-features = ["from-rust"]
+
+[[test]]
+name = "from_rust_validation_attributes"
 required-features = ["from-rust"]
 
 [[test]]

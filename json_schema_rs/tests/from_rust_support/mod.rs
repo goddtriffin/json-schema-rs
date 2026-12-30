@@ -4,12 +4,14 @@ use json_schema_rs::reverse_code_gen::from_rust::{
     FromRust, FromRustOptions, RustSource, rust_to_json_schema,
 };
 use json_schema_rs::{
-    GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
-    SchemaGenerator, TargetDialect, ToJsonSchema,
+    AdditionalProperties, Contract, GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError,
+    ReverseCodeGenSettings, SchemaGenerator, TargetDialect, ToJsonSchema, ValidationAttributes,
 };
 use serde_json::{Value, json};
 
-/// Every dialect, each with and without `inline_subschemas`.
+/// Every dialect, each with and without `inline_subschemas`, the latter with
+/// `untagged_enum_variant_titles`, and once more with `additional_properties` and
+/// `validation_attributes`; all of it in both contracts.
 pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
     let dialects: [TargetDialect; 7] = [
         TargetDialect::Draft202012,
@@ -20,14 +22,28 @@ pub fn every_setting() -> Vec<ReverseCodeGenSettings> {
         TargetDialect::OpenApi31,
         TargetDialect::OpenApi30,
     ];
-    dialects
+    let contracts: [Option<Contract>; 2] = [None, Some(Contract::Serialize)];
+    contracts
         .into_iter()
-        .flat_map(|dialect: TargetDialect| {
-            [false, true].map(|inline_subschemas: bool| ReverseCodeGenSettings {
-                dialect: Some(dialect),
-                inline_subschemas,
-                ..Default::default()
-            })
+        .flat_map(|contract: Option<Contract>| dialects.map(|dialect| (contract, dialect)))
+        .flat_map(|(contract, dialect)| {
+            [
+                (false, None),
+                (true, None),
+                (false, Some(AdditionalProperties::Deny)),
+            ]
+            .map(
+                |(inline_subschemas, additional_properties)| ReverseCodeGenSettings {
+                    dialect: Some(dialect),
+                    contract,
+                    inline_subschemas,
+                    untagged_enum_variant_titles: !inline_subschemas,
+                    additional_properties,
+                    validation_attributes: additional_properties
+                        .map(|_: AdditionalProperties| ValidationAttributes::Read),
+                    ..Default::default()
+                },
+            )
         })
         .collect()
 }

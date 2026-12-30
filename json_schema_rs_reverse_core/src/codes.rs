@@ -67,6 +67,7 @@ codes! {
     INTERNALLY_TAGGED_TUPLE: "JSRS05039", "internally-tagged-tuple";
     /// The macro crate and the library are different releases.
     MACRO_VERSION_MISMATCH: "JSRS05040", "macro-version-mismatch";
+    INVALID_REPR: "JSRS05041", "invalid-repr";
 }
 
 impl Code {

@@ -68,13 +68,13 @@ pub enum Category {
     /// variants.
     TypeDefinitions,
     /// Serde implementations: `impl Serialize` / `impl Deserialize` blocks,
-    /// `deserialize_untagged!`, `deserialize_union!`, and serde helper functions.
+    /// `deserialize_untagged!`, `deserialize_validated!`, and serde helper functions.
     SerdeImpls,
-    /// Validation implementations: `impl TryFrom<serde_json::Value>`, `self_validating!` and
-    /// `constrained_newtype!`.
+    /// Validation implementations: `impl TryFrom<serde_json::Value>`, `self_validating_types!`
+    /// and `constrained_newtypes!` (each also in its form for one type).
     ValidationImpls,
     /// Inherent `impl Type { … }` blocks: default accessors (and `validate()`, before
-    /// `self_validating!`).
+    /// `self_validating_types!`).
     InherentImpls,
     /// The schema embedded for self-validation (the `TYPE_VALIDATORS` static).
     EmbeddedSchema,
@@ -338,12 +338,13 @@ fn classify_item(line: &str) -> (Category, Option<TypeKind>) {
         } else {
             Category::InherentImpls
         }
-    } else if line.starts_with("json_schema_rs::constrained_newtype!")
-        || line.starts_with("json_schema_rs::self_validating!")
+    } else if line.starts_with("json_schema_rs::constrained_newtype")
+        || line.starts_with("json_schema_rs::self_validating")
     {
         Category::ValidationImpls
     } else if line.starts_with("json_schema_rs::deserialize_untagged!")
         || line.starts_with("json_schema_rs::deserialize_union!")
+        || line.starts_with("json_schema_rs::deserialize_validated!")
         || line.starts_with("fn deserialize")
         || line.starts_with("fn serialize")
     {
@@ -814,10 +815,28 @@ mod tests {
     }
 
     #[test]
+    fn measure_source_classifies_deserialize_validated_as_serde_impls() {
+        let source: &str = "json_schema_rs::deserialize_validated!(U, V, OneOf, Some(0), [1], {\n    _ => A(A),\n});\n";
+        let mut expected: CodeSize = size(&[(SizeMetric::Lines, 3), (SizeMetric::Bytes, 87)]);
+        expected.extend(lines_in(Category::SerdeImpls, 3, 87));
+        let actual: CodeSize = measured(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn measure_source_classifies_self_validating_as_validation_impls() {
         let source: &str = "json_schema_rs::self_validating!(A, V, 0);\n";
         let mut expected: CodeSize = size(&[(SizeMetric::Lines, 1), (SizeMetric::Bytes, 43)]);
         expected.extend(lines_in(Category::ValidationImpls, 1, 43));
+        let actual: CodeSize = measured(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn measure_source_classifies_validation_lists_as_validation_impls() {
+        let source: &str = "json_schema_rs::self_validating_types!(V {\n    0 => A,\n});\njson_schema_rs::constrained_newtypes!(V {\n    1 => string N(String),\n});\n";
+        let mut expected: CodeSize = size(&[(SizeMetric::Lines, 6), (SizeMetric::Bytes, 132)]);
+        expected.extend(lines_in(Category::ValidationImpls, 6, 132));
         let actual: CodeSize = measured(source);
         assert_eq!(expected, actual);
     }

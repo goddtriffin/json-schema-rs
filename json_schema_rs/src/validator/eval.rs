@@ -40,7 +40,7 @@ use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -281,44 +281,74 @@ impl MemberPositions {
 /// deserialization of generated types reads each union's variant without evaluating it again.
 /// An entry is the union's own verdict, true wherever the union was evaluated.
 #[derive(Debug, Default)]
-pub(crate) struct UnionChoices(Vec<((usize, usize), u32)>);
+pub(crate) struct UnionChoices {
+    entries: Vec<((usize, usize), UnionChoice)>,
+    /// The dynamic scopes the choices were made in, when the schema tracks them.
+    scopes: Option<Box<ChoiceScopes>>,
+}
+
+/// The branch a union chose, and where it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct UnionChoice {
+    pub(crate) branch: u32,
+    /// The number of the dynamic scope ([`UnionChoices::scope`]).
+    scope: u32,
+}
+
+/// Every distinct dynamic scope of a [`UnionChoices`], as its anchor-declaring resources.
+#[derive(Debug, Default)]
+struct ChoiceScopes {
+    numbers: HashMap<Box<[Scope]>, u32>,
+    /// The scope being looked up, kept for its allocation.
+    current: Vec<Scope>,
+}
 
 impl UnionChoices {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
+    }
+
+    /// The anchor-declaring resources, outermost first, of the dynamic scope `choice` was made in.
+    pub(crate) fn scope(&self, choice: UnionChoice) -> Vec<Scope> {
+        self.scopes
+            .iter()
+            .flat_map(|scopes| &scopes.numbers)
+            .find(|(_, number)| **number == choice.scope)
+            .map_or_else(Vec::new, |(scope, _)| scope.to_vec())
     }
 
     /// Sorts the entries by key for [`UnionChoices::get`], keeping one entry per key whose
-    /// entries all agree. A union that chose different branches at the same value was evaluated
-    /// again inside itself, through an in-place loop the loop guard cut: which branch it takes
-    /// depends on how deep it sits, which the key cannot tell, so it keeps none and its generated
-    /// type takes the buffered path (see `generated`, *In-place loops*).
-    fn finish(&mut self) {
-        self.0.sort_unstable();
+    /// entries all chose the same branch: the one of the lowest scope number. A union that chose
+    /// different branches at the same value was evaluated again inside itself, through an in-place
+    /// loop the loop guard cut (see `generated`, *In-place loops*), or in two dynamic scopes: which
+    /// branch it takes depends on where it was reached from, which the key cannot tell, so it keeps
+    /// none and its generated type takes the buffered path.
+    pub(crate) fn finish(&mut self) {
+        self.entries.sort_unstable();
         let mut kept: usize = 0;
         let mut at: usize = 0;
-        while at < self.0.len() {
-            let (key, branch): ((usize, usize), u32) = self.0[at];
+        while at < self.entries.len() {
+            let (key, choice): ((usize, usize), UnionChoice) = self.entries[at];
             let mut agree: bool = true;
             at += 1;
-            while at < self.0.len() && self.0[at].0 == key {
-                agree &= self.0[at].1 == branch;
+            while at < self.entries.len() && self.entries[at].0 == key {
+                agree &= self.entries[at].1.branch == choice.branch;
                 at += 1;
             }
             if agree {
-                self.0[kept] = (key, branch);
+                self.entries[kept] = (key, choice);
                 kept += 1;
             }
         }
-        self.0.truncate(kept);
+        self.entries.truncate(kept);
     }
 
-    /// The branch recorded for `key`.
-    pub(crate) fn get(&self, key: (usize, usize)) -> Option<u32> {
-        self.0
+    /// The choice recorded for `key`.
+    pub(crate) fn get(&self, key: (usize, usize)) -> Option<UnionChoice> {
+        self.entries
             .binary_search_by_key(&key, |(key, _)| *key)
             .ok()
-            .map(|at| self.0[at].1)
+            .map(|at| self.entries[at].1)
     }
 }
 
@@ -351,8 +381,8 @@ struct Context {
     /// The trace mode's record, made on its first unit (`None` in the other modes, so their
     /// contexts stay a pointer larger than without the trace).
     trace: Option<Box<TraceRecord>>,
-    /// The most errors the limited mode collects.
-    limit: usize,
+    /// The most errors the limited mode collects (`u32` keeps the context small).
+    limit: u32,
     /// Whether the limited mode holds its limit: every evaluation then fails at once and no
     /// further error is built.
     stopped: bool,
@@ -385,6 +415,11 @@ impl Context {
         self.trace.get_or_insert_default()
     }
 
+    /// Whether the error list holds as many errors as the limited mode collects.
+    fn at_limit(&self) -> bool {
+        self.errors.len() >= self.limit as usize
+    }
+
     /// Records `error`: in the trace under the subschema being evaluated in the verbose trace,
     /// in the error list otherwise.
     fn record<M: Mode>(&mut self, error: ValidationError) {
@@ -392,7 +427,7 @@ impl Context {
             self.trace().push(TraceKind::Error(error));
         } else {
             self.errors.push(error);
-            if M::LIMITED && self.errors.len() >= self.limit {
+            if M::LIMITED && self.at_limit() {
                 self.stopped = true;
             }
         }
@@ -922,14 +957,16 @@ impl CompiledSchema {
     /// The result of an evaluation in collect mode: the depth guard's error alone when it fired.
     #[inline]
     fn collected(valid: bool, cx: Context) -> ValidationResult {
-        if let Some(error) = cx.guard {
-            return Err(vec![error]);
+        if valid && cx.guard.is_none() && cx.errors.is_empty() {
+            return Ok(());
         }
-        if valid && cx.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(cx.errors)
-        }
+        Err(Self::refused(cx))
+    }
+
+    /// The errors of a refused value.
+    #[cold]
+    fn refused(cx: Context) -> Vec<ValidationError> {
+        cx.guard.map_or(cx.errors, |error| vec![error])
     }
 
     /// Evaluates `instance` in the verbose trace: its verdict, the trace with every error and
@@ -1032,7 +1069,7 @@ impl CompiledSchema {
     /// [`CompiledSchema::validate`] ending at the `limit`-th error.
     fn validate_limited<I: Instance>(&self, instance: &I, limit: usize) -> ValidationResult {
         let mut cx: Context = Context {
-            limit,
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
             ..self.context()
         };
         let valid: bool =
@@ -1082,15 +1119,14 @@ impl CompiledSchema {
     }
 
     /// [`CompiledSchema::validate_at`], also giving the branch each `anyOf` / `oneOf` chose for
-    /// each value it was evaluated on. Nothing is recorded when a dynamic reference is in play:
-    /// the same union at the same value can then decide differently in different scopes.
+    /// each value it was evaluated on, in the dynamic scope it was evaluated in.
     pub(crate) fn validate_recording_at<I: Instance>(
         &self,
         nodes: &[NodeId],
         instance: &I,
     ) -> (ValidationResult, UnionChoices) {
         let mut cx: Context = Context {
-            choices: (!self.uses_dynamic_scope).then(UnionChoices::default),
+            choices: Some(UnionChoices::default()),
             ..self.context()
         };
         let mut valid: bool = true;
@@ -1100,6 +1136,40 @@ impl CompiledSchema {
         let mut choices: UnionChoices = cx.choices.take().unwrap_or_default();
         choices.finish();
         (Self::collected(valid, cx), choices)
+    }
+
+    /// Whether `instance` satisfies `node` entered from the dynamic scope `scope` (outermost
+    /// first). When it does, the choices made are added to `choices`, which
+    /// [`UnionChoices::finish`] then readies.
+    pub(crate) fn choose_in<I: Instance>(
+        &self,
+        node: NodeId,
+        scope: &[Scope],
+        instance: &I,
+        choices: &mut UnionChoices,
+    ) -> bool {
+        let before: usize = choices.entries.len();
+        let mut cx: Context = Context {
+            choices: Some(std::mem::take(choices)),
+            dynamic_scope: scope.to_vec(),
+            ..self.context()
+        };
+        let valid: bool = self.eval::<Verdict, _>(node, instance, &Location::ROOT, &mut cx, None)
+            && cx.guard.is_none();
+        *choices = cx.choices.take().unwrap_or_default();
+        if !valid {
+            choices.entries.truncate(before);
+        }
+        valid
+    }
+
+    /// Whether `instance` satisfies `keyword` alone, in no dynamic scope.
+    pub(super) fn holds<I: Instance>(&self, keyword: &Keyword, instance: &I) -> bool {
+        let at: At<'_, '_, I> = At {
+            instance,
+            location: &Location::ROOT,
+        };
+        self.keyword::<Verdict, _>(keyword, at, &mut self.context(), None)
     }
 
     /// A fresh evaluation state. Its depth starts `max_depth` levels below the guard, so a lower
@@ -2476,7 +2546,7 @@ impl CompiledSchema {
     }
 
     /// Whether `resource` declares a dynamic anchor a dynamic reference can resolve to.
-    fn declares_anchor(&self, resource: Scope) -> bool {
+    pub(super) fn declares_anchor(&self, resource: Scope) -> bool {
         self.dynamic_anchors.contains_key(&resource)
             || self.recursive_anchors.contains_key(&resource)
     }
@@ -3164,7 +3234,10 @@ impl CompiledSchema {
             return false;
         }
         let errors: usize = cx.errors.len();
-        let choices: usize = cx.choices.as_ref().map_or(0, |choices| choices.0.len());
+        let choices: usize = cx
+            .choices
+            .as_ref()
+            .map_or(0, |choices| choices.entries.len());
         let guarded: bool = cx.guard.is_some();
         let via: Via<'_> = Via::Member(Kw::Properties);
         let mut unknown: bool = false;
@@ -3246,7 +3319,7 @@ impl CompiledSchema {
                 let properties: Vec<ValidationError> = cx.errors.split_off(errors);
                 // They precede the `properties` errors, so the limited mode builds them even
                 // when those reached its limit.
-                cx.stopped = M::LIMITED && cx.errors.len() >= cx.limit;
+                cx.stopped = M::LIMITED && cx.at_limit();
                 for name in required
                     .iter()
                     .flat_map(|required| &required.names)
@@ -3274,13 +3347,17 @@ impl CompiledSchema {
                     );
                 }
                 cx.errors.extend(properties);
-                cx.stopped = M::LIMITED && cx.errors.len() >= cx.limit;
+                cx.stopped = M::LIMITED && cx.at_limit();
             }
             return;
         }
         // Nothing was left behind.
         if cx.guard.is_some() == guarded
-            && cx.choices.as_ref().map_or(0, |choices| choices.0.len()) == choices
+            && cx
+                .choices
+                .as_ref()
+                .map_or(0, |choices| choices.entries.len())
+                == choices
         {
             return;
         }
@@ -3300,7 +3377,7 @@ impl CompiledSchema {
             if !self.remembers
                 && let Some(recorded) = cx.choices.as_mut()
             {
-                recorded.0.truncate(choices);
+                recorded.entries.truncate(choices);
             }
         }
     }
@@ -3638,17 +3715,54 @@ impl CompiledSchema {
     /// Only objects and arrays: a generated union reads a recorded choice for no other value
     /// (see `ValueRef`).
     #[inline]
-    fn record_choice<I: Instance>(union: &Union, instance: &I, branch: usize, cx: &mut Context) {
-        if let Some(choices) = cx.choices.as_mut()
+    fn record_choice<I: Instance>(
+        &self,
+        union: &Union,
+        instance: &I,
+        branch: usize,
+        cx: &mut Context,
+    ) {
+        if cx.choices.is_some()
             && matches!(
                 instance.view(),
                 InstanceRef::Object(_) | InstanceRef::Array(_)
             )
         {
-            choices
-                .0
-                .push((choice_key(instance, union), index_u32(branch)));
+            self.push_choice(choice_key(instance, union), index_u32(branch), cx);
         }
+    }
+
+    /// Adds a choice to those being recorded. Out of line, so that an evaluation that records none
+    /// runs smaller code.
+    #[inline(never)]
+    fn push_choice(&self, key: (usize, usize), branch: u32, cx: &mut Context) {
+        let scope: u32 = if self.uses_dynamic_scope {
+            self.choice_scope(cx)
+        } else {
+            0
+        };
+        if let Some(choices) = cx.choices.as_mut() {
+            choices.entries.push((key, UnionChoice { branch, scope }));
+        }
+    }
+
+    /// The number of the dynamic scope in force in the choices being recorded.
+    #[cold]
+    #[inline(never)]
+    fn choice_scope(&self, cx: &mut Context) -> u32 {
+        let Some(choices) = cx.choices.as_mut() else {
+            return 0;
+        };
+        let scopes: &mut ChoiceScopes = choices.scopes.get_or_insert_default();
+        self.anchor_scope(&cx.dynamic_scope, &mut scopes.current);
+        if let Some(number) = scopes.numbers.get(scopes.current.as_slice()) {
+            return *number;
+        }
+        let number: u32 = index_u32(scopes.numbers.len());
+        scopes
+            .numbers
+            .insert(scopes.current.as_slice().into(), number);
+        number
     }
 
     /// The one branch of `union` that `instance` can pass, when its discriminator decides it.
@@ -3684,7 +3798,7 @@ impl CompiledSchema {
                     cx,
                     evaluated.as_deref_mut(),
                 ) {
-                    Self::record_choice(union, at.instance, i, cx);
+                    self.record_choice(union, at.instance, i, cx);
                     return true;
                 }
             }
@@ -3708,7 +3822,7 @@ impl CompiledSchema {
                 )
             }) {
                 if !matched {
-                    Self::record_choice(union, at.instance, i, cx);
+                    self.record_choice(union, at.instance, i, cx);
                 }
                 matched = true;
                 // Every passing branch annotates, so keep going only when annotations are
@@ -3744,7 +3858,7 @@ impl CompiledSchema {
                     if let Some(parent) = evaluated.as_deref_mut() {
                         parent.merge(&sub);
                     }
-                    Self::record_choice(union, at.instance, i, cx);
+                    self.record_choice(union, at.instance, i, cx);
                     return true;
                 }
             }
@@ -3781,7 +3895,7 @@ impl CompiledSchema {
                     if let Some(parent) = evaluated {
                         parent.merge(&sub);
                     }
-                    Self::record_choice(union, at.instance, i, cx);
+                    self.record_choice(union, at.instance, i, cx);
                 }
                 true
             }

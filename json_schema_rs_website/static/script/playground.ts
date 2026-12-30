@@ -24,6 +24,7 @@ const dialect: HTMLSelectElement = root.querySelector("#dialect")!;
 const force: HTMLInputElement = root.querySelector("#force-dialect")!;
 const lenientRefs: HTMLInputElement = root.querySelector("#lenient-refs")!;
 const lenientBooleans: HTMLInputElement = root.querySelector("#lenient-booleans")!;
+const lenientDraft3Keywords: HTMLInputElement = root.querySelector("#lenient-draft3-keywords")!;
 const rejectDuplicateKeys: HTMLInputElement = root.querySelector("#reject-duplicate-keys")!;
 const rootField: HTMLElement = root.querySelector("#root-field")!;
 const rootSelect: HTMLSelectElement = root.querySelector("#root")!;
@@ -68,6 +69,7 @@ let state: Request = {
     formats: formats(),
     lenient_refs: lenientRefs.checked,
     lenient_booleans: lenientBooleans.checked,
+    lenient_draft3_keywords: lenientDraft3Keywords.checked,
     reject_duplicate_keys: rejectDuplicateKeys.checked,
   },
 };
@@ -217,6 +219,7 @@ function settingsChanged(): void {
     formats: formats(),
     lenient_refs: lenientRefs.checked,
     lenient_booleans: lenientBooleans.checked,
+    lenient_draft3_keywords: lenientDraft3Keywords.checked,
     reject_duplicate_keys: rejectDuplicateKeys.checked,
   };
   send({ type: "set_settings", settings: state.settings });
@@ -225,6 +228,7 @@ dialect.addEventListener("change", settingsChanged);
 force.addEventListener("change", settingsChanged);
 lenientRefs.addEventListener("change", settingsChanged);
 lenientBooleans.addEventListener("change", settingsChanged);
+lenientDraft3Keywords.addEventListener("change", settingsChanged);
 rejectDuplicateKeys.addEventListener("change", settingsChanged);
 for (const radio of root.querySelectorAll("input[name=formats]")) radio.addEventListener("change", settingsChanged);
 force.disabled = dialect.value === "auto";
@@ -259,6 +263,7 @@ function load(request: Request): void {
   force.checked = request.settings.force_dialect;
   lenientRefs.checked = request.settings.lenient_refs;
   lenientBooleans.checked = request.settings.lenient_booleans;
+  lenientDraft3Keywords.checked = request.settings.lenient_draft3_keywords;
   rejectDuplicateKeys.checked = request.settings.reject_duplicate_keys;
   force.disabled = dialect.value === "auto";
   for (const radio of formatRadios) radio.checked = radio.value === request.settings.formats;

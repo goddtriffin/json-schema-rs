@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, LinkedList, VecDeque};
 use std::ffi::{CStr, CString};
+use std::hash::{DefaultHasher, RandomState};
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::{
@@ -230,9 +231,11 @@ pub(super) fn in_prelude(name: &str) -> bool {
 }
 
 /// The modules that export the type `name` of the table, as full paths, the one to import it by
-/// first. Empty for a name the table does not know. A path import (`use chrono::offset::Utc;`)
-/// is trusted as written, the file compiles; a glob (`use chrono::prelude::*;`) gives `name` only
-/// when it is one of these modules ([`glob_gives`]), and a missing name's help names the first.
+/// first. Empty for a name the table does not know. A third-party path import
+/// (`use chrono::offset::Utc;`) is trusted as written, the file compiles, while a std path must be
+/// one of these, since std has other types of the same names; a glob (`use chrono::prelude::*;`)
+/// gives `name` only when it is one of these modules ([`glob_gives`]), and a missing name's help
+/// names the first.
 pub(super) fn homes(name: &str) -> &'static [&'static str] {
     match name {
         "Box" => &["std::boxed"],
@@ -257,11 +260,12 @@ pub(super) fn homes(name: &str) -> &'static [&'static str] {
         "Bound" => &["std::ops", "std::collections"],
         "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" => &["std::ops"],
         "PhantomData" => &["std::marker"],
-        "RandomState" => &["std::hash", "std::collections::hash_map"],
+        "RandomState" | "DefaultHasher" => &["std::hash", "std::collections::hash_map"],
         "Duration" => &["std::time", "chrono"],
         "SystemTime" => &["std::time"],
         "Path" | "PathBuf" => &["std::path"],
-        "CString" | "CStr" | "OsString" | "OsStr" => &["std::ffi"],
+        "CString" | "CStr" => &["std::ffi", "std::ffi::c_str"],
+        "OsString" | "OsStr" => &["std::ffi", "std::ffi::os_str"],
         "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4" | "SocketAddrV6" => {
             &["std::net"]
         }
@@ -549,11 +553,29 @@ fn chrono_type(name: &str) -> Option<Entry> {
 }
 
 /// The `chrono` time zone `name` as `DateTime`'s argument: its [`std::any::type_name`].
-pub(super) fn chrono_time_zone(name: &str) -> Option<&'static str> {
+fn chrono_time_zone(name: &str) -> Option<&'static str> {
     match name {
         "Utc" => Some("chrono::offset::utc::Utc"),
         "FixedOffset" => Some("chrono::offset::fixed::FixedOffset"),
         "Local" => Some("chrono::offset::local::Local"),
+        _ => None,
+    }
+}
+
+/// [`std::any::type_name`] of a std or third-party type that has no schema but is a common
+/// argument of one that does: a hasher (`["std", "hash", "RandomState"]`) or a time zone.
+pub(super) fn schemaless(path: &[String]) -> Option<&'static str> {
+    let (name, module) = path.split_last()?;
+    match module.first()?.as_str() {
+        "std" | "core" | "alloc" => {
+            let type_name: &'static str = match name.as_str() {
+                "RandomState" => std::any::type_name::<RandomState>(),
+                "DefaultHasher" => std::any::type_name::<DefaultHasher>(),
+                _ => return None,
+            };
+            (glob_gives(module, name) || path.join("::") == type_name).then_some(type_name)
+        }
+        "chrono" => chrono_time_zone(name),
         _ => None,
     }
 }

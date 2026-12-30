@@ -32,10 +32,12 @@ mod upgrade;
 pub use error::{ReverseCodeGenError, ReverseCodeGenResult};
 pub use generated::{GeneratedSchema, GeneratedSchemaResult};
 pub use settings::{
-    MetaSchema, NumberFormats, ReverseCodeGenSettings, ReverseCodeGenSettingsBuilder, TargetDialect,
+    AdditionalProperties, Contract, MetaSchema, NumberFormats, ReverseCodeGenSettings,
+    ReverseCodeGenSettingsBuilder, TargetDialect, ValidationAttributes,
 };
 
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::draft3;
 use crate::json_schema::registry::{is_schema_content, parse_uri};
 use crate::json_schema::{
     Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition, TypeSet,
@@ -333,6 +335,30 @@ impl InlinedSchemas {
     }
 }
 
+/// A named type's body, written where it is used.
+#[derive(Debug, Clone)]
+struct InlineBody {
+    schema: JsonSchema,
+    /// [`SchemaGenerator::flattened_option`] as building it left it.
+    option: bool,
+    closure: Option<Closure>,
+}
+
+/// What [`AdditionalProperties::Deny`] knows of the schema of a derived type's object.
+#[derive(Debug, Clone)]
+pub(crate) enum Closure {
+    /// Left as it is, holding no other key than these: an object it is part of closes over them.
+    Outer(derive_support::ObjectKeys),
+    /// Closed over `keys` (`None` when a part of it says nothing of its keys). `open` is the
+    /// schema left open, which a type's own `extend("additionalProperties" = ..)` starts from.
+    Closed {
+        open: Box<JsonSchema>,
+        keys: Option<derive_support::ObjectKeys>,
+    },
+    /// Left open, as serde may write any key (see [`derive_support::left_open`]).
+    Unknown,
+}
+
 /// The `$defs` of one schema resource: the document root, or a derived type with `$id` whose
 /// body is being built. A `#/$defs/...` `$ref` inside a resource resolves against that
 /// resource (2020-12 core §9.2.1), so each resource carries the definitions its refs name.
@@ -361,6 +387,10 @@ struct Scope {
     /// The named types a flattened position copied, or referred to through a twin, in place of
     /// its ref (see [`SchemaGenerator::mark_flattened_copy`]).
     flattened_copies: BTreeSet<usize>,
+    /// The named types ([`ToJsonSchema::schema_id`]) whose body was built in place under
+    /// [`ReverseCodeGenSettings::additional_properties`], where a flattened position otherwise
+    /// copies the definition: theirs count as `flattened_copies`.
+    copied_types: BTreeSet<String>,
     /// The definitions added while building the buffered twin of a resource or anchor and the
     /// strict copy it is compared with (see [`SchemaGenerator::buffered_resource_twin`]),
     /// dropped when nothing else refers to them, even one that declares an identifier.
@@ -376,11 +406,14 @@ struct Scope {
     /// The body of each named type written where it is used
     /// ([`ReverseCodeGenSettings::inline_subschemas`]), by [`ToJsonSchema::schema_id`], per
     /// [`Reader::slot`].
-    inline_bodies: [BTreeMap<String, JsonSchema>; 2],
+    inline_bodies: [BTreeMap<String, InlineBody>; 2],
     /// The flattened body of each named type that is the same wherever it is used
     /// ([`SchemaGenerator::inline_named`]), by [`ToJsonSchema::schema_id`], per
     /// [`Reader::slot`].
-    flattened_bodies: [BTreeMap<String, JsonSchema>; 2],
+    ///
+    /// Under [`ReverseCodeGenSettings::additional_properties`] an untagged variant's payload is
+    /// also read here strictly (slot `2`).
+    flattened_bodies: [BTreeMap<String, InlineBody>; 3],
     /// The definition of each payload ([`SchemaGenerator::shared_payload`]), by the name of its
     /// type and its schema as JSON.
     payloads: BTreeMap<(String, String), usize>,
@@ -565,6 +598,22 @@ pub struct SchemaGenerator {
     built_within: Option<usize>,
     /// The name of the last type [`SchemaGenerator::inline_named`] returned a schema of.
     inlined_name: Option<String>,
+    /// Whether the last flattened type is an `Option` ([`kernels::flattened_option`]).
+    flattened_option: bool,
+    /// Whether the object being built is part of another one (a flattened field, an internally
+    /// tagged payload), which closes over it. Only set when
+    /// [`SchemaGenerator::tracks_keys`].
+    merged: bool,
+    /// Whether the payloads of the type being built stay open with it (see
+    /// [`derive_support::left_open`]).
+    open_throughout: bool,
+    /// The last schema a derived type gave and what is known of its keys (see
+    /// [`SchemaGenerator::take_closure`]). Only set when
+    /// [`SchemaGenerator::tracks_keys`].
+    closure: Option<(JsonSchema, Closure)>,
+    /// The definition whose type the next [`SchemaGenerator::named_subschema`] writes in place,
+    /// merged, instead of referring to it (see [`SchemaGenerator::named_reading`]).
+    in_place: Option<usize>,
     /// The keys of each named type that the walks so far found the same wherever they met it
     /// ([`derive_support::KeyWalk`]), so each walk reads such a type once in the document.
     settled_keys: derive_support::SettledKeys,
@@ -589,10 +638,10 @@ pub struct SchemaGenerator {
     model_anchors: HashSet<String>,
     /// How serde reads the value being built.
     reader: Reader,
-    /// How many schemas the twins ([`SchemaGenerator::flattened_twin`]) hold, which `from_rust`
-    /// bounds: types that flatten each other have a twin for each set of keys hidden from them.
+    /// The bytes the schemas of the twins ([`SchemaGenerator::flattened_twin`]) take, which
+    /// `from_rust` bounds: types that flatten each other have a twin for each set of keys hidden from them.
     #[cfg(feature = "from-rust")]
-    twin_schemas: usize,
+    twin_bytes: usize,
 }
 
 /// `generated` as `transforms` rewrite it (none: unchanged, no clone and no walk), run on the
@@ -612,6 +661,20 @@ fn transformed_document(
     let mut written: serde_json::Value = generated.to_value();
     transform::apply_to_document(transforms, &mut written, path);
     Ok(GeneratedSchema::converted(generated.into_schema(), written))
+}
+
+/// `schema` with the annotations of `annotations`.
+fn annotated_as(schema: JsonSchema, annotations: &JsonSchema) -> JsonSchema {
+    JsonSchema {
+        id: annotations.id.clone(),
+        title: annotations.title.clone(),
+        description: annotations.description.clone(),
+        comment: annotations.comment.clone(),
+        deprecated: annotations.deprecated,
+        examples: annotations.examples.clone(),
+        default_value: annotations.default_value.clone(),
+        ..schema
+    }
 }
 
 impl SchemaGenerator {
@@ -658,10 +721,6 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::named_subschema`], writing the body where it is used only when
     /// `inline`.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
-    )]
     fn named_subschema_inlined(
         &mut self,
         schema_id: &str,
@@ -669,7 +728,7 @@ impl SchemaGenerator {
         inline: bool,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        let reader: Reader = if self.reader == Reader::Buffered {
+        let reader: Reader = if self.buffered() {
             Reader::Buffered
         } else {
             Reader::Strict
@@ -677,11 +736,20 @@ impl SchemaGenerator {
         let slot: usize = reader.slot();
         let scope: &mut Scope = self.current_scope();
         if inline && let Some(body) = scope.inline_bodies[slot].get(schema_id) {
-            return body.clone();
+            let body: InlineBody = body.clone();
+            self.set_closure(&body.schema, body.closure);
+            return body.schema;
         }
         let index: usize = if let Some(&index) = scope.type_definitions[slot].get(schema_id) {
             if scope.pending.contains(&index) {
                 scope.referenced_while_pending.insert(index);
+            }
+            if self.in_place == Some(index) {
+                self.in_place = None;
+                self.mark_flattened_copy(index);
+                return self.inline_named(schema_id, name, build, |_: &mut Self| {
+                    ref_schema(provisional_ref(index))
+                });
             }
             index
         } else {
@@ -696,7 +764,8 @@ impl SchemaGenerator {
             scope.pending.insert(index);
             let built_within: Option<usize> = self.built_within;
             let body: JsonSchema =
-                self.reading(reader, |generator: &mut Self| generator.build_named(build));
+                self.reading(reader, |generator: &mut Self| generator.build_value(build));
+            let closure: Option<Closure> = self.take_closure(&body);
             if !inline {
                 // The position holds a `$ref`, whatever the body is.
                 self.built_within = built_within;
@@ -706,7 +775,15 @@ impl SchemaGenerator {
             if inline && !scope.referenced_while_pending.contains(&index) {
                 // Nothing refers back to it: it is written where it is used, and the
                 // definition is dropped.
-                scope.inline_bodies[slot].insert(schema_id.to_string(), body.clone());
+                scope.inline_bodies[slot].insert(
+                    schema_id.to_string(),
+                    InlineBody {
+                        schema: body.clone(),
+                        option: false,
+                        closure: closure.clone(),
+                    },
+                );
+                self.set_closure(&body, closure);
                 return body;
             }
             scope.definitions[index].body = Some(body.into());
@@ -735,30 +812,37 @@ impl SchemaGenerator {
     ) -> JsonSchema {
         // serde hands a flattened field the parent's buffered entries, and an internally tagged
         // newtype's payload an owned copy of the map.
-        let reader: Reader = if self.reader == Reader::Buffered {
-            Reader::Buffered
-        } else {
-            Reader::FlatMap
+        let tracks: bool = self.tracks_keys();
+        let (reader, slot): (Reader, usize) = match self.reader {
+            Reader::Buffered => (Reader::Buffered, 1),
+            // An untagged variant's payload.
+            Reader::Strict if tracks => (Reader::Strict, 2),
+            Reader::Strict | Reader::FlatMap => (Reader::FlatMap, 0),
         };
-        let slot: usize = reader.slot();
+        if tracks {
+            let scope: &mut Scope = self.current_scope();
+            if reader == Reader::Strict || scope.is_pending(schema_id) {
+                scope.copied_types.insert(schema_id.to_string());
+            }
+        }
         if let Some(body) = self.current_scope().flattened_bodies[slot]
             .get(schema_id)
             .cloned()
         {
             self.inlined_name = Some(name.definition_name().into_owned());
-            return body;
+            self.flattened_option = body.option;
+            self.set_closure(&body.schema, body.closure);
+            return body.schema;
         }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
-        let pending_definition: bool = scope.type_definitions.iter().any(|definitions| {
-            definitions
-                .get(schema_id)
-                .is_some_and(|index| scope.pending.contains(index))
-        });
+        let pending_definition: bool = scope.is_pending(schema_id);
         let pending_resource: bool = self
             .resource_indices
             .get(schema_id)
             .is_some_and(|&index| self.resources[index].built.is_none());
-        let reentered: Option<usize> = if pending_definition || pending_resource {
+        // A definition closed over its own keys cannot stand for the type in another object, so
+        // the body of a type that is still being built is built once more for this position.
+        let reentered: Option<usize> = if !tracks && (pending_definition || pending_resource) {
             Some(0)
         } else {
             self.inlining
@@ -775,16 +859,120 @@ impl SchemaGenerator {
         let depth: usize = self.inlining.len();
         let outside: Option<usize> = self.built_within.take();
         self.inlining.push(schema_id.to_string());
-        let body: JsonSchema =
-            self.reading(reader, |generator: &mut Self| generator.build_named(inline));
+        let open_throughout: bool = std::mem::take(&mut self.open_throughout);
+        let body: JsonSchema = self.as_part(|generator: &mut Self| {
+            generator.reading(reader, |generator: &mut Self| generator.build_named(inline))
+        });
+        self.open_throughout = open_throughout;
         self.inlining.truncate(depth);
         self.built_within = self.built_within.filter(|&within| within <= depth);
-        self.current_scope().flattened_bodies[slot].insert(schema_id.to_string(), body.clone());
+        let closure: Option<Closure> = self.take_closure(&body);
+        let option: bool = self.flattened_option;
+        self.current_scope().flattened_bodies[slot].insert(
+            schema_id.to_string(),
+            InlineBody {
+                schema: body.clone(),
+                option,
+                closure: closure.clone(),
+            },
+        );
+        self.set_closure(&body, closure);
         if let Some(outside) = outside {
             self.depends_on(outside);
         }
         self.inlined_name = Some(name.definition_name().into_owned());
         body
+    }
+
+    /// Whether the objects of derived types are closed
+    /// ([`ReverseCodeGenSettings::additional_properties`]).
+    pub(super) fn denies_unknown(&self) -> bool {
+        matches!(
+            self.settings.additional_properties,
+            Some(AdditionalProperties::Deny)
+        )
+    }
+
+    /// Whether the schemas describe what serde writes ([`ReverseCodeGenSettings::contract`]).
+    pub(super) fn writes(&self) -> bool {
+        matches!(self.settings.contract, Some(Contract::Serialize))
+    }
+
+    /// Whether the rules of the `validator` and `garde` crates are constraints
+    /// ([`ReverseCodeGenSettings::validation_attributes`]).
+    pub(super) fn reads_validation(&self) -> bool {
+        matches!(
+            self.settings.validation_attributes,
+            Some(ValidationAttributes::Read)
+        )
+    }
+
+    /// Whether the keys of each object are kept for the objects it becomes part of: every closed
+    /// object needs them, and so does a written type that is closed on its own.
+    pub(super) fn tracks_keys(&self) -> bool {
+        self.denies_unknown() || self.writes()
+    }
+
+    /// Whether serde reads the value being built from an owned copy of the input. It writes no
+    /// value differently for being part of another.
+    pub(super) fn buffered(&self) -> bool {
+        self.reader == Reader::Buffered && !self.writes()
+    }
+
+    /// Whether the schema being built is in a resource below the document's own.
+    pub(super) fn in_nested_resource(&self) -> bool {
+        !self.resource_scopes.is_empty()
+    }
+
+    /// Whether the object being built is part of another one, which closes over it.
+    pub(super) fn merged(&self) -> bool {
+        self.merged
+    }
+
+    /// What `build` returns for a value of its own, which is part of no other object. The payload
+    /// of a type that stays open throughout stays open too.
+    pub(super) fn as_value<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
+        self.merging(self.open_throughout, build)
+    }
+
+    /// What `build` returns for a type that stays open, its own payloads included.
+    pub(super) fn open_throughout<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
+        let outer: bool = std::mem::replace(&mut self.open_throughout, true);
+        let result: T = self.as_part(build);
+        self.open_throughout = outer;
+        result
+    }
+
+    /// What `build` returns for an object the caller closes, if it is to be closed.
+    pub(super) fn as_part<T>(&mut self, build: impl FnOnce(&mut Self) -> T) -> T {
+        self.merging(self.tracks_keys(), build)
+    }
+
+    /// What `build` returns with [`SchemaGenerator::merged`] as given.
+    fn merging<T>(&mut self, merged: bool, build: impl FnOnce(&mut Self) -> T) -> T {
+        let outer: bool = std::mem::replace(&mut self.merged, merged);
+        let result: T = build(self);
+        self.merged = outer;
+        result
+    }
+
+    /// Keeps `closure`, what is known of the keys of `schema`, for whoever reads that schema
+    /// next.
+    pub(super) fn set_closure(&mut self, schema: &JsonSchema, closure: Option<Closure>) {
+        self.closure = closure.map(|closure: Closure| (schema.clone(), closure));
+    }
+
+    /// What is known of the keys of `schema`: what the derived type that gave it said, if
+    /// nothing but its annotations changed since. A hand-written type and a map say nothing.
+    pub(super) fn take_closure(&mut self, schema: &JsonSchema) -> Option<Closure> {
+        let (of, mut closure): (JsonSchema, Closure) = self.closure.take()?;
+        if annotated_as(of, schema) != *schema {
+            return None;
+        }
+        if let Closure::Closed { open, .. } = &mut closure {
+            **open = annotated_as(std::mem::take(&mut **open), schema);
+        }
+        Some(closure)
     }
 
     /// Records that the schema being built depends on `within` (see
@@ -823,8 +1011,35 @@ impl SchemaGenerator {
         reader: Reader,
         build: derive_support::SchemaRef<'_>,
     ) -> (JsonSchema, Option<String>) {
+        self.named_reading_of(reader, &|generator: &mut Self| build.call(generator))
+    }
+
+    /// [`SchemaGenerator::named_reading`] of a function.
+    pub(super) fn named_reading_of(
+        &mut self,
+        reader: Reader,
+        build: &dyn Fn(&mut Self) -> JsonSchema,
+    ) -> (JsonSchema, Option<String>) {
         self.inlined_name = None;
-        let schema: JsonSchema = self.reading(reader, |generator: &mut Self| build.call(generator));
+        self.flattened_option = false;
+        self.closure = None;
+        let mut schema: JsonSchema = self.reading(reader, build);
+        if self.tracks_keys()
+            && let Some((index, "")) = schema.ref_.as_deref().and_then(parse_provisional_ref)
+        {
+            // A hand-written type that stands for a derived one refers to its definition, which
+            // is closed over the type's own keys: read the type once more, in place.
+            self.in_place = Some(index);
+            schema = self.reading(reader, build);
+            self.in_place = None;
+        }
+        if matches!(self.closure, Some((_, Closure::Closed { .. })))
+            && let Some(Closure::Closed { open, keys }) = self.take_closure(&schema)
+        {
+            // The same type written in place ([`ReverseCodeGenSettings::inline_subschemas`]).
+            schema = *open;
+            self.set_closure(&schema, keys.map(Closure::Outer));
+        }
         (schema, self.inlined_name.take())
     }
 
@@ -885,6 +1100,23 @@ impl SchemaGenerator {
         body
     }
 
+    /// [`SchemaGenerator::build_named`] for a definition or a resource: a value of its own, which
+    /// may again merge the types being inlined around it.
+    fn build_value(&mut self, build: impl FnOnce(&mut Self) -> JsonSchema) -> JsonSchema {
+        let inlining: Vec<String> = if self.tracks_keys() {
+            std::mem::take(&mut self.inlining)
+        } else {
+            Vec::new()
+        };
+        let open_throughout: bool = std::mem::take(&mut self.open_throughout);
+        let body: JsonSchema = self.as_value(|generator: &mut Self| generator.build_named(build));
+        self.open_throughout = open_throughout;
+        if self.tracks_keys() {
+            self.inlining = inlining;
+        }
+        body
+    }
+
     /// Returns the schema `build` gives the `from` or `try_from` type `id` (its
     /// [`std::any::type_name`]): the schema of the type serde reads it as, written in place.
     ///
@@ -900,7 +1132,7 @@ impl SchemaGenerator {
         name: impl DefinitionName,
         build: derive_support::SchemaRef<'_>,
     ) -> JsonSchema {
-        let key: (&'static str, bool) = (id, self.reader == Reader::Buffered);
+        let key: (&'static str, bool) = (id, self.buffered());
         let scope: &mut Scope = self.current_scope();
         if let Some(&index) = scope.forwarded_definitions.get(&key) {
             return ref_schema(provisional_ref(index));
@@ -987,7 +1219,7 @@ impl SchemaGenerator {
         id: &str,
         build: impl Fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        let buffered: bool = self.reader == Reader::Buffered;
+        let buffered: bool = self.buffered();
         let strict: JsonSchema =
             self.resource_subschema(schema_id, derive_support::ByRef(&name), id, &build);
         if !buffered {
@@ -1042,7 +1274,7 @@ impl SchemaGenerator {
         let reported: usize = self.errors.len();
         let copy = |generator: &mut Self, reader: Reader| -> JsonSchema {
             let body: JsonSchema =
-                generator.reading(reader, |generator: &mut Self| generator.build_named(&build));
+                generator.reading(reader, |generator: &mut Self| generator.build_value(&build));
             JsonSchema { id: None, ..body }
         };
         let lenient: JsonSchema = copy(self, Reader::Buffered);
@@ -1089,7 +1321,7 @@ impl SchemaGenerator {
             ..Scope::default()
         });
         let built_within: Option<usize> = self.built_within;
-        let body: JsonSchema = self.build_named(build);
+        let body: JsonSchema = self.build_value(build);
         self.built_within = built_within;
         let Some(scope) = self.resource_scopes.pop() else {
             unreachable!("`build` returns with the scope stack it was given");
@@ -1174,6 +1406,23 @@ impl SchemaGenerator {
         self.errors.extend(errors);
     }
 
+    /// [`draft3::read_as_draft4`] on `schema`, reporting what it cannot keep: a `$ref` into a
+    /// keyword that moves is a [`ReverseCodeGenError::UnrepresentableKeyword`].
+    fn read_draft3_forms(&mut self, schema: &mut JsonSchema) {
+        let errors: Vec<ReverseCodeGenError> = match draft3::read_as_draft4(schema) {
+            Ok(lost) => lost
+                .into_iter()
+                .map(|at| ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: self.settings.target(),
+                    keyword: "$ref".to_string(),
+                    pointer: at.as_str().to_string(),
+                })
+                .collect(),
+            Err(error) => vec![upgrade::invalid_schema(schema, &error)],
+        };
+        self.report_new_errors(errors);
+    }
+
     /// [`SchemaGenerator::report_errors`], skipping each error already reported (an equal
     /// standalone inlined twice, or a hand-written schema read again).
     fn report_new_errors(&mut self, errors: Vec<ReverseCodeGenError>) {
@@ -1210,8 +1459,8 @@ impl SchemaGenerator {
     ///   default [`ToJsonSchema::json_schema_with`] (which stops at the first
     ///   [`ReverseCodeGenError::RecursiveJsonSchema`]), by the derive
     ///   ([`ReverseCodeGenError::UnflattenableReference`],
-    ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`]),
-    ///   and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
+    ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`],
+    ///   [`ReverseCodeGenError::InvalidWrittenType`]), and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
     /// - a [`ReverseCodeGenError::InvalidSchema`] per schema whose `$recursiveRef` or
     ///   `$dynamicAnchor` rewrite does not read back, nested past
@@ -1239,11 +1488,13 @@ impl SchemaGenerator {
     ///   in a draft 4-7 target's draft.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
+        if self.resolve_self_refs(&mut body) || draft3::names_draft3(&body) {
+            self.read_draft3_forms(&mut body);
+        }
         // Dropping first: a draft-04 `$schema` dropped beside a `$ref` leaves the `id`s it held to
         // be read in the target's draft.
         self.drop_hand_written_ids_beside_refs(&mut body, spec);
         self.read_ids_in_target_draft_in_place(&mut body, spec);
-        self.resolve_self_refs(&mut body);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
         self.document
@@ -1435,13 +1686,14 @@ impl SchemaGenerator {
     }
 
     /// Writes every [`SELF_RESOURCE_REF`] as `#`, before anything reads the refs: each one sits in
-    /// the body or a definition of the resource it names, which `#` resolves to.
-    fn resolve_self_refs(&mut self, body: &mut JsonSchema) {
+    /// the body or a definition of the resource it names, which `#` resolves to. Returns whether
+    /// `body` holds draft 3's own forms (see [`rewrite_refs`]).
+    fn resolve_self_refs(&mut self, body: &mut JsonSchema) -> bool {
         let resolve = |reference: &str| -> Option<String> {
             (reference == SELF_RESOURCE_REF).then(|| "#".to_string())
         };
         let target: Option<SpecVersion> = self.settings.target().spec_version();
-        self.document.rewrite_refs(body, target, &resolve);
+        let holds_draft3_forms: bool = self.document.rewrite_refs(body, target, &resolve);
         for (resource_body, scope) in self
             .resources
             .iter_mut()
@@ -1449,6 +1701,7 @@ impl SchemaGenerator {
         {
             scope.rewrite_refs(resource_body, target, &resolve);
         }
+        holds_draft3_forms
     }
 
     /// Reads the identifiers of every schema the document holds in a draft 4-7 `target`'s
@@ -1479,7 +1732,12 @@ impl SchemaGenerator {
         let model_anchors: &HashSet<String> = &self.model_anchors;
         let mut errors: Vec<ReverseCodeGenError> = Vec::new();
         let mut read = |schema: &mut JsonSchema| {
-            errors.extend(read_ids_in_target_draft(schema, dialect, model_anchors));
+            errors.extend(read_ids_in_target_draft(
+                schema,
+                dialect,
+                model_anchors,
+                false,
+            ));
         };
         read(body);
         let built = self
@@ -2029,14 +2287,19 @@ impl SchemaGenerator {
     /// depth, nested resources included, outside one with its own `$schema`) becomes
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
     /// the model reads the tuple as the target does. A `prefixItems` there, a
-    /// `dependentRequired` or `dependentSchemas` before 2019-09 and a `const` in draft 4 are
-    /// unknown keywords: the model holds each inert, under the key
-    /// `json-schema-rs:inert:<keyword>` (see [`GeneratedSchema::schema`]), and the document
-    /// writes it back as written. On such a target a standalone that holds such a key itself,
-    /// anywhere, is a [`ReverseCodeGenError::InvalidSchema`]. On a draft-04 target a schema
-    /// without `$schema` reads draft 4's `id` as its identifier, at any depth, naming its
-    /// resources and anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on draft 4, fragment
-    /// `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy is reported as
+    /// `dependentRequired` or `dependentSchemas` before 2019-09 and a `const` or `$id` in draft 4
+    /// are unknown keywords: the model holds each inert, under `json-schema-rs:inert:<keyword>`
+    /// (see [`GeneratedSchema::schema`]), and the document writes it back as written. On such a
+    /// target a standalone that holds such a key itself, anywhere, is a
+    /// [`ReverseCodeGenError::InvalidSchema`]. There too, on a draft 4-7 target, the asserting
+    /// keywords beside a `$ref` are dropped (those drafts ignore them): a dropped subschema that a
+    /// ref names moves into the document's `definitions`, and a ref to a dropped map or list of
+    /// schemas is a [`ReverseCodeGenError::UnrepresentableKeyword`]. A nested `$schema` that opens
+    /// no resource (nothing names the subschema, or in draft 4 only a `$id`) is ignored on a draft
+    /// 4-7 target too, so one that names another draft this crate knows is dropped. On a draft-04
+    /// target a schema without `$schema` reads draft 4's `id` as its identifier, at any depth,
+    /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` names nothing there, and is
+    /// dropped; a `$ref` only it (or, on draft 4, a fragment `$id`) would satisfy is reported as
     /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
     /// [`drop_inert_anchors`]).
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
@@ -2045,13 +2308,20 @@ impl SchemaGenerator {
             .as_deref()
             .and_then(SpecVersion::from_schema_uri)
             .is_none();
+        if read_in_target_draft {
+            self.read_draft3_forms(&mut schema);
+        }
         // First: every later walk reads subschemas by the model's table, which would take the
         // value of a keyword the target ignores for subschemas.
         let errors: Vec<ReverseCodeGenError> =
             upgrade::hold_inert_keywords(&mut schema, self.settings.target(), read_in_target_draft);
         self.report_new_errors(errors);
-        let errors: Vec<ReverseCodeGenError> =
-            read_ids_in_target_draft(&mut schema, self.settings.target(), &self.model_anchors);
+        let errors: Vec<ReverseCodeGenError> = read_ids_in_target_draft(
+            &mut schema,
+            self.settings.target(),
+            &self.model_anchors,
+            true,
+        );
         self.report_new_errors(errors);
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version(), None);
         let written_in_2019_09: bool = schema
@@ -2454,7 +2724,8 @@ impl SchemaGenerator {
     pub(super) fn set_definition_body(&mut self, index: usize, body: JsonSchema) {
         #[cfg(feature = "from-rust")]
         if self.current_scope().twin_origins.contains_key(&index) {
-            self.twin_schemas += crate::json_schema::schema_count(&body);
+            self.twin_bytes += crate::json_schema::schema_count(&body) * size_of::<JsonSchema>()
+                + crate::json_schema::content_size(&body);
         }
         self.current_scope().definitions[index].body = Some(Schema::from(body));
     }
@@ -2476,14 +2747,24 @@ impl SchemaGenerator {
 }
 
 impl Scope {
-    /// Rewrites the provisional resource refs in `body` and in this scope's definitions.
+    /// Whether a definition of the named type `schema_id` is still being built.
+    fn is_pending(&self, schema_id: &str) -> bool {
+        self.type_definitions.iter().any(|definitions| {
+            definitions
+                .get(schema_id)
+                .is_some_and(|index| self.pending.contains(index))
+        })
+    }
+
+    /// Rewrites the provisional resource refs in `body` and in this scope's definitions. Returns
+    /// whether `body` holds draft 3's own forms (see the function `rewrite_refs`).
     fn rewrite_refs(
         &mut self,
         body: &mut JsonSchema,
         target: Option<SpecVersion>,
         resolve: &impl Fn(&str) -> Option<String>,
-    ) {
-        rewrite_refs(body, target, resolve);
+    ) -> bool {
+        let holds_draft3_forms: bool = rewrite_refs(body, target, resolve);
         for reference in self.kept_resource_refs.values_mut() {
             if let Some(resolved) = resolve(reference) {
                 *reference = resolved;
@@ -2494,6 +2775,7 @@ impl Scope {
                 rewrite_refs(object, target, resolve);
             }
         }
+        holds_draft3_forms
     }
 
     /// Drops the definitions that flattened positions leave unused, and writes each payload held
@@ -2505,6 +2787,14 @@ impl Scope {
         target: Option<SpecVersion>,
     ) {
         self.merge_buffered_twins(body, target);
+        for definitions in &self.type_definitions {
+            self.flattened_copies.extend(
+                definitions
+                    .iter()
+                    .filter(|(schema_id, _)| self.copied_types.contains(*schema_id))
+                    .map(|(_, &index)| index),
+            );
+        }
         drop_unreferenced_definitions(
             &mut self.definitions,
             &self.flattened_copies,
@@ -4929,17 +5219,18 @@ fn provisional_targets(schema: &mut JsonSchema, target: Option<SpecVersion>) -> 
 }
 
 /// Replaces every reference ([`REFERENCE_KEYWORDS`]) in `schema` (at any depth) for which
-/// `resolve` returns a new value.
+/// `resolve` returns a new value. Returns whether a typed schema in it holds draft 3's own forms
+/// (see [`for_each_ref_of`]).
 fn rewrite_refs(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
     resolve: &impl Fn(&str) -> Option<String>,
-) {
+) -> bool {
     for_each_ref(schema, target, false, &mut |reference: &mut String| {
         if let Some(resolved) = resolve(reference) {
             *reference = resolved;
         }
-    });
+    })
 }
 
 /// Like [`rewrite_refs`], but leaves every subschema that is a resource (its `$id` is not
@@ -5317,7 +5608,8 @@ impl<'a> OwnSchema<'a> {
 /// What [`settle_id`] drops from a schema, with the identifier `id` (none when the schema has no
 /// string one), read inside `parent` against `base`, and the base of what the schema holds. The
 /// identifier is dropped when it sits beside a `$ref` (`has_ref`) in a dialect that ignores the
-/// siblings of `$ref`; in a `hand_written` schema only when it also names another resource than
+/// siblings of `$ref`; one that is no string stays there, since the target rejects the schema for it
+/// wherever it stands; in a `hand_written` schema only when it also names another resource than
 /// `base` ([`HandWrittenRefs::changes_base`]). A hand-written schema naming its own `$schema`
 /// (`own_schema`) is read as an embedded resource: the converter wraps its `$ref`, so the ref
 /// resolves against the identifier alike in the model and the document. It keeps its identifier
@@ -5340,7 +5632,7 @@ fn settle_id(
     if kept_top {
         return (Dropped::Nothing, at);
     }
-    let beside_ignored_ref: bool = has_ref && parent.dropped_id_keyword().is_some();
+    let beside_ignored_ref: bool = id.is_some() && has_ref && parent.dropped_id_keyword().is_some();
     let Some(refs) = hand_written else {
         return (as_dropped(beside_ignored_ref), at);
     };
@@ -5366,7 +5658,7 @@ fn settle_id(
             (Dropped::IdAndSchema(keyword), refs.drop_id(at, id))
         }
         (Some(id), _) => (Dropped::Nothing, refs.push_kept(at, id)),
-        (None, _) => (as_dropped(beside_ignored_ref), at),
+        (None, _) => (Dropped::Nothing, at),
     }
 }
 
@@ -5574,11 +5866,19 @@ fn drop_ids_beside_refs(
 /// standalone is read
 /// in the target's draft, where `id` names a resource or an anchor and `$id` names nothing. So
 /// every walk that reads the model's `$id` (resources the inlining embeds whole, anchors, refs)
-/// reads that `id`. A schema with a `$id` beside its `id` is left as written, and so is
-/// everything inside an embedded resource whose own `$schema` names its draft (or one this
-/// crate does not know), which keeps its own identifier keyword. Raw (extension) subschemas
-/// are found as in [`drop_ids_beside_refs`].
-fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVersion>) {
+/// reads that `id`. One that is no string is spelled `$id` too, so the model is no schema where the
+/// document is none. In a `standalone` an `id` beside a `$ref`, which draft 4 hides, stays: as a `$id`
+/// it would open a resource, with the draft its `$schema` names, for the walk below it.
+/// [`drop_ids_beside_refs`] drops it next (in a hand-written schema [`settle_id`] decides).
+/// A schema with a `$id` beside its `id` is left as written, and so is everything inside an
+/// embedded resource whose own `$schema` names its draft (or one this crate does not know), which
+/// keeps its own identifier keyword. Raw (extension) subschemas are found as in
+/// [`drop_ids_beside_refs`].
+fn read_draft_04_ids_as_model_ids(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    standalone: bool,
+) {
     if target != Some(SpecVersion::Draft04) || schema.schema.is_some() {
         return;
     }
@@ -5599,14 +5899,17 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
         match node {
             RefNode::Typed(current) => {
                 if renames(parent)
+                    && !(standalone && current.ref_.is_some())
                     && current.id.is_none()
-                    && current
-                        .extensions
-                        .get("id")
-                        .is_some_and(serde_json::Value::is_string)
-                    && let Some(serde_json::Value::String(id)) = current.extensions.remove("id")
+                    && !current.extensions.contains_key("$id")
                 {
-                    current.id = Some(id);
+                    match current.extensions.remove("id") {
+                        Some(serde_json::Value::String(id)) => current.id = Some(id),
+                        Some(id) => {
+                            current.extensions.insert("$id".to_string(), id);
+                        }
+                        None => {}
+                    }
                 }
                 let reading: Reading = if std::mem::take(&mut is_root) {
                     parent
@@ -5628,8 +5931,8 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
                     continue;
                 };
                 if renames(parent)
+                    && !(standalone && object.contains_key("$ref"))
                     && !object.contains_key("$id")
-                    && object.get("id").is_some_and(serde_json::Value::is_string)
                     && let Some(id) = object.remove("id")
                 {
                     object.insert("$id".to_string(), id);
@@ -5646,36 +5949,36 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
 /// Reads the identifiers of `schema`, a standalone without `$schema` (or a hand-written schema
 /// the document holds), in a draft 4-7 `dialect`'s draft: drops the anchors that name nothing
 /// there ([`drop_inert_anchors`]), then spells draft 4's `id` as the model's `$id`
-/// ([`read_draft_04_ids_as_model_ids`]). Returns a
+/// ([`read_draft_04_ids_as_model_ids`], which `standalone` is for). Returns a
 /// [`ReverseCodeGenError::RefToInertAnchor`] per `$ref` only a dropped anchor would satisfy.
 fn read_ids_in_target_draft(
     schema: &mut JsonSchema,
     dialect: TargetDialect,
     model_anchors: &HashSet<String>,
+    standalone: bool,
 ) -> Vec<ReverseCodeGenError> {
     let errors: Vec<ReverseCodeGenError> = drop_inert_anchors(schema, dialect, model_anchors);
-    read_draft_04_ids_as_model_ids(schema, dialect.spec_version());
+    read_draft_04_ids_as_model_ids(schema, dialect.spec_version(), standalone);
     errors
 }
 
-/// Drops each `$anchor` of `schema` (and, on draft 4, each fragment-only `$id`), a standalone
-/// without `$schema` read in a draft 4-7 target's draft. Only the target's own identifier
-/// keyword (`$id` on drafts 6 and 7, `id` on draft 4) names an anchor there, so these name
-/// nothing, as the target reads them, and the model must not declare them (it would write them
-/// in the target's naming form). A `$ref` that only a dropped one would satisfy in its resource
-/// (`#foo`, or the resource's own identifier with that fragment) names nothing in the target, so
-/// it is a [`ReverseCodeGenError::RefToInertAnchor`] instead of a silently dangling ref; beside
-/// an identifier of the target's that declares the name too, the ref names that schema, as the
-/// target reads it. The names in `model_anchors` are the model's own (kept from a schema read in
-/// its own draft, or draft 4's `id` read as `$id`), which this runs over again when the document
-/// is finished, and stay. An identifier beside a `$ref` is ignored there, so it declares
-/// nothing; a resource starts at a non-fragment identifier; an embedded schema with its own
-/// `$schema` is left as written. Raw (extension) subschemas are found as in
+/// Drops each `$anchor` of `schema` (and, on draft 4, each fragment-only `$id`; one the model
+/// holds inert stays, and counts as dropped), a standalone without `$schema` read in a draft 4-7
+/// target's draft. Only the target's own identifier keyword (`$id` on drafts 6 and 7, `id` on draft
+/// 4) names an anchor there, so these name nothing, as the target reads them, and the model must
+/// not declare them (it would write them in the target's naming form). A `$ref` that only a dropped
+/// one would satisfy in its resource (`#foo`, or the resource's own identifier with that fragment)
+/// names nothing in the target, so it is a [`ReverseCodeGenError::RefToInertAnchor`] instead of a
+/// silently dangling ref; beside an identifier of the target's that declares the name too, the ref
+/// names that schema, as the target reads it. The names in `model_anchors` are the model's own
+/// (kept from a schema read in its own draft, or draft 4's `id` read as `$id`), which this runs
+/// over again when the document is finished, and stay. An identifier beside a `$ref` is ignored
+/// there, so it declares nothing; a resource starts at a non-fragment identifier; an embedded
+/// schema with its own `$schema` is left as written. Raw (extension) subschemas are found as in
 /// [`drop_ids_beside_refs`]. An anchor inside a value no reading takes for a subschema (data, an
 /// unknown keyword's value) stays as written, yet a ref into the value makes it a schema in the
 /// model only, so a ref to its name is reported too ([`record_anchors_in_data`]). Runs before
-/// draft-04 `id` is read as the model's `$id`
-/// ([`read_draft_04_ids_as_model_ids`]).
+/// draft-04 `id` is read as the model's `$id` ([`read_draft_04_ids_as_model_ids`]).
 fn drop_inert_anchors(
     schema: &mut JsonSchema,
     dialect: TargetDialect,
@@ -5782,6 +6085,13 @@ fn walk_inert_anchors(
         name.filter(|name: &&str| !name.is_empty() && !model_anchors.contains(*name))
             .map(str::to_string)
     };
+    let record_unread =
+        |keyword: &str, value: &serde_json::Value, resource: usize, found: &mut InertAnchors| {
+            if reading.tables.position(keyword).is_none() {
+                record_held_anchor(keyword, value, resource, naming, model_anchors, found);
+                record_anchors_in_data(value, resource, naming, model_anchors, found);
+            }
+        };
     let mut stack: Vec<(RefNode<'_>, usize)> = vec![(RefNode::Typed(schema), 0)];
     let mut is_root: bool = true;
     while let Some((node, resource)) = stack.pop() {
@@ -5818,9 +6128,7 @@ fn walk_inert_anchors(
                 }
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
-                    if reading.tables.position(keyword).is_none() {
-                        record_anchors_in_data(value, resource, naming, model_anchors, &mut found);
-                    }
+                    record_unread(keyword, value, resource, &mut found);
                     push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
                 }
                 stack.extend(
@@ -5857,15 +6165,42 @@ fn walk_inert_anchors(
                     found.dropped.entry((resource, name)).or_insert("$id");
                 }
                 for (keyword, value) in object.iter_mut() {
-                    if reading.tables.position(keyword).is_none() {
-                        record_anchors_in_data(value, resource, naming, model_anchors, &mut found);
-                    }
+                    record_unread(keyword, value, resource, &mut found);
                     push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
                 }
             }
         }
     }
     found
+}
+
+/// Records, in `found`, the anchor the `value` of `key` would declare as dropped in `resource`
+/// when the model holds it inert for the draft whose identifier keyword is `naming`: a `$anchor`,
+/// or a fragment-only draft-4 `$id`. It stays, and names nothing.
+fn record_held_anchor(
+    key: &str,
+    value: &serde_json::Value,
+    resource: usize,
+    naming: &'static str,
+    model_anchors: &HashSet<String>,
+    found: &mut InertAnchors,
+) {
+    let held: Option<(&'static str, Option<&str>)> = if key == upgrade::inert_key("$anchor") {
+        Some(("$anchor", value.as_str()))
+    } else if naming == "id" && key == upgrade::inert_key("$id") {
+        Some(("$id", fragment_name(value.as_str())))
+    } else {
+        None
+    };
+    if let Some((keyword, Some(name))) = held
+        && !name.is_empty()
+        && !model_anchors.contains(name)
+    {
+        found
+            .dropped
+            .entry((resource, name.to_string()))
+            .or_insert(keyword);
+    }
 }
 
 /// Records, in `found`, each anchor `value` (a value no reading of its schema takes for a
@@ -5883,6 +6218,8 @@ fn record_anchors_in_data(
     model_anchors: &HashSet<String>,
     found: &mut InertAnchors,
 ) {
+    let held_anchor: String = upgrade::inert_key("$anchor");
+    let held_id: String = upgrade::inert_key("$id");
     let mut stack: Vec<&serde_json::Value> = vec![value];
     while let Some(value) = stack.pop() {
         match value {
@@ -5891,10 +6228,14 @@ fn record_anchors_in_data(
                     continue;
                 }
                 if !object.contains_key("$ref") {
-                    let anchor: Option<&str> =
-                        object.get("$anchor").and_then(serde_json::Value::as_str);
+                    let anchor: Option<&str> = object
+                        .get(&held_anchor)
+                        .or_else(|| object.get("$anchor"))
+                        .and_then(serde_json::Value::as_str);
                     let id: Option<&str> = if naming == "id" {
-                        fragment_name(object.get("$id").and_then(serde_json::Value::as_str))
+                        let id: Option<&serde_json::Value> =
+                            object.get(&held_id).or_else(|| object.get("$id"));
+                        fragment_name(id.and_then(serde_json::Value::as_str))
                     } else {
                         None
                     };
@@ -6055,14 +6396,15 @@ fn inlined_reference_keywords(target: Option<SpecVersion>) -> &'static [&'static
 /// `additionalItems`, the array form of `items`, `dependencies`), or by an embedded `$schema`'s
 /// own table. The converter writes those raw keywords as they are, so on a target that reads
 /// them as schemas their refs are refs. With `skip_resources`, a subschema that is a resource
-/// ([`resource_uri::starts_resource`]) and everything inside it is not visited.
+/// ([`resource_uri::starts_resource`]) and everything inside it is not visited. Returns what
+/// [`for_each_ref_of`] does.
 fn for_each_ref(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
     skip_resources: bool,
     visit: &mut impl FnMut(&mut String),
-) {
-    for_each_ref_of(schema, target, skip_resources, &REFERENCE_KEYWORDS, visit);
+) -> bool {
+    for_each_ref_of(schema, target, skip_resources, &REFERENCE_KEYWORDS, visit)
 }
 
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
@@ -6073,13 +6415,17 @@ fn for_each_ref(
 /// writes them into the schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so
 /// they resolve and keep their definitions alive like any other. A ref a user wrote there may be
 /// data, so it is not visited.
+///
+/// Returns whether a typed schema it visited holds draft 3's own forms
+/// ([`JsonSchema::draft3_forms`]), so a caller that needs to know walks the schema once.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
     skip_resources: bool,
     keywords: &[&str],
     visit: &mut impl FnMut(&mut String),
-) {
+) -> bool {
+    let mut holds_draft3_forms: bool = false;
     let top: Reading = Reading {
         dialect: target.map(Dialect::for_spec_version),
         tables: anchors::Tables::for_model(target),
@@ -6092,6 +6438,7 @@ fn for_each_ref_of(
                 if skip_resources && resource_uri::is_resource(current) {
                     continue;
                 }
+                holds_draft3_forms |= current.draft3_forms;
                 if let Some(reference) = current.ref_.as_mut() {
                     visit(reference);
                 }
@@ -6154,6 +6501,7 @@ fn for_each_ref_of(
         }
     }
     visit_generator_refs(unknown, skip_resources, keywords, visit);
+    holds_draft3_forms
 }
 
 /// Visits the generator's own refs (provisional and resource refs, of `keywords`) in the raw
@@ -6956,7 +7304,7 @@ macro_rules! wide_integer_schema {
             }
 
             fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                if matches!(generator.reader(), Reader::Buffered | Reader::FlatMap) {
+                if reads_copy(generator) {
                     return derive_support::never_schema();
                 }
                 with_number_format(
@@ -7158,7 +7506,8 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
     /// serde hands a type it reads from its parent's map an object, never `null`, so this is
     /// `T`'s; its keys say that serde gives `None` when `T` rejects the object.
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
-        T::json_schema_flattened(generator)
+        let schema: JsonSchema = T::json_schema_flattened(generator);
+        kernels::flattened_option(generator, schema)
     }
 
     fn json_schema_flattened_keys(
@@ -7352,7 +7701,12 @@ string_key!(
 /// which serde's integer and `bool` readers reject, so such a key type reads no name at all
 /// (`serde-rs/serde#1183`).
 fn keys_from_copy(generator: &SchemaGenerator) -> bool {
-    matches!(generator.reader(), Reader::Buffered | Reader::FlatMap)
+    reads_copy(generator)
+}
+
+/// Whether serde reads the value being built from a copy of the input. A written value never is.
+fn reads_copy(generator: &SchemaGenerator) -> bool {
+    !generator.writes() && matches!(generator.reader(), Reader::Buffered | Reader::FlatMap)
 }
 
 impl ToJsonSchemaKey for bool {
@@ -8217,6 +8571,7 @@ mod tests {
         derive_support, escape_pointer_token, fragment_to_pointer, holds_schemas, is_draft_4_to_7,
         pointer_to_fragment, root_schema_for,
     };
+    use crate::json_schema::registry::INSTANCE_KEYWORDS;
     use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, TypeSet};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -8306,6 +8661,29 @@ mod tests {
             },
         );
         (scope, super::ref_schema(reference))
+    }
+
+    #[cfg(feature = "from-rust")]
+    #[test]
+    fn a_twin_is_counted_with_what_it_holds() {
+        let mut generator: super::SchemaGenerator =
+            super::SchemaGenerator::new(ReverseCodeGenSettings::default());
+        generator.document.definitions.push(super::Definition {
+            identity: super::DefinitionIdentity::Twin(0),
+            name: "A".to_owned(),
+            body: None,
+            declares_identifier: false,
+        });
+        let key: super::TwinKey = (0, String::new(), super::HiddenKeys::default());
+        let (twin, _) = generator.flattened_twin(key);
+        let body: JsonSchema = JsonSchema {
+            description: Some("abc".to_owned()),
+            ..JsonSchema::default()
+        };
+        generator.set_definition_body(twin, body);
+        let expected: usize = size_of::<JsonSchema>() + 3;
+        let actual: usize = generator.twin_bytes;
+        assert_eq!(expected, actual);
     }
 
     /// The live definitions of `scope` by name, and the `$ref` of `body`.
@@ -10154,11 +10532,14 @@ mod tests {
                 serde_json::json!({"$ref": format!("#/definitions/P{i}")}),
             );
         }
-        let standalone: JsonSchema = serde_json::from_value(serde_json::json!({
-            "$defs": defs,
-            "definitions": definitions,
-            "properties": inlined_properties
-        }))
+        let standalone: JsonSchema = serde_json::from_value(identified_for(
+            dialect,
+            &serde_json::json!({
+                "$defs": defs,
+                "definitions": definitions,
+                "properties": inlined_properties
+            }),
+        ))
         .expect("a schema");
         let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(dialect));
         let inlined: JsonSchema = generator.inline_subschema(standalone);
@@ -13142,9 +13523,9 @@ mod tests {
     }
 
     fn inlined_with_nested_resource(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
                 "properties": {
                     "x": {"$ref": "#/definitions/B"},
@@ -13155,14 +13536,14 @@ mod tests {
                     }
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     fn inlined_with_resource_entry(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {
                     "B": {"type": "string"},
                     "R": {
@@ -13173,8 +13554,8 @@ mod tests {
                 },
                 "properties": {"x": {"$ref": "#/definitions/B"}, "r": {"$ref": "#/definitions/R"}}
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     fn inlined_ref_into_a_definition(settings: ReverseCodeGenSettings) -> GeneratedSchema {
@@ -13831,9 +14212,9 @@ mod tests {
 
     /// A real resource entry `R` (its own `B` is an integer) beside a fragment-id entry `A`.
     fn inlined_resource_beside_fragment_id(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {
                     "B": {"type": "string"},
                     "A": {"$id": "#a", "properties": {"y": {"$ref": "#/definitions/B"}}},
@@ -13845,16 +14226,16 @@ mod tests {
                 },
                 "properties": {"a": {"$ref": "#/definitions/A"}, "r": {"$ref": "#/definitions/R"}}
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     /// A plain property `r` whose `$id` has an empty fragment (`https://example.com/r.json#`):
     /// still a resource, so its ref to its own integer `B` stays as written.
     fn inlined_empty_fragment_resource(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
                 "properties": {
                     "x": {"$ref": "#/definitions/B"},
@@ -13865,15 +14246,15 @@ mod tests {
                     }
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     /// A fragment-id subschema `f` inside a real resource `r`: its ref resolves against `r`.
     fn inlined_fragment_id_inside_resource(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
                 "properties": {
                     "x": {"$ref": "#/definitions/B"},
@@ -13886,8 +14267,8 @@ mod tests {
                     }
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     #[test]
@@ -16653,7 +17034,7 @@ mod tests {
                     &generated_result_with_inlined(
                         settings_for(DIALECT),
                         serde_json::json!({
-                            "definitions": {"A": {"$id": "#", "type": "string"}},
+                            "definitions": {"A": {$id_keyword: "#", "type": "string"}},
                             "properties": {"x": {"$ref": "#/definitions/A"}}
                         }),
                         serde_json::json!({}),
@@ -16827,7 +17208,7 @@ mod tests {
                 serde_json::json!({
                     "definitions": {
                         "Abs": {
-                            "$id": "https://example.com/abs.json",
+                            "id": "https://example.com/abs.json",
                             "definitions": {"N": {"id": "#n", "type": "integer"}},
                             "properties": {"n": {"$ref": "#n"}}
                         }
@@ -16997,13 +17378,21 @@ mod tests {
         }
 
         #[test]
-        fn a_draft_04_id_beside_an_id_is_unrepresentable() {
-            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
-                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                    dialect: DIALECT,
-                    keyword: "$id".to_string(),
-                    pointer: "/definitions/Inlined/properties/y/not".to_string(),
-                }]);
+        fn a_dollar_id_beside_a_draft_04_id_is_an_unknown_keyword() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> = Ok(
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-04/schema#",
+                    "type": "object",
+                    "definitions": {
+                        "Inlined": {
+                            "properties": {
+                                "y": {"not": {"id": "#a", "$id": "https://example.com/b.json", "type": "string"}}
+                            }
+                        }
+                    },
+                    "properties": {"s": {"$ref": "#/definitions/Inlined"}}
+                }),
+            );
             let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
                 draft_04_inlined(serde_json::json!({
                     "properties": {
@@ -18157,9 +18546,9 @@ mod tests {
                     "items",
                 )
             };
-        generated_with_inlined(
-            settings,
-            serde_json::json!({
+        let standalone: serde_json::Value = identified_for(
+            settings.target(),
+            &serde_json::json!({
                 "properties": {
                     "t": {"items": {"type": "string"}},
                     "r": {
@@ -18172,8 +18561,8 @@ mod tests {
                     "v": {"$ref": "#/properties/t/items"}
                 }
             }),
-            serde_json::json!({}),
-        )
+        );
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     /// A hand-written root whose `container` holds `X`, with a nested `$defs` entry `Y` that its
@@ -19528,6 +19917,33 @@ mod tests {
         })
     }
 
+    /// `standalone`, whose schemas name themselves by `$id`, as `target` spells it: draft 4 reads
+    /// `id`, and `$id` as an unknown keyword. A resource with its own `$schema` is named by the
+    /// draft around it, and its content by its own.
+    fn identified_for(target: TargetDialect, standalone: &serde_json::Value) -> serde_json::Value {
+        fn spell_ids(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if let Some(id) = object.remove("$id") {
+                        object.insert("id".to_string(), id);
+                    }
+                    let own: Option<&str> =
+                        object.get("$schema").and_then(serde_json::Value::as_str);
+                    if own.is_none_or(|uri: &str| uri == DRAFT_04_URI) {
+                        object.values_mut().for_each(spell_ids);
+                    }
+                }
+                serde_json::Value::Array(values) => values.iter_mut().for_each(spell_ids),
+                _ => {}
+            }
+        }
+        let mut standalone: serde_json::Value = standalone.clone();
+        if target == TargetDialect::Draft04 {
+            spell_ids(&mut standalone);
+        }
+        standalone
+    }
+
     /// `standalone` inlined as root property `s` beside a root property `a` of another type (the
     /// one a ref left pointing at the generated root would hit), written for `dialect`.
     fn inlined_beside_root_property(
@@ -20700,28 +21116,8 @@ mod tests {
     ) -> derive_support::FieldSpec<'static> {
         derive_support::FieldSpec {
             key,
-            aliases: &[],
             schema: derive_support::SchemaRef::Static(schema),
-            required: false,
-            positional: derive_support::Positional {
-                stripped_option: false,
-                serde_default: false,
-            },
-            doc: &[],
-            minimum: None,
-            maximum: None,
-            exclusive_minimum: None,
-            exclusive_maximum: None,
-            multiple_of: None,
-            min_items: None,
-            max_items: None,
-            unique_items: false,
-            min_length: None,
-            max_length: None,
-            pattern: None,
-            deprecated: false,
-            default: None,
-            transform: None,
+            ..derive_support::FieldSpec::BLANK
         }
     }
 
@@ -23221,8 +23617,11 @@ mod tests {
                     inline_subschemas,
                     ..settings_for(target)
                 };
-                let generated: GeneratedSchema =
-                    generated_with_inlined(settings, standalone.clone(), serde_json::json!({}));
+                let generated: GeneratedSchema = generated_with_inlined(
+                    settings,
+                    identified_for(target, standalone),
+                    serde_json::json!({}),
+                );
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
                 dangling.extend(dangling_refs(&model));
@@ -24424,8 +24823,7 @@ mod tests {
                 "p1": {"$ref": "#/definitions/Inlined"}
             }
         });
-        let standalone: serde_json::Value =
-            serde_json::json!({"$id": "x.json#a", "type": "string"});
+        let standalone: serde_json::Value = serde_json::json!({"id": "x.json#a", "type": "string"});
         let actual: serde_json::Value = generated_with_each_inlined(
             settings_for(TargetDialect::Draft04),
             &[standalone.clone(), standalone],
@@ -24517,9 +24915,10 @@ mod tests {
         standalone: &serde_json::Value,
         field_keys: &serde_json::Value,
     ) -> GeneratedSchemaResult {
+        let standalone: serde_json::Value = identified_for(settings.target(), standalone);
         let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
-        let inlined: JsonSchema = generator
-            .inline_subschema(serde_json::from_value(standalone.clone()).expect("a schema"));
+        let inlined: JsonSchema =
+            generator.inline_subschema(serde_json::from_value(standalone).expect("a schema"));
         let mut site: serde_json::Value = serde_json::to_value(&inlined).expect("json");
         if let (Some(site), Some(keys)) = (site.as_object_mut(), field_keys.as_object()) {
             site.extend(keys.clone());
@@ -27421,12 +27820,7 @@ mod tests {
         standalone["properties"]["a"] = serde_json::json!({"$ref": "#/x-defs/R"});
         let targets: Vec<(TargetDialect, &str)> =
             std::iter::once((TargetDialect::Draft201909, SCHEMA_2019_09))
-                .chain(TARGETS_OFF_2019_09.into_iter().map(
-                    |(dialect, schema_uri): (TargetDialect, &str)| match dialect {
-                        TargetDialect::Draft04 => (dialect, SCHEMA_2020_12),
-                        _ => (dialect, schema_uri),
-                    },
-                ))
+                .chain(TARGETS_OFF_2019_09)
                 .collect();
         let mut expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 3]];
         expected.extend(vec![vec![vec![true, false, true]; 3]; targets.len() - 1]);
@@ -27436,7 +27830,7 @@ mod tests {
                 standalone_model_and_document_verdicts(
                     *dialect,
                     schema_uri,
-                    &standalone,
+                    &identified_for(*dialect, &standalone),
                     &embedded_resource_instances(),
                 )
             })
@@ -27476,7 +27870,7 @@ mod tests {
             .iter()
             .map(|dialect: &TargetDialect| {
                 let generated: GeneratedSchema =
-                    inlined_beside_root_property(*dialect, standalone.clone());
+                    inlined_beside_root_property(*dialect, identified_for(*dialect, standalone));
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
                 (
@@ -27529,10 +27923,12 @@ mod tests {
     fn a_draft_04_document_names_a_resource_under_an_unknown_keyword_by_id() {
         let expected: serde_json::Value =
             serde_json::json!({"R": {"id": "https://example.com/r", "type": "string"}});
-        let actual: serde_json::Value =
-            inlined_beside_root_property(TargetDialect::Draft04, resource_under_unknown_keyword())
-                .to_value()["definitions"]["Inlined"]["x-defs"]
-                .clone();
+        let actual: serde_json::Value = inlined_beside_root_property(
+            TargetDialect::Draft04,
+            identified_for(TargetDialect::Draft04, &resource_under_unknown_keyword()),
+        )
+        .to_value()["definitions"]["Inlined"]["x-defs"]
+            .clone();
         assert_eq!(expected, actual);
     }
 
@@ -28752,6 +29148,205 @@ mod tests {
             "x-foo": {"examples": [{"$ref": "#/$defs/A"}]},
             "properties": {"p": {"$ref": "#/x-foo/examples/0"}}
         }));
+        assert_eq!(expected, actual);
+    }
+
+    /// The verdicts on `{"p": 1}` and `{"p": "s"}` of a standalone whose only ref into a map entry
+    /// passes through it to its `items`, a `$ref` to `#/definitions/t`: an integer in the entry, a
+    /// string at the root. One row for each name of the entry (all name keywords that hold no
+    /// schema) and target, where `identifier` gives the keywords the entry has besides.
+    fn verdicts_through_entry_named_like_a_keyword(
+        identifier: fn(TargetDialect) -> serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
+        let targets: Vec<(TargetDialect, &str, bool)> = draft_04_to_07_verdict_targets();
+        let mut verdicts: Vec<Vec<Vec<bool>>> = Vec::new();
+        for name in ["type", "title", "format"] {
+            for (dialect, schema_uri, _) in &targets {
+                let mut entry: serde_json::Value = identifier(*dialect);
+                entry["definitions"] = serde_json::json!({"t": {"type": "integer"}});
+                entry["items"] = serde_json::json!({"$ref": "#/definitions/t"});
+                verdicts.push(standalone_model_and_document_verdicts(
+                    *dialect,
+                    schema_uri,
+                    &serde_json::json!({
+                        "definitions": {"t": {"type": "string"}},
+                        "foo": {name: entry},
+                        "properties": {"p": {"$ref": format!("#/foo/{name}/items")}}
+                    }),
+                    &[serde_json::json!({"p": 1}), serde_json::json!({"p": "s"})],
+                ));
+            }
+        }
+        verdicts
+    }
+
+    /// The identifier of an entry named like a keyword is the base of the refs in it, though a ref
+    /// only passes through the entry.
+    #[test]
+    fn a_ref_below_a_resource_named_like_a_keyword_keeps_its_verdicts_on_drafts_04_to_07() {
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 3]; 3 * draft_04_to_07_verdict_targets().len()];
+        let actual: Vec<Vec<Vec<bool>>> =
+            verdicts_through_entry_named_like_a_keyword(|dialect: TargetDialect| {
+                let keyword: &str = if dialect == TargetDialect::Draft04 {
+                    "id"
+                } else {
+                    "$id"
+                };
+                serde_json::json!({keyword: "https://e.com/sub/"})
+            });
+        assert_eq!(expected, actual);
+    }
+
+    /// An `$id` the draft ignores (any in draft 4, one beside a `$ref` in drafts 6 and 7) is no
+    /// base in any reading.
+    #[test]
+    fn an_ignored_id_of_an_entry_named_like_a_keyword_is_no_base_on_drafts_04_to_07() {
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![false, true]; 3]; 3 * draft_04_to_07_verdict_targets().len()];
+        let actual: Vec<Vec<Vec<bool>>> =
+            verdicts_through_entry_named_like_a_keyword(|dialect: TargetDialect| {
+                if dialect == TargetDialect::Draft04 {
+                    serde_json::json!({"$id": "https://e.com/sub/"})
+                } else {
+                    serde_json::json!({"$id": "https://e.com/sub/", "$ref": "#/definitions/t"})
+                }
+            });
+        assert_eq!(expected, actual);
+    }
+
+    /// `value` in each place that holds instances, on each target of drafts 4 to 7 with such a
+    /// keyword: at the root, under an unknown keyword and in an entry of one named like another
+    /// data keyword. Each standalone has a ref to what `below` (a JSON Pointer) names in the value,
+    /// whose own JSON Pointer comes with it.
+    fn standalones_with_a_named_instance(
+        value: &serde_json::Value,
+        below: &str,
+    ) -> Vec<(TargetDialect, &'static str, String, serde_json::Value)> {
+        let mut standalones: Vec<(TargetDialect, &'static str, String, serde_json::Value)> =
+            Vec::new();
+        for (dialect, schema_uri, _) in draft_04_to_07_verdict_targets() {
+            for keyword in INSTANCE_KEYWORDS {
+                if dialect == TargetDialect::Draft04 && ["const", "examples"].contains(&keyword) {
+                    continue;
+                }
+                let (held, pointer): (serde_json::Value, String) = match keyword {
+                    "enum" | "examples" => (serde_json::json!([value]), format!("/{keyword}/0")),
+                    _ => (value.clone(), format!("/{keyword}")),
+                };
+                let holder: serde_json::Value = serde_json::json!({keyword: held});
+                for (mut standalone, pointer) in [
+                    (holder.clone(), pointer.clone()),
+                    (serde_json::json!({"foo": holder}), format!("/foo{pointer}")),
+                    (
+                        serde_json::json!({"foo": {"title": holder}}),
+                        format!("/foo/title{pointer}"),
+                    ),
+                ] {
+                    standalone["properties"] =
+                        serde_json::json!({"p": {"$ref": format!("#{pointer}{below}")}});
+                    standalones.push((dialect, schema_uri, pointer, standalone));
+                }
+            }
+        }
+        standalones
+    }
+
+    /// An identifier in an instance is part of the instance, whatever the draft makes of it as a
+    /// schema: the model and the document hold what the standalone holds.
+    #[test]
+    fn an_instance_a_ref_names_or_enters_keeps_its_ids_on_drafts_04_to_07() {
+        let mut expected: Vec<serde_json::Value> = Vec::new();
+        let mut actual: Vec<serde_json::Value> = Vec::new();
+        let nested: serde_json::Value = serde_json::json!({
+            "id": "https://e.com/d/",
+            "$id": "https://e.com/x/",
+            "items": {"id": "e/", "properties": {"q": {"$id": "f/", "$ref": "https://e.com/other"}}}
+        });
+        for (value, below) in [
+            (
+                serde_json::json!({"id": "https://e.com/d/", "type": "integer"}),
+                "",
+            ),
+            (
+                serde_json::json!({"$id": "https://e.com/d/", "type": "integer"}),
+                "",
+            ),
+            (
+                serde_json::json!({"$id": "https://e.com/d/", "$ref": "https://e.com/other"}),
+                "",
+            ),
+            (nested.clone(), ""),
+            (nested, "/items/properties/q"),
+        ] {
+            for (dialect, _, pointer, standalone) in
+                standalones_with_a_named_instance(&value, below)
+            {
+                expected.extend([value.clone(), value.clone()]);
+                let generated: GeneratedSchema = inlined_beside_root_property(dialect, standalone);
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                for (schema, definitions) in
+                    [(model, "$defs"), (generated.to_value(), "definitions")]
+                {
+                    let held: Option<&serde_json::Value> =
+                        schema.pointer(&format!("/{definitions}/Inlined{pointer}"));
+                    actual.push(held.cloned().unwrap_or_default());
+                }
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
+    /// The standalone, the model and the document agree on a value a ref names in `enum` and
+    /// `const`, and on what the ref applies: the value is valid, with another identifier it is not.
+    #[test]
+    fn an_instance_a_ref_names_keeps_its_verdicts_on_drafts_04_to_07() {
+        let value: serde_json::Value =
+            serde_json::json!({"id": "https://e.com/d/", "type": "integer"});
+        let instances: [serde_json::Value; 4] = [
+            value.clone(),
+            serde_json::json!({
+                "id": "https://e.com/d/", "$id": "https://e.com/d/", "type": "integer"
+            }),
+            serde_json::json!({"p": 1}),
+            serde_json::json!({"p": "s"}),
+        ];
+        let mut expected: Vec<Vec<Vec<bool>>> = Vec::new();
+        let mut actual: Vec<Vec<Vec<bool>>> = Vec::new();
+        for (dialect, schema_uri, pointer, standalone) in
+            standalones_with_a_named_instance(&value, "")
+        {
+            let own: Vec<bool> = if ["/enum/0", "/const"].contains(&pointer.as_str()) {
+                vec![true, false, false, false]
+            } else {
+                vec![true, true, true, false]
+            };
+            expected.push(vec![own; 3]);
+            actual.push(standalone_model_and_document_verdicts(
+                dialect,
+                schema_uri,
+                &standalone,
+                &instances,
+            ));
+        }
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$id` that is no string is an unknown keyword of draft 4 as well: a ref through it, past
+    /// the `id` beside it, still resolves.
+    #[test]
+    fn a_ref_into_an_object_named_dollar_id_beside_an_id_in_data_keeps_its_verdicts_on_draft_04() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 3];
+        let actual: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+            TargetDialect::Draft04,
+            "http://json-schema.org/draft-04/schema#",
+            &serde_json::json!({
+                "foo": {"title": {"id": "https://e.com/d/", "$id": {"type": "integer"}}},
+                "properties": {"p": {"$ref": "#/foo/title/$id"}}
+            }),
+            &[serde_json::json!({"p": 1}), serde_json::json!({"p": "s"})],
+        );
         assert_eq!(expected, actual);
     }
 
@@ -33816,7 +34411,7 @@ mod tests {
             .map(|target: &TargetDialect| {
                 generated_result_with_inlined(
                     settings_for(*target),
-                    standalone.clone(),
+                    identified_for(*target, standalone),
                     serde_json::json!({}),
                 )
                 .map(|generated: GeneratedSchema| {
@@ -33844,9 +34439,19 @@ mod tests {
             .collect()
     }
 
+    /// The error for the ref `#a` on `dialect`, a draft that ignores the `$anchor` `a` it names.
+    fn ref_to_inert_anchor(dialect: TargetDialect) -> Vec<ReverseCodeGenError> {
+        vec![ReverseCodeGenError::RefToInertAnchor {
+            dialect,
+            keyword: "$anchor".to_string(),
+            anchor: "a".to_string(),
+            reference: "#a".to_string(),
+        }]
+    }
+
     /// An `$anchor` under a `$schema`-only draft-07 subschema is the model's anchor, so draft 7
-    /// writes it as a fragment `$id`, and every target that can write the `$schema` keeps the ref
-    /// to it resolving.
+    /// writes it as a fragment `$id`, and 2019-09 and later keep the ref to it resolving. Drafts 4
+    /// and 6 ignore the `$schema` and the `$anchor`, so there the ref names nothing.
     #[test]
     fn a_schema_only_draft_07_anchor_keeps_its_verdicts_on_every_target() {
         let standalone: serde_json::Value = serde_json::json!({"properties": {
@@ -33857,19 +34462,10 @@ mod tests {
             serde_json::json!({"s": {"p": 1}}),
             serde_json::json!({"s": {"p": "s"}}),
         ];
-        let pointer: &str = "/definitions/Inlined/properties/x";
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema"],
-                pointer,
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema"],
-                pointer,
-            )),
+            Err(ref_to_inert_anchor(TargetDialect::Draft04)),
+            Err(ref_to_inert_anchor(TargetDialect::Draft06)),
             Ok(agree.clone()),
             Ok(agree.clone()),
             Ok(agree.clone()),
@@ -33904,7 +34500,8 @@ mod tests {
     /// A fragment-only `$id` (`#b`) opens no resource, as the registry reads it, so the
     /// draft-07 `$schema` beside it names nothing: `x` is read as the model's 2020-12, where
     /// `#b` is the anchor `b` beside the `$anchor` `a`. No target writes two anchors in one
-    /// schema, so each reports it rather than write a document whose ref dangles.
+    /// schema, so each reports it rather than write a document whose ref dangles; drafts 4 and 6
+    /// ignore the `$anchor`, so they report the ref to it.
     #[test]
     fn a_fragment_id_beside_an_anchor_under_a_draft_07_schema_is_unrepresentable_on_every_target() {
         let standalone: serde_json::Value = anchor_beside_a_fragment_id(Some("#b"), true);
@@ -33916,16 +34513,8 @@ mod tests {
         let defs: &str = "/$defs/Inlined/properties/x";
         let components: &str = "/components/schemas/Inlined/properties/x";
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema", "$anchor"],
-                pointer,
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema", "$anchor"],
-                pointer,
-            )),
+            Err(ref_to_inert_anchor(TargetDialect::Draft04)),
+            Err(ref_to_inert_anchor(TargetDialect::Draft06)),
             Err(unrepresentable(
                 TargetDialect::Draft07,
                 &["$anchor"],
@@ -33950,8 +34539,9 @@ mod tests {
     }
 
     /// An empty `$id` (`""`) and a fragment `$id` that is itself the anchor (`#a`) open no
-    /// resource either, so `x` is read as the model: every target that can write the
-    /// `$schema` keeps the ref to `a` resolving, with the model's verdicts.
+    /// resource either, so `x` is read as the model: every target but
+    /// `OpenAPI` 3.0 keeps the ref to `a` resolving, with the model's verdicts, save that drafts 4
+    /// and 6 ignore an `$anchor`.
     #[test]
     fn an_empty_or_anchor_fragment_id_under_a_draft_07_schema_keeps_its_verdicts_on_every_target() {
         /// Each target's verdicts, or the keywords it cannot express.
@@ -33960,7 +34550,6 @@ mod tests {
             serde_json::json!({"s": {"p": 1}}),
             serde_json::json!({"s": {"p": "s"}}),
         ];
-        let pointer: &str = "/definitions/Inlined/properties/x";
         let components: &str = "/components/schemas/Inlined/properties/x";
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected = |anchor: bool| -> Outcomes {
@@ -33969,17 +34558,16 @@ mod tests {
             } else {
                 &["$schema", "$id"]
             };
+            let below_07 = |dialect: TargetDialect| {
+                if anchor {
+                    Err(ref_to_inert_anchor(dialect))
+                } else {
+                    Ok(agree.clone())
+                }
+            };
             vec![
-                Err(unrepresentable(
-                    TargetDialect::Draft04,
-                    &["$schema"],
-                    pointer,
-                )),
-                Err(unrepresentable(
-                    TargetDialect::Draft06,
-                    &["$schema"],
-                    pointer,
-                )),
+                below_07(TargetDialect::Draft04),
+                below_07(TargetDialect::Draft06),
                 Ok(agree.clone()),
                 Ok(agree.clone()),
                 Ok(agree.clone()),
@@ -34067,7 +34655,7 @@ mod tests {
     }
 
     /// A `$recursiveAnchor` under a `$schema`-only 2019-09 `not` is read in the dialect around it,
-    /// so 2020-12 and `OpenAPI` 3.1 write it in place (an unknown keyword there) and 2019-09 hoists
+    /// so 2020-12, `OpenAPI` 3.1 and drafts 4 to 7 write it in place (an unknown keyword there) and 2019-09 hoists
     /// it as the anchor it declares.
     #[test]
     fn a_schema_only_2019_09_recursive_anchor_keeps_its_verdicts_on_every_target() {
@@ -34080,21 +34668,9 @@ mod tests {
             [serde_json::json!({"s": 1}), serde_json::json!({"s": "x"})];
         let agree: Vec<Vec<bool>> = vec![vec![true, false]; 2];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
-            Err(unrepresentable(
-                TargetDialect::Draft04,
-                &["$schema"],
-                "/properties/s/not",
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft06,
-                &["$schema"],
-                "/properties/s/not",
-            )),
-            Err(unrepresentable(
-                TargetDialect::Draft07,
-                &["$schema"],
-                "/properties/s/not",
-            )),
+            Ok(agree.clone()),
+            Ok(agree.clone()),
+            Ok(agree.clone()),
             Ok(agree.clone()),
             Ok(agree.clone()),
             Err(unrepresentable(
@@ -34125,12 +34701,12 @@ mod tests {
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Err(unrepresentable(
                 TargetDialect::Draft04,
-                &["$schema", "$dynamicAnchor"],
+                &["$dynamicAnchor"],
                 pointer,
             )),
             Err(unrepresentable(
                 TargetDialect::Draft06,
-                &["$schema", "$dynamicAnchor"],
+                &["$dynamicAnchor"],
                 pointer,
             )),
             Err(unrepresentable(
@@ -34460,11 +35036,13 @@ mod tests {
                 let p0: JsonSchema = JsonSchema {
                     title: Some("Field.".to_string()),
                     ..generator.inline_subschema(
-                        serde_json::from_value(resource.clone()).expect("a schema"),
+                        serde_json::from_value(identified_for(target, &resource))
+                            .expect("a schema"),
                     )
                 };
                 let p1: JsonSchema = generator.inline_subschema(
-                    serde_json::from_value(resource_holding(&resource)).expect("a schema"),
+                    serde_json::from_value(identified_for(target, &resource_holding(&resource)))
+                        .expect("a schema"),
                 );
                 let body: JsonSchema = JsonSchema {
                     properties: BTreeMap::from([
@@ -35585,10 +36163,10 @@ mod tests {
     }
 
     /// The standalone, the model and the document agree on every target. On draft 4 `id`
-    /// names the resource, so `u` is a string. On 2019-09, 2020-12 and `OpenAPI` 3.1 the
+    /// names the resource, so `u` is a string. On drafts 6 to 2020-12 and `OpenAPI` 3.1 the
     /// subschema with only `id` is no resource there, so its `$schema` reads nothing and the
-    /// ref dangles: all three reject every instance. Drafts 6-7 and `OpenAPI` 3.0 cannot hold
-    /// a `$schema` below the root.
+    /// ref dangles: all three reject every instance. `OpenAPI` 3.0 cannot hold a `$schema`
+    /// below the root.
     #[test]
     fn a_nested_draft_04_resource_with_its_own_schema_keeps_the_standalones_verdicts() {
         let unrepresentable =
@@ -35599,8 +36177,8 @@ mod tests {
             };
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Ok(vec![vec![true, false, false]; 3]),
-            Err(vec![unrepresentable(TargetDialect::Draft06, "$schema")]),
-            Err(vec![unrepresentable(TargetDialect::Draft07, "$schema")]),
+            Ok(vec![vec![false, false, false]; 3]),
+            Ok(vec![vec![false, false, false]; 3]),
             Ok(vec![vec![false, false, false]; 3]),
             Ok(vec![vec![false, false, false]; 3]),
             Err(vec![
@@ -35703,6 +36281,11 @@ mod tests {
     /// `standalone`, parsed as a document (so an embedded draft-04 resource is read in draft 4),
     /// inlined as the property `s` of the root, generated for `target`.
     fn inlined_parsed(target: TargetDialect, standalone: &serde_json::Value) -> GeneratedSchema {
+        let mut standalone: serde_json::Value = identified_for(target, standalone);
+        if target == TargetDialect::Draft04 {
+            // Without it the parser reads the ids of resources by the 2020-12 `$id`.
+            standalone["$schema"] = serde_json::json!(DRAFT_04_URI);
+        }
         let parsed: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
         let Some(parsed) = parsed.as_object() else {
             unreachable!("an object schema");
@@ -36351,7 +36934,10 @@ mod tests {
             .flat_map(|(dialect, schema_uri): &(TargetDialect, &str)| {
                 standalones.iter().map(|standalone: &serde_json::Value| {
                     standalone_model_and_document_verdicts(
-                        *dialect, schema_uri, standalone, instances,
+                        *dialect,
+                        schema_uri,
+                        &identified_for(*dialect, standalone),
+                        instances,
                     )
                 })
             })
@@ -36523,8 +37109,10 @@ mod tests {
         ARRAY_ITEMS_TARGETS
             .iter()
             .map(|(dialect, _): &(TargetDialect, &str)| {
-                let generated: GeneratedSchema =
-                    inlined_beside_root_property(*dialect, array_items_standalones()[0].clone());
+                let generated: GeneratedSchema = inlined_beside_root_property(
+                    *dialect,
+                    identified_for(*dialect, &array_items_standalones()[0]),
+                );
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
                 let document: serde_json::Value = generated.to_value();

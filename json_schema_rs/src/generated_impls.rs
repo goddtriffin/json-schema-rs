@@ -251,10 +251,140 @@ macro_rules! string_enum {
             type Err = $crate::ParseEnumError;
 
             /// Parses one of the enum's JSON names.
-            fn from_str(text: &str) -> Result<Self, $crate::ParseEnumError> {
+            fn from_str(text: &str) -> ::core::result::Result<Self, $crate::ParseEnumError> {
                 $crate::generated_impls::parse_variant(text)
             }
         }
+    };
+}
+
+/// [`self_validating!`](crate::self_validating) for every type a static validates, one row per
+/// type: the type's entry in the static, then its name.
+///
+/// ```ignore
+/// json_schema_rs::self_validating_types!(TYPE_VALIDATORS {
+///     0 => Address,
+///     2 => Person,
+/// });
+/// ```
+#[macro_export]
+macro_rules! self_validating_types {
+    ($validators:ident { $($index:expr => $name:ident),+ $(,)? }) => {
+        $($crate::self_validating_types!(@row $name, $validators, $index);)+
+    };
+    // A schema may name a type `TryFrom`: the alias is resolved where that name is the type, the
+    // impls where it is the trait. rustdoc shows the type, not the alias.
+    (@row $name:ident, $validators:ident, $index:expr) => {
+        const _: () = {
+            #[allow(deprecated)]
+            type __Item = $name;
+
+            const _: () = {
+                use ::core::convert::TryFrom;
+                use ::core::result::Result;
+
+                $crate::self_validating!(__Item, $validators, $index);
+            };
+        };
+    };
+}
+
+/// [`constrained_newtype!`](crate::constrained_newtype) for every newtype a static validates, one
+/// row per newtype: its entry in the static, the form it takes, its name and the type it wraps.
+///
+/// ```ignore
+/// json_schema_rs::constrained_newtypes!(TYPE_VALIDATORS {
+///     1 => string Name(String),
+///     3 => integer Age(u8),
+/// });
+/// ```
+#[macro_export]
+macro_rules! constrained_newtypes {
+    ($validators:ident { $($index:expr => $kind:ident $name:ident($inner:ty)),+ $(,)? }) => {
+        $($crate::constrained_newtypes!(@row $kind, $name, $inner, $validators, $index);)+
+    };
+    // As in `self_validating_types!`: the item and the type it wraps (a root newtype's
+    // `Vec<From>`) are resolved outside the block that imports the names the impls use.
+    (@row $kind:ident, $name:ident, $inner:ty, $validators:ident, $index:expr) => {
+        const _: () = {
+            #[allow(deprecated)]
+            type __Item = $name;
+            #[allow(deprecated)]
+            type __Inner = $inner;
+
+            const _: () = {
+                use ::core::convert::{AsRef, From, TryFrom};
+                use ::core::result::Result::{self, Ok};
+
+                $crate::constrained_newtypes!(@impls $kind, $validators, $index);
+            };
+        };
+    };
+    (@impls string, $validators:ident, $index:expr) => {
+        use ::std::string::String;
+
+        $crate::constrained_newtype!(string, __Item, $validators, $index);
+    };
+    (@impls parsed, $validators:ident, $index:expr) => {
+        use ::std::string::String;
+
+        $crate::constrained_newtype!(parsed, __Item, __Inner, $validators, $index);
+    };
+    (@impls $kind:ident, $validators:ident, $index:expr) => {
+        $crate::constrained_newtype!($kind, __Item, __Inner, $validators, $index);
+    };
+}
+
+/// `TryFrom<serde_json::Value>` for every constrained newtype of a static that changes values
+/// ([`TypeValidators::changing`](crate::TypeValidators::changing)), one row per newtype: its entry
+/// in the static, then its name. That read changes the value, where the newtype's `Deserialize`
+/// and its `TryFrom` the type it wraps only validate; it is also what
+/// [`Validated`](crate::Validated) reads through.
+///
+/// ```
+/// use json_schema_rs::{CoerceTypes, EmbeddedDocument, EmbeddedDocumentKind, TypeValidators};
+/// use serde_json::json;
+///
+/// static VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+///     None,
+///     &[EmbeddedDocument {
+///         uri: "json-schema:///",
+///         json: r#"{"type":"integer","minimum":1}"#,
+///         kind: EmbeddedDocumentKind::Parsed(None),
+///     }],
+///     &[&["json-schema:///#"]],
+/// )
+/// .changing(Some(CoerceTypes::Scalars), None, false);
+///
+/// #[derive(Debug, serde::Serialize)]
+/// #[serde(transparent)]
+/// pub struct Page(u8);
+///
+/// json_schema_rs::constrained_newtypes!(VALIDATORS { 0 => integer Page(u8) });
+/// json_schema_rs::newtypes_from_json!(VALIDATORS { 0 => Page });
+///
+/// assert_eq!(Page::try_from(json!("7")).map(Page::into_inner).ok(), Some(7));
+/// assert!(serde_json::from_value::<Page>(json!("7")).is_err());
+/// ```
+#[macro_export]
+macro_rules! newtypes_from_json {
+    ($validators:ident { $($index:expr => $name:ident),+ $(,)? }) => {
+        $($crate::newtypes_from_json!(@row $name, $validators, $index);)+
+    };
+    // As in `self_validating_types!`: the item is resolved outside the block that imports the
+    // names the impl uses.
+    (@row $name:ident, $validators:ident, $index:expr) => {
+        const _: () = {
+            #[allow(deprecated)]
+            type __Item = $name;
+
+            const _: () = {
+                use ::core::convert::TryFrom;
+                use ::core::result::Result;
+
+                $crate::self_validating!(@try_from __Item, $validators, $index);
+            };
+        };
     };
 }
 

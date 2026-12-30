@@ -159,6 +159,107 @@ pub enum NumberFormats {
     Schemars,
 }
 
+/// Whether the objects generated from structs and struct variants accept keys their type does not
+/// have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdditionalProperties {
+    /// They reject them, as if each type had `#[serde(deny_unknown_fields)]`.
+    ///
+    /// A struct with `#[serde(flatten)]` fields is closed once, over its own keys and the
+    /// flattened ones. Maps stay open, and so does an object a map or a hand-written
+    /// [`ToJsonSchema`](super::ToJsonSchema) type is flattened into. A type's own
+    /// `extend("additionalProperties" = ..)` wins.
+    Deny,
+}
+
+/// Which side of serde the schema of a Rust type describes, where the type's attributes make them
+/// differ.
+///
+/// # Example
+///
+/// ```
+/// use json_schema_rs::{
+///     Contract, GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator,
+/// };
+/// use json_schema_rs_macro::ToJsonSchema;
+///
+/// #[derive(serde::Serialize, ToJsonSchema)]
+/// struct User {
+///     #[serde(rename(serialize = "userName", deserialize = "user_name"))]
+///     name: String,
+///     nickname: Option<String>,
+/// }
+///
+/// let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+///     contract: Some(Contract::Serialize),
+///     ..Default::default()
+/// };
+/// let schema: GeneratedSchemaResult = SchemaGenerator::new(settings).into_root_schema_for::<User>();
+/// let expected: serde_json::Value = serde_json::json!({
+///     "$schema": "https://json-schema.org/draft/2020-12/schema",
+///     "type": "object",
+///     "properties": {
+///         "nickname": {"type": ["null", "string"]},
+///         "userName": {"type": "string"}
+///     },
+///     "required": ["userName", "nickname"]
+/// });
+/// let actual: serde_json::Value = serde_json::to_value(&schema.unwrap()).unwrap();
+/// assert_eq!(expected, actual);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Contract {
+    /// What `Deserialize` accepts.
+    Deserialize,
+    /// What `Serialize` writes.
+    Serialize,
+}
+
+/// Whether the rules that the `validator` and `garde` crates check are part of the schema.
+///
+/// # Example
+///
+/// ```
+/// use json_schema_rs::{
+///     GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator, ValidationAttributes,
+/// };
+/// use json_schema_rs_macro::ToJsonSchema;
+///
+/// // `validator::Validate` would be derived too.
+/// #[derive(ToJsonSchema)]
+/// struct Signup {
+///     #[validate(length(min = 1), email)]
+///     email: String,
+/// }
+///
+/// let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+///     validation_attributes: Some(ValidationAttributes::Read),
+///     ..Default::default()
+/// };
+/// let schema: GeneratedSchemaResult = SchemaGenerator::new(settings).into_root_schema_for::<Signup>();
+/// let expected: serde_json::Value = serde_json::json!({
+///     "$schema": "https://json-schema.org/draft/2020-12/schema",
+///     "type": "object",
+///     "properties": {
+///         "email": {"type": "string", "minLength": 1, "format": "email"}
+///     },
+///     "required": ["email"]
+/// });
+/// let actual: serde_json::Value = serde_json::to_value(&schema.unwrap()).unwrap();
+/// assert_eq!(expected, actual);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValidationAttributes {
+    /// The `#[validate(...)]` and `#[garde(...)]` rules on the fields of derived types become the
+    /// constraints that say the same, or the nearest looser ones.
+    ///
+    /// A value those crates accept is not rejected, with two exceptions: `format: "email"` is narrower
+    /// than their rule where a JSON Schema validator asserts it, and a type's own rules also apply
+    /// in a field without `nested` or `dive`. A rule without a constraint is left out, and a
+    /// `#[json_schema(...)]` key replaces the rules' value of the same keyword.
+    Read,
+}
+
 /// How a [`SchemaGenerator`](super::SchemaGenerator) writes its document.
 ///
 /// [`Default`] is the spec-exact output: JSON Schema 2020-12 with the definitions in `$defs`.
@@ -202,6 +303,22 @@ pub struct ReverseCodeGenSettings {
 
     /// The `format` number types carry. `None` writes none.
     pub number_formats: Option<NumberFormats>,
+
+    /// Give each branch of an untagged enum, and of a `#[serde(untagged)]` variant, the variant's
+    /// serde name as its `title`. A branch that has a title keeps it.
+    pub untagged_enum_variant_titles: bool,
+
+    /// Whether objects accept unknown keys. `None` follows serde: they do, unless the type has
+    /// `#[serde(deny_unknown_fields)]`.
+    pub additional_properties: Option<AdditionalProperties>,
+
+    /// Whether the schemas describe what serde reads or what it writes. `None` is
+    /// [`Contract::Deserialize`].
+    pub contract: Option<Contract>,
+
+    /// Whether `#[validate(...)]` and `#[garde(...)]` rules constrain the schema. `None` leaves them
+    /// out: serde does not run them, so it reads and writes values that break them.
+    pub validation_attributes: Option<ValidationAttributes>,
 
     /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
     /// document in the target dialect, once on the root (its definitions taken out) and once
@@ -275,6 +392,34 @@ impl ReverseCodeGenSettingsBuilder {
         self
     }
 
+    /// Sets [`ReverseCodeGenSettings::untagged_enum_variant_titles`].
+    #[must_use]
+    pub fn untagged_enum_variant_titles(mut self, value: bool) -> Self {
+        self.settings.untagged_enum_variant_titles = value;
+        self
+    }
+
+    /// Sets [`ReverseCodeGenSettings::additional_properties`].
+    #[must_use]
+    pub fn additional_properties(mut self, value: AdditionalProperties) -> Self {
+        self.settings.additional_properties = Some(value);
+        self
+    }
+
+    /// Sets [`ReverseCodeGenSettings::contract`].
+    #[must_use]
+    pub fn contract(mut self, value: Contract) -> Self {
+        self.settings.contract = Some(value);
+        self
+    }
+
+    /// Sets [`ReverseCodeGenSettings::validation_attributes`].
+    #[must_use]
+    pub fn validation_attributes(mut self, value: ValidationAttributes) -> Self {
+        self.settings.validation_attributes = Some(value);
+        self
+    }
+
     /// Appends `transform` to [`ReverseCodeGenSettings::transforms`].
     #[must_use]
     pub fn transform(mut self, transform: impl GenTransform) -> Self {
@@ -312,6 +457,10 @@ mod tests {
                 inline_subschemas: true,
                 meta_schema: MetaSchema::Omit,
                 number_formats: Some(NumberFormats::OpenApi),
+                untagged_enum_variant_titles: true,
+                additional_properties: Some(AdditionalProperties::Deny),
+                contract: Some(Contract::Serialize),
+                validation_attributes: Some(ValidationAttributes::Read),
                 transforms: vec![Box::new(RemoveRefSiblings)],
             }
         );
@@ -323,6 +472,10 @@ mod tests {
                 .inline_subschemas(true)
                 .meta_schema(MetaSchema::Omit)
                 .number_formats(NumberFormats::OpenApi)
+                .untagged_enum_variant_titles(true)
+                .additional_properties(AdditionalProperties::Deny)
+                .contract(Contract::Serialize)
+                .validation_attributes(ValidationAttributes::Read)
                 .transform(RemoveRefSiblings)
                 .build()
         );

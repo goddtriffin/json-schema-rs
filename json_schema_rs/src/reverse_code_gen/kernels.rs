@@ -21,6 +21,13 @@ pub fn nullable(schema: JsonSchema) -> JsonSchema {
     super::nullable(schema)
 }
 
+/// The schema `schema` of a type read from its parent's map, for an `Option` of that type. serde
+/// writes nothing for `None` there, which the parent has to know.
+pub fn flattened_option(generator: &mut SchemaGenerator, schema: JsonSchema) -> JsonSchema {
+    generator.flattened_option = true;
+    schema
+}
+
 /// The keys an `Option` of a type with the flattened keys `keys` takes: the same, optional.
 #[must_use]
 pub fn optional_keys(keys: FlattenedKeys) -> FlattenedKeys {

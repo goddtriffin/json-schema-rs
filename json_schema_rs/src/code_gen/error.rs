@@ -44,7 +44,7 @@ pub enum CodeGenError {
     /// `$ref` could not be resolved.
     RefResolution { ref_str: String, reason: String },
     /// A subschema kept raw by the schema model (`then` / `else`, a `patternProperties` value or
-    /// an `x-rust-type` `parameters` entry) does not parse as a schema.
+    /// an `x-rust-type` `parameters` entry) does not parse as a schema; `reason` names the keyword.
     InvalidSubschema { reason: String },
     /// The schema's `$ref` registry could not be built: every problem found (a `$ref` that does
     /// not resolve, a duplicate `$id` or anchor, an unsupported vocabulary, ...), one per line
@@ -83,7 +83,7 @@ impl fmt::Display for CodeGenError {
                 write!(f, "could not resolve $ref \"{ref_str}\": {reason}")
             }
             CodeGenError::InvalidSubschema { reason } => {
-                write!(f, "invalid then / else subschema: {reason}")
+                write!(f, "invalid subschema: {reason}")
             }
             CodeGenError::Registry(e) => write!(f, "{e}"),
             CodeGenError::InvalidSchema(e) => write!(f, "invalid schema: {e}"),
@@ -250,6 +250,10 @@ pub enum CustomizationError {
     InvalidRustTypeParameters { location: String },
     /// An `x-rust-type` extension's parameter is neither a schema object nor `true`.
     InvalidRustTypeParameter { location: String, index: usize },
+    /// `coerce_types`, `remove_additional` or `apply_defaults` (`setting`) is on without
+    /// [`CodeGenSettings::self_validating`](crate::CodeGenSettings::self_validating): no
+    /// generated type would validate a value, so none would change it.
+    ChangeWithoutValidation { setting: &'static str },
 }
 
 impl fmt::Display for CustomizationError {
@@ -364,6 +368,10 @@ impl fmt::Display for CustomizationError {
                 "{}: parameter {index} is not a schema object or `true`",
                 escaped(location)
             ),
+            CustomizationError::ChangeWithoutValidation { setting } => write!(
+                f,
+                "`{setting}` changes a value before validating it, so it needs `self_validating`"
+            ),
         }
     }
 }
@@ -399,6 +407,7 @@ impl crate::diagnostics::HasDiagnostic for CustomizationError {
             CustomizationError::UnknownRustTypeCrate { .. } => d::UNKNOWN_RUST_TYPE_CRATE,
             CustomizationError::InvalidRustTypeParameters { .. } => d::INVALID_RUST_TYPE_PARAMETERS,
             CustomizationError::InvalidRustTypeParameter { .. } => d::INVALID_RUST_TYPE_PARAMETER,
+            CustomizationError::ChangeWithoutValidation { .. } => d::CHANGE_WITHOUT_VALIDATION,
         }
     }
 }

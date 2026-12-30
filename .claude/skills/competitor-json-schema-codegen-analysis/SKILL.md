@@ -14,7 +14,7 @@ Analyze one competitor repo and write one research report. Do not compare to “
 ## Prerequisites (verify before analyzing)
 
 - **Specs are populated**: `ls specs/json-schema.org/draft/2020-12/meta/` must list the meta-schema JSON files. `specs/` is gitignored and can exist with only a placeholder; if the meta-schemas are missing, run `make vendor_specs` first. Never derive the keyword table from memory or from a competitor's embedded copy.
-- **Clones are current**: `make research_clone` resets every clone to the latest upstream commit (and fetches the latest BelfordZ crate). When refreshing many reports, the **orchestrator runs it once** before fanning out; per-report agents never fetch, pull, or clone.
+- **Clones are current**: `make research_clone` moves every clone to the latest upstream commit (and fetches the latest BelfordZ crate). When refreshing many reports, the **orchestrator runs it once** before fanning out; per-report agents never fetch, pull, or clone.
 
 ## Refresh = full deep re-analysis
 

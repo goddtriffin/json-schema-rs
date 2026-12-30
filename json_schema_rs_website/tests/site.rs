@@ -673,7 +673,7 @@ async fn home_shows_a_diagnostic_as_the_cli_prints_it_and_counts_them_all() {
         String::from("Every error explained"),
         String::from(
             "Every error and warning has a permanent code, and each code has a page that says \
-             what it means and, where known, how to fix it. This is what a misspelled minLength \
+             what it means and how to fix it. This is what a misspelled minLength \
              gets:",
         ),
         String::from(
@@ -1203,22 +1203,24 @@ async fn codegen_settings_start_at_the_library_defaults() {
     let library: json_schema_rs_playground::codegen::CodegenSettings =
         json_schema_rs_playground::codegen::CodegenSettings::default();
     let body: String = text(get(CODEGEN_PATH).await).await;
-    let expected: [bool; 7] = [
+    let expected: [bool; 8] = [
         library.self_validating,
         library.constrained_newtypes,
         library.builders,
         library.schema_defaults,
         library.lenient_refs,
         library.lenient_booleans,
+        library.lenient_draft3_keywords,
         true,
     ];
-    let actual: [bool; 7] = [
+    let actual: [bool; 8] = [
         body.contains("id=\"self-validating\" checked"),
         body.contains("id=\"constrained-newtypes\" checked"),
         body.contains("id=\"builders\" checked"),
         body.contains("id=\"schema-defaults\" checked"),
         body.contains("id=\"lenient-refs\" checked"),
         body.contains("id=\"lenient-booleans\" checked"),
+        body.contains("id=\"lenient-draft3-keywords\" checked"),
         body.contains("<option value=\"auto\" selected>"),
     ];
     assert_eq!(expected, actual);
@@ -1226,13 +1228,14 @@ async fn codegen_settings_start_at_the_library_defaults() {
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn both_playgrounds_have_the_toggles_their_errors_name() {
-    let expected: Vec<[bool; 2]> = vec![[true, true]; 2];
-    let mut actual: Vec<[bool; 2]> = Vec::new();
+    let expected: Vec<[bool; 3]> = vec![[true, true, true]; 2];
+    let mut actual: Vec<[bool; 3]> = Vec::new();
     for path in [VALIDATE_PATH, CODEGEN_PATH] {
         let body: String = text(get(path).await).await;
         actual.push([
             body.contains("id=\"lenient-refs\"> <span>Lenient <code>$ref</code> spelling"),
             body.contains("id=\"lenient-booleans\"> <span>Lenient booleans"),
+            body.contains("id=\"lenient-draft3-keywords\"> <span>Lenient draft-3 keywords"),
         ]);
     }
     assert_eq!(expected, actual);
@@ -1660,6 +1663,67 @@ async fn a_diagnostic_page_shows_its_fix_and_example() {
     assert_eq!(expected, actual);
 }
 
+/// The captions of a page's example, in order.
+async fn example_captions(path: &str) -> Vec<String> {
+    let body: String = text(get(path).await).await;
+    body.split("<p class=\"diag-caption diag-caption--")
+        .skip(1)
+        .filter_map(|part: &str| part.split("</p>").next())
+        .map(|caption: &str| caption.replacen("\">", ": ", 1))
+        .collect()
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn a_diagnostic_page_says_what_each_text_of_its_example_is() {
+    let expected: [(&str, Vec<&str>); 5] = [
+        (
+            "/diagnostics/jsrs02001-unknown-keyword",
+            vec!["failing: A schema that reports it", "fixed: Fixed"],
+        ),
+        (
+            "/diagnostics/jsrs04015-min-length",
+            vec![
+                "context: The schema",
+                "failing: An instance it rejects",
+                "fixed: Fixed: an instance it accepts",
+            ],
+        ),
+        (
+            "/diagnostics/jsrs05019-unknown-rust-type",
+            vec!["failing: Rust source that reports it", "fixed: Fixed"],
+        ),
+        (
+            "/diagnostics/jsrs03001-codegen-write-failed",
+            vec![
+                "context: <code>user.json</code>",
+                "failing: A command line that reports it",
+                "fixed: Fixed",
+            ],
+        ),
+        (
+            "/diagnostics/jsrs06018-ref-cycle",
+            vec![
+                "context: The command line",
+                "context: <code>user.json</code>",
+                "failing: The <code>schema.json</code> that reports it",
+                "fixed: Fixed",
+            ],
+        ),
+    ];
+    let mut actual: Vec<(&str, Vec<String>)> = Vec::new();
+    for (path, _) in &expected {
+        actual.push((path, example_captions(path).await));
+    }
+    assert_eq!(
+        expected
+            .map(|(path, captions): (&str, Vec<&str>)| {
+                (path, captions.into_iter().map(String::from).collect())
+            })
+            .to_vec(),
+        actual
+    );
+}
+
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn other_spellings_of_a_diagnostic_redirect_permanently_to_its_page() {
     let paths: [&str; 6] = [
@@ -1803,7 +1867,7 @@ async fn every_page_links_every_code_it_shows() {
 fn every_playground_result_links_every_code_it_shows() {
     let mut results: Vec<String> = Vec::new();
     for diagnostic in ALL {
-        let (schema, instance): (&str, &str) = match diagnostic.example {
+        let (schema, instance): (&str, &str) = match diagnostic.example() {
             Some(Example::Schema { failing, .. }) => (failing, "{}"),
             Some(
                 Example::Instance {

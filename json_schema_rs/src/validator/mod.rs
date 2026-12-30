@@ -21,6 +21,7 @@ mod linear_regex;
 mod messages;
 mod mutate;
 mod name_index;
+mod outer_scope;
 mod output;
 mod packed;
 mod recursion;
@@ -36,13 +37,15 @@ mod tests_mutate;
 mod value_ref;
 
 pub use best_match::best_match;
+#[cfg(all(test, feature = "codegen"))]
+pub(crate) use compiled::COMPILED_NODES;
 #[cfg(feature = "linear-regex")]
 pub use compiled::RegexEngine;
 pub use compiled::{
     CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder, CustomKeyword,
 };
 #[cfg(feature = "codegen")]
-pub(crate) use compiled::{CompiledEntries, NodeId};
+pub(crate) use compiled::{CompiledEntries, NodeId, Reading};
 #[cfg(feature = "codegen")]
 pub(crate) use equivalence::validation_classes;
 pub use error::{
@@ -61,6 +64,8 @@ pub use instance_text::{
     instance_value_from_str,
 };
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
+#[cfg(feature = "codegen")]
+pub(crate) use mutate::Mutations;
 pub use mutate::{CoerceTypes, RemoveAdditional};
 pub(crate) use name_index::name_slot;
 pub use output::{Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit};

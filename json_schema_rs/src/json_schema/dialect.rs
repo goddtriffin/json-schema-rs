@@ -244,6 +244,10 @@ pub struct Dialect {
     /// The vocabularies in force: [`VocabularySet::standard`] for every draft, or the ones a
     /// custom metaschema's `$vocabulary` declares (see [`Registry`](super::Registry)).
     pub active_vocabularies: VocabularySet,
+    /// Whether draft 3 applies the draft 4 keywords it does not define (see
+    /// [`JsonSchemaSettings::lenient_draft3_keywords`](super::JsonSchemaSettings::lenient_draft3_keywords)).
+    /// Always `false` in the other drafts.
+    pub lenient_draft3_keywords: bool,
 }
 
 /// The drafts that have their own keyword table, oldest first.
@@ -312,10 +316,20 @@ const DRAFT4_KEYWORDS: &[Keyword] = &[
     kw("uniqueItems"),
 ];
 
+/// The draft 4 keywords draft 3 does not define. A draft-3 document applies them only with
+/// [`Dialect::lenient_draft3_keywords`] (DESIGN.md, *Draft 3*).
+const DRAFT3_REMOVED: &[&str] = &[
+    "allOf",
+    "anyOf",
+    "definitions",
+    "maxProperties",
+    "minProperties",
+    "multipleOf",
+    "not",
+    "oneOf",
+];
 /// Draft 3, from draft 4's table: adds its own `extends`, `disallow` (a type name, a schema, or
-/// an array of them) and `divisibleBy`, and `type`, whose array may hold schemas. Draft 4's
-/// other keywords stay: a draft-3 document that uses one (`allOf`, `definitions`) keeps its
-/// meaning (DESIGN.md, *Draft 3*).
+/// an array of them) and `divisibleBy`, and `type`, whose array may hold schemas.
 const DRAFT3_ADDED: &[Keyword] = &[
     kw("divisibleBy"),
     sub("disallow", SubschemaPosition::SingleOrArray),
@@ -453,6 +467,9 @@ fn derive_keywords(base: &[Keyword], removed: &[&'static str], added: &[Keyword]
 static DRAFT4_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(DRAFT4_KEYWORDS, &[], &[]));
 static DRAFT3_TABLE: LazyLock<Vec<Keyword>> =
+    LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, DRAFT3_REMOVED, DRAFT3_ADDED));
+/// Draft 3 with [`Dialect::lenient_draft3_keywords`]: draft 4's other keywords stay.
+static LENIENT_DRAFT3_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, &[], DRAFT3_ADDED));
 static DRAFT6_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, DRAFT6_REMOVED, DRAFT6_ADDED));
@@ -526,6 +543,7 @@ impl Dialect {
             unknown_formats: UnknownFormats::Ignore,
             exclusive_bounds,
             active_vocabularies: VocabularySet::standard(),
+            lenient_draft3_keywords: false,
         }
     }
 
@@ -559,6 +577,35 @@ impl Dialect {
         Draft::of(self.spec_version) == Draft::Draft3
     }
 
+    /// Whether this is draft 3 with only its own keywords, the default: its forms keep their
+    /// names, and a draft 4 keyword it does not define is an unknown one.
+    #[must_use]
+    pub(crate) fn strict_draft3(self) -> bool {
+        self.draft3_forms() && !self.lenient_draft3_keywords
+    }
+
+    /// The keyword whose array of subschemas all apply: `extends` in strict draft 3, `allOf`
+    /// elsewhere.
+    #[must_use]
+    pub(crate) fn all_of_keyword(self) -> &'static str {
+        if self.strict_draft3() {
+            "extends"
+        } else {
+            "allOf"
+        }
+    }
+
+    /// The keyword whose array of subschemas are alternatives: `type` in strict draft 3 (§5.1),
+    /// `anyOf` elsewhere.
+    #[must_use]
+    pub(crate) fn any_of_keyword(self) -> &'static str {
+        if self.strict_draft3() {
+            "type"
+        } else {
+            "anyOf"
+        }
+    }
+
     /// Whether this dialect's specification defines the format `name`. A format a draft does
     /// not define is an unknown format there (drafts 4 to 7: ignored), even when a later draft
     /// defines it.
@@ -588,6 +635,7 @@ impl Dialect {
     #[must_use]
     pub fn keywords(&self) -> &'static [Keyword] {
         let table: &'static LazyLock<Vec<Keyword>> = match Draft::of(self.spec_version) {
+            Draft::Draft3 if self.lenient_draft3_keywords => &LENIENT_DRAFT3_TABLE,
             Draft::Draft3 => &DRAFT3_TABLE,
             Draft::Draft4 => &DRAFT4_TABLE,
             Draft::Draft6 => &DRAFT6_TABLE,
@@ -603,6 +651,13 @@ impl Dialect {
     #[must_use]
     pub(crate) fn is_standard_keyword(name: &str) -> bool {
         STANDARD_KEYWORDS.binary_search(&name).is_ok()
+    }
+
+    /// Whether only draft 3 defines the keyword `name`: the ones
+    /// [`is_standard_keyword`](Dialect::is_standard_keyword) does not count.
+    #[must_use]
+    pub(crate) fn is_draft3_only_keyword(name: &str) -> bool {
+        matches!(name, "disallow" | "divisibleBy" | "extends")
     }
 
     /// The keyword named `name`, when this dialect defines it.
@@ -694,7 +749,7 @@ mod tests {
         ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, Keyword, RefSiblings,
         SubschemaPosition, Vocabulary,
     };
-    use crate::json_schema::SpecVersion;
+    use crate::json_schema::{JsonSchemaSettings, SpecVersion};
 
     #[test]
     fn content_mode_asserts_only_in_draft7() {
@@ -829,12 +884,53 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn draft3_only_keywords_are_draft_3s_that_are_not_standard() {
+        let draft3: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft03));
+        let expected: Vec<bool> = draft3
+            .iter()
+            .map(|name| !Dialect::is_standard_keyword(name))
+            .collect();
+        let actual: Vec<bool> = draft3
+            .iter()
+            .map(|name| Dialect::is_draft3_only_keyword(name))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// Draft 3 has draft 4's keywords plus its own `disallow`, `divisibleBy` and `extends`, and
     /// draft 4's flags (`id`, boolean bounds, lexical integers, no boolean schemas).
     #[test]
-    fn draft03_adds_its_own_keywords_to_draft4s() {
+    fn draft03_lacks_the_keywords_draft4_added() {
+        let mut expected: Vec<&'static str> =
+            names(Dialect::for_spec_version(SpecVersion::Draft04));
+        expected.retain(|keyword| {
+            ![
+                "allOf",
+                "anyOf",
+                "definitions",
+                "maxProperties",
+                "minProperties",
+                "multipleOf",
+                "not",
+                "oneOf",
+            ]
+            .contains(keyword)
+        });
+        expected.extend(["disallow", "divisibleBy", "extends"]);
+        expected.sort_unstable();
+        let actual: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft03));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_draft03_adds_its_own_keywords_to_draft4s() {
         let draft4: Dialect = Dialect::for_spec_version(SpecVersion::Draft04);
-        let draft3: Dialect = Dialect::for_spec_version(SpecVersion::Draft03);
+        let draft3: Dialect = JsonSchemaSettings::builder()
+            .lenient_draft3_keywords(true)
+            .build()
+            .dialect_settings()
+            .apply_overrides(Dialect::for_spec_version(SpecVersion::Draft03));
         let mut keywords: Vec<&'static str> = names(draft4);
         keywords.extend(["disallow", "divisibleBy", "extends"]);
         keywords.sort_unstable();

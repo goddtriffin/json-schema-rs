@@ -147,7 +147,7 @@ fn self_validating_off_drops_the_validation() {
     .0;
     let expected: (bool, bool) = (false, false);
     let actual: (bool, bool) = (
-        generated.contains("self_validating!"),
+        generated.contains("self_validating_types!"),
         generated.contains("TYPE_VALIDATORS"),
     );
     assert_eq!(expected, actual);
@@ -829,6 +829,40 @@ fn lenient_booleans_toggle_generates_from_a_draft_4_boolean_subschema() {
                 },
             )
         });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn lenient_draft3_keywords_toggle_generates_from_a_draft_4_keyword() {
+    let expected: [bool; 2] = [false, true];
+    let actual: [bool; 2] = [false, true].map(|lenient_draft3_keywords: bool| {
+        code(&generate(&request(
+            &[(
+                "s.json",
+                r#"{"$schema": "http://json-schema.org/draft-03/schema#", "type": "object", "properties": {"a": {"allOf": [{"type": "object", "properties": {"b": {"type": "string"}}}]}}}"#,
+            )],
+            CodegenSettings {
+                lenient_draft3_keywords,
+                ..CodegenSettings::default()
+            },
+        )))
+        .expect("code")
+        .0
+        .contains("pub a: Option<A>")
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft3_keyword_with_a_wrong_value_generates_nothing() {
+    let expected: Result<Vec<String>, Vec<String>> = Err(vec![
+        "invalid \"divisibleBy\" value -1 at root: expected a number strictly greater than 0"
+            .to_string(),
+    ]);
+    let actual: Result<Vec<String>, Vec<String>> = root_types(
+        r#"{"$schema": "http://json-schema.org/draft-03/schema#", "type": "object", "divisibleBy": -1}"#,
+        CodegenSettings::default(),
+    );
     assert_eq!(expected, actual);
 }
 
