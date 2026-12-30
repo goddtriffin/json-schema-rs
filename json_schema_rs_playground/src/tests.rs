@@ -542,6 +542,40 @@ fn one_more_than_max_errors_is_limited() {
     assert_eq!(expected, actual);
 }
 
+/// Definitions whose `oneOf`s refer to each other: a number has two errors, the second with more
+/// causes than any machine holds.
+#[test]
+fn errors_past_the_error_limit_are_limited() {
+    let definitions: Vec<String> = (0..20)
+        .map(|i: usize| {
+            let others: Vec<String> = (0..20)
+                .filter(|j: &usize| *j != i)
+                .map(|j: usize| format!(r##"{{"$ref": "#/$defs/d{j}"}}"##))
+                .collect();
+            let others: String = others.join(",");
+            format!(r#""d{i}": {{"allOf": [{{"type": "string"}}, {{"oneOf": [{others}]}}]}}"#)
+        })
+        .collect();
+    let schema: String = format!(
+        r##"{{"$ref": "#/$defs/d0", "$defs": {{{}}}}}"##,
+        definitions.join(",")
+    );
+    let report: Report = validate(&request(
+        &[("s.json", &schema)],
+        &["1"],
+        Settings::default(),
+    ));
+    let expected: (Vec<&str>, bool) = (vec!["type", "one-of", "error-limit"], true);
+    let actual: (Vec<&str>, bool) = match outcome(&report, 0) {
+        Outcome::Invalid { errors, limited } => (
+            errors.iter().map(|e: &Error| e.name.as_str()).collect(),
+            *limited,
+        ),
+        _ => (Vec::new(), false),
+    };
+    assert_eq!(expected, actual);
+}
+
 /// `main.json` references `other.json` by an absolute URI that `other.json` declares with
 /// `keyword` (`id` or `$id`), under `$schema` `declared` (none when empty).
 fn id_keyword_request(keyword: &str, declared: &str, settings: Settings) -> Request {
