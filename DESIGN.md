@@ -1364,7 +1364,8 @@ General rules for every applicator: the validator compiles each subschema once a
 (see [Validator](#validator)); codegen builds one type per *conjunction* of schemas (see
 [Codegen intermediate representation](#codegen-intermediate-representation)). A keyword codegen does not
 model adds no shape: the type accepts a superset of the valid instances, never rejects a valid one, and
-[Self-validating types](#self-validating-types) enforce the rest.
+[Self-validating types](#self-validating-types) enforce the rest. The one exception is a schema without `type`,
+whose type is inferred from its keywords (see [type](#type)).
 
 #### allOf
 
@@ -1765,6 +1766,14 @@ Spec: [2020-12 validation §6.1.1](https://json-schema.org/draft/2020-12/draft-b
     `integer`). Without `type` it is inferred from the keywords present (object, array, string or number
     keywords; a lone `format` means string); with no type information at all the type is
     `serde_json::Value`.
+  - **Inferring the type is narrower than the schema, on purpose.** `{"properties": {...}}` accepts `"s"`: the
+    object keywords ask nothing of a string. Its struct refuses it, as the `Vec` of a lone `items` does, and as
+    every variant of a union does whose branches or siblings have only object keywords
+    (`{"properties": {...}, "anyOf": [{"required": ["p"]}, ...]}`). Authors leave `type` out of schemas they mean
+    for objects all the time, and the exact type would be `serde_json::Value` for each of them, or a union with a
+    variant for "anything else" at every such place. The value is refused with an error that names the Rust type
+    (`invalid type: string "s", expected struct Root`), not as invalid, and `validate` still accepts it. Writing
+    the other types in `type` gives a type that holds them.
   - `[T, "null"]` (either order) is nullable: `Option<T>`.
   - Two or more non-null types are an untagged union with one variant per type, integer before number.
   - `[]`, or an empty intersection, is an enum with no variants (no value is valid).
@@ -3699,7 +3708,8 @@ the competitor survey: `research/synthesis.md` §12–§18.
   unconditionally, so a key only `then` or `else` defines, the unnamed keys under several `patternProperties`,
   and the elements after a 2020-12 `prefixItems` take a wider type (see [Applicators](#applicators)). What the
   wider type does not check, a self-validating parent does. It follows that a child is valid whenever its parent
-  is, which [trusted deserialization](#self-validating-types) relies on.
+  is, which [trusted deserialization](#self-validating-types) relies on. An [inferred type](#type) is the exception
+  at every level alike: a value it cannot hold is refused, never read wrongly.
 
 #### Unions that lead back to each other
 
@@ -3852,6 +3862,9 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
 - **A linear visitor.** One typed slot per field (left to inference, thousands of slots slow type checking), and
   per key one call to a shared generic `read_field`, so the visitor stays a flat list of calls. `read_field` is
   not `#[inline(never)]`: forcing it out of line made nested small structs read measurably slower.
+- **Above 32 fields each read is a call of its own** (`APART_STRUCT_FIELDS`, `read_field_apart`). When LLVM
+  inlines the reads of a struct with many fields, it keeps the slots in registers and stack copies that it moves
+  again at every key, which costs more than the calls.
 - **A newtype field reads its raw value.** A field whose type is a [constrained newtype](#constrained-newtypes),
   or an `Option` of one, reads the newtype's raw value (its inner type, its string, or `integer::Integer` of its
   integer) through the shared generic `read_raw`, then checks it into the newtype with `Newtype::check`, which
@@ -3983,6 +3996,15 @@ on traversal order.
   definition (`"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}`, or a branch of a union
   definition carrying the definition's properties) is another type: it is named by what holds it (`Owner`, or
   the branch label `XB`), not by its first `$ref`, and its own children are qualified by that name.
+- **A definition nothing refers to is still named after its key.** Such a conjunction
+  (`"B": {"allOf": [{"$ref": "#/$defs/A"}, {"required": ["b"]}]}`) has no holder to name it, so its key is a spare
+  proposal, taken only when no other tier has one (`NameTier::SpareDefinition`): referred to by a property `owner` it
+  stays `Owner`. Once taken, the key counts as any `$defs` key does, in clashes and as the prefix of its children, but it
+  gives way to a definition named after its own key and to a schema's root, titled or not (the spare one becomes
+  `Root0`): adding a definition nothing refers to must not rename the type of the document. The
+  items of an array definition get the singular of its key the same way (`Tags` → `Tag`,
+  `NameTier::SpareItem`), but yield to every key: beside a definition `Tag` they are `TagsTag`. Why spare tiers and
+  not the key's own tier: that would rename the type of every such definition that is referred to.
 - **A schema's root union takes the root's name without a suffix** (`Root`, the title, or `root_name`:
   `{"title": "Config", "oneOf": [...]}` is `Config`), unless another item wants that name (a `$defs/Root`, a
   property `config`): then it keeps the suffix (`RootOneOf`). Other unions not named by a `$defs` key take
@@ -4129,7 +4151,9 @@ from it.
   `{"leaf": 1, "p2": "s", "p3": "s"}` is a valid `D1`, but two variants of a `oneOf` inside it match. So the variants
   only choose how the value is read: when they disagree with the union's own schema, or the value was already
   accepted as part of its parent, the first variant that matches and reads is taken, else the first that reads. The
-  validator's verdict is the only one that refuses a value.
+  validator's verdict is the only one that refuses a value, unless no variant can hold it because its type was
+  [inferred](#type): the error then says so and gives the first matching variant's own error, since the schema has
+  nothing to report.
 - **On a loop, a target starts where the value enters.** On an in-place loop the
   [loop guard](#recursion-and-in-place-loops) cuts at a schema that depends on where evaluation starts, so starting
   elsewhere can reject a valid value. A type that is one definition's conjunction validates at that definition: `Cat`,
@@ -4137,6 +4161,26 @@ from it.
   matching branch. A field read by plain `Deserialize` can still differ from the whole document's verdict there: a
   union that names itself (`oneOf: [itself, true]`) counts itself once more when evaluation starts at it. `TryFrom`
   has the validator's verdict.
+- **A plain read of a type inside another resource refuses only what every known outer scope refuses.**
+  `serde_json::from_str` of a struct reads its fields on their own, where a `$dynamicRef` below a union or a constrained
+  newtype [resolves](#dynamic-references) without the resources around the struct. So when a union or a newtype refuses
+  a value, it is asked again in each dynamic scope its type can be read in below another generated type, and read when
+  one accepts it, by the union choices made there. Refusing a valid value is worse than leaving an invalid one to
+  `TryFrom`, which validates in the full scope; a check that no scope lifts (a `minimum` beside the reference) still
+  holds. Those scopes are a walk over the static references from every type (`validator/outer_scope.rs`), done once,
+  when a type first refuses a value. A schema without dynamic references skips all of this. Two limits:
+  - **Only types of one set of validators know of each other.** When several inputs share a type (separate files or
+    macro inputs), the shared module has validators of its own, which hold the types of that module alone. A scope that
+    only a type outside it gives is not asked, so a plain read can refuse a value inside such a type that its `TryFrom`
+    accepts. `TryFrom` is not affected: it validates in the full scope.
+  - **At most 32 scopes are asked.** A schema can give one type exponentially many. Past the limit only the checks that
+    no scope can change are made: a `minLength` beside the reference still holds, while the reference itself,
+    `unevaluatedProperties`, `unevaluatedItems` and an `if`, `not`, `contains` or `propertyNames` over a reference
+    count as satisfied, and a `oneOf` asks for one matching branch.
+- **A type can be narrower than what an outer resource makes of its schema.** Codegen types a branch by the keywords
+  beside its `$dynamicRef`, so the variant the document's scope chose may not hold the value. Such a value, already
+  accepted, is read a second time without the recorded choices, as any variant that holds it, since the validator's
+  verdict decides what is refused.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
@@ -4159,7 +4203,8 @@ Both are sound because a child type is never narrower than a valid parent allows
 [Codegen intermediate representation](#codegen-intermediate-representation)), so a valid parent implies every
 newtype below it is valid and exactly one `oneOf` variant matches. The scope is a thread-local depth, left on
 drop (so also on panic) and entered only around those reads, so a plain `serde_json::from_str` still checks
-everything and `TryFrom` still gives exactly the validator's errors.
+every newtype and union it reads (below a dynamic reference, against
+[every outer scope](#self-validating-types)) and `TryFrom` still gives exactly the validator's errors.
 
 **Union choices are recorded, not recomputed.** `TryFrom`'s validation records the branch each union chose for
 each value, keyed by the value's and the union's address, and the instance is read through `ValueRef`, a
@@ -4170,17 +4215,16 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 
 - **Objects and arrays only.** Scalar unions are decided by JSON type, and their variant order (integers before
   numbers) is not their branch order.
-- **No dynamic scope.** With `$dynamicRef` / `$recursiveRef`, the same union at the same value can decide
-  differently in different scopes, so nothing is recorded. Limit: such a union then tries its variants each from
-  its own resource, so where an outer resource redirects a dynamic reference inside a variant, deserializing can
-  reject a value the schema accepts. An entry point never accepts one the schema rejects: it validates the
-  whole value first.
+- **In the dynamic scope of the entry point.** With `$dynamicRef` / `$recursiveRef`, a union below another resource can
+  decide otherwise there than on its own. The recorded choice is the one made inside the value being read, which is
+  the one that counts.
 - **Any recorded choice is true.** It is the union's own verdict at that value wherever it was evaluated (inside a
   failing branch, `not`, `if`).
-- **A union that chose differently at the same value records nothing.** Only an
+- **A union that chose differently at the same value records nothing.** An
   [in-place loop](#recursion-and-in-place-loops) evaluates a union again inside itself at the same value, and the
   guard that cuts the loop makes the inner verdict depend on the depth, which the key cannot tell. Reading either
-  choice back can lead into the loop, so that union takes the buffered path.
+  choice back can lead into the loop, so that union takes the buffered path. So does one reached at the same value
+  through two dynamic scopes.
 - **Branch to variant by node.** A branch's compiled node (or a `$ref`-only branch's target) must be in exactly
   one variant's entries; otherwise the union takes the buffered path.
 - **Only schemas with unions record**; others validate and move the instance.
@@ -4188,8 +4232,12 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
   entry; choices are pushed, sorted once and binary-searched.
 - **Borrowing copies each string** (moving is free), small next to the evaluation saved. An instance with no
   recorded choice is still moved.
-- **A recorded variant that does not read is an error**, where the buffered path would try the next matching
-  variant. They differ only when a generated type rejects a schema-valid instance, which is a codegen bug anyway.
+- **A recorded variant that cannot hold the value gives way to the next one.** The first branch that accepts a
+  value may be one whose type is narrower than its schema (`{"required": ["a"]}` accepts an array and is a
+  struct), so an `anyOf` then reads the next variant that matches in the dynamic scope the choice was made in, kept
+  beside it. Only a mismatch at the value itself counts, noted by the borrowing deserializer when a type refuses the
+  value before it reads any of it: trying the next variant after an error further down would read a deep value once
+  per variant at every level.
 
 #### Changing what a generated type reads
 

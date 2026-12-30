@@ -438,9 +438,14 @@ struct FieldTokens {
 /// [`field_tokens`]).
 const WIDE_STRUCT_FIELDS: usize = 64;
 
+/// The field count above which a struct's fields are read by calls that are never inlined
+/// (`read_field_apart`). Why: DESIGN.md, *Struct `Deserialize`*.
+const APART_STRUCT_FIELDS: usize = 32;
+
 /// The tokens of the field at `index` of the struct `name`, `last` when it is the last field
 /// and `wide` when the struct has more than [`WIDE_STRUCT_FIELDS`] fields (adding its
-/// `deserialize_with` wrapper, if any, to `wrappers`).
+/// `deserialize_with` wrapper, if any, to `wrappers`). `apart` when it has more than
+/// [`APART_STRUCT_FIELDS`].
 ///
 /// A narrow struct moves each slot into the struct expression. A wide one takes each value out
 /// of its slot through `&mut` (`Slot::take`) into a `let` of its own before the struct
@@ -451,7 +456,7 @@ fn field_tokens(
     name: &Ident,
     (index, field): (usize, &FieldSpec),
     last: bool,
-    wide: bool,
+    (wide, apart): (bool, bool),
     wrappers: &mut Vec<TokenStream2>,
 ) -> FieldTokens {
     let slot: Ident = format_ident!("__field{index}");
@@ -507,12 +512,18 @@ fn field_tokens(
         },
         index_arm: quote! { #key => ::core::option::Option::Some(#index), },
         arm: if field.with.is_some() {
-            quote! { #pattern => #private::read_field(&mut __map, &mut #slot, #key)?, }
+            let read_field: Ident = if apart {
+                format_ident!("read_field_apart")
+            } else {
+                format_ident!("read_field")
+            };
+            quote! { #pattern => #private::#read_field(&mut __map, &mut #slot, #key)?, }
         } else {
             // `Reader`'s method lookup picks the newtype reader for a newtype field (or an
             // `Option` of one), else `read_field`.
+            let apart: Option<TokenStream2> = apart.then(|| quote! { , true });
             quote! {
-                #pattern => (&#private::Reader::<#slot_ty>(::core::marker::PhantomData)).read(&mut __map, &mut #slot, #key)?,
+                #pattern => (&#private::Reader::<#slot_ty #apart>(::core::marker::PhantomData)).read(&mut __map, &mut #slot, #key)?,
             }
         },
         value,
@@ -587,7 +598,8 @@ fn render(
         .map(|field: (usize, &FieldSpec)| {
             let last: bool = field.0 + 1 == fields.len();
             let wide: bool = fields.len() > WIDE_STRUCT_FIELDS;
-            field_tokens(&private, name, field, last, wide, &mut wrappers)
+            let apart: bool = fields.len() > APART_STRUCT_FIELDS;
+            field_tokens(&private, name, field, last, (wide, apart), &mut wrappers)
         })
         .collect();
     let slots: Vec<&TokenStream2> = tokens.iter().map(|t| &t.slot).collect();
@@ -757,7 +769,9 @@ fn wrapper_type(wrapper: &Ident, ty: &TokenStream2, path: &ExprPath) -> TokenStr
 
 #[cfg(test)]
 mod tests {
-    use super::{FieldSpec, FieldTokens, expand_deserialize, field_tokens, replace_self};
+    use super::{
+        APART_STRUCT_FIELDS, FieldSpec, FieldTokens, expand_deserialize, field_tokens, replace_self,
+    };
     use proc_macro2::{Span, TokenStream};
     use quote::quote;
     use std::str::FromStr;
@@ -1124,10 +1138,25 @@ mod tests {
             &syn::Ident::new("Pet", Span::call_site()),
             (2, &field),
             false,
-            true,
+            (true, false),
             &mut Vec::new(),
         );
         let actual: (String, String) = (tokens.value.to_string(), tokens.init.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn only_a_struct_of_many_fields_reads_them_apart() {
+        let expected: (bool, bool) = (false, true);
+        let reads_apart = |fields: usize| -> bool {
+            let fields: Vec<String> = (0..fields).map(|at: usize| format!("f{at}: u8")).collect();
+            let fields: String = fields.join(",");
+            expansion(&format!("struct Wide {{ {fields} }}")).contains(":: Reader :: < u8 , true >")
+        };
+        let actual: (bool, bool) = (
+            reads_apart(APART_STRUCT_FIELDS),
+            reads_apart(APART_STRUCT_FIELDS + 1),
+        );
         assert_eq!(expected, actual);
     }
 

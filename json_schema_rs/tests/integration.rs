@@ -1818,6 +1818,9 @@ const SCENARIOS: &[&str] = &[
     "changed_before_validating",
     "denied_keys_beside_typed_keys",
     "root_dynamic_scope",
+    "unions_in_a_dynamic_scope",
+    "types_inferred_without_type",
+    "unreferenced_definitions",
     "ignored_keywords",
     "vocabularies_not_evaluated",
     "schemas_below_an_unknown_keyword",
@@ -2561,6 +2564,182 @@ fn main() {
 }
 "#;
     (lib_rs, files, main_rs)
+}
+
+/// Unions and a constrained newtype below a dynamic reference that an outer resource redirects:
+/// what reading a whole document takes, by `TryFrom` and from text. On its own, each inner resource
+/// refuses the first instance.
+fn unions_in_a_dynamic_scope(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "any_of",
+            r##"{"$id":"https://x.test/root","type":"object","properties":{"v":{"$ref":"list"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"integer"},"list":{"$id":"list","anyOf":[{"type":"array","items":{"$dynamicRef":"#T"}},{"type":"null"},{"type":"boolean"}],"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "one_of",
+            r##"{"$id":"https://x.test/root","type":"object","properties":{"v":{"$ref":"list"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"integer"},"list":{"$id":"list","oneOf":[{"title":"Dyn","type":"array","items":{"$dynamicRef":"#T"}},{"title":"Strings","type":"array","items":{"type":"string"}}],"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "root_union",
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","title":"Root","type":"object","allOf":[{"$ref":"r3"}],"$defs":{"R3":{"$id":"r3","type":"object","properties":{"x":{"$dynamicRef":"#T"}},"anyOf":[{"$ref":"r4"},{"required":["w"]}],"$defs":{"T":{"$dynamicAnchor":"T"}}},"R4":{"$id":"r4","type":"object","properties":{"x":{"$dynamicRef":"#T"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "recursive",
+            r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://x.test/root","$recursiveAnchor":true,"type":"object","properties":{"v":{"$ref":"list"}},"$defs":{"list":{"$id":"list","$recursiveAnchor":true,"anyOf":[{"type":"array","items":{"$recursiveRef":"#"}},{"type":"boolean"}]}}}"##,
+            default_code_gen,
+        ),
+        (
+            "typeless",
+            r##"{"$id":"https://x.test/root","type":"object","properties":{"v":{"$ref":"list"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"integer"},"list":{"$id":"list","anyOf":[{"required":["w"]},{"type":"array","items":{"$dynamicRef":"#T"}}],"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}}}}"##,
+            default_code_gen,
+        ),
+        (
+            "newtype",
+            r##"{"$id":"https://x.test/root","type":"object","properties":{"v":{"$ref":"name"}},"$defs":{"T":{"$dynamicAnchor":"T","minLength":2},"name":{"$id":"name","type":"string","$dynamicRef":"#T","$defs":{"T":{"$dynamicAnchor":"T","maxLength":1}}}}}"##,
+            default_code_gen,
+        ),
+    ]);
+    let main_rs = r#"use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+/// For each instance: whether `TryFrom` takes it, and whether reading its text does. A value taken
+/// writes back as it was read.
+fn taken<T: Serialize + DeserializeOwned + TryFrom<Value>>(instances: &[Value]) -> Vec<(bool, bool)> {
+    instances
+        .iter()
+        .map(|instance| {
+            let tried: Option<T> = T::try_from(instance.clone()).ok();
+            let read: Option<T> = serde_json::from_str(&instance.to_string()).ok();
+            for value in tried.iter().chain(&read) {
+                assert_eq!(instance, &serde_json::to_value(value).unwrap());
+            }
+            (tried.is_some(), read.is_some())
+        })
+        .collect()
+}
+
+fn main() {
+    // A struct's plain read does not validate, so it also takes what only `TryFrom` refuses.
+    let expected: Vec<(&str, Vec<(bool, bool)>)> = vec![
+        ("any_of", vec![(true, true), (false, true), (true, true), (false, false)]),
+        ("one_of", vec![(true, true), (true, true), (false, false)]),
+        ("root_union", vec![(true, true), (true, true), (false, false)]),
+        ("recursive", vec![(true, true), (true, true), (false, false)]),
+        ("typeless", vec![(true, true), (true, true)]),
+        ("newtype", vec![(true, true), (false, true)]),
+    ];
+    let actual: Vec<(&str, Vec<(bool, bool)>)> = vec![
+        ("any_of", taken::<compile_test::any_of::Root>(&[json!({"v": [1]}), json!({"v": ["s"]}), json!({"v": true}), json!({"v": 1})])),
+        ("one_of", taken::<compile_test::one_of::Root>(&[json!({"v": [1]}), json!({"v": ["s"]}), json!({"v": 1})])),
+        ("root_union", taken::<compile_test::root_union::Root>(&[json!({"x": "s"}), json!({"x": true}), json!([])])),
+        ("recursive", taken::<compile_test::recursive::Root>(&[json!({"v": [{"v": [{}]}]}), json!({"v": true}), json!({"v": "s"})])),
+        ("typeless", taken::<compile_test::typeless::Root>(&[json!({"v": []}), json!({"v": {"w": 1}})])),
+        ("newtype", taken::<compile_test::newtype::Root>(&[json!({"v": "ab"}), json!({"v": "a"})])),
+    ];
+    assert_eq!(expected, actual);
+
+    // The variant is the one the whole document chooses, not the union read on its own.
+    let one_of: Vec<compile_test::one_of::List> = [json!({"v": [1]}), json!({"v": ["s"]})]
+        .into_iter()
+        .map(|value| compile_test::one_of::Root::try_from(value).unwrap().v.unwrap())
+        .collect();
+    let expected: Vec<bool> = vec![true, false];
+    let actual: Vec<bool> = one_of
+        .iter()
+        .map(|value| matches!(value, compile_test::one_of::List::Dyn(_)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+"#;
+    (lib_rs, files, main_rs)
+}
+
+/// Schemas without `type` accept values of other types, which the Rust type inferred from their
+/// keywords refuses, a union as a struct and an array do.
+fn types_inferred_without_type(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let (lib_rs, files): GeneratedModules = one_module_per_schema(&[
+        (
+            "object",
+            r#"{"properties":{"p1":{"type":"string"}}}"#,
+            default_code_gen,
+        ),
+        (
+            "array",
+            r#"{"type":"object","properties":{"v":{"items":{"type":"string"}}}}"#,
+            default_code_gen,
+        ),
+        (
+            "any_of",
+            r#"{"properties":{"p1":{"type":"string"}},"anyOf":[{"required":["p3"]},{"type":"object","properties":{"leaf":{"type":"integer"}},"required":["leaf"]}]}"#,
+            default_code_gen,
+        ),
+        (
+            "nested",
+            r#"{"type":"object","properties":{"v":{"anyOf":[{"required":["w"]},{"anyOf":[{"required":["x"]},{"type":"array","items":{"anyOf":[{"required":["y"]},{"type":"array"},{"type":"integer"}]}}]}]}}}"#,
+            default_code_gen,
+        ),
+    ]);
+    let main_rs = r##"use serde_json::json;
+
+fn main() {
+    let expected: Vec<String> = [
+        r#"invalid type: string "s", expected struct Root"#,
+        r#"invalid type: string "s", expected a sequence"#,
+        r#"no variant of Root can hold this value, which its schema accepts: invalid type: string "s", expected struct RootP3"#,
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let actual: Vec<String> = vec![
+        compile_test::object::Root::try_from(json!("s")).unwrap_err().to_string(),
+        compile_test::array::Root::try_from(json!({"v": "s"})).unwrap_err().to_string(),
+        compile_test::any_of::Root::try_from(json!("s")).unwrap_err().to_string(),
+    ];
+    assert_eq!(expected, actual);
+
+    let expected: [bool; 3] = [true, true, false];
+    let actual: [bool; 3] = [json!({"p1": "a", "p3": 1}), json!({"leaf": 1}), json!({"p1": "a"})]
+        .map(|instance| compile_test::any_of::Root::try_from(instance).is_ok());
+    assert_eq!(expected, actual);
+
+    // The first branch that accepts an array is a struct, which cannot hold it; a later one can.
+    for instance in [json!({"v": []}), json!({"v": [1, [], {"y": 1}]}), json!({"v": {"x": 1}})] {
+        let tried = compile_test::nested::Root::try_from(instance.clone()).unwrap();
+        let read: compile_test::nested::Root = serde_json::from_str(&instance.to_string()).unwrap();
+        let expected: [serde_json::Value; 2] = [instance.clone(), instance];
+        let actual: [serde_json::Value; 2] =
+            [tried, read].map(|root| serde_json::to_value(&root).unwrap());
+        assert_eq!(expected, actual);
+    }
+}
+"##;
+    (lib_rs, files, main_rs)
+}
+
+/// Definitions nothing refers to, whose conjunctions are not only their own: the types are named
+/// after the keys, but the root keeps its title.
+fn unreferenced_definitions(default_code_gen: &CodeGenSettings) -> ScenarioFiles {
+    let lib_rs: Vec<u8> = generate_single(
+        r##"{"title":"Doc","type":"object","properties":{"d":{"type":"integer"}},"$defs":{"Doc":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"c":{"type":"integer"}},"required":["c"]}]},"A":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"B":{"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}},"required":["b"]}]},"Tags":{"type":"array","items":{"type":"object","properties":{"t":{"type":"integer"}},"required":["t"]}}}}"##,
+        default_code_gen,
+    );
+    let main_rs = r#"use compile_test::{B, Doc, Doc0, Tag};
+use serde_json::{Value, json};
+
+fn main() {
+    let b: B = serde_json::from_value(json!({"id": "x", "b": 1})).unwrap();
+    let tags: Vec<Tag> = vec![Tag { t: 1, additional: Default::default() }];
+    let root: Doc = Doc { d: Some(2), additional: Default::default() };
+    let definition: Doc0 = Doc0 { c: 3, id: "y".to_string(), additional: Default::default() };
+    let expected: Value = json!([{"id": "x", "b": 1}, [{"t": 1}], {"d": 2}, {"id": "y", "c": 3}]);
+    let actual: Value = json!([b, tags, root, definition]);
+    assert_eq!(expected, actual);
+}
+"#;
+    (lib_rs, vec![], main_rs)
 }
 
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
@@ -6756,6 +6935,9 @@ fn main() {
         "types_named_like_macro_internals" => types_named_like_macro_internals(default_code_gen),
         "denied_keys_beside_typed_keys" => denied_keys_beside_typed_keys(default_code_gen),
         "root_dynamic_scope" => root_dynamic_scope(default_code_gen),
+        "unions_in_a_dynamic_scope" => unions_in_a_dynamic_scope(default_code_gen),
+        "types_inferred_without_type" => types_inferred_without_type(default_code_gen),
+        "unreferenced_definitions" => unreferenced_definitions(default_code_gen),
         "schemas_below_an_unknown_keyword" => schemas_below_an_unknown_keyword(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };

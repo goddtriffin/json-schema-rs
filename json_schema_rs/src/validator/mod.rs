@@ -21,6 +21,7 @@ mod linear_regex;
 mod messages;
 mod mutate;
 mod name_index;
+mod outer_scope;
 mod output;
 mod recursion;
 mod simple_pattern;

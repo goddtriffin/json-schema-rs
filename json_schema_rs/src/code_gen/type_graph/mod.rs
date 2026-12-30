@@ -398,8 +398,20 @@ pub(crate) enum NameTier {
     Root,
     /// The property key (or the `title`, with `ModelNameSource::PropertyKeyFirst`).
     Secondary,
+    /// The key of a `$defs` / `definitions` entry whose conjunction is not that definition's own
+    /// alone (an `allOf` of a `$ref` and more): it names the type when nothing else does.
+    SpareDefinition,
+    /// The singular of the `$defs` / `definitions` key of the array the type is the items of.
+    SpareItem,
     /// `Unnamed`, for a node with no usable proposal.
     Fallback,
+}
+
+impl NameTier {
+    /// Whether the name is a `$defs` / `definitions` key as the author wrote it.
+    pub(crate) fn is_definition_key(self) -> bool {
+        matches!(self, Self::Definition | Self::SpareDefinition)
+    }
 }
 
 /// Where a schema's roots sit in the graph.

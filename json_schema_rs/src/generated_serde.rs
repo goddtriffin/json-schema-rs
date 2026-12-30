@@ -576,6 +576,21 @@ pub mod __private {
         Ok(())
     }
 
+    /// [`read_field`], never inlined: how a struct of many fields reads one. It keeps `slot` in
+    /// memory, where the loop over the keys would otherwise move every field's slot at each key.
+    ///
+    /// # Errors
+    ///
+    /// See [`read_field`].
+    #[inline(never)]
+    pub fn read_field_apart<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+        map: &mut A,
+        slot: &mut Slot<T>,
+        key: &'static str,
+    ) -> Result<(), A::Error> {
+        read_field(map, slot, key)
+    }
+
     /// A constrained newtype (`json_schema_rs::constrained_newtype!` implements it): read as its
     /// `Raw` value, then checked into the newtype by `check`, which no input format is generic
     /// over.
@@ -670,10 +685,12 @@ pub mod __private {
     /// The field type `T`, as a value whose methods choose how a field of that type is read:
     /// `(&Reader::<T>(PhantomData)).read(map, slot, key)` resolves to [`ReadNewtypeField::read`]
     /// when `T` is a [`Newtype`] or an `Option` of one, else to [`ReadField::read`] (method lookup
-    /// tries the receiver `&Reader<T>` before autoref'ing it to `&&Reader<T>`).
-    pub struct Reader<T>(pub PhantomData<T>);
+    /// tries the receiver `&Reader<T>` before autoref'ing it to `&&Reader<T>`). `APART` when the
+    /// struct has many fields.
+    pub struct Reader<T, const APART: bool = false>(pub PhantomData<T>);
 
-    /// How a field of any type is read: through [`read_field`].
+    /// How a field of any type is read: through [`read_field`], or [`read_field_apart`] when
+    /// `APART`.
     pub trait ReadField<'de, T> {
         /// See [`read_field`].
         ///
@@ -688,7 +705,7 @@ pub mod __private {
         ) -> Result<(), A::Error>;
     }
 
-    impl<'de, T: Deserialize<'de>> ReadField<'de, T> for &Reader<T> {
+    impl<'de, T: Deserialize<'de>, const APART: bool> ReadField<'de, T> for &Reader<T, APART> {
         #[inline]
         fn read<A: MapAccess<'de>>(
             &self,
@@ -696,7 +713,11 @@ pub mod __private {
             slot: &mut Slot<T>,
             key: &'static str,
         ) -> Result<(), A::Error> {
-            read_field(map, slot, key)
+            if APART {
+                read_field_apart(map, slot, key)
+            } else {
+                read_field(map, slot, key)
+            }
         }
     }
 
@@ -716,7 +737,7 @@ pub mod __private {
         ) -> Result<(), A::Error>;
     }
 
-    impl<'de, N: Newtype> ReadNewtypeField<'de, N> for Reader<N> {
+    impl<'de, N: Newtype, const APART: bool> ReadNewtypeField<'de, N> for Reader<N, APART> {
         #[inline]
         fn read<A: MapAccess<'de>>(
             &self,
@@ -729,7 +750,9 @@ pub mod __private {
         }
     }
 
-    impl<'de, N: Newtype> ReadNewtypeField<'de, Option<N>> for Reader<Option<N>> {
+    impl<'de, N: Newtype, const APART: bool> ReadNewtypeField<'de, Option<N>>
+        for Reader<Option<N>, APART>
+    {
         #[inline]
         fn read<A: MapAccess<'de>>(
             &self,

@@ -20,7 +20,7 @@
 //! Every pass is iterative (explicit stacks and work lists).
 
 use super::{
-    Annotations, NameProposal, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget,
+    Annotations, NameProposal, NameTier, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget,
     VariantTarget, scalar_json_type,
 };
 use crate::code_gen::settings::DedupeMode;
@@ -416,6 +416,7 @@ pub(crate) fn name_option_inners(graph: &mut TypeGraph) {
     let usable = |proposals: &[NameProposal]| {
         proposals
             .iter()
+            .filter(|p| p.tier < NameTier::SpareDefinition)
             .any(|p| p.text.chars().any(char::is_alphanumeric))
     };
     let unnamed: Vec<bool> = graph.proposals.iter().map(|p| !usable(p)).collect();

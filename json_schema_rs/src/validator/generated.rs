@@ -20,8 +20,8 @@
 //! and a union takes the first variant its value satisfies: a valid parent guarantees both, since
 //! codegen never gives a child type a narrower schema than a valid parent allows at its position.
 //! The scope is a thread-local depth, entered and left around those deserializations only, so a
-//! plain `serde_json::from_str` of a generated type still checks every newtype and union it
-//! reads.
+//! plain `serde_json::from_str` of a generated type checks every newtype and union it reads
+//! (below a dynamic reference as far as it can tell, see *Dynamic scope*).
 //!
 //! # Union choices
 //!
@@ -32,6 +32,31 @@
 //! (`deserialize_newtype_struct` with a private name, which any other deserializer passes
 //! through) and reads the recorded variant directly, without evaluating any variant again. A
 //! value with no recorded choice, or any other deserializer, takes the buffered path.
+//!
+//! The recorded branch is the first one that accepts the value, and its Rust type may not hold it:
+//! `{"required": ["a"]}` accepts an array and is a struct. An `anyOf` then reads the next variant
+//! whose schema accepts the value and whose type holds it, as the buffered path does. Only a
+//! variant that fails at the value itself is passed over ([`ValueRef`] tells): one that fails
+//! below it is the error, so no value is read once for each variant of every union around it.
+//!
+//! # Dynamic scope
+//!
+//! Below a `$dynamicRef` / `$recursiveRef` a schema's verdict can depend on the resources it was
+//! reached through. [`TypeValidators::deserialize`] validates and records in the scope of the type
+//! it reads, so every union below reads the branch it chose there. A plain read
+//! (`serde_json::from_str`) of a union validates it at the union, and so do the reads of its
+//! variants. When the union, or a constrained newtype, refuses the value, it is asked again in each
+//! dynamic scope its type can be read in below another type of the same [`TypeValidators`]
+//! ([`outer_scope`](super::outer_scope)): a value that one of them accepts may be valid inside the
+//! type being read, which only that type's validator knows, so it is read. One that all refuse is
+//! an error. Of a type with too many such scopes to ask, only the checks that no scope can change
+//! are made. The scopes that types of another [`TypeValidators`] give (a type of one input that
+//! holds a type of the module several inputs share) are not known here, so a plain read can refuse
+//! a value that `TryFrom` accepts there.
+//!
+//! The type of a variant can be narrower than what an outer resource makes of its schema. An
+//! accepted value that the chosen variant cannot hold is read once more without the recorded
+//! choices, as any variant that holds it.
 //!
 //! # In-place loops
 //!
@@ -61,14 +86,18 @@
 #[cfg(feature = "codegen")]
 use super::compiled::LocatedEntries;
 use super::compiled::{CompiledEntries, Keyword, NodeId, Union};
-use super::eval::{UnionChoices, union_address};
+use super::eval::{UnionChoice, UnionChoices, union_address};
 use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
-use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_any_union_value, take_union_value};
+use super::outer_scope::OuterScopes;
+use super::value_ref::{
+    UNION_TOKEN, UnionValue, ValueRef, forget_misfit, note_misfit, take_misfit, take_unheld,
+    take_union_value,
+};
 use super::{CompileErrors, CompiledSchema, SchemaError, ValidationError};
 use crate::error_list::ErrorList;
 use crate::json_schema::{
     DialectSettings, JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaSettings, Registry,
-    RegistryBuilder, Schema,
+    RegistryBuilder, Schema, Scope,
 };
 use crate::shown::escaped;
 use serde::de::{DeserializeOwned, Error as _, Visitor};
@@ -126,20 +155,35 @@ impl Reading {
         })
     }
 
-    /// Runs `read` with this union on the stack, taking it off after, also when `read` panics.
-    fn enter<R>(self, read: impl FnOnce() -> R) -> R {
-        /// Takes the union off the stack when dropped.
-        struct Leave;
+    /// While `copy` is read in place of the value at `address`: a union being read at that value
+    /// is so at its copy too.
+    fn standing_in(address: usize, copy: usize) -> Option<Entered> {
+        let innermost: Option<Reading> =
+            READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow().last().copied());
+        innermost
+            .filter(|reading: &Reading| reading.read == address || reading.value == address)
+            .map(|reading: Reading| {
+                Reading {
+                    read: copy,
+                    ..reading
+                }
+                .enter()
+            })
+    }
 
-        impl Drop for Leave {
-            fn drop(&mut self) {
-                READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow_mut().pop());
-            }
-        }
-
+    /// Puts this union on the stack.
+    fn enter(self) -> Entered {
         READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow_mut().push(self));
-        let _leave: Leave = Leave;
-        read()
+        Entered(())
+    }
+}
+
+/// A [`Reading`] on the stack, taken off when dropped.
+struct Entered(());
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow_mut().pop());
     }
 }
 
@@ -173,11 +217,23 @@ fn trusted() -> bool {
 fn accept_mismatch(
     union: Option<usize>,
     error: TypeValidationError,
-) -> Result<bool, Option<TypeValidationError>> {
+) -> Result<bool, TypeValidationError> {
     match error {
         TypeValidationError::UnionMismatch { .. } if union.is_some() => Ok(true),
-        error => Err(Some(error)),
+        error => Err(error),
     }
+}
+
+/// The error text of a value the union `name` accepts and none of its variants holds, with
+/// `error`, a variant's.
+fn unheld(name: &str, error: Option<&dyn fmt::Display>) -> String {
+    let mut text: String =
+        format!("no variant of {name} can hold this value, which its schema accepts");
+    if let Some(error) = error {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+    }
+    text
 }
 
 /// Runs `read` inside a trusted scope: the deserialization of a value that passed validation.
@@ -307,122 +363,680 @@ pub trait UnionVariants: Sized {
     ) -> Result<Self, D::Error>;
 }
 
-/// Reads a union through [`TypeValidators::deserialize_union`]: the recorded variant when the
-/// deserializer gave the value's address and a choice was recorded for it, else the buffered
-/// path.
-struct UnionVisitor<'v, 'a, T> {
+/// Reads the variant at a position from a value and keeps it (see [`keep_variant`]).
+type ReadVariant<'r> = dyn FnMut(usize, &Value) -> Result<(), serde_json::Error> + 'r;
+
+/// Reads variants of `T` into `kept`.
+fn keep_variant<T: UnionVariants>(
+    kept: &mut Option<T>,
+) -> impl FnMut(usize, &Value) -> Result<(), serde_json::Error> {
+    |position: usize, value: &Value| {
+        *kept = Some(T::read_variant(position, ValueRef(value))?);
+        Ok(())
+    }
+}
+
+/// A value of a union that is read with more than its variants' schemas, by code that every union
+/// shares.
+enum Held<'h> {
+    /// A value of the union of type `union`, whose variants the dynamic scope can choose.
+    Scoped { union: usize, value: &'h Value },
+    /// A copy of the value at `address`, which its recorded variant cannot hold: `error` is that
+    /// variant's.
+    Misfit {
+        address: usize,
+        value: Value,
+        error: String,
+    },
+}
+
+/// A generated union being read (see [`TypeValidators::deserialize_union`]), without its Rust
+/// type: every union shares this code, and adds to the binary only the reading of its variants.
+#[derive(Clone, Copy)]
+struct UnionReader<'v, 'a> {
     validators: &'v TypeValidators<'a>,
     name: &'static str,
     kind: UnionMatch,
     union: Option<usize>,
     variants: &'v [usize],
+    /// See [`UnionVariants::NULLABLE`].
+    nullable: &'static [usize],
+    /// Whether the union is on an in-place loop (see the module docs, *In-place loops*).
+    in_place: bool,
+}
+
+impl UnionReader<'_, '_> {
+    /// Reads the union `T`. `IN_PLACE` is [`UnionReader::in_place`], known when compiled.
+    fn read<'de, D: Deserializer<'de>, T: UnionVariants, const IN_PLACE: bool>(
+        self,
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let mut read: Result<T, D::Error> = deserializer.deserialize_newtype_struct(
+            UNION_TOKEN,
+            UnionVisitor::<T, IN_PLACE> {
+                reader: self,
+                union_type: std::marker::PhantomData,
+            },
+        );
+        if let Err(error) = &read
+            && let Some((address, value)) = take_unheld()
+        {
+            let held: Held<'_> = Held::Misfit {
+                address,
+                value,
+                error: error.to_string(),
+            };
+            read = self.read_held(&held).map_err(D::Error::custom);
+        }
+        read
+    }
+
+    /// Reads `held` as the union `T`.
+    #[inline(never)]
+    fn read_held<T: UnionVariants>(&self, held: &Held<'_>) -> Result<T, String> {
+        let mut kept: Option<T> = None;
+        let read: Result<(), String> = self.read_value(held, &mut keep_variant(&mut kept));
+        read.and_then(|()| kept.ok_or_else(|| unheld(self.name, None)))
+    }
+
+    /// Reads `held` with `read`.
+    fn read_value(&self, held: &Held<'_>, read: &mut ReadVariant<'_>) -> Result<(), String> {
+        match held {
+            Held::Scoped { union, value } => self.read_in_scope(*union, value, read),
+            Held::Misfit {
+                address,
+                value,
+                error,
+            } => {
+                let same: Option<usize> = self.same_value(*address)?;
+                let Some(recorded) = self.recorded(UnionValue::new(*address, value)) else {
+                    return Err(error.clone());
+                };
+                let _entered: Option<Entered> = self.enter(same, *address);
+                self.read_next(*address, value, recorded, error, read)
+            }
+        }
+    }
+
+    /// For a union on an in-place loop, the value it reads at `address`, as [`Reading::value`].
+    ///
+    /// # Errors
+    ///
+    /// When it is reading that value already: a misfit, so that the union outside it goes on to its
+    /// next variant.
+    fn same_value(&self, address: usize) -> Result<Option<usize>, String> {
+        if !self.in_place {
+            return Ok(None);
+        }
+        let (value, again): (usize, bool) = Reading::start(self.union_name(), address);
+        if again {
+            note_misfit(address);
+            return Err(format!(
+                "the {} union reads its own value again: an in-place loop",
+                self.name
+            ));
+        }
+        Ok(Some(value))
+    }
+
+    /// The union, as [`Reading`] names it.
+    fn union_name(&self) -> (usize, &'static str) {
+        (std::ptr::from_ref(self.validators).addr(), self.name)
+    }
+
+    /// Puts a union on an in-place loop on the stack while its variants read the value `same` at
+    /// `read`.
+    fn enter(&self, same: Option<usize>, read: usize) -> Option<Entered> {
+        same.map(|value: usize| {
+            Reading {
+                union: self.union_name(),
+                value,
+                read,
+            }
+            .enter()
+        })
+    }
+
+    /// The position of the variant recorded for the value `given`, and the choice.
+    fn recorded(&self, given: UnionValue) -> Option<(usize, UnionChoice)> {
+        if !given.container {
+            return None;
+        }
+        self.validators
+            .recorded_variant(given.address, self.union?, self.variants, self.nullable)
+    }
+
+    /// Reads the first variant besides the recorded one that accepts `value`, a copy of the value
+    /// at `address`, where the choice was made, and can hold it (see the module docs, *Union
+    /// choices*). `error` is the recorded variant's.
+    #[cold]
+    fn read_next(
+        &self,
+        address: usize,
+        value: &Value,
+        (recorded, choice): (usize, UnionChoice),
+        error: &str,
+        read: &mut ReadVariant<'_>,
+    ) -> Result<(), String> {
+        let (schema, types) = self
+            .validators
+            .compiled()
+            .map_err(|error: Arc<EmbeddedSchemaError>| error.to_string())?;
+        let mut asked: Vec<bool> = vec![false; self.variants.len()];
+        asked[recorded] = true;
+        // The recorded branch of a `oneOf` is the only one that accepts the value there.
+        if self.kind == UnionMatch::AnyOf {
+            let scope: Vec<Scope> =
+                CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().scope(choice));
+            // Each branch is asked where the union applies it: the way from there to its
+            // variant's schema may enter further resources. A variant that is no single branch's
+            // is asked itself.
+            let union: Option<&Union> = self
+                .union
+                .and_then(|union: usize| single_union(schema, &types[union]));
+            for node in union.into_iter().flat_map(|union: &Union| &union.nodes) {
+                let mut choices: UnionChoices = UnionChoices::default();
+                if let Some(position) =
+                    branch_variant(schema, types, *node, self.variants, self.nullable)
+                    && !asked[position]
+                    && schema.choose_in(*node, &scope, value, &mut choices)
+                {
+                    asked[position] = true;
+                    if let Some(result) = read_copy(address, value, position, choices, read) {
+                        return result;
+                    }
+                }
+            }
+            for (position, asked) in asked.iter_mut().enumerate() {
+                let mut choices: UnionChoices = UnionChoices::default();
+                if !*asked
+                    && types[self.variants[position]]
+                        .iter()
+                        .all(|node: &NodeId| schema.choose_in(*node, &scope, value, &mut choices))
+                {
+                    *asked = true;
+                    if let Some(result) = read_copy(address, value, position, choices, read) {
+                        return result;
+                    }
+                }
+            }
+        }
+        // A union around this one may have a variant that holds the value.
+        note_misfit(address);
+        Err(unheld(self.name, Some(&error)))
+    }
+
+    /// Reads a value without a recorded choice, which stands for the value `same` when a union
+    /// around this one may read that value too.
+    #[inline(never)]
+    fn read_buffered<T: UnionVariants, const IN_PLACE: bool>(
+        &self,
+        value: &Value,
+        same: Option<usize>,
+    ) -> Result<T, String> {
+        if let Some(union) = self.scoped() {
+            return self.read_held(&Held::Scoped { union, value });
+        }
+        if !IN_PLACE {
+            return self.read_union(value, |position: usize, value: &Value| {
+                T::read_variant(position, value)
+            });
+        }
+        let address: usize = std::ptr::from_ref(value).addr();
+        let _entered: Option<Entered> = self.enter(Some(same.unwrap_or(address)), address);
+        self.read_union(value, |position: usize, value: &Value| {
+            T::read_variant(position, ValueRef(value))
+        })
+    }
+
+    /// The union's type, when a value not known to be valid is read and the schemas track the
+    /// dynamic scope.
+    fn scoped(&self) -> Option<usize> {
+        let (schema, _) = self.validators.compiled().ok()?;
+        self.union
+            .filter(|_| schema.uses_dynamic_scope && !trusted())
+    }
+
+    /// Reads a value of the union of type `union` when [`UnionReader::scoped`]: validates it at the
+    /// union, so that its variants are chosen in its scope and not each in its own, then reads it
+    /// trusted. A refused value may still be valid where the union is read (see the module docs,
+    /// *Dynamic scope*).
+    fn read_in_scope(
+        &self,
+        union: usize,
+        value: &Value,
+        read: &mut ReadVariant<'_>,
+    ) -> Result<(), String> {
+        let (schema, types) = self
+            .validators
+            .compiled()
+            .map_err(|error: Arc<EmbeddedSchemaError>| error.to_string())?;
+        let refused = |errors: Vec<ValidationError>| -> String {
+            TypeValidationError::Invalid(errors).to_string()
+        };
+        let (result, own) = schema.validate_recording_at(&types[union], value);
+        let (choices, errors): (UnionChoices, Option<Vec<ValidationError>>) = match result {
+            Ok(()) => (own, None),
+            Err(errors) => match self.validators.choices_in_outer_scopes(union, value) {
+                Some(choices) => (choices, Some(errors)),
+                None => return Err(refused(errors)),
+            },
+        };
+        let result: Result<(), String> =
+            read_accepted(schema, choices, || self.read_accepted_value(value, read));
+        result.map_err(|error: String| errors.map_or(error, refused))
+    }
+
+    /// Reads a value the union accepts, with the choices made for it in force.
+    fn read_accepted_value(&self, value: &Value, read: &mut ReadVariant<'_>) -> Result<(), String> {
+        let address: usize = std::ptr::from_ref(value).addr();
+        let _entered: Option<Entered> = self.enter(self.in_place.then_some(address), address);
+        let Some((position, choice)) = self.recorded(UnionValue::new(address, value)) else {
+            return self.read_union(value, read);
+        };
+        read(position, value).or_else(|error: serde_json::Error| {
+            let error: String = error.to_string();
+            if take_misfit(address) {
+                self.read_next(address, value, (position, choice), &error, read)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Reads a value by asking its variants' schemas (see [`TypeValidators::deserialize_union`]).
+    /// Generic over what `read` gives: a variant that reads is returned as it is, never moved
+    /// aside.
+    fn read_union<R>(
+        &self,
+        value: &Value,
+        mut read: impl FnMut(usize, &Value) -> Result<R, serde_json::Error>,
+    ) -> Result<R, String> {
+        let mut variants: AcceptingVariants<'_, '_> = AcceptingVariants::new(self, value);
+        while let Some(position) = variants.next() {
+            match read_trusted(|| read(position, value)) {
+                Ok(variant) => return Ok(variant),
+                Err(error) => variants.failed(error),
+            }
+        }
+        Err(variants.error())
+    }
+}
+
+/// The variants of a union to read a value as, in order, each at most once: a variant that failed
+/// fails again, after reading all of the value again.
+struct AcceptingVariants<'r, 'a> {
+    reader: &'r UnionReader<'r, 'a>,
+    value: &'r Value,
+    turn: Turn,
+    /// Whether the value is known to satisfy the union: it did where it was validated, or did here.
+    accepted: bool,
+    /// Whether the schema of a variant accepted the value.
+    matched: bool,
+    /// The variants whose schemas refused the value, when it was accepted in a scope not known
+    /// here.
+    refused: Vec<usize>,
+    /// The error of the first variant that failed.
+    unread: Option<serde_json::Error>,
+    /// Why the value is not the union's.
+    not_accepted: Option<TypeValidationError>,
+}
+
+/// Where [`AcceptingVariants`] is.
+enum Turn {
+    /// Nothing was asked.
+    Start,
+    /// Asking the variant at a position.
+    Variant(usize),
+    /// Asking whether the variants that refused the value accept it in an outer scope. `never` are
+    /// those that do not.
+    Outside {
+        refused: std::vec::IntoIter<usize>,
+        never: Vec<usize>,
+    },
+    /// The one variant of a `oneOf` the value conforms to is left to read.
+    One(Option<usize>),
+    /// These are left to read.
+    Rest(std::vec::IntoIter<usize>),
+}
+
+impl<'r, 'a> AcceptingVariants<'r, 'a> {
+    fn new(reader: &'r UnionReader<'r, 'a>, value: &'r Value) -> Self {
+        AcceptingVariants {
+            reader,
+            value,
+            turn: Turn::Start,
+            accepted: trusted(),
+            matched: false,
+            refused: Vec::new(),
+            unread: None,
+            not_accepted: None,
+        }
+    }
+
+    /// The position of the next variant to read.
+    #[inline(never)]
+    fn next(&mut self) -> Option<usize> {
+        self.advance().unwrap_or_else(|error: TypeValidationError| {
+            self.not_accepted = Some(error);
+            None
+        })
+    }
+
+    /// The variant given last failed with `error`.
+    #[cold]
+    fn failed(&mut self, error: serde_json::Error) {
+        forget_misfit();
+        self.unread.get_or_insert(error);
+    }
+
+    /// Why no variant was read.
+    #[cold]
+    fn error(self) -> String {
+        match self.not_accepted {
+            Some(error) => error.to_string(),
+            None => unheld(
+                self.reader.name,
+                self.unread.as_ref().map(|error| error as _),
+            ),
+        }
+    }
+
+    fn advance(&mut self) -> Result<Option<usize>, TypeValidationError> {
+        let UnionReader {
+            validators,
+            union,
+            variants,
+            nullable,
+            ..
+        } = *self.reader;
+        let (schema, types) = validators.compiled()?;
+        // Of a union that answers itself, a value is any that satisfies the union, and the last
+        // variant reads those no other takes.
+        let answers_itself: bool = union.is_some() && union == variants.last().copied();
+        loop {
+            match &mut self.turn {
+                Turn::Start => self.turn = self.start(schema, types, answers_itself)?,
+                Turn::Variant(at) if *at == variants.len() => {
+                    self.turn = Turn::Outside {
+                        refused: std::mem::take(&mut self.refused).into_iter(),
+                        never: Vec::new(),
+                    };
+                }
+                Turn::Variant(at) => {
+                    let position: usize = *at;
+                    *at += 1;
+                    if answers_itself && position + 1 == variants.len()
+                        || TypeValidators::variant_matches(
+                            schema, types, variants, nullable, position, self.value,
+                        )
+                    {
+                        self.matched = true;
+                        return Ok(Some(position));
+                    }
+                    if self.accepted && schema.uses_dynamic_scope {
+                        self.refused.push(position);
+                    }
+                }
+                Turn::Outside { refused, never } => {
+                    let Some(position) = refused.next() else {
+                        let never: Vec<usize> = std::mem::take(never);
+                        self.turn = Turn::Rest(self.rest(schema, never)?.into_iter());
+                        continue;
+                    };
+                    // It may hold the value where it was accepted.
+                    if validators
+                        .choices_in_outer_scopes(variants[position], self.value)
+                        .is_some()
+                    {
+                        return Ok(Some(position));
+                    }
+                    never.push(position);
+                }
+                Turn::One(position) => return Ok(position.take()),
+                Turn::Rest(positions) => return Ok(positions.next()),
+            }
+        }
+    }
+
+    /// Validates a value not known to satisfy the union where its variants cannot tell in turn.
+    fn start(
+        &mut self,
+        schema: &CompiledSchema,
+        types: &[Box<[NodeId]>],
+        answers_itself: bool,
+    ) -> Result<Turn, TypeValidationError> {
+        if self.accepted {
+            return Ok(Turn::Variant(0));
+        }
+        if answers_itself && let Some(union) = self.reader.union {
+            schema
+                .validate_at(&types[union], self.value)
+                .map_err(TypeValidationError::Invalid)?;
+            self.accepted = true;
+        } else if self.reader.kind == UnionMatch::OneOf {
+            // Which variant is the one is only known once every variant is evaluated.
+            match self.candidate() {
+                Ok(candidate) => return Ok(Turn::One(Some(candidate))),
+                Err(error) => self.accepted = accept_mismatch(self.reader.union, error)?,
+            }
+        }
+        Ok(Turn::Variant(0))
+    }
+
+    /// What is left to read once every variant was asked; `never` are those that accept the value
+    /// nowhere.
+    #[cold]
+    fn rest(
+        &mut self,
+        schema: &CompiledSchema,
+        never: Vec<usize>,
+    ) -> Result<Vec<usize>, TypeValidationError> {
+        if self.matched {
+            return Ok(Vec::new());
+        }
+        let elsewhere: bool = self.accepted && schema.uses_dynamic_scope;
+        if !self.accepted {
+            // Explain why as the union's schema does.
+            let error: TypeValidationError =
+                self.candidate()
+                    .err()
+                    .unwrap_or(TypeValidationError::UnionMismatch {
+                        kind: self.reader.kind,
+                        matched: 0,
+                    });
+            accept_mismatch(self.reader.union, error)?;
+        }
+        Ok(if elsewhere {
+            never
+        } else {
+            (0..self.reader.variants.len()).collect()
+        })
+    }
+
+    /// See [`TypeValidators::union_candidate`].
+    fn candidate(&self) -> Result<usize, TypeValidationError> {
+        self.reader.validators.union_candidate(
+            self.reader.kind,
+            self.reader.union,
+            self.reader.variants,
+            self.reader.nullable,
+            self.value,
+        )
+    }
+}
+
+/// Reads the variant at `position` from `value`, a copy of the value at `address`, with the
+/// `choices` made as its schema accepted it: `None` when it cannot hold the value.
+fn read_copy(
+    address: usize,
+    value: &Value,
+    position: usize,
+    mut choices: UnionChoices,
+    read: &mut ReadVariant<'_>,
+) -> Option<Result<(), String>> {
+    choices.finish();
+    let copy: usize = std::ptr::from_ref(value).addr();
+    let _entered: Option<Entered> = Reading::standing_in(address, copy);
+    let result: Result<(), serde_json::Error> = with_choices(choices, || read(position, value));
+    (result.is_ok() || !take_misfit(copy))
+        .then(|| result.map_err(|error: serde_json::Error| error.to_string()))
+}
+
+/// Reads a union through [`UnionReader::read`]: the recorded variant when the deserializer gave
+/// the value's address and a choice was recorded for it, else the buffered path.
+struct UnionVisitor<'v, 'a, T, const IN_PLACE: bool> {
+    reader: UnionReader<'v, 'a>,
     union_type: std::marker::PhantomData<T>,
 }
 
-impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
+impl<'de, T: UnionVariants, const IN_PLACE: bool> Visitor<'de>
+    for UnionVisitor<'_, '_, T, IN_PLACE>
+{
     type Value = T;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a {} variant", self.name)
+        write!(f, "a {} variant", self.reader.name)
     }
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        if let (Some(address), Some(union)) = (take_union_value(), self.union)
-            && let Some(position) =
-                self.validators
-                    .recorded_variant(address, union, self.variants, T::NULLABLE)
-        {
-            return T::read_variant(position, deserializer);
+        let given: Option<UnionValue> = take_union_value();
+        let mut same: Option<usize> = None;
+        if let Some(given) = given {
+            if IN_PLACE {
+                same = self
+                    .reader
+                    .same_value(given.address)
+                    .map_err(D::Error::custom)?;
+            }
+            if let Some((position, _)) = self.reader.recorded(given) {
+                let _entered: Option<Entered> = self.reader.enter(same, given.address);
+                return T::read_variant(position, deserializer);
+            }
         }
         let value: Value = Value::deserialize(deserializer)?;
-        self.validators
-            .read_union(
-                self.kind,
-                self.union,
-                self.variants,
-                T::NULLABLE,
-                &value,
-                |position, value| T::read_variant(position, value),
-            )
-            .map_err(|error: Option<TypeValidationError>| match error {
-                Some(error) => D::Error::custom(error),
-                None => D::Error::custom(format!(
-                    "{value} does not deserialize into a {} variant whose schema it satisfies",
-                    self.name
-                )),
-            })
+        self.reader
+            .read_buffered::<T, IN_PLACE>(&value, same)
+            .map_err(D::Error::custom)
     }
 }
 
-/// Reads a union on an in-place loop through [`TypeValidators::deserialize_union_in_place`]:
-/// as [`UnionVisitor`], also failing a read of a value the union is already reading (see the
-/// module docs, *In-place loops*).
-struct InPlaceUnionVisitor<'v, 'a, T>(UnionVisitor<'v, 'a, T>);
+/// Leaves no misfit noted when dropped, after a read that may have failed.
+struct ForgetMisfit;
 
-impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
-    type Value = T;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.expecting(f)
+impl Drop for ForgetMisfit {
+    fn drop(&mut self) {
+        forget_misfit();
     }
+}
 
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        let this: UnionVisitor<'_, '_, T> = self.0;
-        let union: (usize, &'static str) = (std::ptr::from_ref(this.validators).addr(), this.name);
-        let given: Option<UnionValue> = take_any_union_value();
-        let mut same: Option<usize> = None;
-        if let Some(given) = given {
-            let (value, again): (usize, bool) = Reading::start(union, given.address);
-            if again {
-                return Err(D::Error::custom(format!(
-                    "the {} union reads its own value again: an in-place loop",
-                    this.name
-                )));
-            }
-            same = Some(value);
-            if given.container
-                && let Some(index) = this.union
-                && let Some(position) = this.validators.recorded_variant(
-                    given.address,
-                    index,
-                    this.variants,
-                    T::NULLABLE,
-                )
-            {
-                let reading: Reading = Reading {
-                    union,
-                    value,
-                    read: given.address,
-                };
-                return reading.enter(|| T::read_variant(position, deserializer));
+/// Reads `instance` with the union choices in force.
+// Not inlined: it is called in several places. The error is already the caller's, so that the value,
+// often a large struct, is not moved into another `Result`.
+#[inline(never)]
+fn read_instance<T: DeserializeOwned>(instance: &Value) -> Result<T, TypeValidationError> {
+    Ok(T::deserialize(ValueRef(instance))?)
+}
+
+/// Runs `read` on a value that `schema` accepted, with the union `choices` made for it.
+///
+/// Where the dynamic scope chose, the type of the variant it chose may not hold the value, as
+/// codegen saw another target. Such a value is read a second time without the choices, as any
+/// variant that holds it.
+fn read_accepted<T, E>(
+    schema: &CompiledSchema,
+    choices: UnionChoices,
+    mut read: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let chosen: bool = schema.uses_dynamic_scope && !choices.is_empty();
+    let mut result: Result<T, E> = with_choices(choices, || read_trusted(&mut read));
+    if result.is_err() {
+        forget_misfit();
+        if chosen {
+            let again: Result<T, E> =
+                with_choices(UnionChoices::default(), || read_trusted(&mut read));
+            forget_misfit();
+            if again.is_ok() {
+                result = again;
             }
         }
-        let value: Value = Value::deserialize(deserializer)?;
-        let read: usize = std::ptr::from_ref(&value).addr();
-        let reading: Reading = Reading {
-            union,
-            value: same.unwrap_or(read),
-            read,
-        };
-        reading
-            .enter(|| {
-                this.validators.read_union(
-                    this.kind,
-                    this.union,
-                    this.variants,
-                    T::NULLABLE,
-                    &value,
-                    |position, value| T::read_variant(position, ValueRef(value)),
-                )
-            })
-            .map_err(|error: Option<TypeValidationError>| match error {
-                Some(error) => D::Error::custom(error),
-                None => D::Error::custom(format!(
-                    "{value} does not deserialize into a {} variant whose schema it satisfies",
-                    this.name
-                )),
-            })
     }
+    result
+}
+
+/// The one `anyOf` / `oneOf` of a union's `entries`.
+fn single_union<'s>(schema: &'s CompiledSchema, entries: &[NodeId]) -> Option<&'s Union> {
+    let mut unions = entries.iter().flat_map(|node: &NodeId| {
+        schema
+            .node(*node)
+            .keywords
+            .iter()
+            .filter_map(|keyword| match keyword {
+                Keyword::AnyOf(union) | Keyword::OneOf(union) => Some(&**union),
+                _ => None,
+            })
+    });
+    let union: &Union = unions.next()?;
+    unions.next().is_none().then_some(union)
+}
+
+/// The position in `variants` of the variant that a union's branch `node` is: see
+/// [`TypeValidators::recorded_variant`].
+fn branch_variant(
+    schema: &CompiledSchema,
+    types: &[Box<[NodeId]>],
+    mut node: NodeId,
+    variants: &[usize],
+    nullable: &[usize],
+) -> Option<usize> {
+    let holds = |node: NodeId| {
+        variants
+            .iter()
+            .filter(|v| types[**v].contains(&node))
+            .count()
+    };
+    // A `$ref` branch is its target's variant. A chain of `$ref`s visits each node at most
+    // once unless it loops, so the node count bounds it.
+    for _ in 0..schema.nodes.len() {
+        match &*schema.node(node).keywords {
+            [Keyword::Ref { target, .. }] if holds(node) == 0 => node = *target,
+            _ => break,
+        }
+    }
+    let mut positions = variants
+        .iter()
+        .enumerate()
+        .filter(|(_, variant)| types[**variant].contains(&node))
+        .map(|(position, _)| position);
+    if let Some(position) = positions.next() {
+        return positions.next().is_none().then_some(position);
+    }
+    // A plain nullable branch: its variant's entry is the branch's non-null branch.
+    let inner: &Union = match &*schema.node(node).keywords {
+        [Keyword::AnyOf(inner) | Keyword::OneOf(inner)] => inner,
+        _ => return None,
+    };
+    let holds_branch = |variant: usize| {
+        inner.nodes.iter().any(|&branch| {
+            let mut branch: NodeId = branch;
+            for _ in 0..schema.nodes.len() {
+                if types[variant].contains(&branch) {
+                    return true;
+                }
+                match &*schema.node(branch).keywords {
+                    [Keyword::Ref { target, .. }] => branch = *target,
+                    _ => return false,
+                }
+            }
+            false
+        })
+    };
+    let mut positions = nullable
+        .iter()
+        .copied()
+        .filter(|position| variants.get(*position).is_some_and(|v| holds_branch(*v)));
+    let position: usize = positions.next()?;
+    positions.next().is_none().then_some(position)
 }
 
 /// Which variants of a union must match (see [`TypeValidators::deserialize_union`]).
@@ -631,6 +1245,8 @@ pub struct TypeValidators<'a> {
     types: &'a [&'a [&'a str]],
     mutations: Mutations,
     compiled: OnceLock<Compiled>,
+    /// The scopes a plain read can find the types in, once one of them refuses a value.
+    outer_scopes: OnceLock<OuterScopes>,
 }
 
 impl fmt::Debug for TypeValidators<'_> {
@@ -666,6 +1282,7 @@ impl<'a> TypeValidators<'a> {
                 apply_defaults: false,
             },
             compiled: OnceLock::new(),
+            outer_scopes: OnceLock::new(),
         }
     }
 
@@ -799,9 +1416,11 @@ impl<'a> TypeValidators<'a> {
         if choices.is_empty() {
             return Ok(read_trusted(|| serde_json::from_value(instance))?);
         }
-        Ok(with_choices(choices, || {
-            read_trusted(|| T::deserialize(ValueRef(&instance)))
-        })?)
+        if schema.uses_dynamic_scope {
+            return read_accepted(schema, choices, || read_instance::<T>(&instance));
+        }
+        let _misfit: ForgetMisfit = ForgetMisfit;
+        with_choices(choices, || read_trusted(|| read_instance::<T>(&instance)))
     }
 
     /// For a generated constrained newtype: validates `value` as type `index` and gives it back
@@ -868,7 +1487,9 @@ impl<'a> TypeValidators<'a> {
     ///
     /// # Errors
     ///
-    /// See [`TypeValidators::validate_newtype`] (never when trusted).
+    /// See [`TypeValidators::validate_newtype`]. Never when trusted, nor when an outer schema
+    /// resource can redirect a dynamic reference so that `value` conforms (see the module docs,
+    /// *Dynamic scope*).
     ///
     /// # Panics
     ///
@@ -881,7 +1502,13 @@ impl<'a> TypeValidators<'a> {
         if trusted() {
             return Ok(value);
         }
-        self.validate_newtype(index, value)
+        let instance: Value = value.into_instance()?;
+        match self.validate(index, &instance) {
+            Err(TypeValidationError::Invalid(_))
+                if self.choices_in_outer_scopes(index, &instance).is_some() => {}
+            result => result?,
+        }
+        T::from_instance(instance)
     }
 
     /// The `Deserialize` of a generated `anyOf` / `oneOf` union: reads the variant the
@@ -909,10 +1536,14 @@ impl<'a> TypeValidators<'a> {
     /// A `D::Error` made with [`de::Error::custom`](serde::de::Error::custom) from:
     /// - when the variants do not match as the keyword requires (none, or for `oneOf` more than
     ///   one) and type `union` (the union's own schema) rejects the value, its errors, or
-    ///   [`TypeValidationError::UnionMismatch`] when `union` is `None`;
+    ///   [`TypeValidationError::UnionMismatch`] when `union` is `None`. Not when an outer schema
+    ///   resource can redirect a dynamic reference so that `union` accepts the value (see the
+    ///   module docs, *Dynamic scope*);
     /// - [`TypeValidationError::Schema`] when the embedded schemas cannot be used;
-    /// - `<value> does not deserialize into a <name> variant whose schema it satisfies` when
-    ///   variants match but none deserializes.
+    /// - `no variant of <name> can hold this value, which its schema accepts: <error>` when no
+    ///   variant deserializes, with the error of the first one whose schema matches. A variant
+    ///   whose schema has `properties` but no `type` is a struct, so it cannot hold the string
+    ///   that schema accepts.
     ///
     /// The errors of `deserializer`, and of reading a recorded variant, are returned as they
     /// are.
@@ -928,17 +1559,16 @@ impl<'a> TypeValidators<'a> {
         union: Option<usize>,
         variants: &[usize],
     ) -> Result<T, D::Error> {
-        deserializer.deserialize_newtype_struct(
-            UNION_TOKEN,
-            UnionVisitor {
-                validators: self,
-                name,
-                kind,
-                union,
-                variants,
-                union_type: std::marker::PhantomData,
-            },
-        )
+        let reader: UnionReader<'_, '_> = UnionReader {
+            validators: self,
+            name,
+            kind,
+            union,
+            variants,
+            nullable: T::NULLABLE,
+            in_place: false,
+        };
+        reader.read::<D, T, false>(deserializer)
     }
 
     /// [`TypeValidators::deserialize_union`] for a union on an in-place loop (codegen marks
@@ -960,17 +1590,16 @@ impl<'a> TypeValidators<'a> {
         union: Option<usize>,
         variants: &[usize],
     ) -> Result<T, D::Error> {
-        deserializer.deserialize_newtype_struct(
-            UNION_TOKEN,
-            InPlaceUnionVisitor(UnionVisitor {
-                validators: self,
-                name,
-                kind,
-                union,
-                variants,
-                union_type: std::marker::PhantomData,
-            }),
-        )
+        let reader: UnionReader<'_, '_> = UnionReader {
+            validators: self,
+            name,
+            kind,
+            union,
+            variants,
+            nullable: T::NULLABLE,
+            in_place: true,
+        };
+        reader.read::<D, T, true>(deserializer)
     }
 
     /// The position in `variants` of the variant the recorded choice for the value at
@@ -983,73 +1612,17 @@ impl<'a> TypeValidators<'a> {
         union: usize,
         variants: &[usize],
         nullable: &[usize],
-    ) -> Option<usize> {
-        let (schema, types) = self.compiled().ok()?;
-        let mut unions = types[union].iter().flat_map(|node: &NodeId| {
-            schema
-                .node(*node)
-                .keywords
-                .iter()
-                .filter_map(|keyword| match keyword {
-                    Keyword::AnyOf(union) | Keyword::OneOf(union) => Some(&**union),
-                    _ => None,
-                })
-        });
-        let union: &Union = unions.next()?;
-        if unions.next().is_some() {
+    ) -> Option<(usize, UnionChoice)> {
+        if CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().is_empty()) {
             return None;
         }
+        let (schema, types) = self.compiled().ok()?;
+        let union: &Union = single_union(schema, &types[union])?;
         let key: (usize, usize) = (address, union_address(union));
-        let branch: u32 = CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().get(key))?;
-        let mut node: NodeId = *union.nodes.get(branch as usize)?;
-        let holds = |node: NodeId| {
-            variants
-                .iter()
-                .filter(|v| types[**v].contains(&node))
-                .count()
-        };
-        // A `$ref` branch is its target's variant. A chain of `$ref`s visits each node at most
-        // once unless it loops, so the node count bounds it.
-        for _ in 0..schema.nodes.len() {
-            match &*schema.node(node).keywords {
-                [Keyword::Ref { target, .. }] if holds(node) == 0 => node = *target,
-                _ => break,
-            }
-        }
-        let mut positions = variants
-            .iter()
-            .enumerate()
-            .filter(|(_, variant)| types[**variant].contains(&node))
-            .map(|(position, _)| position);
-        if let Some(position) = positions.next() {
-            return positions.next().is_none().then_some(position);
-        }
-        // A plain nullable branch: its variant's entry is the branch's non-null branch.
-        let inner: &Union = match &*schema.node(node).keywords {
-            [Keyword::AnyOf(inner) | Keyword::OneOf(inner)] => inner,
-            _ => return None,
-        };
-        let holds_branch = |variant: usize| {
-            inner.nodes.iter().any(|&branch| {
-                let mut branch: NodeId = branch;
-                for _ in 0..schema.nodes.len() {
-                    if types[variant].contains(&branch) {
-                        return true;
-                    }
-                    match &*schema.node(branch).keywords {
-                        [Keyword::Ref { target, .. }] => branch = *target,
-                        _ => return false,
-                    }
-                }
-                false
-            })
-        };
-        let mut positions = nullable
-            .iter()
-            .copied()
-            .filter(|position| variants.get(*position).is_some_and(|v| holds_branch(*v)));
-        let position: usize = positions.next()?;
-        positions.next().is_none().then_some(position)
+        let choice: UnionChoice =
+            CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().get(key))?;
+        let node: NodeId = *union.nodes.get(choice.branch as usize)?;
+        branch_variant(schema, types, node, variants, nullable).map(|position| (position, choice))
     }
 
     /// Whether `value` satisfies the variant at `position` in `variants`: its type's schema,
@@ -1066,73 +1639,49 @@ impl<'a> TypeValidators<'a> {
             || schema.is_valid_at(&types[variants[position]], value)
     }
 
-    /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: the value is
-    /// the union's but no variant reads it.
-    fn read_union<T>(
-        &self,
-        kind: UnionMatch,
-        union: Option<usize>,
-        variants: &[usize],
-        nullable: &[usize],
-        value: &Value,
-        read: impl Fn(usize, &Value) -> Result<T, serde_json::Error>,
-    ) -> Result<T, Option<TypeValidationError>> {
-        let (schema, types) = self
-            .compiled()
-            .map_err(|error| Some(TypeValidationError::from(error)))?;
-        // Of a union that answers itself, a value is any that satisfies the union, and the last
-        // variant reads those no other takes.
-        let answers_itself: bool = union.is_some() && union == variants.last().copied();
-        // The value is known to satisfy the union: it did where it was validated, or does here.
-        let mut accepted: bool = trusted();
-        if !accepted && answers_itself {
-            schema
-                .validate_at(&types[variants[variants.len() - 1]], value)
-                .map_err(|errors| Some(TypeValidationError::Invalid(errors)))?;
-            accepted = true;
-        } else if !accepted && kind == UnionMatch::OneOf {
-            // Which variant is the one is only known once every variant is evaluated.
-            match self.union_candidates(kind, union, variants, nullable, value) {
-                Ok(candidates) => {
-                    return candidates
-                        .into_iter()
-                        .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
-                        .ok_or(None);
+    /// The union choices made for `value`, which type `index` refuses on its own, where another
+    /// type can hold it and it is valid (see the module docs, *Dynamic scope*): `None` when it is
+    /// valid nowhere. When the type can be held in too many scopes to ask each, no choices, and `None`
+    /// only when a check that no scope changes refuses it.
+    ///
+    /// Each entry of the type is asked alone, as no more is known of where a value is than that
+    /// each accepts it somewhere.
+    #[cold]
+    fn choices_in_outer_scopes(&self, index: usize, value: &Value) -> Option<UnionChoices> {
+        let (schema, types) = self.compiled().ok()?;
+        if !schema.uses_dynamic_scope {
+            return None;
+        }
+        let outer: &OuterScopes = self
+            .outer_scopes
+            .get_or_init(|| OuterScopes::new(schema, types));
+        let mut choices: UnionChoices = UnionChoices::default();
+        let mut told: bool = true;
+        for entry in &types[index] {
+            let Some(scopes) = outer.of(*entry) else {
+                if !outer.may_accept(schema, *entry, value) {
+                    return None;
                 }
-                Err(error) => accepted = accept_mismatch(union, error)?,
+                told = false;
+                continue;
+            };
+            let accepted: bool = schema.choose_in(*entry, &[], value, &mut choices)
+                || scopes
+                    .iter()
+                    .any(|scope| schema.choose_in(*entry, scope, value, &mut choices));
+            if !accepted {
+                return None;
             }
         }
-        let mut matched: bool = false;
-        for position in 0..variants.len() {
-            let last: bool = answers_itself && position + 1 == variants.len();
-            if last || Self::variant_matches(schema, types, variants, nullable, position, value) {
-                matched = true;
-                if let Ok(variant) = read_trusted(|| read(position, value)) {
-                    return Ok(variant);
-                }
-            }
+        if !told {
+            return Some(UnionChoices::default());
         }
-        if !matched && !accepted {
-            // Explain why as the union's schema does.
-            let error: TypeValidationError = self
-                .union_candidates(kind, union, variants, nullable, value)
-                .err()
-                .unwrap_or(TypeValidationError::UnionMismatch { kind, matched: 0 });
-            accept_mismatch(union, error)?;
-        }
-        if !matched
-            && let Some(variant) = (0..variants.len())
-                .find_map(|position: usize| read_trusted(|| read(position, value)).ok())
-        {
-            return Ok(variant);
-        }
-        Err(None)
+        choices.finish();
+        Some(choices)
     }
 
-    /// For a generated `anyOf` / `oneOf` union: the positions in `variants` (type indexes) of
-    /// the variants `instance` conforms to, in order. `AnyOf` returns every matching variant
-    /// (at least one); `OneOf` returns the one matching variant, and stops evaluating at a
-    /// second match.
+    /// For a generated `anyOf` / `oneOf` union: the position in `variants` (type indexes) of
+    /// the first variant `instance` conforms to; for `OneOf`, of the only one.
     ///
     /// # Errors
     ///
@@ -1145,30 +1694,25 @@ impl<'a> TypeValidators<'a> {
     /// # Panics
     ///
     /// When `union` or an entry of `variants` is not a type of these validators.
-    fn union_candidates(
+    fn union_candidate(
         &self,
         kind: UnionMatch,
         union: Option<usize>,
         variants: &[usize],
         nullable: &[usize],
         instance: &Value,
-    ) -> Result<Vec<usize>, TypeValidationError> {
+    ) -> Result<usize, TypeValidationError> {
         let (schema, types) = self.compiled()?;
-        let mut matched: Vec<usize> = Vec::new();
-        for position in 0..variants.len() {
-            if Self::variant_matches(schema, types, variants, nullable, position, instance) {
-                matched.push(position);
-                if kind == UnionMatch::OneOf && matched.len() > 1 {
-                    break;
-                }
-            }
-        }
-        let fits: bool = match kind {
-            UnionMatch::AnyOf => !matched.is_empty(),
-            UnionMatch::OneOf => matched.len() == 1,
-        };
-        if fits {
-            return Ok(matched);
+        let mut matching = (0..variants.len()).filter(|position: &usize| {
+            Self::variant_matches(schema, types, variants, nullable, *position, instance)
+        });
+        let first: Option<usize> = matching.next();
+        let second: bool =
+            kind == UnionMatch::OneOf && first.is_some() && matching.next().is_some();
+        if let Some(first) = first
+            && !second
+        {
+            return Ok(first);
         }
         if let Some(union) = union
             && let Err(errors) = schema.validate_at(&types[union], instance)
@@ -1177,7 +1721,7 @@ impl<'a> TypeValidators<'a> {
         }
         Err(TypeValidationError::UnionMismatch {
             kind,
-            matched: matched.len(),
+            matched: usize::from(first.is_some()) + usize::from(second),
         })
     }
 
@@ -1743,13 +2287,15 @@ impl crate::diagnostics::HasDiagnostic for TypeValidationError {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmbeddedDocument, EmbeddedDocumentKind, TypeValidationError, TypeValidators, UnionMatch,
-        UnionVariants, read_trusted, trusted, with_choices,
+        CHOICES, EmbeddedDocument, EmbeddedDocumentKind, Entered, READING, Reading, TRUSTED,
+        TypeValidationError, TypeValidators, UnionMatch, UnionVariants, read_accepted,
+        read_trusted, trusted, with_choices,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{
         ContentMode, DialectSettings, FormatMode, Registry, Schema, SpecVersion,
     };
+    use crate::validator::eval::UnionChoices;
     use crate::validator::{
         CompiledSchema, ValidationError, ValidationErrorKind, ValidationResult,
     };
@@ -1757,6 +2303,9 @@ mod tests {
     use serde::de::Error as _;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+    use std::panic::AssertUnwindSafe;
 
     /// A [`TypeValidationError`] in a comparable form.
     #[derive(Debug, PartialEq)]
@@ -2364,10 +2913,10 @@ mod tests {
     }
 
     #[test]
-    fn any_of_candidates_are_every_matching_variant_in_order() {
+    fn any_of_candidate_is_the_first_matching_variant() {
         let validators: TypeValidators<'_> = union_validators();
-        let expected: Result<Vec<usize>, Outcome> = Ok(vec![0, 1]);
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let expected: Result<usize, Outcome> = Ok(0);
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::AnyOf,
             Some(0),
             &[2, 3, 4],
@@ -2381,9 +2930,9 @@ mod tests {
     fn any_of_without_match_reports_the_union_schema_errors() {
         let validators: TypeValidators<'_> = union_validators();
         let instance: Value = json!(null);
-        let expected: Result<Vec<usize>, Outcome> =
+        let expected: Result<usize, Outcome> =
             Err(Outcome::Invalid(union_errors("Any", &instance)));
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::AnyOf,
             Some(0),
             &[2, 3, 4],
@@ -2396,8 +2945,8 @@ mod tests {
     #[test]
     fn one_of_candidate_is_the_single_matching_variant() {
         let validators: TypeValidators<'_> = union_validators();
-        let expected: Result<Vec<usize>, Outcome> = Ok(vec![1]);
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let expected: Result<usize, Outcome> = Ok(1);
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::OneOf,
             Some(1),
             &[2, 3, 4],
@@ -2411,9 +2960,9 @@ mod tests {
     fn one_of_with_two_matches_reports_multiple_subschemas_matched() {
         let validators: TypeValidators<'_> = union_validators();
         let instance: Value = json!(1);
-        let expected: Result<Vec<usize>, Outcome> =
+        let expected: Result<usize, Outcome> =
             Err(Outcome::Invalid(union_errors("One", &instance)));
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::OneOf,
             Some(1),
             &[2, 3, 4],
@@ -2427,9 +2976,9 @@ mod tests {
     fn one_of_without_match_reports_no_subschema_matched() {
         let validators: TypeValidators<'_> = union_validators();
         let instance: Value = json!([]);
-        let expected: Result<Vec<usize>, Outcome> =
+        let expected: Result<usize, Outcome> =
             Err(Outcome::Invalid(union_errors("One", &instance)));
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::OneOf,
             Some(1),
             &[2, 3, 4],
@@ -2442,11 +2991,11 @@ mod tests {
     #[test]
     fn one_of_with_two_matches_and_no_union_schema_is_a_union_mismatch() {
         let validators: TypeValidators<'_> = union_validators();
-        let expected: Result<Vec<usize>, Outcome> = Err(Outcome::UnionMismatch {
+        let expected: Result<usize, Outcome> = Err(Outcome::UnionMismatch {
             kind: UnionMatch::OneOf,
             matched: 2,
         });
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::OneOf,
             None,
             &[2, 3, 4],
@@ -2459,11 +3008,11 @@ mod tests {
     #[test]
     fn any_of_without_match_and_no_union_schema_is_a_union_mismatch() {
         let validators: TypeValidators<'_> = union_validators();
-        let expected: Result<Vec<usize>, Outcome> = Err(Outcome::UnionMismatch {
+        let expected: Result<usize, Outcome> = Err(Outcome::UnionMismatch {
             kind: UnionMatch::AnyOf,
             matched: 0,
         });
-        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+        let actual: Result<usize, Outcome> = outcome(validators.union_candidate(
             UnionMatch::AnyOf,
             None,
             &[2, 3, 4],
@@ -2657,7 +3206,7 @@ mod tests {
     #[test]
     fn deserialize_union_whose_matching_variants_do_not_read_says_so() {
         let expected: Result<NeverReads, String> = Err(
-            "1 does not deserialize into a Number variant whose schema it satisfies".to_string(),
+            "no variant of Number can hold this value, which its schema accepts: no".to_string(),
         );
         let actual: Result<NeverReads, String> = union_validators()
             .deserialize_union(&json!(1), "Number", UnionMatch::AnyOf, Some(0), &[2, 3, 4])
@@ -2698,13 +3247,219 @@ mod tests {
         let (_, choices) = schema.validate_recording_at(&types[0], &instance);
         let expected: Option<usize> = Some(1);
         let actual: Option<usize> = with_choices(choices, || {
-            SHAPE_VALIDATORS.recorded_variant(
-                std::ptr::from_ref(&instance) as usize,
-                0,
-                &[1, 2],
-                &[],
-            )
+            SHAPE_VALIDATORS
+                .recorded_variant(std::ptr::from_ref(&instance) as usize, 0, &[1, 2], &[])
+                .map(|(position, _)| position)
         });
+        assert_eq!(expected, actual);
+    }
+
+    /// An `anyOf` (type 0) of object members (type 1), a list of numbers (type 2) and any list
+    /// (type 3), whose first branch also accepts a list, and a `oneOf` (type 4) of the first
+    /// alone.
+    static MEMBERS_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+        None,
+        &[EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"$defs":{"Any":{"anyOf":[{"required":["a"]},{"type":"array"},{"type":"array","items":true}]},"One":{"oneOf":[{"$ref":"#/$defs/Any/anyOf/0"}]}}}"##,
+            kind: EmbeddedDocumentKind::Parsed(None),
+        }],
+        &[
+            &["json-schema:///#/$defs/Any"],
+            &["json-schema:///#/$defs/Any/anyOf/0"],
+            &["json-schema:///#/$defs/Any/anyOf/1"],
+            &["json-schema:///#/$defs/Any/anyOf/2"],
+            &["json-schema:///#/$defs/One"],
+        ],
+    );
+
+    /// The union of [`MEMBERS_VALIDATORS`].
+    #[derive(Debug, PartialEq)]
+    enum Members {
+        Object(BTreeMap<String, Value>),
+        Numbers(Vec<f64>),
+        List(Vec<Value>),
+    }
+
+    impl UnionVariants for Members {
+        fn read_variant<'de, D: Deserializer<'de>>(
+            position: usize,
+            deserializer: D,
+        ) -> Result<Self, D::Error> {
+            match position {
+                0 => BTreeMap::deserialize(deserializer).map(Self::Object),
+                1 => Vec::deserialize(deserializer).map(Self::Numbers),
+                _ => Vec::deserialize(deserializer).map(Self::List),
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Members {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            MEMBERS_VALIDATORS.deserialize_union(
+                deserializer,
+                "Members",
+                UnionMatch::AnyOf,
+                Some(0),
+                &[1, 2, 3],
+            )
+        }
+    }
+
+    /// The `oneOf` of [`MEMBERS_VALIDATORS`].
+    #[derive(Debug, PartialEq)]
+    struct OneMembers(Members);
+
+    impl UnionVariants for OneMembers {
+        fn read_variant<'de, D: Deserializer<'de>>(
+            position: usize,
+            deserializer: D,
+        ) -> Result<Self, D::Error> {
+            Members::read_variant(position, deserializer).map(Self)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for OneMembers {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            MEMBERS_VALIDATORS.deserialize_union(
+                deserializer,
+                "OneMembers",
+                UnionMatch::OneOf,
+                Some(4),
+                &[1],
+            )
+        }
+    }
+
+    #[test]
+    fn deserialize_reads_the_next_variant_when_the_recorded_one_cannot_hold_the_value() {
+        let expected: [Result<Members, String>; 3] = [
+            Ok(Members::Object(BTreeMap::from([(
+                "a".to_string(),
+                json!(1),
+            )]))),
+            Ok(Members::Numbers(vec![])),
+            Ok(Members::Numbers(vec![1.0])),
+        ];
+        let actual: [Result<Members, String>; 3] =
+            [json!({"a": 1}), json!([]), json!([1])].map(|instance: Value| {
+                MEMBERS_VALIDATORS
+                    .deserialize(0, instance)
+                    .map_err(|error: TypeValidationError| error.to_string())
+            });
+        assert_eq!(expected, actual);
+    }
+
+    /// The document redirects `z` to strings, which neither variant can hold.
+    static UNHELD_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+        None,
+        &[EmbeddedDocument {
+            uri: "https://x.test/root",
+            json: r##"{"$id":"https://x.test/root","properties":{"v":{"$ref":"u"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"string"},"u":{"$id":"u","anyOf":[{"properties":{"k":{"$ref":"u"},"z":{"$dynamicRef":"#T"}}},{"properties":{"k":{"$ref":"u"},"z":{"$dynamicRef":"#T"}}}],"$defs":{"T":{"$dynamicAnchor":"T","type":"integer"}}}}}"##,
+            kind: EmbeddedDocumentKind::Parsed(None),
+        }],
+        &[
+            &["https://x.test/root"],
+            &["https://x.test/u"],
+            &["https://x.test/u#/anyOf/0"],
+            &["https://x.test/u#/anyOf/1"],
+        ],
+    );
+
+    thread_local! {
+        /// How often a variant of [`Unheld`] was read.
+        static UNHELD_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[expect(dead_code, reason = "only read")]
+    struct UnheldRoot {
+        v: Unheld,
+    }
+
+    /// A variant of [`UNHELD_VALIDATORS`]'s union, each alike.
+    #[derive(Debug, Deserialize)]
+    #[expect(dead_code, reason = "only read")]
+    struct UnheldVariant {
+        k: Option<Unheld>,
+        z: Option<Vec<Value>>,
+    }
+
+    #[derive(Debug)]
+    #[expect(dead_code, reason = "only read")]
+    struct Unheld(Box<UnheldVariant>);
+
+    impl UnionVariants for Unheld {
+        fn read_variant<'de, D: Deserializer<'de>>(
+            _: usize,
+            deserializer: D,
+        ) -> Result<Self, D::Error> {
+            UNHELD_READS.with(|count: &Cell<usize>| count.set(count.get() + 1));
+            UnheldVariant::deserialize(deserializer)
+                .map(|variant: UnheldVariant| Self(Box::new(variant)))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Unheld {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            UNHELD_VALIDATORS.deserialize_union(
+                deserializer,
+                "Unheld",
+                UnionMatch::AnyOf,
+                Some(1),
+                &[2, 3],
+            )
+        }
+    }
+
+    #[test]
+    fn a_union_reads_each_variant_once_per_read_of_the_value() {
+        const LEVELS: usize = 6;
+        let mut value: Value = json!({"z": "s"});
+        for _ in 1..LEVELS {
+            value = json!({"k": value});
+        }
+        let reads = |read: &dyn Fn() -> bool| -> (bool, usize) {
+            UNHELD_READS.set(0);
+            (read(), UNHELD_READS.get())
+        };
+        let document: Value = json!({"v": value});
+        let text: String = document.to_string();
+        // Each level reads its recorded variant once. The second read, without choices, reads both
+        // variants per level: 2 + 4 + ... + 2^LEVELS.
+        let once: usize = LEVELS + (1 << (LEVELS + 1)) - 2;
+        let expected: [(bool, usize); 2] = [(false, once); 2];
+        let actual: [(bool, usize); 2] = [
+            reads(&|| {
+                UNHELD_VALIDATORS
+                    .deserialize::<UnheldRoot>(0, document.clone())
+                    .is_ok()
+            }),
+            reads(&|| serde_json::from_str::<UnheldRoot>(&text).is_ok()),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_gives_the_error_of_a_variant_that_fails_below_the_value() {
+        let expected: Result<Members, String> =
+            Err("invalid type: string \"s\", expected f64".to_string());
+        let actual: Result<Members, String> = MEMBERS_VALIDATORS
+            .deserialize(0, json!(["s"]))
+            .map_err(|error: TypeValidationError| error.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deserialize_says_no_variant_holds_a_value_the_only_accepting_one_cannot() {
+        let expected: Result<OneMembers, String> = Err(
+            "no variant of OneMembers can hold this value, which its schema accepts: \
+             invalid type: sequence, expected a map"
+                .to_string(),
+        );
+        let actual: Result<OneMembers, String> = MEMBERS_VALIDATORS
+            .deserialize(4, json!([1]))
+            .map_err(|error: TypeValidationError| error.to_string());
         assert_eq!(expected, actual);
     }
 
@@ -2730,12 +3485,9 @@ mod tests {
         let (_, choices) = schema.validate_recording_at(&types[0], &instance);
         let expected: Option<usize> = Some(1);
         let actual: Option<usize> = with_choices(choices, || {
-            REF_SHAPE_VALIDATORS.recorded_variant(
-                std::ptr::from_ref(&instance) as usize,
-                0,
-                &[1, 2],
-                &[],
-            )
+            REF_SHAPE_VALIDATORS
+                .recorded_variant(std::ptr::from_ref(&instance) as usize, 0, &[1, 2], &[])
+                .map(|(position, _)| position)
         });
         assert_eq!(expected, actual);
     }
@@ -2759,7 +3511,7 @@ mod tests {
     #[test]
     fn nullable_variant_matches_null_and_its_inner_type() {
         let candidates = |instance: Value| {
-            outcome(NULLABLE_VALIDATORS.union_candidates(
+            outcome(NULLABLE_VALIDATORS.union_candidate(
                 UnionMatch::OneOf,
                 Some(0),
                 &[1, 2],
@@ -2767,8 +3519,8 @@ mod tests {
                 &instance,
             ))
         };
-        let expected: [Result<Vec<usize>, Outcome>; 3] = [Ok(vec![0]), Ok(vec![0]), Ok(vec![1])];
-        let actual: [Result<Vec<usize>, Outcome>; 3] = [
+        let expected: [Result<usize, Outcome>; 3] = [Ok(0), Ok(0), Ok(1)];
+        let actual: [Result<usize, Outcome>; 3] = [
             candidates(json!(null)),
             candidates(json!({"a": "x"})),
             candidates(json!([1])),
@@ -2789,6 +3541,7 @@ mod tests {
                     nullable,
                 )
             })
+            .map(|(position, _)| position)
         };
         let (object, array): (Value, Value) = (json!({"a": "x"}), json!([1]));
         let expected: [Option<usize>; 3] = [Some(0), Some(1), None];
@@ -2823,12 +3576,9 @@ mod tests {
         let (_, choices) = schema.validate_recording_at(&types[0], &instance);
         let expected: Option<usize> = None;
         let actual: Option<usize> = with_choices(choices, || {
-            IN_PLACE_LOOP_VALIDATORS.recorded_variant(
-                std::ptr::from_ref(&instance) as usize,
-                0,
-                &[1, 2],
-                &[],
-            )
+            IN_PLACE_LOOP_VALIDATORS
+                .recorded_variant(std::ptr::from_ref(&instance) as usize, 0, &[1, 2], &[])
+                .map(|(position, _)| position)
         });
         assert_eq!(expected, actual);
     }
@@ -2852,6 +3602,61 @@ mod tests {
         let _ = TRUST_VALIDATORS.deserialize::<Value>(0, json!({"name": "ab"}));
         let expected: bool = false;
         let actual: bool = trusted();
+        assert_eq!(expected, actual);
+    }
+
+    /// How many trusted scopes the thread is in, whether it has recorded choices, and how many
+    /// unions it is reading.
+    fn reading_state() -> (usize, bool, usize) {
+        (
+            TRUSTED.with(Cell::get),
+            CHOICES.with(|cell: &RefCell<UnionChoices>| !cell.borrow().is_empty()),
+            READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow().len()),
+        )
+    }
+
+    /// Each inner read ends in another way: it reads, refuses the value, or panics.
+    #[test]
+    fn nested_read_gives_back_the_state_of_the_read_around_it() {
+        let schema: Schema = Schema::try_from(
+            r##"{"$dynamicAnchor":"T","anyOf":[{"$dynamicRef":"#U"},{"type":"array"}],"$defs":{"U":{"$dynamicAnchor":"U","type":"string"}}}"##,
+        )
+        .expect("valid schema");
+        let registry: Registry<'_> = Registry::new(&schema).expect("registry");
+        let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compiles");
+        let instance: Value = json!([1]);
+        let chosen = || -> UnionChoices {
+            let mut choices: UnionChoices = UnionChoices::default();
+            compiled.choose_in(compiled.root, &[], &instance, &mut choices);
+            choices
+        };
+        let reading: Reading = Reading {
+            union: (0, "Union"),
+            value: 0,
+            read: 0,
+        };
+        let inner = |read: fn() -> Result<(), serde_json::Error>| {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                read_accepted(&compiled, chosen(), || {
+                    let _entered: Entered = reading.enter();
+                    read()
+                })
+            }));
+            reading_state()
+        };
+        let expected: Vec<(usize, bool, usize)> =
+            vec![(1, true, 1), (1, true, 1), (1, true, 1), (0, false, 0)];
+        let mut actual: Vec<(usize, bool, usize)> = with_choices(chosen(), || {
+            read_trusted(|| {
+                let _entered: Entered = reading.enter();
+                vec![
+                    inner(|| Ok(())),
+                    inner(|| Err(serde_json::Error::custom("refused"))),
+                    inner(|| panic!("a type's own `Deserialize` can panic")),
+                ]
+            })
+        });
+        actual.push(reading_state());
         assert_eq!(expected, actual);
     }
 
