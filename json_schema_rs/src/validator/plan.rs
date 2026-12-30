@@ -935,23 +935,17 @@ impl Builder<'_> {
             });
             nodes.push(applied);
         }
-        // They are compiled one after the other.
-        let is_member: fn(&Keyword) -> bool = Keyword::checks_members;
-        let keywords: &[Keyword] = &self.schema.node(id).keywords;
-        let first: usize = keywords.iter().position(is_member).unwrap_or(0);
-        let last: usize = keywords
-            .iter()
-            .rposition(is_member)
-            .map_or(0, |last| last + 1);
-        // What the walk checks of `required` needs no keyword before it.
-        let first: usize = match keywords[..first].last() {
-            Some(Keyword::Required(required)) if required.in_walk => first - 1,
-            _ => first,
-        };
         let nodes_are_single: bool = listed
             .iter()
             .zip(&nodes)
             .all(|((_, node, _), nodes)| node.is_none() || nodes.len() == 1);
+        // A member under both `properties` and a pattern has two nodes and one check: only the
+        // evaluator tells their errors apart.
+        let collects: Option<Collects> = if nodes_are_single {
+            self.collects(id, draft)
+        } else {
+            None
+        };
         self.unlinked.push(Unlinked {
             object: self.plan.objects.len(),
             members: nodes,
@@ -966,14 +960,6 @@ impl Builder<'_> {
         } else {
             usize::MAX
         };
-        // A member under both `properties` and a pattern has two nodes and one check: only the
-        // evaluator tells their errors apart.
-        let collects: bool = (draft.table.is_some()
-            || draft.closed
-            || draft.extra.is_some()
-            || !draft.patterns.is_empty())
-            && nodes_are_single;
-        let table: Option<&PropertyTable> = draft.table.map(|id| schema.property_table(id));
         let object: Object = Object {
             node: id,
             index: NameIndex::new(names.iter().map(|name| Some(&**name))),
@@ -996,26 +982,41 @@ impl Builder<'_> {
             name: Op::Any,
             open: !draft.closed && draft.extra.is_none() && draft.patterns.is_empty(),
             remembers,
-            collects: collects.then(|| Collects {
-                keywords: (first, last),
-                typed: matches!(
-                    self.schema.node(id).keywords.first(),
-                    Some(Keyword::Type { types, .. }) if types.contains(JsonType::Object)
-                ),
-                table: draft.table,
-                listed: table.map_or(0, PropertyTable::len),
-                required: table
-                    .and_then(PropertyTable::required)
-                    .map(|required| required.sorted.len()),
-                closed: draft.closed,
-                extra: draft.extra,
-                patterns: draft.patterns.iter().map(|(_, node)| *node).collect(),
-            }),
+            collects,
             more: std::mem::take(&mut draft.more[1]).into_boxed_slice(),
         };
         let position: u32 = push(&mut self.plan.objects, object);
         self.plan.tables[id.index()] = position;
         Op::Object(position)
+    }
+
+    /// What the collect mode needs of the node `id`; `None` when no keyword is about its members.
+    fn collects(&self, id: NodeId, draft: &Draft<'_>) -> Option<Collects> {
+        let keywords: &[Keyword] = &self.schema.node(id).keywords;
+        // They are compiled one after the other.
+        let first: usize = keywords.iter().position(Keyword::checks_members)?;
+        let last: usize = keywords.iter().rposition(Keyword::checks_members)?;
+        // What the walk checks of `required` needs no keyword before it.
+        let first: usize = match keywords[..first].last() {
+            Some(Keyword::Required(required)) if required.in_walk => first - 1,
+            _ => first,
+        };
+        let table: Option<&PropertyTable> = draft.table.map(|id| self.schema.property_table(id));
+        Some(Collects {
+            keywords: (first, last + 1),
+            typed: matches!(
+                keywords.first(),
+                Some(Keyword::Type { types, .. }) if types.contains(JsonType::Object)
+            ),
+            table: draft.table,
+            listed: table.map_or(0, PropertyTable::len),
+            required: table
+                .and_then(PropertyTable::required)
+                .map(|required| required.sorted.len()),
+            closed: draft.closed,
+            extra: draft.extra,
+            patterns: draft.patterns.iter().map(|(_, node)| *node).collect(),
+        })
     }
 
     fn check(&mut self, kinds: Kinds) -> Check {
