@@ -3309,8 +3309,8 @@ the evaluations by nodes times locations times the dynamic scopes they are enter
   - **The depth guard differs on purpose:** under a limit evaluation ends early anyway, so the guard's error
     follows the errors found before it, a prefix the user can trust, instead of replacing them.
   - **Only `validate` (and `iter_errors`, `validate_mut`, which return its errors) is limited.**
-    `evaluate`'s output formats and `annotations()` use the unlimited collect mode: the specification's
-    output lists every error.
+    `evaluate`'s output formats and `annotations()` ignore `max_errors`, as the specification's output lists
+    every error; only the error limit cuts them short.
 - **`error_limit` (CLI `--error-limit`)** guards against a list of errors that uses up the memory: definitions
   whose `oneOf`s refer to each other give a one-byte instance more errors than any machine holds. It is always
   on, as users do not know that their schema does this.
@@ -3322,12 +3322,22 @@ the evaluations by nodes times locations times the dynamic scopes they are enter
     verbose output) an error may belong to a branch that does not matter, so evaluation goes on for the verdict
     alone. Annotations of a valid instance are then taken again from the passing subschemas only, and are
     complete.
+  - Outside `verbose`, the trace also counts the errors it drops (those of `not`, or of an `anyOf` one branch
+    of which passed). They take no memory and end no list, but finding them can take exponential time where the
+    verdict does not. Past 1,000,000 of them, whatever the error limit, the trace goes on as above. Rejected:
+    taking each such branch's verdict first, which evaluates every passing branch twice, however small the
+    instance.
   - **The default is 1,000,000**, far above what anyone reads. A full list from `validate` takes about 150 MB
     for a flat list of short paths, 450 MB for mutually referring definitions and 720 MB for paths of 400
     bytes. The output formats build a tree of units with their locations as text: 0.4 to 1.2 GB for `basic`,
     1.6 to 6.5 GB for `detailed` and `verbose`. Lower the limit for those on untrusted input.
-  - It bounds the number of errors, not their bytes: each error keeps its instance path, so a member name of
-    3 KB on the way to the errors takes a full list to 3.5 GB.
+  - It bounds the number of errors, not their bytes: each error keeps its instance path and the values it
+    quotes, so a member name of 3 KB on the way to the errors, or a failing string of 3 KB, takes a full list
+    to more than 3 GB (a `pattern` or `format` error quotes the string; a `const`, `enum` or length error does
+    not).
+  - It does not bound units without errors: when several branches that all pass evaluate the same value at each
+    level, `verbose` (and `basic` / `detailed` with annotations) doubles its units per level of the instance,
+    which only `max_depth` bounds.
   - `max_errors` does not count causes: it would return `anyOf` / `oneOf` errors explained in part, and the
     error limit already bounds them.
 - **`iter_errors`** (jsonschema `iter_errors`, jsonschema-valid's lazy errors): the first `next()` runs the
@@ -3343,8 +3353,8 @@ the evaluations by nodes times locations times the dynamic scopes they are enter
   shape and an error without them cannot be acted on. Generated types' errors are `ValidationError`s, so
   `masked()` applies there too.
 - `--max-errors`, `--masked` and `--messages` conflict with `--output`: the output formats report every
-  error with the values and messages the specification's output carries. `--messages` also conflicts
-  with `--masked`, since a template may quote the value.
+  error up to the error limit, with the values and messages the specification's output carries. `--messages`
+  also conflicts with `--masked`, since a template may quote the value.
 - The macro takes no validator setting: generated types validate through their embedded schema with the
   defaults, the error limit's included.
 
@@ -3357,7 +3367,7 @@ to say what is wrong, for a CLI line or an API response that shows a single erro
   verdict and no error, works on every list the library hands out (`validate`, `ValidateError::Instance`,
   generated types' `TypeValidationError::Invalid`), and costs nothing until it is called, so `is_valid`
   and `validate` are untouched. Neither the macros nor `--output` take it: generated types return the same
-  `Vec<ValidationError>`, and the output formats report every error by specification.
+  `Vec<ValidationError>`, and the output formats list all errors (up to the error limit) by specification.
 - **The ranking, in order:**
   1. Among the list, the error nearest the instance's root wins: an error higher up means more is wrong
      (python-jsonschema's rule). At the same depth an `anyOf` / `oneOf` error loses to any other

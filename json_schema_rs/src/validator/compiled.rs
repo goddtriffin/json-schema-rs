@@ -1495,15 +1495,18 @@ impl CompiledSchemaBuilder {
         self
     }
 
-    /// The most errors [`CompiledSchema::validate`] reports (`None`, the default: every error).
+    /// The most errors [`CompiledSchema::validate`] reports (`None`, the default: every error up
+    /// to the [`error_limit`](Self::error_limit)), those nested as an `anyOf` / `oneOf` error's
+    /// causes and a closing [`ValidationErrorKind::ErrorLimitReached`] not counted.
     /// Evaluation ends at the limit's error, so a large invalid instance costs about as much as
     /// finding that many errors, and the result is the first errors in `validate`'s order. For
     /// logs of untrusted input, where one error per payload is enough. [`CompiledSchema::is_valid`],
     /// every output format of [`CompiledSchema::evaluate`] and [`CompiledSchema::annotations`]
-    /// are unaffected; the outputs and `annotations` report every error.
+    /// are unaffected; only the error limit cuts their errors short.
     ///
     /// [`CompiledSchema::evaluate`]: crate::CompiledSchema::evaluate
     /// [`CompiledSchema::annotations`]: crate::CompiledSchema::annotations
+    /// [`ValidationErrorKind::ErrorLimitReached`]: crate::ValidationErrorKind::ErrorLimitReached
     #[must_use]
     pub fn max_errors(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.max_errors = limit;
@@ -1520,8 +1523,11 @@ impl CompiledSchemaBuilder {
     /// use the default. See [`max_errors`](Self::max_errors) to ask for the first few errors.
     ///
     /// It limits the number of errors, not their size. A full default list takes about 150 MB to
-    /// 700 MB, more where the instance has very long member names, and the detailed and verbose
-    /// outputs several GB: set a lower limit for those on untrusted input.
+    /// 700 MB, more where the errors quote long strings or the instance has very long member names,
+    /// and the detailed and verbose outputs several GB: set a lower limit for those on untrusted
+    /// input. Nor does it limit what an output says of a valid instance: where a schema evaluates
+    /// one value by several passing branches at each level, the verbose output and the annotations
+    /// grow exponentially with the instance's depth. [`max_depth`](Self::max_depth) bounds that.
     ///
     /// ```
     /// use json_schema_rs::{CompiledSchema, JsonSchemaSettings, Registry, Schema, ValidationError};

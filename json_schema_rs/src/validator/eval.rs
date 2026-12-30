@@ -1117,8 +1117,8 @@ impl CompiledSchema {
         }
     }
 
-    /// [`CompiledSchema::validate`] without [`CompiledSchemaBuilder::max_errors`]: every error,
-    /// for the outputs that report every error whatever the limit.
+    /// [`CompiledSchema::validate`] without [`CompiledSchemaBuilder::max_errors`]: every error up
+    /// to the error limit, for the outputs `max_errors` does not cut short.
     ///
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     pub(crate) fn validate_unlimited<I: Instance>(&self, instance: &I) -> ValidationResult {
@@ -1154,8 +1154,9 @@ impl CompiledSchema {
     /// at it, so `next()` on an invalid instance costs about as much as finding one error; the
     /// rest, on the next call, by [`CompiledSchema::validate`]. Taking every error so costs at
     /// most an evaluation more than `validate`, and gives `validate`'s errors in its order, with
-    /// one exception: when the depth guard fires only after the first error, that error comes
-    /// ahead of the guard's.
+    /// two exceptions: when the depth guard fires only after the first error, that error comes
+    /// ahead of the guard's; and when the error limit leaves out the first error (a closed object's
+    /// missing or unknown member), that error still comes first.
     ///
     /// ```
     /// use json_schema_rs::{CompiledSchema, JsonSchemaSettings, Registry, Schema, ValidationError};

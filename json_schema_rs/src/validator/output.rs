@@ -247,8 +247,9 @@ impl CompiledSchema {
     ///
     /// # Errors
     ///
-    /// Returns every error of the instance when it is invalid (those of
-    /// [`CompiledSchema::validate`], never cut short by
+    /// Returns the errors of the instance when it is invalid (those of
+    /// [`CompiledSchema::validate`], cut short by
+    /// [`CompiledSchemaBuilder::error_limit`](crate::CompiledSchemaBuilder::error_limit) but not by
     /// [`CompiledSchemaBuilder::max_errors`](crate::CompiledSchemaBuilder::max_errors)): an
     /// invalid instance has no annotations.
     pub fn annotations<I: Instance>(
