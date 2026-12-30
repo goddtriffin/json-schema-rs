@@ -3862,6 +3862,9 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
 - **A linear visitor.** One typed slot per field (left to inference, thousands of slots slow type checking), and
   per key one call to a shared generic `read_field`, so the visitor stays a flat list of calls. `read_field` is
   not `#[inline(never)]`: forcing it out of line made nested small structs read measurably slower.
+- **Above 32 fields each read is a call of its own** (`APART_STRUCT_FIELDS`, `read_field_apart`). When LLVM
+  inlines the reads of a struct with many fields, it keeps the slots in registers and stack copies that it moves
+  again at every key, which costs more than the calls.
 - **A newtype field reads its raw value.** A field whose type is a [constrained newtype](#constrained-newtypes),
   or an `Option` of one, reads the newtype's raw value (its inner type, its string, or `integer::Integer` of its
   integer) through the shared generic `read_raw`, then checks it into the newtype with `Newtype::check`, which
