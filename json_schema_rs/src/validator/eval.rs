@@ -3662,18 +3662,21 @@ impl CompiledSchema {
                 InstanceRef::Object(_) | InstanceRef::Array(_)
             )
         {
-            let scope: u32 = if self.uses_dynamic_scope {
-                self.choice_scope(cx)
-            } else {
-                0
-            };
-            if let Some(choices) = cx.choices.as_mut() {
-                let choice: UnionChoice = UnionChoice {
-                    branch: index_u32(branch),
-                    scope,
-                };
-                choices.entries.push((choice_key(instance, union), choice));
-            }
+            self.push_choice(choice_key(instance, union), index_u32(branch), cx);
+        }
+    }
+
+    /// Adds a choice to those being recorded. Out of line, so that an evaluation that records none
+    /// runs smaller code.
+    #[inline(never)]
+    fn push_choice(&self, key: (usize, usize), branch: u32, cx: &mut Context) {
+        let scope: u32 = if self.uses_dynamic_scope {
+            self.choice_scope(cx)
+        } else {
+            0
+        };
+        if let Some(choices) = cx.choices.as_mut() {
+            choices.entries.push((key, UnionChoice { branch, scope }));
         }
     }
 
