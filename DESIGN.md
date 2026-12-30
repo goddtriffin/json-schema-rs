@@ -3071,7 +3071,8 @@ A schema is compiled once and validates any number of instances. Usage is in
 - **What:** compiling a schema also compiles each node into one ready-made operation per JSON kind
   (`validator/plan.rs`). References and `allOf` are spliced in, union branches that reject the kind are
   dropped, a tagged union picks its branch by the tag, and an object's keywords become one table, checked in one
-  walk over the members with the plain values decided on the spot.
+  walk over the members with the plain values decided on the spot. The walk counts the required names it meets;
+  a member that can take long (a union, a loop, a large list) waits until all of them are there.
 - **Why:** walking the keyword list of each node decides again, for each value, what the schema and the kind
   of the value had already settled.
 - **For a verdict** (`is_valid`, and the branches of `anyOf`, `not`, `if` and the like) the plan answers alone. A
@@ -3081,17 +3082,19 @@ A schema is compiled once and validates any number of instances. Usage is in
 - **For all errors** (`validate`) the evaluator runs, and the plan's table replaces the member keywords
   (`properties`, `patternProperties`, `additionalProperties`) of each object. The one walk decides the members that
   pass and calls the evaluator for each that fails; the errors are then put in the order in which the keywords one
-  after the other would have given them. Measured on the nine benchmark fixtures of
+  after the other would have given them. The plan also decides each union and `propertyNames` first, and the
+  evaluator runs them only to describe a failure. Measured on the nine benchmark fixtures of
   [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
-  documents take 1 to 33% less time (median 16%), invalid ones from 21% less to 3% more, which is the noise. A
+  documents take 2 to 49% less time (median 25%), invalid ones 3 to 22% less (median 11%). A
   small document that fails at once can take a fifth more: starting the walk and the look at the nesting are
   fixed costs.
-- **What it costs:** compiling a schema takes 18 to 30% longer, and the compiled schema 1.6 to 2.6 times the memory.
+- **What it costs:** compiling a schema takes 17 to 30% longer, and the compiled schema 1.6 to 2.6 times the memory.
 - **The evaluator alone decides** where the plan could not give the same answer or error location: a node that
   reaches a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its
   members and items have plans); a schema with a loop that stays at one value; an instance type without
-  `UNIQUE_NAMES`; an instance that may reach the depth limit, which one look at its nesting rules out
-  beforehand; the limited and trace modes outside union branches; and generated types, which record union choices.
+  `UNIQUE_NAMES`; an instance that may reach the depth limit, which a look at its nesting rules out
+  beforehand, only in the members that can lead to a loop; the limited and trace modes outside union branches;
+  and generated types, which record union choices.
 - **Recursive unions stay linear** as in the evaluator: both share one table of remembered verdicts (see
   [Remembered verdicts](#remembered-verdicts)).
 - **Kept equal by a test:** `tests_plan.rs` compares random schemas of every draft, with and without the plan:
@@ -3104,6 +3107,10 @@ A schema is compiled once and validates any number of instances. Usage is in
     every level.
   - Building the errors in the plan: a second copy of every keyword's errors, and the plan's spliced references
     no longer know their keyword locations.
+  - Running the plan first with a trail of what it decided, for the evaluator to resume from: 8 to 17% fewer
+    instructions on valid documents, 10 to 53% more on most small invalid ones.
+  - Counting the depth inside the plan instead of looking at the nesting: a branch that the plan drops or leaves
+    early may be the one in which the evaluator reaches the limit.
   - A compiled unit for chains of `if`/`then`/`else`: no gain.
 
 ### Fast paths
