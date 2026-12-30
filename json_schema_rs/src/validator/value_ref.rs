@@ -18,7 +18,7 @@
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{self, DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, forward_to_deserialize_any};
-use serde_json::{Error, Value};
+use serde_json::{Error, Map, Value};
 use std::cell::Cell;
 
 /// The newtype-struct name a generated union deserializes through.
@@ -93,7 +93,56 @@ pub(crate) fn take_union_value() -> Option<UnionValue> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ValueRef<'de>(pub(crate) &'de Value);
 
-impl ValueRef<'_> {
+// Each read has one place for its result, which the compiler can then build where the caller wants
+// it: a struct is large, and is not copied on the way out.
+impl<'de> ValueRef<'de> {
+    /// Reads the value, the array `items`, noting a misfit.
+    fn read_array<V: Visitor<'de>>(
+        self,
+        items: &'de [Value],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        let mut access: SeqRef<'de> = SeqRef(items.iter());
+        let mut read: Result<V::Value, Error> = visitor.visit_seq(&mut access);
+        if read.is_err() {
+            if access.0.len() == items.len() {
+                note_misfit(self.address());
+            }
+        } else if access.0.len() != 0 {
+            read = Err(Error::invalid_length(
+                items.len(),
+                &"fewer elements in array",
+            ));
+        }
+        read
+    }
+
+    /// Reads the value, the object `map`, noting a misfit.
+    fn read_object<V: Visitor<'de>>(
+        self,
+        map: &'de Map<String, Value>,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        let mut access: MapRef<'de> = MapRef {
+            entries: map.iter(),
+            value: None,
+        };
+        let read: Result<V::Value, Error> = visitor.visit_map(&mut access);
+        if read.is_err() && access.entries.len() == map.len() {
+            note_misfit(self.address());
+        }
+        read
+    }
+
+    /// Reads the value as a union, keeping it when the union's type cannot hold it.
+    fn read_union<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let read: Result<V::Value, Error> = visitor.visit_newtype_struct(self);
+        if read.is_err() {
+            self.keep_unheld();
+        }
+        read
+    }
+
     /// The value's address.
     fn address(self) -> usize {
         std::ptr::from_ref(self.0).addr()
@@ -115,32 +164,8 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.0 {
-            Value::Array(items) => {
-                let mut access: SeqRef<'de> = SeqRef(items.iter());
-                let read: Result<V::Value, Error> = visitor.visit_seq(&mut access);
-                if read.is_err() {
-                    if access.0.len() == items.len() {
-                        note_misfit(self.address());
-                    }
-                } else if access.0.len() != 0 {
-                    return Err(Error::invalid_length(
-                        items.len(),
-                        &"fewer elements in array",
-                    ));
-                }
-                read
-            }
-            Value::Object(map) => {
-                let mut access: MapRef<'de> = MapRef {
-                    entries: map.iter(),
-                    value: None,
-                };
-                let read: Result<V::Value, Error> = visitor.visit_map(&mut access);
-                if read.is_err() && access.entries.len() == map.len() {
-                    note_misfit(self.address());
-                }
-                read
-            }
+            Value::Array(items) => self.read_array(items, visitor),
+            Value::Object(map) => self.read_object(map, visitor),
             other => other.deserialize_any(visitor),
         }
     }
@@ -160,11 +185,7 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
         if name == UNION_TOKEN {
             let value: UnionValue = UnionValue::new(self.address(), self.0);
             UNION_VALUE.with(|cell: &Cell<Option<UnionValue>>| cell.set(Some(value)));
-            let read: Result<V::Value, Error> = visitor.visit_newtype_struct(self);
-            if read.is_err() {
-                self.keep_unheld();
-            }
-            return read;
+            return self.read_union(visitor);
         }
         visitor.visit_newtype_struct(self)
     }

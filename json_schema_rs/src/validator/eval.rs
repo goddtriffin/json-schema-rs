@@ -948,14 +948,16 @@ impl CompiledSchema {
     /// The result of an evaluation in collect mode: the depth guard's error alone when it fired.
     #[inline]
     fn collected(valid: bool, cx: Context) -> ValidationResult {
-        if let Some(error) = cx.guard {
-            return Err(vec![error]);
+        if valid && cx.guard.is_none() && cx.errors.is_empty() {
+            return Ok(());
         }
-        if valid && cx.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(cx.errors)
-        }
+        Err(Self::refused(cx))
+    }
+
+    /// The errors of a refused value.
+    #[cold]
+    fn refused(cx: Context) -> Vec<ValidationError> {
+        cx.guard.map_or(cx.errors, |error| vec![error])
     }
 
     /// Evaluates `instance` in the verbose trace: its verdict, the trace with every error and
