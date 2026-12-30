@@ -61,6 +61,10 @@ const MOST_COPIED: usize = 64;
 /// [`Plan::has_required`]).
 const MOST_LATE: usize = 4;
 
+/// With how many operations of an `allOf` each further one is compared, to drop a repeated one:
+/// comparing with all of them would take quadratic time.
+const MOST_COMPARED: usize = 32;
+
 /// What decides a value whose kind is known. The numbers are positions in the lists of [`Plan`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Op {
@@ -645,7 +649,8 @@ impl Builder<'_> {
             if op == Op::Never {
                 return Op::Never;
             }
-            if op != Op::Any && !kept.contains(&op) {
+            let repeated: bool = kept.iter().take(MOST_COMPARED).any(|other| *other == op);
+            if op != Op::Any && !repeated {
                 kept.push(op);
             }
         }
