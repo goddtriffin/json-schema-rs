@@ -1,35 +1,63 @@
-//! Prototype (issue 143): a compiled plan of checks specialised per schema node and per JSON type.
+//! The plan: the verdict of each node, compiled into one operation per JSON kind.
 //!
-//! Every node becomes six operations, one per JSON type, with everything the type decides settled
-//! at compile time: references and `allOf` are spliced in, union branches that cannot accept the
-//! type are dropped, and a check that needs no subschema visit sits inside the member table of its
-//! parent. Keywords the plan does not know fall back to the evaluator, node by node.
+//! What the schema and the kind of a value decide is settled when the schema is compiled:
+//! references and `allOf` are spliced in, union branches that reject the kind are dropped, and
+//! the keywords on an object become one table, checked in one walk over the members.
 //!
-//! A plan only says valid or not. It gives up (and the evaluator decides) when a recursive schema
-//! nests too deeply or repeats too much work.
+//! It is used in two ways, both from the evaluator ([`eval`](super::eval)), which stays the only
+//! code that builds errors:
+//! - **For a verdict** ([`Plan::verdict`]), where nothing but the outcome counts: `is_valid`, and
+//!   the branches of `anyOf`, `oneOf`, `not`, `if` and the like. A keyword without an operation of
+//!   its own runs as [`Op::Keyword`], the evaluator's code for it, which asks the plan in turn.
+//! - **For the members of an object with all their errors** ([`Plan::members`]): one walk decides
+//!   the plain values, goes on into objects and arrays, and calls the evaluator for each value that
+//!   fails and for whatever has no table. No value is walked by the plan first and then again.
+//!
+//! The evaluator alone decides, without a plan:
+//! - a node from which a dynamic reference can be reached, as its target depends on the way there,
+//!   or a pattern that may exceed the memory limit, whose error names its location;
+//! - a node with `unevaluatedProperties` or `unevaluatedItems`, which need annotations. Its
+//!   members and items have their plans ([`Op::Node`]);
+//! - any value that may reach the depth limit, whose error names its location too (see
+//!   [`Plan::fits`]);
+//! - a schema with a loop that stays at one value, and an instance whose names may repeat.
 
-use super::compiled::{CompiledSchema, Discriminator, Keyword, NodeId, Pick, RegexId};
-use super::eval::first_duplicate;
-use super::instance::{Instance, InstanceObject, InstanceRef};
-use super::name_index::NameIndex;
+use super::compiled::{
+    CompiledSchema, Discriminator, FormatCheck, Keyword, Kw, Node, NodeId, Pick, PropertiesId,
+    RegexId,
+};
+use super::error::ValidationError;
+#[cfg(test)]
+use super::eval::NODES;
+use super::eval::{At, Collect, Context, Location, SHORT, Verdict, Via, first_duplicate, size};
 use super::format::Format;
+use super::instance::{Instance, InstanceObject, InstanceRef};
+use super::name_index::{NameIndex, PropertyTable};
+use super::recursion::{self, Shape};
 use crate::json_schema::{IntegerSemantics, JsonType};
 use crate::number;
 use serde_json::Value;
 
+/// How many kinds of JSON value there are: null, boolean, number, string, array, object.
+const KINDS: usize = 6;
 const NUMBER: usize = 2;
 const STRING: usize = 3;
 const ARRAY: usize = 4;
 const OBJECT: usize = 5;
-/// [`Check::kind`]: only `others` decides.
+/// [`Check::kind`]: only [`Check::others`] decides.
 const NO_KIND: u8 = 7;
-/// [`Check::kind`]: the operation of each type is in [`Plan::splits`].
+/// [`Check::kind`]: the operation of each kind is in [`Plan::splits`].
 const SPLIT: u8 = 8;
+/// [`Check::kind`]: the evaluator decides.
+const UNPLANNED: u8 = 9;
+/// [`Plan::tables`]: the node has no [`Object`].
+const NO_OBJECT: u32 = u32::MAX;
 
-/// The work after which a plan of a schema that can repeat itself gives up.
-const MOST_WORK: u64 = 4096;
+/// The most strings a union copies from the list of one branch, so that many unions of one long
+/// `enum` take memory in proportion to the schema.
+const MOST_COPIED: usize = 64;
 
-/// What decides a value whose type is known.
+/// What decides a value whose kind is known. The numbers are positions in the lists of [`Plan`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Op {
     Any,
@@ -38,133 +66,34 @@ enum Op {
     Range(u32),
     Text(u32),
     Words(u32),
-    /// The leaf keywords of a node, as the evaluator checks them.
-    Own(NodeId),
+    /// The leaf keywords of a node.
+    Leaf(NodeId),
+    /// The keyword at a position of a node, by the evaluator.
+    Keyword(NodeId, u16),
+    /// A whole node, by the evaluator.
+    Node(NodeId),
     Array(u32),
     Object(u32),
     All(u32),
     AnyOf(u32),
     OneOf(u32),
     Not(u32),
-    Chain(u32),
+    /// A list of three: `if`, `then` and `else`.
+    If(u32),
     Tagged(u32),
-    /// The whole node, by the evaluator.
-    Eval(NodeId),
 }
 
-type Kinds = [Op; 6];
+/// The operation for each kind of value.
+type Kinds = [Op; KINDS];
 
-/// A node seen from its parent: one operation at most, for the values of one type.
+/// A node as its parent sees it: for most, one kind has an operation and the others pass or fail
+/// outright, so the parent decides them without a call.
 #[derive(Debug, Clone, Copy)]
 struct Check {
     op: Op,
     kind: u8,
-    /// The other types that pass outright, a bit each.
+    /// The other kinds that pass, a bit each.
     others: u8,
-}
-
-#[derive(Debug)]
-struct Text {
-    min: u64,
-    max: u64,
-    patterns: Box<[RegexId]>,
-    formats: Box<[Format]>,
-}
-
-#[derive(Debug)]
-struct Words {
-    names: Box<[Box<str>]>,
-    index: NameIndex,
-}
-
-#[derive(Debug)]
-struct Range {
-    low: i64,
-    high: i64,
-    semantics: IntegerSemantics,
-    node: NodeId,
-}
-
-#[derive(Debug)]
-struct Array {
-    min: usize,
-    max: usize,
-    unique: bool,
-    counted: bool,
-    item: Check,
-    item_node: Option<NodeId>,
-}
-
-#[derive(Debug)]
-struct Member {
-    check: Check,
-    required: bool,
-}
-
-#[derive(Debug)]
-struct Object {
-    index: NameIndex,
-    members: Box<[Member]>,
-    names: Box<[Box<str>]>,
-    required: usize,
-    /// The required names' positions, looked up before the walk; only of a counted object.
-    first: Box<[u32]>,
-    min: usize,
-    max: usize,
-    /// Members the table does not list.
-    extra: Check,
-    patterns: Box<[(RegexId, Check)]>,
-    name: Op,
-    /// Whether an unlisted member passes whatever it is.
-    open: bool,
-    counted: bool,
-}
-
-/// The nodes an [`Object`]'s checks come from, until every node has its operations.
-struct Unlinked {
-    object: usize,
-    members: Vec<Vec<NodeId>>,
-    extra: Option<NodeId>,
-    patterns: Vec<NodeId>,
-    name: Option<NodeId>,
-}
-
-#[derive(Debug)]
-struct Chain {
-    arms: Box<[(Op, Op)]>,
-    otherwise: Op,
-}
-
-#[derive(Debug)]
-struct Tagged {
-    tag: Discriminator,
-    branches: Box<[Op]>,
-    undecided: Op,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct Plan {
-    texts: Vec<Text>,
-    words: Vec<Words>,
-    ranges: Vec<Range>,
-    arrays: Vec<Array>,
-    objects: Vec<Object>,
-    lists: Vec<Box<[Op]>>,
-    chains: Vec<Chain>,
-    tagged: Vec<Tagged>,
-    splits: Vec<Kinds>,
-    root: Option<Check>,
-    /// The most evaluator levels between two counted objects or arrays.
-    segment: usize,
-    /// Whether the schema can repeat work, so that it is counted.
-    counts: bool,
-    off: u32,
-}
-
-struct State {
-    depth: usize,
-    work: u64,
-    gave_up: bool,
 }
 
 const ANY: Check = Check {
@@ -178,55 +107,211 @@ const NEVER: Check = Check {
     others: 0,
 };
 
-fn id(length: usize) -> u32 {
-    u32::try_from(length).unwrap_or(u32::MAX)
+/// The string keywords of a node.
+#[derive(Debug)]
+struct Text {
+    min: u64,
+    max: u64,
+    patterns: Box<[RegexId]>,
+    formats: Box<[Format]>,
 }
 
-/// Marks the nodes on a cycle (and between two), or `None` when a cycle stays at one value.
-/// Also gives the longest path that enters no such node through a member or an item.
-fn shape(edges: &[Vec<(usize, bool)>]) -> Option<(Vec<bool>, usize)> {
-    fn strip(edges: &[Vec<(usize, bool)>], keep: impl Fn(usize, usize, bool) -> bool) -> (Vec<bool>, Vec<usize>) {
-        // Kahn: what is left has a cycle above it.
-        let mut incoming: Vec<usize> = vec![0; edges.len()];
-        for (from, targets) in edges.iter().enumerate() {
-            for (to, child) in targets {
-                if keep(from, *to, *child) {
-                    incoming[*to] += 1;
-                }
-            }
-        }
-        let mut longest: Vec<usize> = vec![1; edges.len()];
-        let mut ready: Vec<usize> = (0..edges.len()).filter(|i| incoming[*i] == 0).collect();
-        let mut left: Vec<bool> = vec![true; edges.len()];
-        while let Some(from) = ready.pop() {
-            left[from] = false;
-            for (to, child) in &edges[from] {
-                if keep(from, *to, *child) {
-                    longest[*to] = longest[*to].max(longest[from] + 1);
-                    incoming[*to] -= 1;
-                    if incoming[*to] == 0 {
-                        ready.push(*to);
-                    }
-                }
-            }
-        }
-        (left, longest)
+/// The strings of an `enum` or a `const`.
+#[derive(Debug)]
+struct Words {
+    names: Box<[Box<str>]>,
+    index: NameIndex,
+}
+
+/// `type: integer` between bounds.
+#[derive(Debug)]
+struct Range {
+    low: i64,
+    high: i64,
+    semantics: IntegerSemantics,
+    /// Whose leaf keywords decide a number that is no `i64`.
+    node: NodeId,
+}
+
+/// The keywords of a node on an array.
+#[derive(Debug)]
+struct Array {
+    node: NodeId,
+    min: usize,
+    max: usize,
+    unique: bool,
+    /// Whether verdicts are remembered here, if the schema does that (see [`recursion`]).
+    remembers: bool,
+    items: Option<Check>,
+    /// The node of `items`, when the evaluator has nothing to do for an array of an allowed
+    /// length but to evaluate the items against it.
+    plain: Option<NodeId>,
+    more: Box<[Op]>,
+}
+
+/// A member that an [`Object`] lists.
+#[derive(Debug)]
+struct Member {
+    check: Check,
+    required: bool,
+    /// Its node in `properties`, unless only `required` lists it.
+    node: Option<NodeId>,
+    /// Whether its check takes a time that only the schema bounds, on a short value.
+    bounded: bool,
+}
+
+/// The keywords of a node on an object.
+#[derive(Debug)]
+struct Object {
+    node: NodeId,
+    index: NameIndex,
+    names: Box<[Box<str>]>,
+    /// By the position of the name.
+    members: Box<[Member]>,
+    /// The positions of the required names.
+    required: Box<[u32]>,
+    min: usize,
+    max: usize,
+    /// For a member that neither the table nor a pattern lists.
+    extra: Check,
+    patterns: Box<[(RegexId, Check)]>,
+    /// For each name, from `propertyNames`.
+    name: Op,
+    /// Whether an unlisted member passes whatever it is.
+    open: bool,
+    /// Whether verdicts are remembered here, if the schema does that (see [`recursion`]).
+    remembers: bool,
+    /// What the evaluator needs to have this table evaluate the members with their errors.
+    collects: Option<Collects>,
+    more: Box<[Op]>,
+}
+
+/// What [`Plan::members`] needs beside an [`Object`]'s checks.
+#[derive(Debug)]
+struct Collects {
+    /// Where the keywords on members start and end among those of the node.
+    keywords: (usize, usize),
+    /// Whether the node's first keyword is a `type` that objects have.
+    typed: bool,
+    table: Option<PropertiesId>,
+    /// How many names `table` has.
+    listed: usize,
+    /// How many names `required` has, when the walk over `properties` checks it.
+    required: Option<usize>,
+    closed: bool,
+    /// The node for a member that neither the table nor a pattern lists.
+    extra: Option<NodeId>,
+    /// By the position of the pattern.
+    patterns: Box<[NodeId]>,
+}
+
+/// The table of a node whose members the plan evaluates for the collect mode.
+#[derive(Clone, Copy)]
+pub(super) struct Members<'a> {
+    object: &'a Object,
+    collects: &'a Collects,
+}
+
+impl<'a> Members<'a> {
+    #[inline]
+    fn of(object: &'a Object) -> Option<Self> {
+        let collects: &Collects = object.collects.as_ref()?;
+        Some(Members { object, collects })
     }
-    let (left, _) = strip(edges, |_, _, child| !child);
-    if left.contains(&true) {
-        return None;
-    }
-    let (below, _) = strip(edges, |_, _, _| true);
-    let mut reversed: Vec<Vec<(usize, bool)>> = vec![Vec::new(); edges.len()];
-    for (from, targets) in edges.iter().enumerate() {
-        for (to, child) in targets {
-            reversed[*to].push((from, *child));
+}
+
+/// The keywords about members by their names, in the order of their errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Unknown,
+    Properties,
+    Patterns,
+    Additional,
+}
+
+/// The place of a failed member's errors among those of its object: that of the keyword, then
+/// that of the member under it.
+type Place = (Rank, usize);
+
+/// The failed members of an object, each with its place and where its errors end.
+#[derive(Default)]
+struct Failures {
+    first: Option<(Place, usize)>,
+    more: Vec<(Place, usize)>,
+}
+
+impl Failures {
+    #[cold]
+    fn note(&mut self, place: Place, cx: &Context) {
+        let failure: (Place, usize) = (place, cx.errors.len());
+        if self.first.is_none() {
+            self.first = Some(failure);
+        } else {
+            self.more.push(failure);
         }
     }
-    let (above, _) = strip(&reversed, |_, _, _| true);
-    let cyclic: Vec<bool> = below.iter().zip(&above).map(|(a, b)| *a && *b).collect();
-    let (_, longest) = strip(edges, |_, to, child| !(child && cyclic[to]));
-    Some((cyclic, longest.into_iter().max().unwrap_or(1)))
+
+    /// Puts the errors from the `start`th on, those of the failures, in the order of their places.
+    #[cold]
+    #[inline(never)]
+    fn sort(self, start: usize, errors: &mut Vec<ValidationError>) {
+        let ends: Vec<(Place, usize)> = self.first.into_iter().chain(self.more).collect();
+        if ends.is_sorted_by(|a, b| a.0 <= b.0) {
+            return;
+        }
+        let mut rest: std::vec::IntoIter<ValidationError> = errors.split_off(start).into_iter();
+        let mut from: usize = start;
+        let mut parts: Vec<(Place, Vec<ValidationError>)> = Vec::with_capacity(ends.len());
+        for (place, end) in ends {
+            parts.push((place, rest.by_ref().take(end - from).collect()));
+            from = end;
+        }
+        parts.sort_by_key(|(place, _)| *place);
+        errors.extend(parts.into_iter().flat_map(|(_, errors)| errors));
+    }
+}
+
+/// A union whose discriminator (that of the keyword at a position of a node) picks the branch.
+#[derive(Debug)]
+struct Tagged {
+    node: NodeId,
+    keyword: u16,
+    branches: Box<[Op]>,
+    undecided: Op,
+}
+
+/// The plan of a [`CompiledSchema`].
+#[derive(Debug, Default)]
+pub(crate) struct Plan {
+    /// By node.
+    checks: Vec<Check>,
+    splits: Vec<Kinds>,
+    lists: Vec<Box<[Op]>>,
+    texts: Vec<Text>,
+    words: Vec<Words>,
+    ranges: Vec<Range>,
+    arrays: Vec<Array>,
+    objects: Vec<Object>,
+    tagged: Vec<Tagged>,
+    /// By node, the position of its own [`Object`], or [`NO_OBJECT`].
+    tables: Vec<u32>,
+    /// Whether the collect mode may go from node to node here: not when verdicts are remembered
+    /// or a dynamic scope is kept, which [`CompiledSchema::eval`] does.
+    direct: bool,
+    /// [`Shape::segment`].
+    segment: usize,
+    /// Whether the schema has a cycle, so that the depth grows with the instance's.
+    recursive: bool,
+}
+
+/// The nodes the checks of an [`Object`] come from, until every node has its operations.
+struct Unlinked {
+    object: usize,
+    members: Vec<Vec<NodeId>>,
+    extra: Option<NodeId>,
+    patterns: Vec<NodeId>,
+    /// The `propertyNames` node, and the keyword.
+    name: Option<(NodeId, Op)>,
 }
 
 struct Builder<'a> {
@@ -234,545 +319,786 @@ struct Builder<'a> {
     plan: Plan,
     kinds: Vec<Option<Kinds>>,
     cyclic: Vec<bool>,
+    /// The node of each [`Array::items`].
+    items: Vec<Option<NodeId>>,
     unlinked: Vec<Unlinked>,
-    failed: bool,
+}
+
+/// What the keywords of a node ask of each kind of value, while they are read.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, each found by another keyword"
+)]
+struct Draft<'a> {
+    own: [Vec<Op>; KINDS],
+    applied: [Vec<Op>; KINDS],
+    text: (u64, u64, Vec<RegexId>, Vec<Format>),
+    integer: Option<IntegerSemantics>,
+    /// The bounds that fit an `i64`, and whether every numeric keyword is one of them.
+    range: (i64, i64),
+    numbers: bool,
+    exact: bool,
+    arrays: bool,
+    items: Option<NodeId>,
+    item_count: (usize, usize),
+    unique: bool,
+    objects: bool,
+    table: Option<PropertiesId>,
+    required: &'a [Box<str>],
+    closed: bool,
+    extra: Option<NodeId>,
+    patterns: &'a [(RegexId, NodeId)],
+    name: Option<(NodeId, Op)>,
+    member_count: (usize, usize),
+    /// The keywords left to the evaluator on arrays and on objects.
+    more: [Vec<Op>; 2],
+}
+
+impl Draft<'_> {
+    fn new() -> Self {
+        Draft {
+            own: Default::default(),
+            applied: Default::default(),
+            text: (0, u64::MAX, Vec::new(), Vec::new()),
+            integer: None,
+            range: (i64::MIN, i64::MAX),
+            numbers: false,
+            exact: true,
+            arrays: false,
+            items: None,
+            item_count: (0, usize::MAX),
+            unique: false,
+            objects: false,
+            table: None,
+            required: &[],
+            closed: false,
+            extra: None,
+            patterns: &[],
+            name: None,
+            member_count: (0, usize::MAX),
+            more: Default::default(),
+        }
+    }
+
+    /// Adds the operations of a node applied in place.
+    fn apply(&mut self, kinds: Kinds) {
+        for (ops, op) in self.applied.iter_mut().zip(kinds) {
+            ops.push(op);
+        }
+    }
+
+    /// `minimum` or `maximum`: `bound` puts one that fits an `i64` in the range.
+    fn bound(&mut self, bound: Option<i64>, put: impl FnOnce(&mut (i64, i64), i64)) {
+        self.numbers = true;
+        match bound {
+            Some(bound) => put(&mut self.range, bound),
+            None => self.exact = false,
+        }
+    }
+}
+
+fn position(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+fn count(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// Appends `value` and gives its position.
+fn push<T>(list: &mut Vec<T>, value: T) -> u32 {
+    list.push(value);
+    position(list.len() - 1)
+}
+
+/// The nodes that only the evaluator can decide: those from which a dynamic reference or a pattern
+/// that may exceed the memory limit can be reached.
+fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
+    let over_limit = |id: &RegexId| schema.pattern(*id).may_exceed_limit();
+    let mut found: Vec<bool> = schema
+        .nodes
+        .iter()
+        .map(|node| {
+            node.keywords.iter().any(|keyword| match keyword {
+                Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. } => true,
+                Keyword::Pattern(pattern) => over_limit(pattern),
+                Keyword::PatternProperties(list) => list.iter().any(|(id, _)| over_limit(id)),
+                Keyword::NoAdditionalProperties(known)
+                | Keyword::AdditionalProperties { known, .. } => {
+                    known.patterns.iter().any(over_limit)
+                }
+                _ => false,
+            })
+        })
+        .collect();
+    let mut open: Vec<usize> = (0..found.len()).filter(|node| found[*node]).collect();
+    if open.is_empty() {
+        return found;
+    }
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
+    for (node, targets) in recursion::static_targets(schema).iter().enumerate() {
+        for target in targets {
+            parents[*target].push(node);
+        }
+    }
+    while let Some(node) = open.pop() {
+        for parent in &parents[node] {
+            if !std::mem::replace(&mut found[*parent], true) {
+                open.push(*parent);
+            }
+        }
+    }
+    found
 }
 
 impl Plan {
+    /// The plan of `schema`, or `None` when the evaluator must decide everything.
     pub(crate) fn build(schema: &CompiledSchema) -> Option<Box<Plan>> {
-        let off: u32 = std::env::var("PLAN_OFF")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        if off == u32::MAX || schema.uses_dynamic_scope {
+        let Shape { cyclic, segment }: Shape = recursion::shape(schema)?;
+        // A path this long can reach the limit on any instance.
+        if 2 * segment > schema.max_depth {
             return None;
         }
-        let edges: Vec<Vec<(usize, bool)>> = super::recursion::plan_edges(schema);
-        let (cyclic, segment): (Vec<bool>, usize) = shape(&edges)?;
-        if segment + 1 > schema.max_depth {
+        let unplanned: Vec<bool> = unplanned(schema);
+        if unplanned.iter().all(|unplanned| *unplanned) {
             return None;
         }
         let mut builder: Builder<'_> = Builder {
             schema,
             plan: Plan {
                 segment,
-                counts: schema.remembers,
-                off,
+                direct: !schema.remembers && !schema.uses_dynamic_scope,
+                recursive: cyclic.contains(&true),
+                tables: vec![NO_OBJECT; schema.nodes.len()],
                 ..Plan::default()
             },
             kinds: vec![None; schema.nodes.len()],
             cyclic,
+            items: Vec::new(),
             unlinked: Vec::new(),
-            failed: false,
         };
-        for index in 0..schema.nodes.len() {
-            builder.kinds(NodeId::from_index(index));
+        for (index, unplanned) in unplanned.iter().enumerate() {
+            let check: Check = if *unplanned {
+                Check {
+                    kind: UNPLANNED,
+                    ..NEVER
+                }
+            } else {
+                let kinds: Kinds = builder.kinds(NodeId::from_index(index));
+                builder.check(kinds)
+            };
+            builder.plan.checks.push(check);
         }
         builder.link();
-        if builder.failed {
-            return None;
-        }
-        builder.plan.root = Some(builder.check(schema.root));
         Some(Box::new(builder.plan))
+    }
+
+    /// Whether no evaluation of `instance` can reach the depth limit, so that the plan, which
+    /// keeps no depth, gives the evaluator's verdicts.
+    #[inline]
+    pub(super) fn fits<I: Instance>(&self, schema: &CompiledSchema, instance: &I) -> bool {
+        // One segment is for the outermost value, and one for a name.
+        let segments: usize = schema.max_depth / self.segment;
+        segments >= 2 && (!self.recursive || nests_within(instance, segments - 2))
+    }
+}
+
+/// Whether `instance` nests at most `most` arrays and objects.
+fn nests_within<I: Instance>(instance: &I, most: usize) -> bool {
+    match instance.view() {
+        InstanceRef::Array(items) => {
+            most > 0 && items.iter().all(|item| nests_within(item, most - 1))
+        }
+        InstanceRef::Object(object) => {
+            most > 0
+                && object
+                    .iter()
+                    .all(|(_, value)| nests_within(value, most - 1))
+        }
+        _ => true,
     }
 }
 
 impl Builder<'_> {
-    /// The operations of `node`. In-place loops were ruled out, so this ends.
+    /// The operations of `node`. No loop stays at one value, so this ends.
     fn kinds(&mut self, node: NodeId) -> Kinds {
         if let Some(kinds) = self.kinds[node.index()] {
             return kinds;
         }
-        let kinds: Kinds = self.node(node).unwrap_or_else(|| {
-            self.failed |= self.cyclic[node.index()];
-            [Op::Eval(node); 6]
-        });
+        let kinds: Kinds = if self.schema.nodes[node.index()].has_unevaluated {
+            [Op::Node(node); KINDS]
+        } else {
+            self.node(node)
+        };
         self.kinds[node.index()] = Some(kinds);
         kinds
     }
 
     fn list(&mut self, ops: Vec<Op>) -> u32 {
-        self.plan.lists.push(ops.into_boxed_slice());
-        id(self.plan.lists.len() - 1)
+        push(&mut self.plan.lists, ops.into_boxed_slice())
     }
 
-    fn all(&mut self, mut ops: Vec<Op>) -> Op {
-        if ops.contains(&Op::Never) {
-            return Op::Never;
+    /// The operation that passes when all of `ops` do.
+    fn all(&mut self, ops: Vec<Op>) -> Op {
+        let mut kept: Vec<Op> = Vec::with_capacity(ops.len());
+        for op in ops {
+            if op == Op::Never {
+                return Op::Never;
+            }
+            if op != Op::Any && !kept.contains(&op) {
+                kept.push(op);
+            }
         }
-        ops.retain(|op| *op != Op::Any);
-        let mut seen: Vec<Op> = Vec::new();
-        ops.retain(|op| {
-            let new: bool = !seen.contains(op);
-            seen.push(*op);
-            new
-        });
-        match *ops {
+        match *kept {
             [] => Op::Any,
             [op] => op,
-            _ => Op::All(self.list(ops)),
+            _ => Op::All(self.list(kept)),
         }
     }
 
-    fn words(&mut self, names: Vec<Box<str>>) -> Op {
+    /// The operation that passes for the strings `names`.
+    fn words(&mut self, mut names: Vec<Box<str>>) -> Op {
         if names.is_empty() {
             return Op::Never;
         }
-        self.plan.words.push(Words {
-            index: NameIndex::new(names.iter().map(|name| Some(&**name))),
-            names: names.into_boxed_slice(),
-        });
-        Op::Words(id(self.plan.words.len() - 1))
-    }
-
-    /// One list of the strings of `ops`, when each is a list of strings and, for `disjoint`, no
-    /// two share one.
-    fn merged(&mut self, ops: &[Op], disjoint: bool) -> Option<Op> {
-        let mut names: Vec<Box<str>> = Vec::new();
-        for op in ops {
-            let Op::Words(words) = op else { return None };
-            names.extend(self.plan.words[*words as usize].names.iter().cloned());
-        }
-        let count: usize = names.len();
         names.sort_unstable();
         names.dedup();
-        if disjoint && names.len() != count {
-            return None;
+        let words: Words = Words {
+            index: NameIndex::new(names.iter().map(|name| Some(&**name))),
+            names: names.into_boxed_slice(),
+        };
+        Op::Words(push(&mut self.plan.words, words))
+    }
+
+    /// The one list of strings that `ops` amount to, when each is a list of strings and, for a
+    /// `oneOf`, no two share one.
+    fn merged_words(&mut self, one: bool, ops: &[Op]) -> Option<Op> {
+        let mut names: Vec<Box<str>> = Vec::new();
+        for op in ops {
+            let Op::Words(words) = op else {
+                return None;
+            };
+            let more: &[Box<str>] = &self.plan.words[*words as usize].names;
+            if more.len() > MOST_COPIED {
+                return None;
+            }
+            names.extend(more.iter().cloned());
+        }
+        if one {
+            names.sort_unstable();
+            if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                return None;
+            }
         }
         Some(self.words(names))
     }
 
-    fn union(&mut self, one: bool, branches: Vec<Op>, tag: Option<&Discriminator>) -> Op {
-        let tagged: Option<&Discriminator> = tag.filter(|_| self.plan.off & 4 == 0);
-        let mut ops: Vec<Op> = branches.clone();
-        if self.plan.off & 4 == 0 {
-            ops.retain(|op| *op != Op::Never);
-            if !one && ops.contains(&Op::Any) {
-                return Op::Any;
-            }
-            match *ops {
-                [] => return Op::Never,
-                [op] => return op,
-                _ => {}
-            }
-            if let Some(words) = self.merged(&ops, one) {
-                return words;
-            }
+    /// The operation of an `anyOf`, or a `oneOf` (`one`), for the kind of value its `branches` are
+    /// for. `tag` names the keyword when its discriminator picks a branch for that kind.
+    fn union(&mut self, one: bool, branches: Vec<Op>, tag: Option<(NodeId, u16)>) -> Op {
+        let ops: Vec<Op> = branches
+            .iter()
+            .copied()
+            .filter(|op| *op != Op::Never)
+            .collect();
+        if !one && ops.contains(&Op::Any) {
+            return Op::Any;
+        }
+        match *ops {
+            [] => return Op::Never,
+            [op] => return op,
+            _ => {}
+        }
+        if let Some(words) = self.merged_words(one, &ops) {
+            return words;
         }
         let list: u32 = self.list(ops);
-        let undecided: Op = if one { Op::OneOf(list) } else { Op::AnyOf(list) };
-        if let Some(tag) = tagged {
-            self.plan.tagged.push(Tagged {
-                tag: Discriminator {
-                    property: tag.property.clone(),
-                    values: tag.values.clone(),
-                },
-                branches: branches.into_boxed_slice(),
-                undecided,
-            });
-            return Op::Tagged(id(self.plan.tagged.len() - 1));
-        }
-        undecided
+        let undecided: Op = if one {
+            Op::OneOf(list)
+        } else {
+            Op::AnyOf(list)
+        };
+        let Some((node, keyword)) = tag else {
+            return undecided;
+        };
+        let tagged: Tagged = Tagged {
+            node,
+            keyword,
+            branches: branches.into_boxed_slice(),
+            undecided,
+        };
+        Op::Tagged(push(&mut self.plan.tagged, tagged))
     }
 
-    fn strings_of(&self, value: &[Value]) -> Vec<Box<str>> {
-        let mut names: Vec<Box<str>> = value.iter().filter_map(Value::as_str).map(Box::from).collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    }
-
-    /// `None` when the evaluator must decide the node.
-    #[expect(clippy::too_many_lines, reason = "prototype")]
-    fn node(&mut self, id_: NodeId) -> Option<Kinds> {
+    /// The operations of `id` from its keywords.
+    fn node(&mut self, id: NodeId) -> Kinds {
         let schema: &CompiledSchema = self.schema;
-        let node = &schema.nodes[id_.index()];
-        if node.has_unevaluated {
-            return None;
+        let node: &Node = &schema.nodes[id.index()];
+        let mut draft: Draft<'_> = Draft::new();
+        for (index, keyword) in node.keywords.iter().enumerate() {
+            let Ok(index) = u16::try_from(index) else {
+                return [Op::Node(id); KINDS];
+            };
+            self.keyword(&mut draft, id, index, keyword);
         }
-        let mut own: [Vec<Op>; 6] = Default::default();
-        let mut applied: [Vec<Op>; 6] = Default::default();
-        let mut text: Text = Text {
-            min: 0,
-            max: u64::MAX,
-            patterns: Box::new([]),
-            formats: Box::new([]),
-        };
-        let mut patterns: Vec<RegexId> = Vec::new();
-        let mut formats: Vec<Format> = Vec::new();
-        let (mut low, mut high): (i64, i64) = (i64::MIN, i64::MAX);
-        let (mut numbers, mut exact): (bool, bool) = (false, true);
-        let mut integer: Option<IntegerSemantics> = None;
-        let mut array: Array = Array {
-            min: 0,
-            max: usize::MAX,
-            unique: false,
-            counted: self.cyclic[id_.index()],
-            item: ANY,
-            item_node: None,
-        };
-        let mut arrays: bool = false;
-        let mut objects: bool = false;
-        let mut table: Option<u32> = None;
-        let mut required: &[Box<str>] = &[];
-        let mut closed: bool = false;
-        let mut extra: Option<NodeId> = None;
-        let mut by_pattern: &[(RegexId, NodeId)] = &[];
-        let mut name: Option<NodeId> = None;
-        let (mut fewest, mut most): (usize, usize) = (0, usize::MAX);
-        let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-        for keyword in &node.keywords {
-            match keyword {
-                Keyword::False => own.iter_mut().for_each(|ops| ops.push(Op::Never)),
-                Keyword::Type {
-                    types,
-                    integer_semantics,
-                } => {
-                    for (kind, ty) in [
-                        JsonType::Null,
-                        JsonType::Boolean,
-                        JsonType::Number,
-                        JsonType::String,
-                        JsonType::Array,
-                        JsonType::Object,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if types.contains(ty) {
-                        } else if kind == NUMBER && types.contains(JsonType::Integer) {
-                            integer = Some(*integer_semantics);
-                        } else {
-                            own[kind].push(Op::Never);
-                        }
+        self.finish(id, draft)
+    }
+
+    /// Adds `keyword`, at `index` in the node `id`, to `draft`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per keyword, so a new one cannot be forgotten"
+    )]
+    fn keyword<'a>(&mut self, draft: &mut Draft<'a>, id: NodeId, index: u16, keyword: &'a Keyword) {
+        let by_evaluator: Op = Op::Keyword(id, index);
+        match keyword {
+            Keyword::False => draft.own.iter_mut().for_each(|ops| ops.push(Op::Never)),
+            Keyword::Type {
+                types,
+                integer_semantics,
+            } => {
+                let kinds: [JsonType; KINDS] = [
+                    JsonType::Null,
+                    JsonType::Boolean,
+                    JsonType::Number,
+                    JsonType::String,
+                    JsonType::Array,
+                    JsonType::Object,
+                ];
+                for (kind, ty) in kinds.into_iter().enumerate() {
+                    if types.contains(ty) {
+                    } else if kind == NUMBER && types.contains(JsonType::Integer) {
+                        draft.integer = Some(*integer_semantics);
+                    } else {
+                        draft.own[kind].push(Op::Never);
                     }
                 }
-                Keyword::Const(_) | Keyword::Enum(_) => {
-                    let values: &[Value] = match keyword {
-                        Keyword::Const(value) => std::slice::from_ref(&value.value),
-                        Keyword::Enum(list) => &schema.enum_list(*list).values,
-                        _ => &[],
+            }
+            Keyword::Const(value) => {
+                self.constants(draft, id, std::slice::from_ref(&value.value));
+            }
+            Keyword::Enum(list) => {
+                let schema: &CompiledSchema = self.schema;
+                self.constants(draft, id, &schema.enum_list(*list).values);
+            }
+            Keyword::Minimum(n) => {
+                draft.bound(n.as_i64(), |range, n| range.0 = range.0.max(n));
+            }
+            Keyword::Maximum(n) => {
+                draft.bound(n.as_i64(), |range, n| range.1 = range.1.min(n));
+            }
+            Keyword::ExclusiveMinimum(_)
+            | Keyword::ExclusiveMaximum(_)
+            | Keyword::MultipleOf(_) => (draft.numbers, draft.exact) = (true, false),
+            Keyword::MinLength(n) => draft.text.0 = draft.text.0.max(*n),
+            Keyword::MaxLength(n) => draft.text.1 = draft.text.1.min(*n),
+            Keyword::Pattern(pattern) => draft.text.2.push(*pattern),
+            Keyword::Format(format) => draft.text.3.push(*format),
+            Keyword::Content(_) => draft.own[STRING].push(by_evaluator),
+            Keyword::UserFormat(format) => {
+                if let FormatCheck::String(_) = self.schema.user_format(*format).check {
+                    draft.own[STRING].push(by_evaluator);
+                } else {
+                    draft.own.iter_mut().for_each(|ops| ops.push(by_evaluator));
+                }
+            }
+            Keyword::Custom(_) => draft.own.iter_mut().for_each(|ops| ops.push(by_evaluator)),
+            Keyword::MinItems(n) => {
+                draft.arrays = true;
+                draft.item_count.0 = draft.item_count.0.max(count(*n));
+            }
+            Keyword::MaxItems(n) => {
+                draft.arrays = true;
+                draft.item_count.1 = draft.item_count.1.min(count(*n));
+            }
+            Keyword::UniqueItems => (draft.arrays, draft.unique) = (true, true),
+            Keyword::Items { node, .. } => (draft.arrays, draft.items) = (true, Some(*node)),
+            Keyword::PrefixItems(_) | Keyword::Contains(_) => {
+                draft.arrays = true;
+                draft.more[0].push(by_evaluator);
+            }
+            Keyword::Required(names) => (draft.objects, draft.required) = (true, &names.sorted),
+            Keyword::MinProperties(n) => {
+                draft.objects = true;
+                draft.member_count.0 = draft.member_count.0.max(count(*n));
+            }
+            Keyword::MaxProperties(n) => {
+                draft.objects = true;
+                draft.member_count.1 = draft.member_count.1.min(count(*n));
+            }
+            Keyword::Properties(list) => (draft.objects, draft.table) = (true, Some(*list)),
+            Keyword::ClosedProperties(list) => {
+                (draft.objects, draft.table, draft.closed) = (true, Some(*list), true);
+            }
+            Keyword::NoAdditionalProperties(_) => (draft.objects, draft.closed) = (true, true),
+            Keyword::AdditionalProperties { node, .. } => {
+                (draft.objects, draft.extra) = (true, Some(*node));
+            }
+            Keyword::PatternProperties(list) => (draft.objects, draft.patterns) = (true, list),
+            Keyword::PropertyNames(node) => {
+                (draft.objects, draft.name) = (true, Some((*node, by_evaluator)));
+            }
+            Keyword::DependentRequired { .. } | Keyword::DependentSchemas { .. } => {
+                draft.objects = true;
+                draft.more[1].push(by_evaluator);
+            }
+            Keyword::Ref { target, .. } => draft.apply(self.kinds(*target)),
+            Keyword::AllOf(nodes) => {
+                for node in nodes {
+                    draft.apply(self.kinds(*node));
+                }
+            }
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => {
+                let one: bool = matches!(keyword, Keyword::OneOf(_));
+                let branches: Vec<Kinds> =
+                    union.nodes.iter().map(|node| self.kinds(*node)).collect();
+                // A discriminator is a member of an object, or the string itself.
+                let tagged: Option<usize> = union.discriminator.as_ref().map(|tag| {
+                    if tag.property.is_some() {
+                        OBJECT
+                    } else {
+                        STRING
+                    }
+                });
+                for kind in 0..KINDS {
+                    let branches: Vec<Op> = branches.iter().map(|kinds| kinds[kind]).collect();
+                    let tag: Option<(NodeId, u16)> = (tagged == Some(kind)).then_some((id, index));
+                    draft.applied[kind].push(self.union(one, branches, tag));
+                }
+            }
+            Keyword::Not(node) => {
+                let kinds: Kinds = self.kinds(*node).map(|op| match op {
+                    Op::Any => Op::Never,
+                    Op::Never => Op::Any,
+                    _ => Op::Not(self.list(vec![op])),
+                });
+                draft.apply(kinds);
+            }
+            Keyword::IfThenElse {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let condition: Kinds = self.kinds(*condition);
+                let mut branch = |node: Option<NodeId>| -> Kinds {
+                    node.map_or([Op::Any; KINDS], |node| self.kinds(node))
+                };
+                let (then, otherwise): (Kinds, Kinds) = (branch(*then), branch(*otherwise));
+                for kind in 0..KINDS {
+                    let op: Op = match (condition[kind], then[kind], otherwise[kind]) {
+                        (Op::Any, then, _) => then,
+                        (Op::Never, _, otherwise) => otherwise,
+                        (_, Op::Any, Op::Any) => Op::Any,
+                        (condition, then, otherwise) => {
+                            Op::If(self.list(vec![condition, then, otherwise]))
+                        }
                     };
-                    for (kind, ops) in own.iter_mut().enumerate() {
-                        let any: bool = values.iter().any(|value| kind_of(value) == kind);
-                        match kind {
-                            STRING => {
-                                let names = self.strings_of(values);
-                                ops.push(self.words(names));
-                            }
-                            0 if any => {}
-                            1 if values.contains(&Value::Bool(true))
-                                && values.contains(&Value::Bool(false)) => {}
-                            _ if any => ops.push(Op::Own(id_)),
-                            _ => ops.push(Op::Never),
-                        }
-                    }
+                    draft.applied[kind].push(op);
                 }
-                Keyword::Minimum(n) => match n.as_i64() {
-                    Some(n) => (numbers, low) = (true, low.max(n)),
-                    None => (numbers, exact) = (true, false),
-                },
-                Keyword::Maximum(n) => match n.as_i64() {
-                    Some(n) => (numbers, high) = (true, high.min(n)),
-                    None => (numbers, exact) = (true, false),
-                },
-                Keyword::ExclusiveMinimum(_)
-                | Keyword::ExclusiveMaximum(_)
-                | Keyword::MultipleOf(_) => (numbers, exact) = (true, false),
-                Keyword::MinLength(n) => text.min = text.min.max(*n),
-                Keyword::MaxLength(n) => text.max = text.max.min(*n),
-                Keyword::Pattern(pattern) => {
-                    if schema.pattern(*pattern).may_exceed_limit() {
-                        return None;
-                    }
-                    patterns.push(*pattern);
-                }
-                Keyword::Format(format) => formats.push(*format),
-                Keyword::UserFormat(_) | Keyword::Custom(_) => {
-                    own.iter_mut().for_each(|ops| ops.push(Op::Own(id_)));
-                }
-                Keyword::MinItems(n) => (arrays, array.min) = (true, size(*n)),
-                Keyword::MaxItems(n) => (arrays, array.max) = (true, size(*n)),
-                Keyword::UniqueItems => (arrays, array.unique) = (true, true),
-                Keyword::Items { node, .. } => (arrays, array.item_node) = (true, Some(*node)),
-                Keyword::Required(names) => (objects, required) = (true, &names.sorted),
-                Keyword::MinProperties(n) => (objects, fewest) = (true, size(*n)),
-                Keyword::MaxProperties(n) => (objects, most) = (true, size(*n)),
-                Keyword::Properties(list) => (objects, table) = (true, Some(list.index() as u32)),
-                Keyword::ClosedProperties(list) => {
-                    (objects, table, closed) = (true, Some(list.index() as u32), true);
-                }
-                Keyword::NoAdditionalProperties(_) => (objects, closed) = (true, true),
-                Keyword::AdditionalProperties { node, .. } => {
-                    (objects, extra) = (true, Some(*node));
-                }
-                Keyword::PatternProperties(list) => {
-                    if list.iter().any(|(p, _)| schema.pattern(*p).may_exceed_limit()) {
-                        return None;
-                    }
-                    (objects, by_pattern) = (true, list);
-                }
-                Keyword::PropertyNames(node) => (objects, name) = (true, Some(*node)),
-                Keyword::Ref { target, .. } => {
-                    for (kind, op) in self.kinds(*target).into_iter().enumerate() {
-                        applied[kind].push(op);
-                    }
-                }
-                Keyword::AllOf(nodes) => {
-                    for target in nodes {
-                        for (kind, op) in self.kinds(*target).into_iter().enumerate() {
-                            applied[kind].push(op);
-                        }
-                    }
-                }
-                Keyword::AnyOf(union) | Keyword::OneOf(union) => {
-                    let branches: Vec<Kinds> = union.nodes.iter().map(|n| self.kinds(*n)).collect();
-                    for (kind, ops) in applied.iter_mut().enumerate() {
-                        let tag: Option<&Discriminator> = union.discriminator.as_ref().filter(|tag| {
-                            if tag.property.is_some() { kind == OBJECT } else { kind == STRING }
-                        });
-                        let of_kind: Vec<Op> = branches.iter().map(|b| b[kind]).collect();
-                        ops.push(self.union(matches!(keyword, Keyword::OneOf(_)), of_kind, tag));
-                    }
-                }
-                Keyword::Not(node) => {
-                    for (kind, op) in self.kinds(*node).into_iter().enumerate() {
-                        applied[kind].push(match op {
-                            Op::Any => Op::Never,
-                            Op::Never => Op::Any,
-                            _ => Op::Not(self.list(vec![op])),
-                        });
-                    }
-                }
-                Keyword::IfThenElse {
-                    condition,
-                    then,
-                    otherwise,
-                } => {
-                    let condition: Kinds = self.kinds(*condition);
-                    let then: Kinds = then.map_or([Op::Any; 6], |n| self.kinds(n));
-                    let otherwise: Kinds = otherwise.map_or([Op::Any; 6], |n| self.kinds(n));
-                    for (kind, ops) in applied.iter_mut().enumerate() {
-                        ops.push(self.chain(condition[kind], then[kind], otherwise[kind]));
-                    }
-                }
-                _ => return None,
+            }
+            Keyword::DynamicRef(_)
+            | Keyword::RecursiveRef { .. }
+            | Keyword::UnevaluatedProperties(_)
+            | Keyword::UnevaluatedItems(_) => {
+                debug_assert!(false, "only the evaluator decides a node with {keyword:?}");
+                draft.own = std::array::from_fn(|_| vec![Op::Node(id)]);
             }
         }
-        if text.min > 0 || text.max < u64::MAX || !patterns.is_empty() || !formats.is_empty() {
-            text.patterns = patterns.into_boxed_slice();
-            text.formats = formats.into_boxed_slice();
-            self.plan.texts.push(text);
-            own[STRING].push(Op::Text(id(self.plan.texts.len() - 1)));
-        }
-        match integer {
-            Some(semantics) if numbers && exact => {
-                self.plan.ranges.push(Range {
-                    low,
-                    high,
-                    semantics,
-                    node: id_,
-                });
-                own[NUMBER].push(Op::Range(id(self.plan.ranges.len() - 1)));
-            }
-            _ => {
-                own[NUMBER].extend(integer.map(Op::Integer));
-                if numbers {
-                    own[NUMBER].push(Op::Own(id_));
-                }
-            }
-        }
-        if arrays && !own[ARRAY].contains(&Op::Never) {
-            self.plan.arrays.push(array);
-            own[ARRAY].push(Op::Array(id(self.plan.arrays.len() - 1)));
-        }
-        if objects && !own[OBJECT].contains(&Op::Never) {
-            let mut listed: Vec<(Box<str>, Option<NodeId>, bool)> = Vec::new();
-            if let Some(table) = table {
-                for (name, node) in schema.properties[table as usize].iter() {
-                    listed.push((name.into(), Some(node), false));
-                }
-            }
-            for name in required {
-                match listed.iter_mut().find(|(listed, ..)| listed == name) {
-                    Some(entry) => entry.2 = true,
-                    None => listed.push((name.clone(), None, true)),
-                }
-            }
-            listed.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut members: Vec<Vec<NodeId>> = Vec::new();
-            let mut checks: Vec<Member> = Vec::new();
-            for (name, node, required) in &listed {
-                let mut nodes: Vec<NodeId> = node.iter().copied().collect();
-                for (pattern, target) in by_pattern {
-                    if schema.pattern(*pattern).is_match(name)? {
-                        nodes.push(*target);
-                    }
-                }
-                let mut check: Check = ANY;
-                if nodes.is_empty() {
-                    if closed {
-                        check = NEVER;
-                    }
-                    nodes.extend(extra);
-                }
-                members.push(nodes);
-                checks.push(Member {
-                    check,
-                    required: *required,
-                });
-            }
-            let names: Box<[Box<str>]> = listed.iter().map(|(name, ..)| name.clone()).collect();
-            self.unlinked.push(Unlinked {
-                object: self.plan.objects.len(),
-                members,
-                extra,
-                patterns: by_pattern.iter().map(|(_, node)| *node).collect(),
-                name,
-            });
-            let counted: bool = self.cyclic[id_.index()];
-            let first: Box<[u32]> = checks
+    }
+
+    /// Adds an `enum` (or a `const`) of `values`.
+    fn constants(&mut self, draft: &mut Draft<'_>, id: NodeId, values: &[Value]) {
+        for (kind, ops) in draft.own.iter_mut().enumerate() {
+            let mut listed = values
                 .iter()
-                .enumerate()
-                .filter(|(_, member)| counted && member.required)
-                .map(|(position, _)| id(position))
-                .collect();
-            self.plan.objects.push(Object {
-                first,
-                index: NameIndex::new(names.iter().map(|name| Some(&**name))),
-                names,
-                required: required.len(),
-                members: checks.into_boxed_slice(),
-                min: fewest,
-                max: most,
-                extra: if closed { NEVER } else { ANY },
-                patterns: by_pattern.iter().map(|(pattern, _)| (*pattern, ANY)).collect(),
-                name: Op::Any,
-                open: !closed && extra.is_none() && by_pattern.is_empty(),
-                counted,
-            });
-            own[OBJECT].push(Op::Object(id(self.plan.objects.len() - 1)));
+                .filter(|value| kind_of(*value) == kind)
+                .peekable();
+            if listed.peek().is_none() {
+                ops.push(Op::Never);
+            } else if kind == STRING {
+                let names: Vec<Box<str>> =
+                    listed.filter_map(Value::as_str).map(Box::from).collect();
+                ops.push(self.words(names));
+            } else {
+                ops.push(Op::Leaf(id));
+            }
         }
-        let mut kinds: Kinds = [Op::Any; 6];
-        for (kind, (mut own, applied)) in own.into_iter().zip(applied).enumerate() {
+    }
+
+    /// Makes the operations of the node `id` from what its keywords ask.
+    fn finish(&mut self, id: NodeId, mut draft: Draft<'_>) -> Kinds {
+        let (min, max, patterns, formats) = std::mem::take(&mut draft.text);
+        if min > 0 || max < u64::MAX || !patterns.is_empty() || !formats.is_empty() {
+            let text: Text = Text {
+                min,
+                max,
+                patterns: patterns.into_boxed_slice(),
+                formats: formats.into_boxed_slice(),
+            };
+            draft.own[STRING].push(Op::Text(push(&mut self.plan.texts, text)));
+        }
+        match draft.integer {
+            Some(semantics) if draft.numbers && draft.exact => {
+                let range: Range = Range {
+                    low: draft.range.0,
+                    high: draft.range.1,
+                    semantics,
+                    node: id,
+                };
+                draft.own[NUMBER].push(Op::Range(push(&mut self.plan.ranges, range)));
+            }
+            _ if draft.numbers => draft.own[NUMBER].push(Op::Leaf(id)),
+            Some(semantics) => draft.own[NUMBER].push(Op::Integer(semantics)),
+            None => {}
+        }
+        let remembers: bool = self.cyclic[id.index()];
+        if draft.arrays && !draft.own[ARRAY].contains(&Op::Never) {
+            let array: Array = Array {
+                node: id,
+                min: draft.item_count.0,
+                max: draft.item_count.1,
+                unique: draft.unique,
+                remembers,
+                items: None,
+                plain: draft.items.filter(|_| {
+                    self.schema
+                        .node(id)
+                        .keywords
+                        .iter()
+                        .all(|keyword| match keyword {
+                            Keyword::Type { types, .. } => types.contains(JsonType::Array),
+                            Keyword::MinItems(_) | Keyword::MaxItems(_) => true,
+                            Keyword::Items { keyword, .. } => *keyword == Kw::Items,
+                            _ => false,
+                        })
+                }),
+                more: std::mem::take(&mut draft.more[0]).into_boxed_slice(),
+            };
+            self.items.push(draft.items);
+            draft.own[ARRAY].push(Op::Array(push(&mut self.plan.arrays, array)));
+        }
+        if draft.objects && !draft.own[OBJECT].contains(&Op::Never) {
+            let object: Op = self.object(id, &mut draft, remembers);
+            draft.own[OBJECT].push(object);
+        }
+        let mut kinds: Kinds = [Op::Any; KINDS];
+        for (kind, (mut own, applied)) in draft.own.into_iter().zip(draft.applied).enumerate() {
             own.extend(applied);
             kinds[kind] = self.all(own);
         }
-        Some(kinds)
+        kinds
     }
 
-    fn chain(&mut self, condition: Op, then: Op, otherwise: Op) -> Op {
-        match condition {
-            Op::Any => return then,
-            Op::Never => return otherwise,
-            _ if then == Op::Any && otherwise == Op::Any => return Op::Any,
-            _ => {}
+    /// The operation of the node `id` on an object.
+    fn object(&mut self, id: NodeId, draft: &mut Draft<'_>, remembers: bool) -> Op {
+        let schema: &CompiledSchema = self.schema;
+        // Each name with its node and whether it is required.
+        let mut listed: Vec<(&str, Option<NodeId>, bool)> = Vec::new();
+        if let Some(table) = draft.table {
+            listed.extend(
+                schema.properties[table.index()]
+                    .iter()
+                    .map(|(name, node)| (name, Some(node), false)),
+            );
         }
-        let mut arms: Vec<(Op, Op)> = vec![(condition, then)];
-        let mut last: Op = otherwise;
-        if self.plan.off & 2 == 0
-            && let Op::Chain(next) = otherwise
-        {
-            let next: &Chain = &self.plan.chains[next as usize];
-            if next.arms.len() < 64 {
-                arms.extend_from_slice(&next.arms);
-                last = next.otherwise;
-            }
-        }
-        self.plan.chains.push(Chain {
-            arms: arms.into_boxed_slice(),
-            otherwise: last,
+        listed.extend(draft.required.iter().map(|name| (&**name, None, true)));
+        // A name of both lists comes with its node first.
+        listed.sort_by_key(|(name, node, _)| (*name, node.is_none()));
+        listed.dedup_by(|later, first| {
+            let same: bool = later.0 == first.0;
+            first.2 |= same && later.2;
+            same
         });
-        Op::Chain(id(self.plan.chains.len() - 1))
+        let mut members: Vec<Member> = Vec::with_capacity(listed.len());
+        let mut nodes: Vec<Vec<NodeId>> = Vec::with_capacity(listed.len());
+        for (name, node, required) in &listed {
+            let mut applied: Vec<NodeId> = node.iter().copied().collect();
+            for (pattern, target) in draft.patterns {
+                if schema.pattern(*pattern).is_match(name) == Some(true) {
+                    applied.push(*target);
+                }
+            }
+            let mut check: Check = ANY;
+            if applied.is_empty() {
+                if draft.closed {
+                    check = NEVER;
+                }
+                applied.extend(draft.extra);
+            }
+            members.push(Member {
+                check,
+                required: *required,
+                node: *node,
+                bounded: applied
+                    .iter()
+                    .all(|node| schema.nodes[node.index()].bounded),
+            });
+            nodes.push(applied);
+        }
+        // They are compiled one after the other.
+        let is_member: fn(&Keyword) -> bool = Keyword::checks_members;
+        let keywords: &[Keyword] = &self.schema.node(id).keywords;
+        let first: usize = keywords.iter().position(is_member).unwrap_or(0);
+        let last: usize = keywords
+            .iter()
+            .rposition(is_member)
+            .map_or(0, |last| last + 1);
+        // What the walk checks of `required` needs no keyword before it.
+        let first: usize = match keywords[..first].last() {
+            Some(Keyword::Required(required)) if required.in_walk => first - 1,
+            _ => first,
+        };
+        let nodes_are_single: bool = listed
+            .iter()
+            .zip(&nodes)
+            .all(|((_, node, _), nodes)| node.is_none() || nodes.len() == 1);
+        self.unlinked.push(Unlinked {
+            object: self.plan.objects.len(),
+            members: nodes,
+            extra: draft.extra,
+            patterns: draft.patterns.iter().map(|(_, node)| *node).collect(),
+            name: draft.name,
+        });
+        let names: Box<[Box<str>]> = listed.iter().map(|(name, ..)| Box::from(*name)).collect();
+        // No name repeats, so a closed object has no more members than names.
+        let most: usize = if draft.closed && draft.patterns.is_empty() {
+            names.len()
+        } else {
+            usize::MAX
+        };
+        // A member under both `properties` and a pattern has two nodes and one check: only the
+        // evaluator tells their errors apart.
+        let collects: bool = (draft.table.is_some()
+            || draft.closed
+            || draft.extra.is_some()
+            || !draft.patterns.is_empty())
+            && nodes_are_single;
+        let table: Option<&PropertyTable> = draft.table.map(|id| schema.property_table(id));
+        let object: Object = Object {
+            node: id,
+            index: NameIndex::new(names.iter().map(|name| Some(&**name))),
+            names,
+            required: members
+                .iter()
+                .enumerate()
+                .filter(|(_, member)| member.required)
+                .map(|(index, _)| position(index))
+                .collect(),
+            min: draft.member_count.0.max(draft.required.len()),
+            max: draft.member_count.1.min(most),
+            members: members.into_boxed_slice(),
+            extra: if draft.closed { NEVER } else { ANY },
+            patterns: draft
+                .patterns
+                .iter()
+                .map(|(pattern, _)| (*pattern, ANY))
+                .collect(),
+            name: Op::Any,
+            open: !draft.closed && draft.extra.is_none() && draft.patterns.is_empty(),
+            remembers,
+            collects: collects.then(|| Collects {
+                keywords: (first, last),
+                typed: matches!(
+                    self.schema.node(id).keywords.first(),
+                    Some(Keyword::Type { types, .. }) if types.contains(JsonType::Object)
+                ),
+                table: draft.table,
+                listed: table.map_or(0, PropertyTable::len),
+                required: table
+                    .and_then(PropertyTable::required)
+                    .map(|required| required.sorted.len()),
+                closed: draft.closed,
+                extra: draft.extra,
+                patterns: draft.patterns.iter().map(|(_, node)| *node).collect(),
+            }),
+            more: std::mem::take(&mut draft.more[1]).into_boxed_slice(),
+        };
+        let position: u32 = push(&mut self.plan.objects, object);
+        self.plan.tables[id.index()] = position;
+        Op::Object(position)
     }
 
-    fn check(&mut self, node: NodeId) -> Check {
-        let kinds: Kinds = self.kinds(node);
-        self.summary(kinds)
-    }
-
-    fn summary(&mut self, kinds: Kinds) -> Check {
+    fn check(&mut self, kinds: Kinds) -> Check {
         let mut check: Check = NEVER;
-        for (kind, op) in kinds.into_iter().enumerate() {
+        for (kind, op) in (0_u8..).zip(kinds) {
             match op {
                 Op::Never => {}
                 Op::Any => check.others |= 1 << kind,
-                _ if check.kind == NO_KIND => (check.kind, check.op) = (kind as u8, op),
+                _ if check.kind == NO_KIND => (check.kind, check.op) = (kind, op),
                 _ => check.kind = SPLIT,
             }
         }
-        if check.kind == SPLIT || self.plan.off & 1 != 0 {
-            self.plan.splits.push(kinds);
-            check.kind = SPLIT;
-            check.op = Op::All(id(self.plan.splits.len() - 1));
+        if check.kind == SPLIT {
+            check.op = Op::All(push(&mut self.plan.splits, kinds));
         }
         check
     }
 
-    /// Fills the checks of members and items, now that every node has its operations.
+    /// Fills in the checks of members and items, now that every node has its own.
     fn link(&mut self) {
-        let mut known: Vec<Option<Check>> = vec![None; self.kinds.len()];
-        let mut check = |builder: &mut Self, node: NodeId| match known[node.index()] {
-            Some(check) => check,
-            None => {
-                let check: Check = builder.check(node);
-                known[node.index()] = Some(check);
-                check
-            }
-        };
-        for i in 0..self.plan.arrays.len() {
-            if let Some(node) = self.plan.arrays[i].item_node {
-                self.plan.arrays[i].item = check(self, node);
-            }
+        for (array, node) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            self.plan.arrays[array].items = node.map(|node| self.plan.checks[node.index()]);
         }
         for unlinked in std::mem::take(&mut self.unlinked) {
-            for (i, nodes) in unlinked.members.iter().enumerate() {
-                let found: Check = match **nodes {
+            for (index, nodes) in unlinked.members.iter().enumerate() {
+                let check: Check = match **nodes {
                     [] => continue,
-                    [node] => check(self, node),
+                    [node] => self.plan.checks[node.index()],
                     _ => {
-                        let mut kinds: Kinds = [Op::Any; 6];
-                        for (kind, op) in kinds.iter_mut().enumerate() {
-                            let ops: Vec<Op> = nodes.iter().map(|n| self.kinds(*n)[kind]).collect();
-                            *op = self.all(ops);
-                        }
-                        self.summary(kinds)
+                        let applied: Vec<Kinds> =
+                            nodes.iter().map(|node| self.kinds(*node)).collect();
+                        let kinds: Kinds = std::array::from_fn(|kind| {
+                            self.all(applied.iter().map(|kinds| kinds[kind]).collect())
+                        });
+                        self.check(kinds)
                     }
                 };
-                self.plan.objects[unlinked.object].members[i].check = found;
+                self.plan.objects[unlinked.object].members[index].check = check;
             }
+            let object: &mut Object = &mut self.plan.objects[unlinked.object];
             if let Some(node) = unlinked.extra {
-                self.plan.objects[unlinked.object].extra = check(self, node);
+                object.extra = self.plan.checks[node.index()];
             }
-            for (i, node) in unlinked.patterns.iter().enumerate() {
-                self.plan.objects[unlinked.object].patterns[i].1 = check(self, *node);
+            for ((_, check), node) in object.patterns.iter_mut().zip(&unlinked.patterns) {
+                *check = self.plan.checks[node.index()];
             }
-            if let Some(node) = unlinked.name {
+            if let Some((node, by_evaluator)) = unlinked.name {
                 let op: Op = self.kinds(node)[STRING];
-                self.failed |= !self.is_text(op);
-                self.plan.objects[unlinked.object].name = op;
+                if self.is_text(op) {
+                    self.plan.objects[unlinked.object].name = op;
+                } else {
+                    let object: &mut Object = &mut self.plan.objects[unlinked.object];
+                    let mut more: Vec<Op> = std::mem::take(&mut object.more).into_vec();
+                    more.push(by_evaluator);
+                    object.more = more.into_boxed_slice();
+                }
             }
         }
     }
 
-    /// Whether [`Plan::name`] knows `op`.
+    /// Whether [`Plan::text`] knows `op`.
     fn is_text(&self, op: Op) -> bool {
         match op {
             Op::Any | Op::Never | Op::Text(_) | Op::Words(_) => true,
-            Op::All(list) | Op::AnyOf(list) | Op::OneOf(list) | Op::Not(list) => {
-                self.plan.lists[list as usize].iter().all(|op| self.is_text(*op))
-            }
+            Op::All(list) | Op::AnyOf(list) | Op::OneOf(list) | Op::Not(list) => self.plan.lists
+                [list as usize]
+                .iter()
+                .all(|op| self.is_text(*op)),
             _ => false,
         }
     }
 }
 
-fn kind_of(value: &Value) -> usize {
+/// The position of `value`'s kind in [`Kinds`].
+fn kind_of<I: Instance>(value: &I) -> usize {
     kind(&value.view())
 }
 
 #[inline(always)]
-#[expect(clippy::inline_always, reason = "prototype")]
+#[expect(
+    clippy::inline_always,
+    reason = "decides most members where they are met"
+)]
 fn kind<I: Instance>(view: &InstanceRef<'_, I>) -> usize {
     match view {
         InstanceRef::Null => 0,
@@ -784,72 +1110,61 @@ fn kind<I: Instance>(view: &InstanceRef<'_, I>) -> usize {
     }
 }
 
-impl CompiledSchema {
-    /// Whether the prototype made a plan (probe only).
-    #[doc(hidden)]
-    pub fn has_plan(&self) -> bool {
-        self.plan.is_some()
-    }
-
-    /// The plan's verdict (probe only).
-    #[doc(hidden)]
-    pub fn plan_probe(&self, instance: &Value) -> Option<bool> {
-        self.plan_verdict(instance)
-    }
-
-    /// The plan's verdict on `instance`; `None` when there is no plan or it gave up.
-    #[inline]
-    pub(crate) fn plan_verdict<I: Instance>(&self, instance: &I) -> Option<bool> {
-        let plan: &Plan = self.plan.as_deref()?;
-        if !I::Object::UNIQUE_NAMES {
-            return None;
-        }
-        let mut state: State = State {
-            depth: 0,
-            work: 0,
-            gave_up: false,
-        };
-        let valid: bool = plan.check(self, plan.root.as_ref()?, instance, &mut state);
-        let verdict: Option<bool> = (!state.gave_up).then_some(valid);
-        #[cfg(debug_assertions)]
-        if let Some(valid) = verdict {
-            // Every debug test run compares the plan with the evaluator.
-            let evaluated: Option<bool> = self.verdict_below(self.root, instance, 0, &mut 0);
-            assert_eq!(valid, evaluated.unwrap_or(false), "the plan and the evaluator differ");
-        }
-        verdict
+/// Whether `value` is short enough for a bounded check to take a bounded time (see
+/// [`Node::bounded`]).
+fn is_short<I: Instance>(value: &I) -> bool {
+    match value.view() {
+        InstanceRef::String(text) => text.len() <= SHORT,
+        InstanceRef::Array(items) => items.len() <= SHORT,
+        _ => true,
     }
 }
 
 impl Plan {
+    /// The verdict of the node `id` on `instance`; `None` when only the evaluator can give it.
+    #[inline]
+    pub(super) fn verdict<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        id: NodeId,
+        instance: &I,
+        cx: &mut Context,
+    ) -> Option<bool> {
+        let check: &Check = &self.checks[id.index()];
+        (check.kind != UNPLANNED).then(|| self.check(schema, check, instance, cx))
+    }
+
     #[inline(always)]
-    #[expect(clippy::inline_always, reason = "prototype")]
+    #[expect(
+        clippy::inline_always,
+        reason = "decides most members where they are met"
+    )]
     fn check<I: Instance>(
         &self,
         schema: &CompiledSchema,
         check: &Check,
         instance: &I,
-        state: &mut State,
+        cx: &mut Context,
     ) -> bool {
-        let view: InstanceRef<'_, I> = instance.view();
-        let kind: usize = kind(&view);
-        if kind as u8 == check.kind {
-            return self.run(schema, check.op, instance, state);
+        let kind: usize = kind(&instance.view());
+        if kind == usize::from(check.kind) {
+            return self.run(schema, check.op, instance, cx);
         }
         if check.kind == SPLIT
             && let Op::All(split) = check.op
         {
-            return self.run(schema, self.splits[split as usize][kind], instance, state);
+            return self.run(schema, self.splits[split as usize][kind], instance, cx);
         }
         check.others >> kind & 1 != 0
     }
 
+    /// Whether `instance`, of the kind `op` is for, passes it.
     fn run<I: Instance>(
         &self,
         schema: &CompiledSchema,
         op: Op,
         instance: &I,
-        state: &mut State,
+        cx: &mut Context,
     ) -> bool {
         match op {
             Op::Any => true,
@@ -865,39 +1180,53 @@ impl Plan {
                         Some(n) => range.low <= n && n <= range.high,
                         None => {
                             number::is_integer(&n, range.semantics)
-                                && schema.own_keywords(range.node, instance)
+                                && schema.leaf_keywords(range.node, instance, cx)
                         }
                     },
                     _ => false,
                 }
             }
             Op::Text(_) | Op::Words(_) => match instance.view() {
-                InstanceRef::String(text) => self.name(schema, op, text),
+                InstanceRef::String(text) => self.text(schema, op, text),
                 _ => false,
             },
-            Op::Own(node) => schema.own_keywords(node, instance),
-            Op::Array(array) => match instance.view() {
-                InstanceRef::Array(items) => {
-                    self.array(schema, &self.arrays[array as usize], items, state)
-                }
-                _ => false,
-            },
-            Op::Object(object) => match instance.view() {
-                InstanceRef::Object(members) => {
-                    self.object::<I>(schema, &self.objects[object as usize], members, state)
-                }
-                _ => false,
-            },
+            Op::Leaf(node) => schema.leaf_keywords(node, instance, cx),
+            Op::Keyword(node, index) => schema.keyword_verdict(node, index, instance, cx),
+            Op::Node(node) => Self::entered(schema, (node, true), instance, cx, |cx| {
+                schema.node_verdict(node, instance, cx)
+            }),
+            Op::Array(array) => {
+                let array: &Array = &self.arrays[array as usize];
+                let InstanceRef::Array(items) = instance.view() else {
+                    return false;
+                };
+                Self::entered(schema, (array.node, array.remembers), instance, cx, |cx| {
+                    self.array(schema, array, instance, items, cx)
+                })
+            }
+            Op::Object(object) => {
+                let object: &Object = &self.objects[object as usize];
+                let InstanceRef::Object(members) = instance.view() else {
+                    return false;
+                };
+                Self::entered(
+                    schema,
+                    (object.node, object.remembers),
+                    instance,
+                    cx,
+                    |cx| self.object(schema, object, instance, members, cx),
+                )
+            }
             Op::All(list) => self.lists[list as usize]
                 .iter()
-                .all(|op| self.run(schema, *op, instance, state)),
+                .all(|op| self.run(schema, *op, instance, cx)),
             Op::AnyOf(list) => self.lists[list as usize]
                 .iter()
-                .any(|op| self.run(schema, *op, instance, state)),
+                .any(|op| self.run(schema, *op, instance, cx)),
             Op::OneOf(list) => {
                 let mut passed: bool = false;
                 for op in &self.lists[list as usize] {
-                    if self.run(schema, *op, instance, state) {
+                    if self.run(schema, *op, instance, cx) {
                         if passed {
                             return false;
                         }
@@ -906,91 +1235,95 @@ impl Plan {
                 }
                 passed
             }
-            Op::Not(list) => !self.run(schema, self.lists[list as usize][0], instance, state),
-            Op::Chain(chain) => {
-                let chain: &Chain = &self.chains[chain as usize];
-                for (condition, then) in &chain.arms {
-                    if self.run(schema, *condition, instance, state) {
-                        return self.run(schema, *then, instance, state);
-                    }
-                }
-                self.run(schema, chain.otherwise, instance, state)
+            Op::Not(list) => !self.run(schema, self.lists[list as usize][0], instance, cx),
+            Op::If(list) => {
+                let ops: &[Op] = &self.lists[list as usize];
+                let passed: bool = self.run(schema, ops[0], instance, cx);
+                self.run(schema, ops[if passed { 1 } else { 2 }], instance, cx)
             }
             Op::Tagged(tagged) => {
                 let tagged: &Tagged = &self.tagged[tagged as usize];
-                match tagged.tag.pick(instance) {
-                    Pick::Branch(branch) => {
-                        self.run(schema, tagged.branches[branch], instance, state)
-                    }
+                match Self::pick(schema, tagged, instance) {
+                    Pick::Branch(branch) => self.run(schema, tagged.branches[branch], instance, cx),
                     Pick::NoBranch => false,
-                    Pick::Undecided => self.run(schema, tagged.undecided, instance, state),
-                }
-            }
-            Op::Eval(node) => {
-                let levels: usize = (state.depth + 1) * self.segment;
-                match schema.verdict_below(node, instance, levels, &mut state.work) {
-                    Some(valid) => valid,
-                    None => {
-                        state.gave_up = true;
-                        false
-                    }
+                    Pick::Undecided => self.run(schema, tagged.undecided, instance, cx),
                 }
             }
         }
     }
 
-    /// `op` on a string, or on a member's name.
-    fn name(&self, schema: &CompiledSchema, op: Op, name: &str) -> bool {
+    fn pick<I: Instance>(schema: &CompiledSchema, tagged: &Tagged, instance: &I) -> Pick {
+        let tag: Option<&Discriminator> =
+            match &schema.nodes[tagged.node.index()].keywords[usize::from(tagged.keyword)] {
+                Keyword::AnyOf(union) | Keyword::OneOf(union) => union.discriminator.as_ref(),
+                _ => None,
+            };
+        tag.map_or(Pick::Undecided, |tag| tag.pick(instance))
+    }
+
+    /// Decides `instance` against the node `id` by `run`: under a schema that remembers, counts
+    /// the work and, when `remembers`, gives or keeps the verdict (see [`recursion`]).
+    #[inline]
+    fn entered<I: Instance>(
+        schema: &CompiledSchema,
+        (id, remembers): (NodeId, bool),
+        instance: &I,
+        cx: &mut Context,
+        run: impl FnOnce(&mut Context) -> bool,
+    ) -> bool {
+        #[cfg(test)]
+        NODES.with(|count| count.set(count.get() + 1));
+        if schema.remembers && cx.remembers() {
+            // Not the key of the node: the evaluator's verdict on it covers all its keywords.
+            let key: NodeId = NodeId::from_index(schema.nodes.len() + id.index());
+            schema.remembered::<Verdict, _>(key, instance, remembers, cx, run)
+        } else {
+            if schema.remembers {
+                CompiledSchema::count(1 + size(instance), cx);
+            }
+            run(cx)
+        }
+    }
+
+    /// Whether `text` (a string, or a member's name) passes `op`.
+    fn text(&self, schema: &CompiledSchema, op: Op, text: &str) -> bool {
         match op {
             Op::Any => true,
             Op::Words(words) => {
                 let words: &Words = &self.words[words as usize];
-                words.index.find(name, |i| &words.names[i]).is_some()
+                words.index.find(text, |i| &words.names[i]).is_some()
             }
-            Op::Text(text) => {
-                let text: &Text = &self.texts[text as usize];
-                let bytes: u64 = name.len() as u64;
-                if bytes < text.min {
-                    return false;
-                }
+            Op::Text(checks) => {
+                let checks: &Text = &self.texts[checks as usize];
+                let bytes: u64 = text.len() as u64;
                 // A code point takes one to four bytes.
-                if (bytes > text.max || bytes / 4 < text.min && !(text.min <= 1))
-                    && !(text.min..=text.max).contains(&(name.chars().count() as u64))
-                {
-                    return false;
-                }
-                text.patterns
-                    .iter()
-                    .all(|pattern| schema.pattern(*pattern).is_match(name) == Some(true))
-                    && text.formats.iter().all(|format| format.is_valid(name))
+                let decided: bool = bytes <= checks.max && bytes.div_ceil(4) >= checks.min;
+                (decided
+                    || bytes >= checks.min
+                        && (checks.min..=checks.max).contains(&(text.chars().count() as u64)))
+                    && checks
+                        .patterns
+                        .iter()
+                        .all(|pattern| schema.pattern(*pattern).is_match(text) == Some(true))
+                    && checks.formats.iter().all(|format| format.is_valid(text))
             }
             Op::All(list) => self.lists[list as usize]
                 .iter()
-                .all(|op| self.name(schema, *op, name)),
+                .all(|op| self.text(schema, *op, text)),
             Op::AnyOf(list) => self.lists[list as usize]
                 .iter()
-                .any(|op| self.name(schema, *op, name)),
+                .any(|op| self.text(schema, *op, text)),
             Op::OneOf(list) => {
-                1 == self.lists[list as usize]
+                let passed: usize = self.lists[list as usize]
                     .iter()
-                    .filter(|op| self.name(schema, **op, name))
-                    .count()
+                    .filter(|op| self.text(schema, **op, text))
+                    .count();
+                passed == 1
             }
-            Op::Not(list) => !self.name(schema, self.lists[list as usize][0], name),
+            Op::Not(list) => !self.text(schema, self.lists[list as usize][0], text),
+            // `Builder::is_text` lets no other through.
             _ => false,
         }
-    }
-
-    /// Enters a counted object or array of `size` members or items.
-    #[inline(never)]
-    fn enter(&self, schema: &CompiledSchema, size: usize, state: &mut State) -> bool {
-        state.depth += 1;
-        if self.counts {
-            state.work += 1 + size as u64;
-        }
-        state.gave_up |=
-            state.work > MOST_WORK || (state.depth + 2) * self.segment > schema.max_depth;
-        !state.gave_up
     }
 
     #[inline(never)]
@@ -998,23 +1331,20 @@ impl Plan {
         &self,
         schema: &CompiledSchema,
         array: &Array,
+        instance: &I,
         items: &[I],
-        state: &mut State,
+        cx: &mut Context,
     ) -> bool {
-        if items.len() < array.min || items.len() > array.max {
-            return false;
-        }
-        let depth: usize = state.depth;
-        if array.counted && !self.enter(schema, items.len(), state) {
-            return false;
-        }
-        let valid: bool = (array.item_node.is_none()
-            || items
+        (array.min..=array.max).contains(&items.len())
+            && array
+                .items
+                .as_ref()
+                .is_none_or(|check| items.iter().all(|item| self.check(schema, check, item, cx)))
+            && (!array.unique || first_duplicate(items).is_none())
+            && array
+                .more
                 .iter()
-                .all(|item| self.check(schema, &array.item, item, state)))
-            && (!array.unique || first_duplicate(items).is_none());
-        state.depth = depth;
-        valid
+                .all(|op| self.run(schema, *op, instance, cx))
     }
 
     #[inline(never)]
@@ -1022,78 +1352,122 @@ impl Plan {
         &self,
         schema: &CompiledSchema,
         object: &Object,
+        instance: &I,
         members: &I::Object,
-        state: &mut State,
+        cx: &mut Context,
     ) -> bool {
         let count: usize = members.len();
-        if count < object.min || count > object.max || count < object.required {
+        if !(object.min..=object.max).contains(&count) {
             return false;
         }
-        let depth: usize = state.depth;
-        if object.counted {
-            // Before any member: a union told apart by a required name would else walk the
-            // members of every branch at every level.
-            let named: bool = object
-                .first
+        // Looking each name up in a sorted map takes longer than a step of the walk.
+        let by_name: bool = object.open
+            && object.name == Op::Any
+            && if <I::Object as InstanceObject<I>>::SORTED_KEYS {
+                2 * object.names.len() <= count + 1
+            } else {
+                object.names.len() <= count
+            };
+        let valid: bool = if by_name {
+            self.by_name::<I>(schema, object, members, cx)
+        } else {
+            self.walk::<I>(schema, object, members, cx)
+        };
+        valid
+            && object
+                .more
                 .iter()
-                .all(|position| members.contains_key(&object.names[*position as usize]));
-            if !named || !self.enter(schema, count, state) {
+                .all(|op| self.run(schema, *op, instance, cx))
+    }
+
+    /// Whether `members` has every required name. Asked before the first member whose check may
+    /// take long: a union whose branches require different names would else walk the members of
+    /// every branch at every level.
+    #[inline(never)]
+    fn has_required<I: Instance>(object: &Object, members: &I::Object) -> bool {
+        object
+            .required
+            .iter()
+            .all(|position| members.contains_key(&object.names[*position as usize]))
+    }
+
+    /// Checks the members that `object` lists, each looked up by its name.
+    #[inline]
+    fn by_name<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        object: &Object,
+        members: &I::Object,
+        cx: &mut Context,
+    ) -> bool {
+        let mut unchecked: bool = !object.required.is_empty();
+        for (name, member) in object.names.iter().zip(&object.members) {
+            let Some(value) = members.get(name) else {
+                if member.required {
+                    return false;
+                }
+                continue;
+            };
+            if unchecked && !(member.bounded && is_short(value)) {
+                if !Self::has_required::<I>(object, members) {
+                    return false;
+                }
+                unchecked = false;
+            }
+            if !self.check(schema, &member.check, value, cx) {
                 return false;
             }
         }
-        let valid: bool = if self.off & 8 != 0 {
-            self.separately::<I>(schema, object, members, state)
-        } else if object.open && object.name == Op::Any && 2 * object.members.len() <= count + 1 {
-            object
-                .names
-                .iter()
-                .zip(&object.members)
-                .all(|(name, member)| match members.get(name) {
-                    Some(value) => self.check(schema, &member.check, value, state),
-                    None => !member.required,
-                })
-        } else {
-            self.walk::<I>(schema, object, members, state)
-        };
-        state.depth = depth;
-        valid
+        true
     }
 
+    /// Checks the members in their order, each looked up in `object`.
     #[inline]
     fn walk<I: Instance>(
         &self,
         schema: &CompiledSchema,
         object: &Object,
         members: &I::Object,
-        state: &mut State,
+        cx: &mut Context,
     ) -> bool {
-        let mut missing: usize = object.required;
-        let mut next: usize = if self.off & 16 == 0 { 0 } else { usize::MAX >> 1 };
+        let mut unchecked: bool = !object.required.is_empty();
+        let mut present: usize = 0;
+        // Members mostly come in the order of the names.
+        let mut next: usize = 0;
         for (name, value) in members.iter() {
-            if object.name != Op::Any && !self.name(schema, object.name, name) {
+            if object.name != Op::Any && !self.text(schema, object.name, name) {
                 return false;
             }
-            let found: Option<usize> =
-                object
-                    .index
-                    .find_near(name, next, |position| &object.names[position]);
-            let valid: bool = if let Some(position) = found {
-                if self.off & 16 == 0 {
+            let found: Option<usize> = object
+                .index
+                .find_near(name, next, |position| &object.names[position]);
+            let bounded: bool = match found {
+                Some(position) => {
+                    let member: &Member = &object.members[position];
                     next = position + 1;
+                    present += usize::from(member.required);
+                    member.bounded && is_short(value)
                 }
-                let member: &Member = &object.members[position];
-                missing -= usize::from(member.required);
-                self.check(schema, &member.check, value, state)
-            } else {
-                self.unlisted(schema, object, name, value, state)
+                None => object.patterns.is_empty() && object.extra.kind == NO_KIND,
+            };
+            if unchecked && !bounded {
+                if present != object.required.len() && !Self::has_required::<I>(object, members) {
+                    return false;
+                }
+                unchecked = false;
+            }
+            let valid: bool = match found {
+                Some(position) => self.check(schema, &object.members[position].check, value, cx),
+                None => self.unlisted(schema, object, name, value, cx),
             };
             if !valid {
                 return false;
             }
         }
-        missing == 0
+        !unchecked || present == object.required.len()
     }
 
+    /// Checks a member that the table does not list.
     #[inline]
     fn unlisted<I: Instance>(
         &self,
@@ -1101,48 +1475,298 @@ impl Plan {
         object: &Object,
         name: &str,
         value: &I,
-        state: &mut State,
+        cx: &mut Context,
     ) -> bool {
         let mut matched: bool = false;
         for (pattern, check) in &object.patterns {
             if schema.pattern(*pattern).is_match(name) == Some(true) {
                 matched = true;
-                if !self.check(schema, check, value, state) {
+                if !self.check(schema, check, value, cx) {
                     return false;
                 }
             }
         }
-        matched || self.check(schema, &object.extra, value, state)
+        matched || self.check(schema, &object.extra, value, cx)
     }
 
-    /// The keywords of an object one after another, each with its own walk or lookups: what
-    /// [`Plan::walk`] saves is measured against it.
-    #[inline(never)]
-    fn separately<I: Instance>(
+    /// The keywords of the node of `members` to evaluate before and after its members: those
+    /// about members by their names are done by [`Plan::members`], and `type` holds for an object.
+    #[inline]
+    pub(super) fn around<'k>(
+        Members { collects, .. }: Members<'_>,
+        keywords: &'k [Keyword],
+    ) -> (&'k [Keyword], &'k [Keyword]) {
+        let (first, last): (usize, usize) = collects.keywords;
+        (
+            &keywords[usize::from(collects.typed)..first],
+            &keywords[last..],
+        )
+    }
+
+    /// The table of node `id`, when it has one that [`Plan::members`] can take.
+    #[inline]
+    pub(super) fn table(&self, id: NodeId) -> Option<Members<'_>> {
+        Members::of(self.objects.get(self.tables[id.index()] as usize)?)
+    }
+
+    /// Evaluates `members` for the collect mode against `properties`, `patternProperties` and
+    /// `additionalProperties`, and `required` where the walk over `properties` checks it, in one
+    /// walk: the verdict and the errors of the keywords in turn. A member that is no array and no
+    /// object is decided here; the evaluator takes the others and builds every error.
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "a frame for it costs a small object a tenth of its time"
+    )]
+    pub(super) fn members<I: Instance>(
         &self,
         schema: &CompiledSchema,
-        object: &Object,
+        Members { object, collects }: Members<'_>,
         members: &I::Object,
-        state: &mut State,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
     ) -> bool {
-        let find = |name: &str| object.index.find(name, |position| &object.names[position]);
-        object
-            .names
-            .iter()
-            .zip(&object.members)
-            .all(|(name, member)| !member.required || members.contains_key(name))
-            && (object.name == Op::Any
-                || members
-                    .iter()
-                    .all(|(name, _)| self.name(schema, object.name, name)))
-            && members.iter().all(|(name, value)| {
-                find(name).is_none_or(|position| {
-                    self.check(schema, &object.members[position].check, value, state)
-                })
-            })
-            && (object.open
-                || members.iter().all(|(name, value)| {
-                    find(name).is_some() || self.unlisted(schema, object, name, value, state)
-                }))
+        let start: usize = cx.errors.len();
+        let mut failures: Failures = Failures::default();
+        let mut present: usize = 0;
+        let via: Via<'_> = Via::Member(Kw::Properties);
+        if object.open && schema.looks_names_up::<I>(collects.listed, members) {
+            for (position, (name, member)) in object.names.iter().zip(&object.members).enumerate() {
+                let Some(node) = member.node else { continue };
+                let Some(value) = members.get(name) else {
+                    continue;
+                };
+                present += usize::from(member.required);
+                if !self.member(
+                    schema,
+                    (&member.check, node),
+                    value,
+                    (at.location, name, via),
+                    cx,
+                ) {
+                    failures.note((Rank::Properties, position), cx);
+                }
+            }
+        } else {
+            let mut next: usize = 0;
+            for (index, (name, value)) in members.iter().enumerate() {
+                let found: Option<usize> = object
+                    .index
+                    .find_near(name, next, |position| &object.names[position]);
+                if let Some(position) = found {
+                    let member: &Member = &object.members[position];
+                    next = position + 1;
+                    present += usize::from(member.required);
+                    if let Some(node) = member.node {
+                        let step: (&Location<'_>, &str, Via<'_>) = (at.location, name, via);
+                        if !self.member(schema, (&member.check, node), value, step, cx) {
+                            let by_name: bool =
+                                schema.looks_names_up::<I>(collects.listed, members);
+                            let order: usize = if by_name { position } else { index };
+                            failures.note((Rank::Properties, order), cx);
+                        }
+                        continue;
+                    }
+                }
+                if object.open {
+                    continue;
+                }
+                let mut matched: bool = false;
+                for ((pattern, check), node) in object.patterns.iter().zip(&collects.patterns) {
+                    if schema.pattern(*pattern).is_match(name) == Some(true) {
+                        matched = true;
+                        let step: (&Location<'_>, &str, Via<'_>) =
+                            (at.location, name, Via::Pattern(*pattern));
+                        if !self.member(schema, (check, *node), value, step, cx) {
+                            failures.note((Rank::Patterns, index), cx);
+                        }
+                    }
+                }
+                if matched {
+                } else if collects.closed {
+                    schema.unknown_member::<Collect>(at.location, name, cx);
+                    failures.note((Rank::Unknown, index), cx);
+                } else if let Some(node) = collects.extra {
+                    let step: (&Location<'_>, &str, Via<'_>) =
+                        (at.location, name, Via::Keyword(Kw::AdditionalProperties));
+                    if !self.member(schema, (&object.extra, node), value, step, cx) {
+                        failures.note((Rank::Additional, index), cx);
+                    }
+                }
+            }
+        }
+        let valid: bool = failures.first.is_none();
+        if !failures.more.is_empty() {
+            failures.sort(start, &mut cx.errors);
+        }
+        if collects
+            .required
+            .is_some_and(|required| present != required)
+            && let Some(table) = collects.table
+            && let Some(required) = schema.property_table(table).required()
+        {
+            schema.missing_first::<Collect, _>(required, members, at, cx, start);
+            return false;
+        }
+        valid
+    }
+
+    /// Evaluates the member `value` against the node `check` is of, with its errors.
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "decides most members where they are met"
+    )]
+    fn member<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        (check, node): (&Check, NodeId),
+        value: &I,
+        (location, name, via): (&Location<'_>, &str, Via<'_>),
+        cx: &mut Context,
+    ) -> bool {
+        match self.scalar(schema, (check, node), value, cx) {
+            Ok(true) => true,
+            Ok(false) => schema.explain(node, value, &location.key(name, via), cx),
+            Err(op) => self.container(schema, (op, node), value, &location.key(name, via), cx),
+        }
+    }
+
+    /// [`Plan::member`] for an item of an array.
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "decides most items where they are met"
+    )]
+    fn item<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        (check, node): (&Check, NodeId),
+        value: &I,
+        (location, index): (&Location<'_>, usize),
+        cx: &mut Context,
+    ) -> bool {
+        let via: Via<'_> = Via::Keyword(Kw::Items);
+        match self.scalar(schema, (check, node), value, cx) {
+            Ok(true) => true,
+            Ok(false) => schema.explain(node, value, &location.index(index, via), cx),
+            Err(op) => self.container(schema, (op, node), value, &location.index(index, via), cx),
+        }
+    }
+
+    /// The verdict of the node `check` is of, or the operation that decides `value` when it takes
+    /// more than a look at `value` alone.
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "decides most members where they are met"
+    )]
+    fn scalar<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        (check, node): (&Check, NodeId),
+        value: &I,
+        cx: &mut Context,
+    ) -> Result<bool, Op> {
+        let kind: usize = kind(&value.view());
+        let op: Op = match (check.kind, check.op) {
+            (planned, op) if kind == usize::from(planned) => op,
+            (SPLIT, Op::All(split)) => self.splits[split as usize][kind],
+            (UNPLANNED, _) => Op::Node(node),
+            _ => return Ok(check.others >> kind & 1 != 0),
+        };
+        match op {
+            Op::Any => Ok(true),
+            Op::Never => Ok(false),
+            Op::Integer(_) | Op::Range(_) | Op::Text(_) | Op::Words(_) | Op::Leaf(_) => {
+                Ok(self.run(schema, op, value, cx))
+            }
+            _ => Err(op),
+        }
+    }
+
+    /// Evaluates `value` against `node`, whose operation `op` is, with its errors: from here if
+    /// it is an object with a table or a plain array, or a reference to such a node, else by the
+    /// evaluator's general path.
+    #[inline(never)]
+    fn container<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        (op, node): (Op, NodeId),
+        value: &I,
+        location: &Location<'_>,
+        cx: &mut Context,
+    ) -> bool {
+        let target: Option<NodeId> = match op {
+            Op::Object(object) if self.direct => Some(self.objects[object as usize].node),
+            Op::Array(array) if self.direct => Some(self.arrays[array as usize].node),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if target == node {
+                if let Some(valid) = self.own(schema, (op, node), value, location, cx) {
+                    return valid;
+                }
+            } else if let [
+                Keyword::Ref {
+                    target: to,
+                    keyword,
+                    ..
+                },
+            ] = *schema.node(node).keywords
+                && to == target
+                && let Some(valid) = self.own(
+                    schema,
+                    (op, target),
+                    value,
+                    &location.referred(to, keyword),
+                    cx,
+                )
+            {
+                return valid;
+            }
+        }
+        schema.eval::<Collect, _>(node, value, location, cx, None)
+    }
+
+    /// [`Plan::container`] for the node that `op` was compiled from; `None` leaves it to the
+    /// evaluator.
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "one frame per level of the instance")]
+    fn own<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        (op, node): (Op, NodeId),
+        value: &I,
+        location: &Location<'_>,
+        cx: &mut Context,
+    ) -> Option<bool> {
+        let at: At<'_, '_, I> = At {
+            instance: value,
+            location,
+        };
+        match (op, value.view()) {
+            (Op::Object(object), InstanceRef::Object(members)) => {
+                let table: Members<'_> = Members::of(&self.objects[object as usize])?;
+                #[cfg(test)]
+                NODES.with(|count| count.set(count.get() + 1));
+                Some(schema.keywords_planned((self, table), schema.node(node), members, at, cx))
+            }
+            (Op::Array(array), InstanceRef::Array(items)) => {
+                let array: &Array = &self.arrays[array as usize];
+                let (check, node): (&Check, NodeId) = (array.items.as_ref()?, array.plain?);
+                if !(array.min..=array.max).contains(&items.len()) {
+                    return None;
+                }
+                #[cfg(test)]
+                NODES.with(|count| count.set(count.get() + 1));
+                let mut valid: bool = true;
+                for (index, item) in items.iter().enumerate() {
+                    valid &= self.item(schema, (check, node), item, (location, index), cx);
+                }
+                Some(valid)
+            }
+            _ => None,
+        }
     }
 }

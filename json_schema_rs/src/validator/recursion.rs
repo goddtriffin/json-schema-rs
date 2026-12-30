@@ -362,26 +362,6 @@ fn push_edges(
     }
 }
 
-/// The subschemas each node applies, and whether to a member or an item, for the plan of a schema
-/// without dynamic references.
-pub(super) fn plan_edges(schema: &CompiledSchema) -> Vec<Vec<(usize, bool)>> {
-    let mut all: Vec<Vec<(usize, bool)>> = Vec::with_capacity(schema.nodes.len());
-    let mut edges: Vec<Edge> = Vec::new();
-    for node in &schema.nodes {
-        edges.clear();
-        push_edges(schema, node, None, &mut edges);
-        let mut targets: Vec<(usize, bool)> =
-            edges.iter().map(|edge| (edge.target, edge.child)).collect();
-        for keyword in &node.keywords {
-            if let Keyword::PropertyNames(names) = keyword {
-                targets.push((names.index(), true));
-            }
-        }
-        all.push(targets);
-    }
-    all
-}
-
 /// Stand-ins for the targets a dynamic reference can resolve to, numbered after the schema's nodes:
 /// one per `$dynamicAnchor` name and one for every `$recursiveAnchor`. Each reference has one
 /// edge to its hub, which has one to each target, so the graph grows with their sum and not their
@@ -510,6 +490,60 @@ impl Graph {
         }
         component
     }
+}
+
+/// How deep an evaluation can go for each level the instance nests, for the plan (see
+/// [`plan`](super::plan)).
+pub(super) struct Shape {
+    /// The nodes that lead back to themselves.
+    pub(super) cyclic: Vec<bool>,
+    /// The most nodes on a path that enters no cyclic node through a member or an item: what one
+    /// level of the instance adds to the depth at most, and the whole depth without a cyclic node.
+    /// A name that `propertyNames` applies to adds one more.
+    pub(super) segment: usize,
+}
+
+/// The [`Shape`] of `schema`; `None` when a cycle can stay at one value.
+pub(super) fn shape(schema: &CompiledSchema) -> Option<Shape> {
+    let graph: Graph = Graph::new(schema);
+    let count: usize = graph.starts.len() - 1;
+    let mut cyclic: Vec<bool> = vec![false; count];
+    if graph.may_have_cycles() {
+        let component: Vec<usize> = graph.components();
+        let mut turns: Vec<bool> = vec![false; count];
+        for node in 0..count {
+            let inside: bool = graph
+                .of(node)
+                .iter()
+                .any(|edge| component[edge.target] == component[node]);
+            turns[component[node]] |= inside;
+        }
+        for node in 0..count {
+            cyclic[node] = turns[component[node]];
+        }
+    }
+    let kept = |edge: &&Edge| !(edge.child && cyclic[edge.target]);
+    let mut incoming: Vec<usize> = vec![0; count];
+    for edge in graph.edges.iter().filter(kept) {
+        incoming[edge.target] += 1;
+    }
+    let mut longest: Vec<usize> = vec![1; count];
+    let mut ready: Vec<usize> = (0..count).filter(|node| incoming[*node] == 0).collect();
+    let mut done: usize = 0;
+    while let Some(node) = ready.pop() {
+        done += 1;
+        for edge in graph.of(node).iter().filter(kept) {
+            longest[edge.target] = longest[edge.target].max(longest[node] + 1);
+            incoming[edge.target] -= 1;
+            if incoming[edge.target] == 0 {
+                ready.push(edge.target);
+            }
+        }
+    }
+    (done == count).then(|| Shape {
+        segment: longest.into_iter().max().unwrap_or(1),
+        cyclic,
+    })
 }
 
 /// Per node, the subschemas it applies by itself: `propertyNames` included, and no target of a

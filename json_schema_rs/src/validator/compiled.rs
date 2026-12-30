@@ -933,6 +933,20 @@ impl Keyword {
                 | Keyword::Custom(_)
         )
     }
+
+    /// Whether the keyword is about members by their names, so that one walk of the
+    /// [`plan`](super::plan) checks all such keywords of a node.
+    #[inline]
+    pub(super) fn checks_members(&self) -> bool {
+        matches!(
+            self,
+            Keyword::Properties(_)
+                | Keyword::ClosedProperties(_)
+                | Keyword::NoAdditionalProperties(_)
+                | Keyword::PatternProperties(_)
+                | Keyword::AdditionalProperties { .. }
+        )
+    }
 }
 
 /// The most names a `properties` may list for its walk to check `required` too, so in the
@@ -1147,6 +1161,7 @@ pub struct CompiledSchema {
     pub(crate) defaults: IntMap<NodeId, Value>,
     /// The changes [`CompiledSchema::validate_mut`] makes. Cold: read only by it.
     pub(crate) mutations: Mutations,
+    /// The verdict of each node, compiled further; `None` when only the evaluator can decide.
     pub(crate) plan: Option<Box<super::plan::Plan>>,
 }
 
