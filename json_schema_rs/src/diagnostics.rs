@@ -1771,6 +1771,9 @@ enum Contact {
             failing: r#"{"age": "x", "age": 5}"#,
             fixed: r#"{"age": 5}"#,
         };
+    ERROR_LIMIT: "JSRS04046", "error-limit", Error, Active,
+        "The instance has more errors than the error limit, so the list of errors is incomplete.",
+        fix: "Fix the errors listed and validate again, or raise the limit (`--error-limit` in the CLI) if memory allows.";
 
     // 05 reverse codegen
     DUPLICATE_SCHEMA_ID: "JSRS05001", "duplicate-schema-id", Error, Active,
@@ -2821,6 +2824,10 @@ mod tests {
             ],
         ),
         ("its input is bytes that are not text", &["JSRS05018"]),
+        (
+            "it ends a list of other errors, which are reported with it",
+            &["JSRS04046"],
+        ),
         ("two crates of different releases cause it", &["JSRS05040"]),
         (
             "a retriever returns it to a program that calls one; a `$ref` reports `unresolvable-ref` \

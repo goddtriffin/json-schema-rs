@@ -4209,6 +4209,19 @@ fn display_depth_limit_exceeded() {
 }
 
 #[test]
+fn display_error_limit_reached() {
+    let error: ValidationError = ValidationError::new(
+        ValidationErrorKind::ErrorLimitReached { limit: 5 },
+        ptr(""),
+        kl(""),
+    );
+    let actual: String = error.to_string();
+    let expected: String =
+        "root: the error list is incomplete: more than 5 error(s) found".to_string();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn display_escapes_instance_location() {
     let error: ValidationError = expected_integer(
         "/a~1b/m~0n",
@@ -7821,7 +7834,7 @@ fn custom_content_codecs_compare_by_registration() {
 #[cfg(feature = "linear-regex")]
 fn compiled_schema_builder_debug_lists_content_codecs() {
     let builder: CompiledSchemaBuilder = with_hex().without_content_media_type("Application/JSON");
-    let expected: &str = r#"CompiledSchemaBuilder { formats: [], keywords: [], content: ContentCodecs { encodings: [("hex", true)], media_types: [("application/json", false)] }, regex_engine: Ecma, regex_size_limit: None, max_depth: None, max_errors: None, annotations: false, mutations: Mutations { coerce_types: None, remove_additional: None, apply_defaults: false } }"#;
+    let expected: &str = r#"CompiledSchemaBuilder { formats: [], keywords: [], content: ContentCodecs { encodings: [("hex", true)], media_types: [("application/json", false)] }, regex_engine: Ecma, regex_size_limit: None, max_depth: None, max_errors: None, error_limit: ErrorLimit(1000000), annotations: false, mutations: Mutations { coerce_types: None, remove_additional: None, apply_defaults: false } }"#;
     let actual: String = format!("{builder:?}");
     assert_eq!(expected, actual);
 }
@@ -7830,7 +7843,7 @@ fn compiled_schema_builder_debug_lists_content_codecs() {
 #[cfg(not(feature = "linear-regex"))]
 fn compiled_schema_builder_debug_lists_content_codecs_without_linear_regex() {
     let builder: CompiledSchemaBuilder = with_hex().without_content_media_type("Application/JSON");
-    let expected: &str = r#"CompiledSchemaBuilder { formats: [], keywords: [], content: ContentCodecs { encodings: [("hex", true)], media_types: [("application/json", false)] }, max_depth: None, max_errors: None, annotations: false, mutations: Mutations { coerce_types: None, remove_additional: None, apply_defaults: false } }"#;
+    let expected: &str = r#"CompiledSchemaBuilder { formats: [], keywords: [], content: ContentCodecs { encodings: [("hex", true)], media_types: [("application/json", false)] }, max_depth: None, max_errors: None, error_limit: ErrorLimit(1000000), annotations: false, mutations: Mutations { coerce_types: None, remove_additional: None, apply_defaults: false } }"#;
     let actual: String = format!("{builder:?}");
     assert_eq!(expected, actual);
 }

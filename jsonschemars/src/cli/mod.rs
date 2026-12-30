@@ -658,7 +658,14 @@ fn validate_args(command: Command) -> Command {
                 .value_name("COUNT")
                 .value_parser(clap::value_parser!(std::num::NonZeroUsize))
                 .conflicts_with("output")
-                .help("Report at most this many errors, ending evaluation at the last one (default: every error)"),
+                .help("Report at most this many errors, ending evaluation at the last one; anyOf / oneOf causes and the closing error of --error-limit are not counted (default: every error up to --error-limit)"),
+        )
+        .arg(
+            Arg::new("error-limit")
+                .long("error-limit")
+                .value_name("COUNT")
+                .value_parser(clap::value_parser!(usize))
+                .help("The most errors to record, those of failed anyOf and oneOf branches included, before the list ends with an error saying it is incomplete; 0 removes the limit (default: 1000000)"),
         )
         .arg(
             Arg::new("masked")

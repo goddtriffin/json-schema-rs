@@ -65,6 +65,11 @@ thread_local! {
 /// first on such a thread.
 pub(crate) const DEPTH_LIMIT: usize = if cfg!(debug_assertions) { 512 } else { 2048 };
 
+/// How many errors one trace may drop, those of branches whose errors no output shows. They take
+/// no memory, but finding them can take time exponential in the schema's size, which evaluating
+/// the same branches for their verdict does not (DESIGN.md, *Error limits*).
+const DROPPED_ERROR_LIMIT: usize = if cfg!(test) { 10_000 } else { 1_000_000 };
+
 /// Where evaluation is: a linked list on the native stack, one frame per subschema entered, read
 /// (into an instance path and keyword locations) only when an error is created.
 #[derive(Clone, Copy)]
@@ -383,10 +388,16 @@ struct Context {
     /// memory limit ([`ValidationErrorKind::is_guard`]). Once set, every evaluation fails at
     /// once and the result is that one error: a branch cut short by the guard must not read as
     /// a branch that failed (which would make `not` pass, or `anyOf` report a mismatch).
+    ///
+    /// In the collect modes also [`ValidationErrorKind::ErrorLimitReached`], which ends the
+    /// evaluation the same way but follows the errors found instead of replacing them.
     guard: Option<ValidationError>,
     /// The trace mode's record, made on its first unit (`None` in the other modes, so their
     /// contexts stay a pointer larger than without the trace).
     trace: Option<Box<TraceRecord>>,
+    /// How many more errors may be recorded, those nested as causes included (see
+    /// [`CompiledSchemaBuilder::error_limit`](super::CompiledSchemaBuilder::error_limit)).
+    room: usize,
     /// The most errors the limited mode collects (`u32` keeps the context small).
     limit: u32,
     /// Whether the limited mode holds its limit: every evaluation then fails at once and no
@@ -535,6 +546,15 @@ pub(crate) struct TraceRecord {
     /// `if`, `contains`, `propertyNames`, an `anyOf` / `oneOf` branch whose causes go unused),
     /// so they are not built.
     discard: bool,
+    /// Outside the verbose trace: how many errors were dropped (see [`DROPPED_ERROR_LIMIT`]).
+    dropped: usize,
+    /// Whether an error was found past the error limit, or too many were dropped. From then on no
+    /// error is built, and each subschema entered is evaluated for its verdict alone, so the
+    /// verdict stays right.
+    pub(crate) full: bool,
+    /// Whether only the subschemas that pass are recorded: each is evaluated for its verdict
+    /// first, so a branch that fails builds no error and takes no longer than its verdict.
+    passing: bool,
 }
 
 impl TraceRecord {
@@ -550,7 +570,17 @@ impl TraceRecord {
             return true;
         }
         self.failed = true;
+        if self.discard {
+            self.drop_errors(1);
+        }
         !self.discard
+    }
+
+    /// Counts errors that change no output, which ends the recording past
+    /// [`DROPPED_ERROR_LIMIT`].
+    fn drop_errors(&mut self, count: usize) {
+        self.dropped = self.dropped.saturating_add(count);
+        self.full |= self.dropped > DROPPED_ERROR_LIMIT;
     }
 
     /// Copies `name` into [`TraceRecord::names`] for a step.
@@ -618,8 +648,9 @@ pub struct ErrorIter<'a, I> {
 enum ErrorIterState {
     /// Nothing evaluated.
     Start,
-    /// The first error was given; `depth` is whether it was the depth guard's.
-    First { depth: bool },
+    /// The first error was given; `depth` is whether it was a crash guard's, `steps` how many
+    /// segments its keyword location has.
+    First { depth: bool, steps: usize },
     /// The rest of the errors.
     Rest(std::vec::IntoIter<ValidationError>),
 }
@@ -638,28 +669,28 @@ impl<I: Instance> Iterator for ErrorIter<'_, I> {
                 self.state = match &first {
                     Some(error) => ErrorIterState::First {
                         depth: error.is_guard(),
+                        steps: error.paths().schema.as_slice().len(),
                     },
                     None => ErrorIterState::Rest(Vec::new().into_iter()),
                 };
                 first
             }
-            ErrorIterState::First { depth } => {
-                let depth: bool = *depth;
+            ErrorIterState::First { depth, steps } => {
+                let (depth, steps): (bool, usize) = (*depth, *steps);
                 let errors: Vec<ValidationError> = self
                     .schema
                     .validate(self.instance)
                     .err()
                     .unwrap_or_default();
                 let mut rest: std::vec::IntoIter<ValidationError> = errors.into_iter();
-                // The full evaluation gives the first error again, unless a crash guard fired
-                // after it: its result is then the guard's error alone, which follows it.
-                let guard_alone: bool = !depth
-                    && rest.len() == 1
-                    && rest
-                        .as_slice()
-                        .first()
-                        .is_some_and(ValidationError::is_guard);
-                if !guard_alone {
+                // The full evaluation gives the first error again, with two exceptions. A crash
+                // guard that fired after it leaves the guard's error alone. The error limit
+                // reached among a closed object's `properties` errors leaves out the ones put
+                // ahead of them, of which it was the first: their keyword locations are shorter.
+                let given: bool = rest.as_slice().first().is_some_and(|error| {
+                    depth || !error.is_guard() && error.paths().schema.as_slice().len() == steps
+                });
+                if given {
                     rest.next();
                 }
                 let next: Option<ValidationError> = rest.next();
@@ -964,10 +995,28 @@ impl CompiledSchema {
         Err(Self::refused(cx))
     }
 
-    /// The errors of a refused value.
+    /// The errors of a refused value: a crash guard's alone, the error limit's after those found.
     #[cold]
     fn refused(cx: Context) -> Vec<ValidationError> {
-        cx.guard.map_or(cx.errors, |error| vec![error])
+        let mut errors: Vec<ValidationError> = cx.errors;
+        if let Some(error) = cx.guard {
+            if error.is_guard() {
+                errors.clear();
+            }
+            errors.push(error);
+        }
+        errors
+    }
+
+    /// The error that ends a list cut short by the error limit.
+    pub(crate) fn error_limit_reached(&self) -> ValidationError {
+        self.error_at(
+            &Location::ROOT,
+            None,
+            ValidationErrorKind::ErrorLimitReached {
+                limit: self.error_limit,
+            },
+        )
     }
 
     /// Evaluates `instance` in the verbose trace: its verdict, the trace with every error and
@@ -976,7 +1025,7 @@ impl CompiledSchema {
         &self,
         instance: &I,
     ) -> (bool, TraceRecord, Option<ValidationError>) {
-        let (valid, mut cx): (bool, Context) = self.traced(instance, true);
+        let (valid, mut cx): (bool, Context) = self.traced(instance, true, false);
         let trace: TraceRecord = cx
             .trace
             .take()
@@ -986,7 +1035,8 @@ impl CompiledSchema {
 
     /// Evaluates `instance` once in the trace mode for its annotations and its errors: the
     /// result [`CompiledSchema::validate_unlimited`] gives, and the trace of its subschemas and
-    /// annotations.
+    /// annotations. Past the error limit it evaluates again: an invalid instance for its errors,
+    /// and a valid one, whose errors were all of failed branches, for its annotations alone.
     ///
     /// # Errors
     ///
@@ -998,7 +1048,13 @@ impl CompiledSchema {
         &self,
         instance: &I,
     ) -> Result<(ValidationResult, TraceRecord), Vec<ValidationError>> {
-        let (valid, mut cx): (bool, Context) = self.traced(instance, false);
+        let (mut valid, mut cx): (bool, Context) = self.traced(instance, false, false);
+        if cx.guard.is_none() && cx.trace().full {
+            if !valid {
+                return Ok((self.validate_unlimited(instance), TraceRecord::default()));
+            }
+            (valid, cx) = self.traced(instance, false, true);
+        }
         if let Some(error) = cx.guard.take() {
             return Err(vec![error]);
         }
@@ -1009,11 +1065,13 @@ impl CompiledSchema {
         Ok((Self::collected(valid, cx), trace))
     }
 
-    /// One evaluation of `instance` in the trace mode, `verbose` or not.
-    fn traced<I: Instance>(&self, instance: &I, verbose: bool) -> (bool, Context) {
+    /// One evaluation of `instance` in the trace mode, `verbose` or not, or of the subschemas
+    /// that pass alone (see [`TraceRecord::passing`]).
+    fn traced<I: Instance>(&self, instance: &I, verbose: bool, passing: bool) -> (bool, Context) {
         let mut cx: Context = Context {
             trace: Some(Box::new(TraceRecord {
                 verbose,
+                passing,
                 ..TraceRecord::default()
             })),
             ..self.context()
@@ -1025,13 +1083,16 @@ impl CompiledSchema {
 
     /// Validates `instance`, collecting every error (one per problem, see [`ValidationError`]).
     /// When the instance nests deeper than the depth guard allows, the result is that one
-    /// [`ValidationErrorKind::DepthLimitExceeded`].
+    /// [`ValidationErrorKind::DepthLimitExceeded`]. When there are more errors than
+    /// [`CompiledSchemaBuilder::error_limit`], the list is cut short and ends with
+    /// [`ValidationErrorKind::ErrorLimitReached`].
     ///
     /// Under [`CompiledSchemaBuilder::max_errors`], evaluation ends at the limit's error and the
     /// result is the first errors in this order, as many as the limit. The depth guard then
     /// fires only when evaluation nests too deeply before the limit is reached, and its error
     /// follows the errors found before it.
     ///
+    /// [`CompiledSchemaBuilder::error_limit`]: super::CompiledSchemaBuilder::error_limit
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     ///
     /// # Errors
@@ -1046,8 +1107,8 @@ impl CompiledSchema {
         let mut cx: Context = self.context();
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
-        if let Some(error) = cx.guard {
-            return Err(vec![error]);
+        if cx.guard.is_some() {
+            return Err(Self::refused(cx));
         }
         if valid && cx.errors.is_empty() {
             Ok(())
@@ -1056,8 +1117,8 @@ impl CompiledSchema {
         }
     }
 
-    /// [`CompiledSchema::validate`] without [`CompiledSchemaBuilder::max_errors`]: every error,
-    /// for the outputs that report every error whatever the limit.
+    /// [`CompiledSchema::validate`] without [`CompiledSchemaBuilder::max_errors`]: every error up
+    /// to the error limit, for the outputs `max_errors` does not cut short.
     ///
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     pub(crate) fn validate_unlimited<I: Instance>(&self, instance: &I) -> ValidationResult {
@@ -1075,15 +1136,17 @@ impl CompiledSchema {
         };
         let valid: bool =
             self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
-        if let Some(error) = cx.guard {
+        // `required` and `additionalProperties` errors are put ahead of the `properties` ones
+        // after the walk (see `closed_properties_failed`), so the list can run past the limit.
+        cx.errors.truncate(limit);
+        if let Some(error) = cx.guard
+            && (cx.errors.len() < limit || !error.is_guard())
+        {
             cx.errors.push(error);
         }
         if valid && cx.errors.is_empty() {
             return Ok(());
         }
-        // `required` and `additionalProperties` errors are put ahead of the `properties` ones
-        // after the walk (see `closed_properties_failed`), so the list can run past the limit.
-        cx.errors.truncate(limit);
         Err(cx.errors)
     }
 
@@ -1091,8 +1154,9 @@ impl CompiledSchema {
     /// at it, so `next()` on an invalid instance costs about as much as finding one error; the
     /// rest, on the next call, by [`CompiledSchema::validate`]. Taking every error so costs at
     /// most an evaluation more than `validate`, and gives `validate`'s errors in its order, with
-    /// one exception: when the depth guard fires only after the first error, that error comes
-    /// ahead of the guard's.
+    /// two exceptions: when the depth guard fires only after the first error, that error comes
+    /// ahead of the guard's; and when the error limit leaves out the first error (a closed object's
+    /// missing or unknown member), that error still comes first.
     ///
     /// ```
     /// use json_schema_rs::{CompiledSchema, JsonSchemaSettings, Registry, Schema, ValidationError};
@@ -1188,6 +1252,7 @@ impl CompiledSchema {
         Context {
             depth: DEPTH_LIMIT - self.max_depth,
             remember_from: REMEMBER_AFTER,
+            room: self.error_limit,
             ..Context::default()
         }
     }
@@ -1222,12 +1287,32 @@ impl CompiledSchema {
         quoted: impl FnOnce() -> usize,
         make: impl FnOnce(&mut String) -> Details,
     ) {
-        if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
+        if !self.takes_error::<M>(cx) {
             return;
         }
         let error: ValidationError =
             self.pack(location, keyword.map(KeywordRef::Kw), quoted(), make);
         cx.record::<M>(error);
+    }
+
+    /// Whether the error just found is to be built and recorded, which counts it against the
+    /// error limit. An error past the limit ends the evaluation (see [`Context::guard`]); in the
+    /// trace, whose branches' errors say nothing about the verdict, it ends the recording (see
+    /// [`TraceRecord::full`]).
+    fn takes_error<M: Mode>(&self, cx: &mut Context) -> bool {
+        if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
+            return false;
+        }
+        if cx.room > 0 {
+            cx.room -= 1;
+            return true;
+        }
+        if M::TRACE {
+            cx.trace().full = true;
+        } else if cx.guard.is_none() {
+            cx.guard = Some(self.error_limit_reached());
+        }
+        false
     }
 
     /// The error `kind` of `keyword` (`None`: of the subschema itself) evaluated at `location`,
@@ -1454,6 +1539,13 @@ impl CompiledSchema {
         let annotates: bool =
             !matches!(location.step, Step::Key(_, Via::Keyword(Kw::PropertyNames)));
         let trace: &mut TraceRecord = cx.trace();
+        if trace.full {
+            return self.eval::<Verdict, _>(id, instance, location, cx, evaluated);
+        }
+        if trace.passing && !self.eval::<Verdict, _>(id, instance, location, cx, None) {
+            return false;
+        }
+        let trace: &mut TraceRecord = cx.trace();
         // Outside the verbose trace, a subschema that cannot be kept records nothing, nor does
         // anything under it.
         let records: bool = trace.records() && (annotates || trace.verbose);
@@ -1465,6 +1557,7 @@ impl CompiledSchema {
             return valid;
         }
         let unit: usize = trace.units.len();
+        let names: usize = trace.names.len();
         let step: UnitStep = trace.step(location.step);
         trace.push(TraceKind::Subschema {
             valid: false,
@@ -1493,6 +1586,7 @@ impl CompiledSchema {
         } else {
             // Nothing under a failing subschema is kept: its units are dropped.
             trace.units.truncate(unit);
+            trace.names.truncate(names);
         }
         valid
     }
@@ -2645,7 +2739,7 @@ impl CompiledSchema {
         custom: &CompiledCustomKeyword,
         message: String,
     ) {
-        if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
+        if !self.takes_error::<M>(cx) {
             return;
         }
         let kind: ValidationErrorKind = ValidationErrorKind::Custom {
@@ -4176,6 +4270,7 @@ impl CompiledSchema {
             return passed != 0;
         }
         let mut matched: bool = false;
+        let room: usize = cx.room;
         let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
             let branch: Location<'_> = at.location.in_place(Via::Index(Kw::AnyOf, index_u32(i)));
@@ -4201,7 +4296,9 @@ impl CompiledSchema {
                 }
             }
         }
-        if !matched && M::ALL {
+        if matched {
+            Self::drop_causes::<M>(cx, room);
+        } else if M::ALL {
             self.no_match::<M, _>(Kw::AnyOf, nodes, at, cx, causes);
         }
         matched
@@ -4246,6 +4343,7 @@ impl CompiledSchema {
             return self.one_of_failed::<M, _>(nodes, at, cx, passed, Vec::new());
         }
         let mut match_count: usize = 0;
+        let room: usize = cx.room;
         let mut first: Option<(usize, Evaluated)> = None;
         let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -4267,6 +4365,9 @@ impl CompiledSchema {
                     break;
                 }
             }
+        }
+        if match_count != 0 {
+            Self::drop_causes::<M>(cx, room);
         }
         match match_count {
             1 => {
@@ -4344,6 +4445,17 @@ impl CompiledSchema {
         passed
     }
 
+    /// Gives back the room taken by the causes of an `anyOf` / `oneOf` a branch of which passed:
+    /// `room` is what was left before its branches. The verbose trace keeps those errors.
+    #[inline]
+    fn drop_causes<M: Mode>(cx: &mut Context, room: usize) {
+        if M::TRACE && !cx.trace().verbose {
+            let dropped: usize = room - cx.room;
+            cx.room = room;
+            cx.trace().drop_errors(dropped);
+        }
+    }
+
     /// Records [`ValidationErrorKind::NoSubschemaMatched`] for an `anyOf` / `oneOf` none of
     /// whose branches passed, with its causes: every error of every branch, in branch order.
     /// The collect mode evaluates the branches again for them, only to explain the failure.
@@ -4360,9 +4472,6 @@ impl CompiledSchema {
         cx: &mut Context,
         traced: Vec<ValidationError>,
     ) {
-        if M::LIMITED && cx.stopped {
-            return;
-        }
         if M::TRACE {
             self.report::<M>(
                 cx,
@@ -4378,24 +4487,25 @@ impl CompiledSchema {
             );
             return;
         }
+        // Counted before its causes, so that it always has room to hold those that fit.
+        if !self.takes_error::<M>(cx) {
+            return;
+        }
         let outer: Vec<ValidationError> = std::mem::take(&mut cx.errors);
         for (i, node) in nodes.iter().enumerate() {
             let branch: Location<'_> = at.location.in_place(Via::Index(keyword, index_u32(i)));
             self.eval::<Collect, _>(*node, at.instance, &branch, cx, None);
         }
         let causes: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
-        self.report::<M>(
-            cx,
+        let error: ValidationError = self.error_at(
             at.location,
             Some(keyword),
-            || 0,
-            |_| {
-                Details::from(ValidationErrorKind::NoSubschemaMatched {
-                    subschema_count: nodes.len(),
-                    causes,
-                })
+            ValidationErrorKind::NoSubschemaMatched {
+                subschema_count: nodes.len(),
+                causes,
             },
         );
+        cx.record::<M>(error);
     }
 
     fn not<M: Mode, I: Instance>(&self, node: NodeId, at: At<'_, '_, I>, cx: &mut Context) -> bool {

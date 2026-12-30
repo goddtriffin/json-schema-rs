@@ -10,7 +10,8 @@ use std::cmp::{Ordering, Reverse};
 /// `errors` is one validation's result: [`CompiledSchema::validate`](super::CompiledSchema::validate),
 /// [`ValidateError::Instance`](super::ValidateError::Instance) or a generated type's
 /// [`TypeValidationError::Invalid`](super::TypeValidationError::Invalid). Ranking a list cut
-/// short by `max_errors` ranks only the errors in it. The pick depends on the errors alone, so the
+/// short by `max_errors` or the error limit ranks only the errors in it; the error that says the
+/// list is incomplete is picked only when it is alone. The pick depends on the errors alone, so the
 /// same list always gives the same error, and it costs nothing until it is called.
 ///
 /// 1. Among `errors`, the error nearest the instance's root wins: an error higher up means more
@@ -68,17 +69,18 @@ pub fn best_match(errors: &[ValidationError]) -> Option<&ValidationError> {
 /// The error of `errors` nearest the instance's root, an `anyOf` / `oneOf` error losing a tie
 /// with any other and the first winning the rest.
 fn most_relevant(errors: &[ValidationError]) -> Option<&ValidationError> {
-    let key = |error: &ValidationError| -> (Reverse<usize>, bool) {
+    let key = |error: &ValidationError| -> (bool, Reverse<usize>, bool) {
         (
+            !error.is_error_limit(),
             Reverse(error.paths().instance.as_slice().len()),
             !error.is_combinator(),
         )
     };
     let mut iter = errors.iter();
     let mut best: &ValidationError = iter.next()?;
-    let mut best_key: (Reverse<usize>, bool) = key(best);
+    let mut best_key: (bool, Reverse<usize>, bool) = key(best);
     for error in iter {
-        let error_key: (Reverse<usize>, bool) = key(error);
+        let error_key: (bool, Reverse<usize>, bool) = key(error);
         if error_key > best_key {
             best = error;
             best_key = error_key;

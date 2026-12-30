@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 const EXIT_INVALID: i32 = 1;
 
 /// The compile options from `--regex-engine`, `--regex-size-limit`, `--max-depth`,
-/// `--max-errors`, `--output`, `--coerce-types`, `--remove-additional` and `--apply-defaults`. The regex options need the `linear-regex` feature; without
-/// it, using them is a no-verdict failure.
+/// `--max-errors`, `--error-limit`, `--output`, `--coerce-types`, `--remove-additional` and
+/// `--apply-defaults`. The regex options need the `linear-regex` feature; without it, using them
+/// is a no-verdict failure.
 #[cfg_attr(
     feature = "linear-regex",
     expect(
@@ -42,7 +43,7 @@ const EXIT_INVALID: i32 = 1;
 pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuilder, CliFailure> {
     // Every format but `flag` reports the annotations of a valid payload.
     let annotations: bool = output_format(matches).is_some_and(|f| f != OutputFormat::Flag);
-    let builder: CompiledSchemaBuilder = CompiledSchema::builder()
+    let mut builder: CompiledSchemaBuilder = CompiledSchema::builder()
         .max_depth(matches.get_one::<usize>("max-depth").copied())
         .max_errors(matches.get_one::<NonZeroUsize>("max-errors").copied())
         .annotations(annotations)
@@ -67,6 +68,9 @@ pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuil
             },
         )
         .apply_defaults(matches.get_flag("apply-defaults"));
+    if let Some(limit) = matches.get_one::<usize>("error-limit") {
+        builder = builder.error_limit(NonZeroUsize::new(*limit));
+    }
     let engine: Option<&str> = matches
         .get_one::<String>("regex-engine")
         .map(String::as_str);

@@ -5,6 +5,7 @@
 
 use json_schema_rs::{
     EmbeddedDocument, EmbeddedDocumentKind, TypeValidationError, TypeValidators, Validated,
+    ValidationErrorKind,
 };
 use serde_json::json;
 
@@ -84,5 +85,41 @@ fn derefs_to_the_value() {
 fn serializes_as_the_value() {
     let expected: serde_json::Value = json!({"tags": ["a"]});
     let actual: serde_json::Value = serde_json::to_value(validated(&["a"])).expect("serializes");
+    assert_eq!(expected, actual);
+}
+
+static NAMES_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+    None,
+    &[EmbeddedDocument {
+        uri: "json-schema:///",
+        json: r#"{"items":{"type":"string"}}"#,
+        kind: EmbeddedDocumentKind::Parsed(None),
+    }],
+    &[&["json-schema:///#"]],
+);
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Names(Vec<serde_json::Value>);
+
+json_schema_rs::self_validating!(Names, NAMES_VALIDATORS, 0);
+
+/// How many errors refused a value, and whether the last one says that the list is incomplete.
+fn cut(error: &TypeValidationError) -> (usize, bool) {
+    let TypeValidationError::Invalid(errors) = error else {
+        panic!("expected validation errors, got {error}");
+    };
+    let incomplete: bool = errors
+        .last()
+        .is_some_and(|error| matches!(error.kind(), ValidationErrorKind::ErrorLimitReached { .. }));
+    (errors.len(), incomplete)
+}
+
+#[test]
+fn generated_types_stop_at_the_default_error_limit() {
+    let instance: serde_json::Value = json!(vec![1; 1_000_001]);
+    let plain: TypeValidationError = Names::try_from(instance.clone()).expect_err("invalid");
+    let wrapped: TypeValidationError = Validated::<Names>::try_from(instance).expect_err("invalid");
+    let expected: [(usize, bool); 2] = [(1_000_001, true); 2];
+    let actual: [(usize, bool); 2] = [cut(&plain), cut(&wrapped)];
     assert_eq!(expected, actual);
 }

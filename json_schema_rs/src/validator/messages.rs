@@ -398,6 +398,7 @@ const KINDS: &[(&str, &[&str])] = &[
         "PatternMemoryLimitExceeded",
         &["pattern", "length", "limit"],
     ),
+    ("ErrorLimitReached", &["limit"]),
     ("NoSubschemaMatched", &["subschema_count"]),
     (
         "MultipleSubschemasMatched",
@@ -501,6 +502,7 @@ fn kind_name(kind: &ValidationErrorKind) -> &'static str {
         ValidationErrorKind::RefCycle { .. } => "RefCycle",
         ValidationErrorKind::DepthLimitExceeded { .. } => "DepthLimitExceeded",
         ValidationErrorKind::PatternMemoryLimitExceeded { .. } => "PatternMemoryLimitExceeded",
+        ValidationErrorKind::ErrorLimitReached { .. } => "ErrorLimitReached",
         ValidationErrorKind::NoSubschemaMatched { .. } => "NoSubschemaMatched",
         ValidationErrorKind::MultipleSubschemasMatched { .. } => "MultipleSubschemasMatched",
     }
@@ -614,7 +616,9 @@ fn write_field(
         (K::MultipleSubschemasMatched { match_count, .. }, "match_count") => match_count,
         (K::RefCycle { ref_str }, "ref_str") => ref_str,
         (
-            K::DepthLimitExceeded { limit } | K::PatternMemoryLimitExceeded { limit, .. },
+            K::DepthLimitExceeded { limit }
+            | K::PatternMemoryLimitExceeded { limit, .. }
+            | K::ErrorLimitReached { limit },
             "limit",
         ) => limit,
         (K::PatternMemoryLimitExceeded { length, .. }, "length") => length,
@@ -820,6 +824,7 @@ mod tests {
                 length: 100,
                 limit: 50,
             },
+            K::ErrorLimitReached { limit: 10 },
             K::NoSubschemaMatched {
                 subschema_count: 2,
                 causes: Vec::new(),
@@ -939,6 +944,7 @@ mod tests {
             "#",
             "64",
             "(a*)*|100|50",
+            "10",
             "2",
             "3|2",
         ];

@@ -174,7 +174,10 @@ impl CompiledSchema {
     /// a valid instance list its annotations when the schema keeps them (see
     /// [`CompiledSchemaBuilder::annotations`](crate::CompiledSchemaBuilder::annotations));
     /// `verbose` evaluates every subschema and reports each one. No format is cut short by
-    /// `max_errors`.
+    /// `max_errors`. Past
+    /// [`CompiledSchemaBuilder::error_limit`](crate::CompiledSchemaBuilder::error_limit) every
+    /// format but `flag` ends its top-level list with a unit that says it is incomplete; for a
+    /// valid instance only `verbose` does (in `annotations`), as it alone reports errors of one.
     #[must_use]
     pub fn evaluate<I: Instance>(&self, instance: &I, format: OutputFormat) -> Output {
         match format {
@@ -219,11 +222,20 @@ impl CompiledSchema {
                 // A failing subschema's annotations are dropped (§7.7.1.2): every subschema
                 // and error is reported, annotations only where they are kept.
                 let kept: Vec<bool> = kept(&trace);
-                Output::Verbose(tree(
+                let mut root: OutputUnit = tree(
                     &Locator::new(self, &trace),
                     |i| kept[i] || !matches!(trace.units[i].kind, TraceKind::Annotation(_)),
                     false,
-                ))
+                );
+                if trace.full {
+                    let nested: &mut Vec<OutputUnit> = if root.valid {
+                        &mut root.annotations
+                    } else {
+                        &mut root.errors
+                    };
+                    nested.push(error_unit(&self.error_limit_reached()));
+                }
+                Output::Verbose(root)
             }
         }
     }
@@ -235,8 +247,9 @@ impl CompiledSchema {
     ///
     /// # Errors
     ///
-    /// Returns every error of the instance when it is invalid (those of
-    /// [`CompiledSchema::validate`], never cut short by
+    /// Returns the errors of the instance when it is invalid (those of
+    /// [`CompiledSchema::validate`], cut short by
+    /// [`CompiledSchemaBuilder::error_limit`](crate::CompiledSchemaBuilder::error_limit) but not by
     /// [`CompiledSchemaBuilder::max_errors`](crate::CompiledSchemaBuilder::max_errors)): an
     /// invalid instance has no annotations.
     pub fn annotations<I: Instance>(

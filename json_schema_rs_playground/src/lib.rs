@@ -29,7 +29,7 @@ use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::{
     CompiledSchema, FormatMode, InstanceParseError, InstanceSettings, JsonSchemaSettings,
     JsonSchemaSettingsBuilder, Registry, RegistryBuilder, Schema, SpecVersion, ValidationError,
-    instance_value_from_str, schema_value_from_str,
+    ValidationErrorKind, instance_value_from_str, schema_value_from_str,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +39,10 @@ pub use locate::Position;
 /// The most errors reported per instance. A page of errors is enough to act on; the rest would
 /// only cost time on every keystroke.
 pub const MAX_ERRORS: usize = 100;
+
+/// The most errors a validation records, `anyOf` / `oneOf` causes included, which [`MAX_ERRORS`]
+/// does not count and the page does not show: about a hundred for each error it does.
+const ERROR_LIMIT: usize = 10_000;
 
 /// The URI a document named `name` is given to the registry under. Relative `$ref`s between the
 /// documents resolve against it, so `{"$ref": "address.json"}` reaches the document named
@@ -354,7 +358,8 @@ pub struct Error {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum Outcome {
     Valid,
-    /// `limited`: there were more than [`MAX_ERRORS`]; the first ones are listed.
+    /// `limited`: there were more than [`MAX_ERRORS`], or than the validator records (the last one
+    /// then says so); the first ones are listed.
     Invalid {
         errors: Vec<Error>,
         limited: bool,
@@ -529,6 +534,7 @@ fn compile<'a>(
     // One more than is reported, so an instance with exactly [`MAX_ERRORS`] is not called limited.
     let compiled: CompiledSchema = CompiledSchema::builder()
         .max_errors(NonZeroUsize::new(MAX_ERRORS + 1))
+        .error_limit(NonZeroUsize::new(ERROR_LIMIT))
         .build(&registry)
         .map_err(|errors| {
             errors
@@ -609,7 +615,10 @@ fn judge(
     match compiled.validate(&value) {
         Ok(()) => Outcome::Valid,
         Err(errors) => Outcome::Invalid {
-            limited: errors.len() > MAX_ERRORS,
+            limited: errors.len() > MAX_ERRORS
+                || errors.last().is_some_and(|error: &ValidationError| {
+                    matches!(error.kind(), ValidationErrorKind::ErrorLimitReached { .. })
+                }),
             errors: errors
                 .iter()
                 .take(MAX_ERRORS)

@@ -1131,6 +1131,8 @@ pub struct CompiledSchema {
     pub(crate) max_depth: usize,
     /// The most errors `validate` collects (see [`CompiledSchemaBuilder::max_errors`]).
     pub(crate) max_errors: Option<NonZeroUsize>,
+    /// The most errors an evaluation records (see [`CompiledSchemaBuilder::error_limit`]).
+    pub(crate) error_limit: usize,
     /// The annotations each node produces when it passes (see
     /// [`CompiledSchemaBuilder::annotations`]); empty unless they were asked for. Cold: read
     /// only by the trace.
@@ -1205,9 +1207,23 @@ pub struct CompiledSchemaBuilder {
     regex_size_limit: Option<usize>,
     max_depth: Option<usize>,
     max_errors: Option<NonZeroUsize>,
+    error_limit: ErrorLimit,
     annotations: bool,
     mutations: Mutations,
 }
+
+/// The most errors an evaluation records, `usize::MAX` for no limit.
+#[derive(Debug, Clone, Copy)]
+struct ErrorLimit(usize);
+
+impl Default for ErrorLimit {
+    fn default() -> Self {
+        ErrorLimit(DEFAULT_ERROR_LIMIT)
+    }
+}
+
+/// The default [`CompiledSchemaBuilder::error_limit`] (DESIGN.md, *Error limits*).
+pub(crate) const DEFAULT_ERROR_LIMIT: usize = 1_000_000;
 
 impl CompiledSchemaBuilder {
     /// Registers the format `name`, checked by `check` (which answers whether a string is a
@@ -1479,18 +1495,74 @@ impl CompiledSchemaBuilder {
         self
     }
 
-    /// The most errors [`CompiledSchema::validate`] reports (`None`, the default: every error).
+    /// The most errors [`CompiledSchema::validate`] reports (`None`, the default: every error up
+    /// to the [`error_limit`](Self::error_limit)), those nested as an `anyOf` / `oneOf` error's
+    /// causes and a closing [`ValidationErrorKind::ErrorLimitReached`] not counted.
     /// Evaluation ends at the limit's error, so a large invalid instance costs about as much as
     /// finding that many errors, and the result is the first errors in `validate`'s order. For
     /// logs of untrusted input, where one error per payload is enough. [`CompiledSchema::is_valid`],
     /// every output format of [`CompiledSchema::evaluate`] and [`CompiledSchema::annotations`]
-    /// are unaffected; the outputs and `annotations` report every error.
+    /// are unaffected; only the error limit cuts their errors short.
     ///
     /// [`CompiledSchema::evaluate`]: crate::CompiledSchema::evaluate
     /// [`CompiledSchema::annotations`]: crate::CompiledSchema::annotations
+    /// [`ValidationErrorKind::ErrorLimitReached`]: crate::ValidationErrorKind::ErrorLimitReached
     #[must_use]
     pub fn max_errors(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.max_errors = limit;
+        self
+    }
+
+    /// The most errors one validation records, those nested as an `anyOf` / `oneOf` error's
+    /// causes included (default: 1,000,000; `None` removes the limit). A guard against running
+    /// out of memory: some schemas give a small invalid instance a list of errors that doubles
+    /// with each level of nesting. At the limit evaluation ends, and the list holds the errors
+    /// found so far and, last, [`ValidationErrorKind::ErrorLimitReached`]; the verdict is not
+    /// affected. It covers every way to get errors: `validate`, `validate_mut`, `iter_errors`,
+    /// [`CompiledSchema::evaluate`], [`CompiledSchema::annotations`] and generated types, which
+    /// use the default. See [`max_errors`](Self::max_errors) to ask for the first few errors.
+    ///
+    /// It limits the number of errors, not their size. A full default list takes about 150 MB to
+    /// 700 MB, more where the errors quote long strings or the instance has very long member names,
+    /// and the detailed and verbose outputs several GB: set a lower limit for those on untrusted
+    /// input. Nor does it limit what an output says of a valid instance: where a schema evaluates
+    /// one value by several passing branches at each level, the verbose output and the annotations
+    /// grow exponentially with the instance's depth. [`max_depth`](Self::max_depth) bounds that.
+    ///
+    /// ```
+    /// use json_schema_rs::{CompiledSchema, JsonSchemaSettings, Registry, Schema, ValidationError};
+    /// use serde_json::json;
+    /// use std::num::NonZeroUsize;
+    ///
+    /// let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    /// let schema: Schema =
+    ///     Schema::new_from_serde_value(&json!({"items": {"type": "string"}}), &settings).unwrap();
+    /// let registry: Registry = Registry::new(&schema).unwrap();
+    /// let compiled: CompiledSchema = CompiledSchema::builder()
+    ///     .error_limit(NonZeroUsize::new(1))
+    ///     .build(&registry)
+    ///     .unwrap();
+    /// let errors: Vec<String> = compiled
+    ///     .validate(&json!([1, 2]))
+    ///     .unwrap_err()
+    ///     .iter()
+    ///     .map(ValidationError::to_string)
+    ///     .collect();
+    /// assert_eq!(
+    ///     vec![
+    ///         "/0: expected string, got number",
+    ///         "root: the error list is incomplete: more than 1 error(s) found",
+    ///     ],
+    ///     errors
+    /// );
+    /// ```
+    ///
+    /// [`CompiledSchema::evaluate`]: crate::CompiledSchema::evaluate
+    /// [`CompiledSchema::annotations`]: crate::CompiledSchema::annotations
+    /// [`ValidationErrorKind::ErrorLimitReached`]: crate::ValidationErrorKind::ErrorLimitReached
+    #[must_use]
+    pub fn error_limit(mut self, limit: Option<NonZeroUsize>) -> Self {
+        self.error_limit = ErrorLimit(limit.map_or(usize::MAX, NonZeroUsize::get));
         self
     }
 
@@ -1577,6 +1649,7 @@ impl CompiledSchemaBuilder {
             .map_or(DEPTH_LIMIT, |limit| limit.min(DEPTH_LIMIT));
         compiler.collect_annotations = self.annotations;
         compiler.max_errors = self.max_errors;
+        compiler.error_limit = self.error_limit.0;
         let standard: Vec<CompileError> = self
             .keywords
             .iter()
@@ -2192,6 +2265,8 @@ struct Compiler<'r, 'a> {
     max_depth: usize,
     /// See [`CompiledSchemaBuilder::max_errors`].
     max_errors: Option<NonZeroUsize>,
+    /// See [`CompiledSchemaBuilder::error_limit`].
+    error_limit: usize,
     /// The custom keywords (see [`CompiledSchemaBuilder::keyword`]).
     custom_definitions: Vec<CustomKeywordDefinition>,
     /// Whether to keep each node's annotations (see [`CompiledSchemaBuilder::annotations`]).
@@ -2388,6 +2463,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             regex_size_limit: None,
             max_depth: DEPTH_LIMIT,
             max_errors: None,
+            error_limit: DEFAULT_ERROR_LIMIT,
             custom_definitions: Vec::new(),
             custom_keywords: Vec::new(),
             errors: Vec::new(),
@@ -2528,6 +2604,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             remembers: false,
             max_depth: self.max_depth,
             max_errors: self.max_errors,
+            error_limit: self.error_limit,
             annotations: self.annotations,
             defaults: self.defaults,
             mutations: Mutations::default(),
