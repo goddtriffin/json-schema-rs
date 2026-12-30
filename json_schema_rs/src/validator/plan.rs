@@ -107,6 +107,8 @@ struct Object {
     members: Box<[Member]>,
     names: Box<[Box<str>]>,
     required: usize,
+    /// The required names' positions, looked up before the walk; only of a counted object.
+    first: Box<[u32]>,
     min: usize,
     max: usize,
     /// Members the table does not list.
@@ -628,7 +630,15 @@ impl Builder<'_> {
                 patterns: by_pattern.iter().map(|(_, node)| *node).collect(),
                 name,
             });
+            let counted: bool = self.cyclic[id_.index()];
+            let first: Box<[u32]> = checks
+                .iter()
+                .enumerate()
+                .filter(|(_, member)| counted && member.required)
+                .map(|(position, _)| id(position))
+                .collect();
             self.plan.objects.push(Object {
+                first,
                 index: NameIndex::new(names.iter().map(|name| Some(&**name))),
                 names,
                 required: required.len(),
@@ -639,7 +649,7 @@ impl Builder<'_> {
                 patterns: by_pattern.iter().map(|(pattern, _)| (*pattern, ANY)).collect(),
                 name: Op::Any,
                 open: !closed && extra.is_none() && by_pattern.is_empty(),
-                counted: self.cyclic[id_.index()],
+                counted,
             });
             own[OBJECT].push(Op::Object(id(self.plan.objects.len() - 1)));
         }
@@ -1020,8 +1030,16 @@ impl Plan {
             return false;
         }
         let depth: usize = state.depth;
-        if object.counted && !self.enter(schema, count, state) {
-            return false;
+        if object.counted {
+            // Before any member: a union told apart by a required name would else walk the
+            // members of every branch at every level.
+            let named: bool = object
+                .first
+                .iter()
+                .all(|position| members.contains_key(&object.names[*position as usize]));
+            if !named || !self.enter(schema, count, state) {
+                return false;
+            }
         }
         let valid: bool = if self.off & 8 != 0 {
             self.separately::<I>(schema, object, members, state)
