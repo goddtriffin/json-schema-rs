@@ -63,9 +63,14 @@ const UNBOUNDED: u32 = u32::MAX;
 const MOST_COPIED: usize = 64;
 const MOST_COPIED_BYTES: usize = 1024;
 
-/// How many values the look at an instance's nesting reads before it asks whether the evaluator
-/// refuses the instance at once. A smaller instance is read sooner than that is answered.
-const QUICK_LOOK: usize = 256;
+/// How many values the look at an instance's nesting may read. So few are still in the processor's
+/// cache when the plan reads them again. A larger instance would come from memory twice, which costs
+/// more than the plan saves, so the evaluator takes it.
+pub(super) const MOST_LOOKED: usize = 16_384;
+
+/// How many arrays and objects may nest in an instance that the plan takes. In a longer
+/// chain of small objects the look costs more than the plan saves.
+pub(super) const MOST_NESTED: usize = 256;
 
 /// How many members of an object can wait until its required names are found (see
 /// [`Plan::has_required`]).
@@ -762,18 +767,15 @@ impl Plan {
         self.objects.get(node.table as usize)
     }
 
-    /// Whether no evaluation of `instance` against `node` can reach the depth limit, so that the
-    /// plan, which keeps no depth, gives the evaluator's verdicts. Only a value for a node that
-    /// leads to a cyclic one adds more than the schema's own depth.
-    ///
-    /// `first`: whether the evaluation ends at its first error.
+    /// Whether a look at `instance` shows that no evaluation of it against `node` can reach the
+    /// depth limit, so that the plan, which keeps no depth, gives the evaluator's verdicts. Only a
+    /// value for a node that leads to a cyclic one adds more than the schema's own depth.
     #[inline]
     pub(super) fn fits<I: Instance>(
         &self,
         schema: &CompiledSchema,
         node: NodeId,
         instance: &I,
-        first: bool,
     ) -> bool {
         // One segment is for the innermost scalar or a name. The other is only caution: no test
         // finds an instance that needs it.
@@ -781,66 +783,8 @@ impl Plan {
         if segments < 2 {
             return false;
         }
-        if !self.recursive {
-            return true;
-        }
-        let most: usize = segments - 2;
-        let mut left: usize = QUICK_LOOK;
-        self.nests_within(schema, node, instance, most, &mut left)
-            || left == 0
-                && !self.refuses_at_once(schema, node, instance, first)
-                && self.nests_within(schema, node, instance, most, &mut { usize::MAX })
-    }
-
-    /// Whether the evaluator refuses `instance` at `node` for its kind or, when it stops at its
-    /// `first` error, for its length or a name it lacks.
-    #[cold]
-    #[inline(never)]
-    fn refuses_at_once<I: Instance>(
-        &self,
-        schema: &CompiledSchema,
-        node: NodeId,
-        instance: &I,
-        first: bool,
-    ) -> bool {
-        let check: &Check = &self.checks[node.index()];
-        let kind: usize = kind_of(instance);
-        let op: Op = match check.op {
-            op if kind == usize::from(check.kind) => op,
-            Op::All(split) if check.kind == SPLIT => self.splits[split as usize][kind],
-            _ if check.kind == UNPLANNED => Op::Node(node),
-            _ => return check.others >> kind & 1 == 0,
-        };
-        let refuses = |op: &Op| match (*op, instance.view()) {
-            (Op::Never, _) => true,
-            (Op::Node(node), _) => schema.node(node).keywords.iter().any(|keyword| {
-                let settles: bool = match keyword {
-                    Keyword::Type { .. } => true,
-                    Keyword::Required(_)
-                    | Keyword::MinProperties(_)
-                    | Keyword::MaxProperties(_)
-                    | Keyword::MinItems(_)
-                    | Keyword::MaxItems(_) => first,
-                    _ => false,
-                };
-                settles && !schema.holds(keyword, instance)
-            }),
-            (Op::Object(object), InstanceRef::Object(members)) if first => {
-                let object: &Object = &self.objects[object as usize];
-                let names: &Names = self.names(schema, object);
-                !within(object.min, object.max, members.len())
-                    || object.required != 0 && !self.has_required::<I>((object, names), members)
-            }
-            (Op::Array(array), InstanceRef::Array(items)) if first => {
-                let array: &Array = &self.arrays[array as usize];
-                !within(array.min, array.max, items.len())
-            }
-            _ => false,
-        };
-        match op {
-            Op::All(list) => self.list(list).iter().any(refuses),
-            op => refuses(&op),
-        }
+        let most: usize = MOST_NESTED.min(segments - 2);
+        !self.recursive || self.nests_within(schema, node, instance, most, &mut { MOST_LOOKED })
     }
 
     /// Whether the values in `instance` for nodes that lead to a cyclic one nest at most `most`

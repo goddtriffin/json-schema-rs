@@ -3087,11 +3087,15 @@ A schema is compiled once and validates any number of instances. Usage is in
   [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
   documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
   small document that fails at once can take a quarter more instructions to start the walk.
-- **The look at the nesting** comes first in a recursive schema, and reads every value that can lead to a loop. After
-  256 values it goes on only if the evaluator would not refuse the outermost value at once for its kind, its length or
-  a missing name; asking that first would cost small instances more than the look. An instance that fails further in
-  is read to the end: for it, a verdict that the evaluator alone would reach at the first error costs time in
-  proportion to the instance, up to a third of what a valid one of its size takes.
+- **The look at the nesting** comes first in a recursive schema, and reads the values that can lead to a loop. The
+  evaluator alone takes an instance of more than 16,384 such values or 256 nested ones. A larger instance does not
+  stay in the processor's cache, so after the look the plan would fetch it from memory again: on trees of 300,000
+  values that made `validate` up to 40% slower than the evaluator alone, though it ran a quarter fewer instructions.
+  In a long chain of small objects the look itself costs more than the plan saves. The bound also limits what an
+  instance costs that fails at once further in: at most one look, about 0.1 ms.
+- **`validate` without the plan is a mode of its own** (`Unplanned`). The plan calls back into the evaluator's
+  collect mode, and with these further callers the compiler no longer turns the evaluator into one function: up to
+  13% more instructions, and up to a quarter more time on large instances.
 - **At the error limit** the errors found so far may not be the first ones where the walk took an object's errors out
   of the evaluator's order: one with patterns, or with rules for unlisted members. Only then does the evaluator
   start again without the plan. Repeating after every reached limit doubled the time of such an instance.
@@ -3107,8 +3111,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   reaches a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its
   members and items have plans); a node with more than 1024 pairs of a listed name and a pattern, whose table would take
   time and memory that grow with their product; a schema with a loop that stays at one value; an instance type without
-  `UNIQUE_NAMES`; an instance that may reach the depth limit, which a look at its nesting rules out
-  beforehand, only in the members that can lead to a loop; and the limited and trace modes outside union branches.
+  `UNIQUE_NAMES`; an instance of a recursive schema that is large or may reach the depth limit, which a look at its
+  nesting rules out beforehand, only in the members that can lead to a loop; and the limited and trace modes outside
+  union branches.
 - **Generated types use the same plan, and it records their union choices** (see
   [Self-validating types](#self-validating-types)). In a schema compiled for them, a union on an object or an array
   is an operation of its own (`Op::Choose`), which keeps every branch under its number and notes the one that
@@ -3133,6 +3138,8 @@ A schema is compiled once and validates any number of instances. Usage is in
     no longer know their keyword locations.
   - Running the plan first with a trail of what it decided, for the evaluator to resume from: 8 to 17% fewer
     instructions on valid documents, 10 to 53% more on most small invalid ones.
+  - Letting the evaluator ask the plan for each small part of a large instance: up to a third less time on some
+    shapes, but 30 to 50% more on trees and wide objects, whose parts are too small to be worth a look each.
   - Counting the depth inside the plan instead of looking at the nesting: a branch that the plan drops or leaves
     early may be the one in which the evaluator reaches the limit.
   - A compiled unit for chains of `if`/`then`/`else`: no gain.

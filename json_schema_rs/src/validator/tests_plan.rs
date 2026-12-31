@@ -3,7 +3,7 @@
 
 use super::compiled::{CompiledEntries, Keyword, NodeId, RegexId};
 use super::eval::{EVALUATIONS, LOOKS, NODES, UnionChoice, UnionChoices, choice_key};
-use super::plan::Plan;
+use super::plan::{MOST_LOOKED, MOST_NESTED, Plan};
 use super::{
     CoerceTypes, CompiledSchema, CompiledSchemaBuilder, CustomKeyword, Instance, InstanceObject,
     InstanceRef, Output, OutputFormat, RemoveAdditional, ValidationError, ValidationResult,
@@ -842,13 +842,9 @@ fn a_recursive_schema_refuses_an_instance_without_reading_all_of_it() {
     });
     let mut unevaluated: Value = schema.clone();
     unevaluated["unevaluatedProperties"] = json!(false);
-    let items: Value = (0..1000).map(|n| json!({"k": n, "v": [[n]]})).collect();
+    let items: Value = (0..20_000).map(|n| json!({"k": n, "v": [[n]]})).collect();
     let lacking: Value = json!({"b": items});
-    let looks = |schema: &CompiledSchema, evaluate: &dyn Fn(&CompiledSchema) -> bool| {
-        let before: usize = LOOKS.with(std::cell::Cell::get);
-        let valid: bool = evaluate(schema);
-        (valid, LOOKS.with(std::cell::Cell::get) - before < 1000)
-    };
+    let inside: Value = json!({"a": {"a": 1}, "b": items});
     for schema in [
         json!({"$ref": "#/$defs/node", "$defs": {"node": schema}}),
         json!({"allOf": [schema, {"required": ["c"]}]}),
@@ -856,20 +852,52 @@ fn a_recursive_schema_refuses_an_instance_without_reading_all_of_it() {
         unevaluated,
     ] {
         let schema: CompiledSchema = compile(&schema, &builder()).expect("compiles");
-        let expected: [(bool, bool); 5] = [(false, true); 5];
-        let actual: [(bool, bool); 5] = [
-            looks(&schema, &|schema| schema.is_valid(&items)),
-            looks(&schema, &|schema| schema.validate(&items).is_ok()),
-            looks(&schema, &|schema| {
-                schema.iter_errors(&items).next().is_none()
-            }),
-            looks(&schema, &|schema| schema.is_valid(&lacking)),
-            looks(&schema, &|schema| {
-                schema.iter_errors(&lacking).next().is_none()
-            }),
-        ];
-        assert_eq!(expected, actual);
+        for instance in [&items, &lacking, &inside] {
+            let before: usize = LOOKS.with(std::cell::Cell::get);
+            let expected: ([bool; 3], bool) = ([false; 3], true);
+            let actual: [bool; 3] = [
+                schema.is_valid(instance),
+                schema.validate(instance).is_ok(),
+                schema.iter_errors(instance).next().is_none(),
+            ];
+            let looked: usize = LOOKS.with(std::cell::Cell::get) - before;
+            assert_eq!(expected, (actual, looked < 100), "{looked} values");
+        }
     }
+}
+
+/// A binary tree of `levels` objects under each other.
+fn tree(levels: usize) -> Value {
+    let mut tree: Value = json!({"n": 1});
+    for _ in 1..levels {
+        tree = json!({"a": tree, "b": tree});
+    }
+    tree
+}
+
+/// The values of a large instance do not stay in the processor's cache, so reading all of them
+/// before the evaluation takes longer than the plan saves.
+#[test]
+fn a_large_instance_of_a_recursive_schema_is_not_read_twice() {
+    let schema: Value = json!({
+        "type": ["object", "integer"],
+        "properties": {"a": {"$ref": "#"}},
+        "additionalProperties": {"$ref": "#"}
+    });
+    let schema: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+    let instance: Value = tree(15);
+    let before: usize = LOOKS.with(std::cell::Cell::get);
+    let valid: [bool; 2] = [
+        schema.is_valid(&instance),
+        schema.validate(&instance).is_ok(),
+    ];
+    let looked: usize = LOOKS.with(std::cell::Cell::get) - before;
+    let expected: ([bool; 2], bool) = ([true; 2], true);
+    assert_eq!(
+        expected,
+        (valid, looked <= 2 * MOST_LOOKED),
+        "{looked} values"
+    );
 }
 
 /// The plan drops what cannot change a verdict, but the evaluator goes there and reaches the depth
@@ -912,22 +940,80 @@ fn a_branch_that_cannot_matter_still_reaches_the_depth_limit() {
 /// each take the longest way through the schema, and by the name in the last of them.
 #[test]
 fn an_instance_at_the_depth_limit_gives_the_evaluators_answers() {
-    let node: Value = json!({
-        "propertyNames": {"allOf": [{"allOf": [{"maxLength": 9}]}]},
-        "allOf": [{"properties": {"a": {"$ref": "#"}}}]
-    });
-    for depth in 1..40 {
-        let limited: CompiledSchemaBuilder = builder().max_depth(Some(depth));
-        let mut with: CompiledSchema = compile(&node, &limited).expect("compiles");
-        let mut without: CompiledSchema = compile(&node, &limited).expect("compiles");
-        without.plan = None;
-        let mut instance: Value = json!(1);
-        for _ in 0..=depth {
-            instance = json!({"a": instance});
-            let expected: Answers = answers(&mut without, &instance);
-            let actual: Answers = answers(&mut with, &instance);
-            assert_eq!(expected, actual, "limit {depth} on {instance}");
+    let in_object = |value: Value| json!({"a": value});
+    let in_array = |value: Value| json!([value]);
+    let in_both = |value: Value| json!({"a": [value]});
+    let shapes: [(Value, &dyn Fn(Value) -> Value); 5] = [
+        (
+            json!({
+                "propertyNames": {"allOf": [{"allOf": [{"maxLength": 9}]}]},
+                "allOf": [{"properties": {"a": {"$ref": "#"}}}]
+            }),
+            &in_object,
+        ),
+        (json!({"additionalProperties": {"$ref": "#"}}), &in_object),
+        (json!({"items": {"$ref": "#"}}), &in_array),
+        (
+            json!({
+                "$ref": "#/$defs/x",
+                "$defs": {
+                    "x": {"$ref": "#/$defs/y"},
+                    "y": {"allOf": [{"$ref": "#/$defs/z"}]},
+                    "z": {"properties": {"a": {"$ref": "#"}}}
+                }
+            }),
+            &in_object,
+        ),
+        (
+            json!({
+                "properties": {"a": {"$ref": "#/$defs/list"}},
+                "$defs": {"list": {"items": {"anyOf": [{"type": "null"}, {"$ref": "#"}]}}}
+            }),
+            &in_both,
+        ),
+    ];
+    for (schema, nest) in shapes {
+        for depth in 1..40 {
+            let limited: CompiledSchemaBuilder = builder().max_depth(Some(depth));
+            let mut with: CompiledSchema = compile(&schema, &limited).expect("compiles");
+            let mut without: CompiledSchema = compile(&schema, &limited).expect("compiles");
+            without.plan = None;
+            let mut instance: Value = json!(1);
+            for _ in 0..=depth {
+                instance = nest(instance);
+                let expected: Answers = answers(&mut without, &instance);
+                let actual: Answers = answers(&mut with, &instance);
+                assert_eq!(expected, actual, "limit {depth} on {instance}");
+            }
         }
+    }
+}
+
+/// The instances around the greatest number of values, and of nested ones, that ask the plan.
+#[test]
+fn an_instance_around_the_size_the_plan_takes_gives_the_evaluators_answers() {
+    let schema: Value = json!({
+        "type": ["object", "array", "integer"],
+        "properties": {"a": {"$ref": "#"}},
+        "items": {"$ref": "#"}
+    });
+    let chain = |levels: usize| (0..levels).fold(json!(1), |value, _| json!({"a": value}));
+    let bad = |levels: usize| (0..levels).fold(json!("x"), |value, _| json!({"a": value}));
+    let instances: Vec<Value> = (MOST_NESTED - 2..MOST_NESTED + 3)
+        .flat_map(|levels| [chain(levels), bad(levels)])
+        .chain((MOST_LOOKED - 2..MOST_LOOKED + 3).flat_map(|n| {
+            let mut last: Vec<Value> = vec![json!(1); n];
+            last[n - 1] = json!("x");
+            [vec![json!(1); n].into(), last.into()]
+        }))
+        .collect();
+    let with: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+    let mut without: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+    without.plan = None;
+    for instance in instances {
+        let [expected, actual]: [(bool, ValidationResult); 2] = [&without, &with]
+            .map(|schema| (schema.is_valid(&instance), schema.validate(&instance)));
+        assert_eq!(expected, actual);
     }
 }
 
