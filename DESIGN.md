@@ -125,7 +125,8 @@ by `validate` follows the document's draft, and a hand-built `JsonSchema` follow
 
 At parse time an unrecognised `$schema` is just unknown: no other documents are known yet. The registry
 then loads it like any document (given documents by URI or root `$id`, the CLI's `--resource` files, then
-the retriever). When found:
+the retriever), except that an `$id` embedded in a given document is not searched for: finding one depends on
+the document's draft, which is what is being decided. When found:
 - Its `$vocabulary` decides the active vocabularies. `core` is always active. A known vocabulary is
   active whether marked `true` or `false` (the value matters only to an implementation that does not
   know it, §8.1.2). An unknown one marked `true` is refused with `RegistryError::UnsupportedVocabulary`,
@@ -1048,15 +1049,15 @@ the builder or retriever has for the same URI, which is then never loaded.
 A `$ref` to an anchor its resource does not declare yet (`#x`) is parked the same way, so it too resolves
 whether the entering pointer `$ref` comes before or after it.
 
-**Known order dependence.** When the entering pointer `$ref` sits in a document loaded later *and* the builder
-or retriever also has a document for that URI, the result depends on order: a `$ref` by `$id` taken back first
-loads the builder's or retriever's document, and the `$id` entered afterwards is a `DuplicateId`; in the other
-order the `$id` wins. Removing this needs a rule for which source wins when one loaded document would shadow
-another (two documents can each declare the other's URI), so it is accepted. Rejected:
+**Known order dependence.** When the entering pointer `$ref` sits in a given document *and* another given
+document declares the same URI with another schema, the result depends on order: a `$ref` by `$id` taken back
+first loads the other document, and the `$id` entered afterwards is a `DifferingCopies`; in the other order the
+`$id` wins. Removing this needs a rule for which source wins when one loaded document would shadow another (two
+documents can each declare the other's URI), so it is accepted. A retrieved document does not have it: given
+documents are loaded first, so both orders give `DifferingCopies`. Rejected:
 
 - re-checking parked `$ref`s in rounds until none resolves: quadratic on chains;
-- loading documents in a fixed order (by URI, or given before retrieved): trades order dependence for
-  dependence on URI spelling or document source;
+- loading given documents in a fixed order by URI: trades order dependence for dependence on URI spelling;
 - rules keyed on the `$ref` path (an object is a schema when the pointer leaves it through a keyword, or a
   target's siblings are schemas): the same document gave different registries for different `$ref`s or orders
   (data promoted to schemas, spurious `DuplicateId`);
@@ -1089,14 +1090,36 @@ anchor.
 - **An embedded resource is read in its own dialect** (2020-12 core §9.3.2), including which id fragments
   declare anchors; see [$anchor and $dynamicAnchor](#anchor-and-dynamicanchor). This is what lets a bundle
   keep a draft 4–7 anchor inside a 2020-12 root.
-- **Collisions.** The same URI at two locations is `DuplicateId`; the same anchor twice in one resource is
+- **Collisions.** The same URI at two locations of one document is `DuplicateId`; in two documents it is two
+  copies of one schema (see *Copies* in [Loading](#loading)). The same anchor twice in one resource is
   `DuplicateAnchor`.
 
 #### Loading
 
-A URI no resource has is looked up, in order, in the parsed documents given to the builder, the embedded
-standard metaschemas (drafts 4–2020-12 with their vocabulary metaschemas), the raw documents given to the
-builder, then the `Retrieve`r.
+A URI no resource has is looked up, in order, in:
+
+1. the parsed documents given to the builder, by retrieval URI and root `$id`;
+2. the embedded standard metaschemas (drafts 4–2020-12 with their vocabulary metaschemas);
+3. the raw documents given to the builder, by URI;
+4. the `$id`s embedded in the given documents, parsed or raw;
+5. the `Retrieve`r.
+
+- **Embedded `$id`s of given documents.** The caller handed these documents over, so a schema in one is used
+  before anything is fetched. Each step runs for every waiting `$ref` before the next one starts, so which
+  document answers does not depend on the order of the `$ref`s. An embedded schema may refer to one embedded in a
+  further document; its document is discovered whole and its `$ref`s go through the same steps.
+- **What counts as an embedded `$id`** is what discovery opens a resource for: the search runs discovery itself on
+  each document, so every draft's rules hold (draft 4 `id`, an id beside a draft 4–7 `$ref`, data keywords, unknown
+  keywords, a nested `$schema`, relative ids). A second reader of ids would drift from it.
+- **The search is lazy and linear.** It starts at the first URI steps 1 to 3 do not have, reads each document
+  once per inherited draft, and codegen shares the result between the registries of all its inputs. A build whose
+  `$ref`s all resolve earlier pays nothing.
+- **Copies.** Vendored files often each hold a copy of one shared schema. Copies are the same when their JSON is
+  equal and they are read in the same draft; the spelling of the id and of `$schema` is left out, since `item` and
+  `https://example.com/item` name one URI. Equal JSON in two drafts is not the same schema: draft 7 ignores what is
+  beside a `$ref`, 2020-12 does not. Copies that differ are `DifferingCopies`, naming both documents, but only when a
+  `$ref` needs the URI: a file nobody asks about must not fail a build. A `$ref` inside a copy to its own URI stays in
+  that copy. Rejected: the first document given wins, which makes the meaning of a schema depend on argument order.
 
 - **Offline by default.** The default `OfflineRetriever` retrieves nothing, so an unknown external URI is a
   typed error. `FileRetriever` and `HttpRetriever` exist but are used only when a caller passes one.
@@ -1128,6 +1151,8 @@ Cargo feature `async`, off by default: `RegistryBuilder::async_retriever` and `b
   as that same `RetrieveError`, so the final round *is* `build` with a retriever that returns what the
   asynchronous one did: errors, dialects (a custom `$schema` metaschema is fetched like any document) and
   resolution cannot differ.
+- **Each round searches the given documents again** for embedded `$id`s when it needs them, since a round is a
+  build of its own. Reusing the search would save CPU next to network latency.
 - **Rejected: a builder that suspends mid-walk** at each missing document. It would make every discovery step
   resumable for one path. Rounds cost one rebuild per level of the reference chain between remote documents:
   CPU next to the network latency they wait on, and the synchronous `build` stays untouched.
@@ -1146,8 +1171,9 @@ RFC 3986 against the referrer's base URI (the input's retrieval URI, or its `$id
 
 - **Inputs see each other offline.** Each input is given to every other input's registry as a parsed document,
   reachable by retrieval URI and by root `$id`: two SchemaStore files that refer to each other by absolute
-  `https://` `$id` resolve with no retrieval when both are inputs.
-- **Other documents** go to the input's `Retrieve`r, behind a cache shared by all of a generation's
+  `https://` `$id` resolve with no retrieval when both are inputs. An `$id` embedded anywhere in an input is
+  reached too, by the validator's own lookup ([Loading](#loading)), so codegen and validation cannot disagree.
+- **Other documents** go, last of all, to the input's `Retrieve`r, behind a cache shared by all of a generation's
   registries, so each URI is retrieved once.
 - **One type per shared schema.** Types from another document go through the same build, naming and dedup
   passes as local ones: a type two inputs use is one item in the shared buffer under dedup; a retrieved
@@ -1227,6 +1253,9 @@ documents the validator uses.
   every keyword in it has an object or boolean value; the entries a `$ref` names are then rewritten as schemas
   and the rest is kept. Any other keyword value (`"type": "object"`), or a `$ref` to the object, makes it a
   schema. The same rule reads each entry, so a schema named `default` keeps its own `enum` values.
+- **Copies of one `$id`.** Two documents may each hold their own schema for one `$id` (see *Copies* in
+  [Loading](#loading)), but one bundle may not. The first keeps the URI; each further one gets `?copy=2`, `?copy=3`,
+  ..., and the references that reach it are rewritten. Refusing would lose a set of documents that validates.
 - **Relative ids.** An embedded `$id` is written relative to the root's base when they share scheme and
   authority, so a bundle of local files names no absolute path and reads the same wherever it moves. Cost: a
   root without `$id` takes its base from wherever the bundle is read, so a reference from an embedded document
@@ -3590,7 +3619,7 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   resource of `-` is refused, since stdin carries the schema or payload.
 - **Base URIs:** the schema file is read from the `file:` URI of its canonical path (stdin has the default
   base), so its relative `$ref`s reach the files beside it. Each `-r/--resource` is a registry document
-  reached by its `file:` URI and root `$id` without retrieval, which is how a schema whose `$ref`s name
+  reached by its `file:` URI, root `$id` and embedded `$id`s without retrieval, which is how a schema whose `$ref`s name
   `https://` documents validates offline. Other documents go through the retriever (see
   [Cross-document `$ref`](#cross-document-ref)).
 - **Without `-s`, each payload's `$schema` names its schema**: the CLI compiles a root
@@ -4425,7 +4454,8 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
   Members are removed, never renumbered (an array element off the path becomes `{}`), so every JSON Pointer, and every
   error location, is unchanged. A type that needs one field of a large schema embeds that field's schema, not the
   document. When a `$ref` leads into an `enum`, a `const` or an inserted `default`, all documents stay whole: the
-  value cannot be cut, and the registry resolves every reference in it.
+  value cannot be cut, and the registry resolves every reference in it. They stay whole too when two of them declare
+  one `$id`: which copy a `$ref` reaches depends on the document around it.
 - **Pruning keeps validation, by construction.** Each entry compiles once, from the documents as read; that compile
   reports the positions its nodes came from and how it read each (its dialect, and whether a `$ref` hid the rest),
   and the pruner keeps what a node there can read and nothing it cannot. One rule decides what validation reads, so
@@ -6968,7 +6998,8 @@ anything they do.
   to `exclude` for a schema we must refuse.
 - **Settings.** `settings` names files generated with an opt-in leniency on (`lenient_refs`,
   `lenient_booleans`), because the competitor reads their non-standard spelling. Every other file gets the
-  defaults, so the run still measures strict reading.
+  defaults, so the run still measures strict reading. `inputs` names files of the same directory given to codegen
+  beside a file, for a `$ref` to an `$id` embedded in one of them.
 - **Loaded together.** Competitors' tests load a directory's schemas at once, so a `$ref` to another
   file's root `$id` is served from that file (the nearest one, when several directories declare it). Otherwise each file resolves on its own, through a
   `FileRetriever` rooted at its clone.
