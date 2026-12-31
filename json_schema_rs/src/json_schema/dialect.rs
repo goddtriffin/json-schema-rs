@@ -1325,6 +1325,37 @@ mod tests {
     }
 
     #[test]
+    fn keyword_lookup_finds_every_keyword_of_every_draft() {
+        let dialects: Vec<Dialect> = [
+            SpecVersion::Draft03,
+            SpecVersion::Draft04,
+            SpecVersion::Draft06,
+            SpecVersion::Draft07,
+            SpecVersion::Draft201909,
+            SpecVersion::Draft202012,
+        ]
+        .map(Dialect::for_spec_version)
+        .into();
+        let expected: Vec<Option<&Keyword>> = dialects
+            .iter()
+            .flat_map(|dialect| dialect.keywords().iter().map(Some))
+            .collect();
+        let actual: Vec<Option<&Keyword>> = dialects
+            .iter()
+            .flat_map(|dialect| dialect.keywords().iter().map(|k| dialect.keyword(k.name)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keyword_lookup_misses_names_that_no_keyword_starts_like() {
+        let expected: [Option<&Keyword>; 5] = [None; 5];
+        let actual: [Option<&Keyword>; 5] =
+            ["", "\0", "zzz", "{", "\u{ff}type"].map(|name| Dialect::default().keyword(name));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn keyword_lookup_misses_unknown_keyword() {
         let expected: Option<&Keyword> = None;
         let actual: Option<&Keyword> = Dialect::default().keyword("notAKeyword");

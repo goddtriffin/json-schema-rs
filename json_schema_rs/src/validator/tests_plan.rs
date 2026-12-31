@@ -520,3 +520,32 @@ fn large_instances_give_the_evaluators_answers() {
         }
     }
 }
+
+/// One schema keeps its table and the other has too many pairs of a name and a pattern for one.
+#[test]
+fn many_names_under_many_patterns_give_the_evaluators_answers() {
+    for names in [30, 60] {
+        let properties: Map<String, Value> = (0..names)
+            .map(|n| (format!("n{n}"), json!({"type": "integer"})))
+            .collect();
+        let patterns: Map<String, Value> = (0..30)
+            .map(|n| (format!("{n}$"), json!({"minimum": n})))
+            .collect();
+        let schema: Value = json!({
+            "properties": properties, "patternProperties": patterns,
+            "additionalProperties": false, "required": ["n1"]
+        });
+        let mut with: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+        let mut without: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+        without.plan = None;
+        let valid: Map<String, Value> = (0..30).map(|n| (format!("n{n}"), json!(n))).collect();
+        for instance in [
+            Value::from(valid),
+            json!({"n1": "one", "n2": 1, "n12": 3, "n": 0, "x5": 4}),
+        ] {
+            let expected: Answers = answers(&mut without, &instance);
+            let actual: Answers = answers(&mut with, &instance);
+            assert_eq!(expected, actual, "{schema}\non {instance}");
+        }
+    }
+}
