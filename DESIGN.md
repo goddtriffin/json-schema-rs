@@ -3086,17 +3086,23 @@ A schema is compiled once and validates any number of instances. Usage is in
   evaluator runs them only to describe a failure. Measured on the nine benchmark fixtures of
   [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
   documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
-  small document that fails at once can take a quarter more instructions: starting the walk and the look at the
-  nesting are fixed costs.
+  small document that fails at once can take a quarter more instructions to start the walk.
+- **The look at the nesting** comes first in a recursive schema, and reads every value that can lead to a loop. After
+  256 values it goes on only if the evaluator would not refuse the outermost value at once for its kind, its length or
+  a missing name; asking that first would cost small instances more than the look. An instance that fails further in
+  is read to the end: for it, a verdict that the evaluator alone would reach at the first error costs time in
+  proportion to the instance, up to a third of what a valid one of its size takes.
 - **At the error limit** the errors found so far may not be the first ones where the walk took an object's errors out
   of the evaluator's order: one with patterns, or with rules for unlisted members. Only then does the evaluator
   start again without the plan. Repeating after every reached limit doubled the time of such an instance.
-- **What it costs:** building the plan is part of compiling a schema, and the compiled schema takes 1.14 to 1.30
-  times the memory. Keywords are looked up by their first letter, which saves more than the plan takes. Most of a
-  naive plan would be second copies, so it shares: the names of `properties` and their index are the evaluator's, and
-  the strings of an `enum` stay in its interned list. The rest sits in flat lists addressed by 32-bit positions, and
-  what few objects have (patterns, `propertyNames`, `dependent*`) in a list of its own. Sharing and packing cost a
-  small document up to a tenth of its `validate` time, against a plan with its own copy of everything.
+- **What it costs:** building the plan is part of compiling a schema, and the compiled schema takes 1.14 to 1.30 times
+  the memory. Keywords are looked up by their first letter, which saves more than the plan takes. Most of a naive plan
+  would be second copies, so it shares: the names of `properties` and their index are the evaluator's, and the strings
+  of an `enum` stay in its interned list. A union of strings makes one list of its branches', up to 64 strings and 1
+  KB from each: a branch can be a reference to strings that thousands of unions share. The rest sits in flat lists
+  addressed by 32-bit positions, and what few objects have (patterns, `propertyNames`, `dependent*`) in a list of its
+  own. Sharing and packing cost a small document up to a tenth of its `validate` time, against a plan with its own
+  copy of everything.
 - **The evaluator alone decides** where the plan could not give the same answer or error location: a node that
   reaches a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its
   members and items have plans); a node with more than 1024 pairs of a listed name and a pattern, whose table would take
@@ -3114,7 +3120,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   [Remembered verdicts](#remembered-verdicts)). A value reached through a spliced reference counts as the two nodes
   the evaluator would enter, so that remembering starts at the same point.
 - **Kept equal by a test:** `tests_plan.rs` compares random schemas of every draft, with and without the plan:
-  verdicts, whole error lists, limits, output formats, and the choices that generated types read.
+  verdicts, whole error lists, limits, output formats, `validate_mut`, and the choices that generated types read. Each
+  instance is also compared with its members shuffled, since `serde_json`'s sorted maps hide an error order that
+  follows the names instead of the members.
 - Rejected:
   - Running the plan first and, for an invalid instance, the evaluator from the beginning: small invalid
     documents pay for two whole walks, up to a third more time than the evaluator alone.
