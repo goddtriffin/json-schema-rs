@@ -1022,8 +1022,9 @@ impl Builder<'_> {
             Keyword::Format(format) if draft.text.format.is_none() => {
                 draft.text.format = Some(*format);
             }
-            Keyword::Pattern(_) | Keyword::Format(_) => draft.add(OWN, STRING, by_evaluator),
-            Keyword::Content(_) => draft.add(OWN, STRING, by_evaluator),
+            Keyword::Pattern(_) | Keyword::Format(_) | Keyword::Content(_) => {
+                draft.add(OWN, STRING, by_evaluator);
+            }
             Keyword::UserFormat(format) => {
                 if let FormatCheck::String(_) = self.schema.user_format(*format).check {
                     draft.add(OWN, STRING, by_evaluator);
@@ -1470,7 +1471,9 @@ impl Builder<'_> {
             let applied: Vec<Kinds> = nodes.iter().map(|node| self.kinds(*node)).collect();
             let kinds: Kinds = std::array::from_fn(|kind| {
                 let mut every: Every = Every::new();
-                applied.iter().for_each(|kinds| every.add(kinds[kind]));
+                for kinds in &applied {
+                    every.add(kinds[kind]);
+                }
                 self.all(&every)
             });
             let check: Check = self.check(kinds);
