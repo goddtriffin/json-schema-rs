@@ -29,9 +29,9 @@ use super::compiled::{
     PropertiesId, RegexId, Union,
 };
 use super::error::ValidationError;
-#[cfg(test)]
-use super::eval::NODES;
 use super::eval::{At, Collect, Context, Location, SHORT, Verdict, Via, first_duplicate, size};
+#[cfg(test)]
+use super::eval::{LOOKS, NODES};
 use super::format::Format;
 use super::instance::{Instance, InstanceObject, InstanceRef};
 use super::name_index::{Names, PropertyTable};
@@ -62,6 +62,10 @@ const UNBOUNDED: u32 = u32::MAX;
 /// memory would grow with the number of unions times the length of what they share.
 const MOST_COPIED: usize = 64;
 const MOST_COPIED_BYTES: usize = 1024;
+
+/// How many values the look at an instance's nesting reads before it asks whether the evaluator
+/// refuses the instance at once. A smaller instance is read sooner than that is answered.
+const QUICK_LOOK: usize = 256;
 
 /// How many members of an object can wait until its required names are found (see
 /// [`Plan::has_required`]).
@@ -755,21 +759,87 @@ impl Plan {
     /// Whether no evaluation of `instance` against `node` can reach the depth limit, so that the
     /// plan, which keeps no depth, gives the evaluator's verdicts. Only a value for a node that
     /// leads to a cyclic one adds more than the schema's own depth.
+    ///
+    /// `first`: whether the evaluation ends at its first error.
     #[inline]
     pub(super) fn fits<I: Instance>(
         &self,
         schema: &CompiledSchema,
         node: NodeId,
         instance: &I,
+        first: bool,
     ) -> bool {
-        // One segment is for the outermost value, and one for a name.
+        // One segment is for the innermost scalar or a name. The other is only caution: no test
+        // finds an instance that needs it.
         let segments: usize = schema.max_depth / self.segment;
-        segments >= 2
-            && (!self.recursive || self.nests_within(schema, node, instance, segments - 2))
+        if segments < 2 {
+            return false;
+        }
+        if !self.recursive {
+            return true;
+        }
+        let most: usize = segments - 2;
+        let mut left: usize = QUICK_LOOK;
+        self.nests_within(schema, node, instance, most, &mut left)
+            || left == 0
+                && !self.refuses_at_once(schema, node, instance, first)
+                && self.nests_within(schema, node, instance, most, &mut { usize::MAX })
+    }
+
+    /// Whether the evaluator refuses `instance` at `node` for its kind or, when it stops at its
+    /// `first` error, for its length or a name it lacks.
+    #[cold]
+    #[inline(never)]
+    fn refuses_at_once<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        node: NodeId,
+        instance: &I,
+        first: bool,
+    ) -> bool {
+        let check: &Check = &self.checks[node.index()];
+        let kind: usize = kind_of(instance);
+        let op: Op = match check.op {
+            op if kind == usize::from(check.kind) => op,
+            Op::All(split) if check.kind == SPLIT => self.splits[split as usize][kind],
+            _ if check.kind == UNPLANNED => Op::Node(node),
+            _ => return check.others >> kind & 1 == 0,
+        };
+        let refuses = |op: &Op| match (*op, instance.view()) {
+            (Op::Never, _) => true,
+            (Op::Node(node), _) => schema.node(node).keywords.iter().any(|keyword| {
+                let settles: bool = match keyword {
+                    Keyword::Type { .. } => true,
+                    Keyword::Required(_)
+                    | Keyword::MinProperties(_)
+                    | Keyword::MaxProperties(_)
+                    | Keyword::MinItems(_)
+                    | Keyword::MaxItems(_) => first,
+                    _ => false,
+                };
+                settles && !schema.holds(keyword, instance)
+            }),
+            (Op::Object(object), InstanceRef::Object(members)) if first => {
+                let object: &Object = &self.objects[object as usize];
+                let names: &Names = self.names(schema, object);
+                !within(object.min, object.max, members.len())
+                    || object.required != 0 && !self.has_required::<I>((object, names), members)
+            }
+            (Op::Array(array), InstanceRef::Array(items)) if first => {
+                let array: &Array = &self.arrays[array as usize];
+                !within(array.min, array.max, items.len())
+            }
+            _ => false,
+        };
+        match op {
+            Op::All(list) => self.list(list).iter().any(refuses),
+            op => refuses(&op),
+        }
     }
 
     /// Whether the values in `instance` for nodes that lead to a cyclic one nest at most `most`
-    /// arrays and objects. Looks past the others among the members of `instance` alone.
+    /// arrays and objects. Looks past the others among the members of `instance` alone. Ends with
+    /// `false` and nothing `left` at a container of more values than are `left` to read.
     #[inline(never)]
     fn nests_within<I: Instance>(
         &self,
@@ -777,15 +847,16 @@ impl Plan {
         node: NodeId,
         instance: &I,
         most: usize,
+        left: &mut usize,
     ) -> bool {
         let InstanceRef::Object(members) = instance.view() else {
-            return nests_within(instance, most);
+            return nests_within(instance, most, left);
         };
         let Some(object) = self
             .own_object(schema.node(node))
             .filter(|object| object.deep != Deep::Beside)
         else {
-            return nests_within(instance, most);
+            return nests_within(instance, most, left);
         };
         let names: &Names = self.names(schema, object);
         let listed: &[Member] = self.listed(object, names);
@@ -797,11 +868,12 @@ impl Plan {
                 })
         };
         most > 0
+            && take(left, members.len())
             && members.iter().all(|(name, value)| {
                 is_scalar(value)
                     || most > 1 && is_flat(value)
                     || !is_deep(name)
-                    || nests_within(value, most - 1)
+                    || nests_within(value, most - 1, left)
             })
     }
 }
@@ -827,20 +899,32 @@ fn is_flat<I: Instance>(value: &I) -> bool {
     }
 }
 
-/// Whether `instance` nests at most `most` arrays and objects.
-fn nests_within<I: Instance>(instance: &I, most: usize) -> bool {
+/// Takes `count` values from those `left` to read, or all of them when they are too few.
+#[inline]
+fn take(left: &mut usize, count: usize) -> bool {
+    let rest: Option<usize> = left.checked_sub(count);
+    *left = rest.unwrap_or(0);
+    #[cfg(test)]
+    LOOKS.with(|looks| looks.set(looks.get() + rest.map_or(0, |_| count)));
+    rest.is_some()
+}
+
+/// Whether `instance` nests at most `most` arrays and objects (see [`Plan::nests_within`]).
+fn nests_within<I: Instance>(instance: &I, most: usize, left: &mut usize) -> bool {
     match instance.view() {
         InstanceRef::Array(items) => {
             most > 0
+                && take(left, items.len())
                 && items
                     .iter()
-                    .all(|item| is_scalar(item) || nests_within(item, most - 1))
+                    .all(|item| is_scalar(item) || nests_within(item, most - 1, left))
         }
         InstanceRef::Object(object) => {
             most > 0
+                && take(left, object.len())
                 && object
                     .iter()
-                    .all(|(_, value)| is_scalar(value) || nests_within(value, most - 1))
+                    .all(|(_, value)| is_scalar(value) || nests_within(value, most - 1, left))
         }
         _ => true,
     }

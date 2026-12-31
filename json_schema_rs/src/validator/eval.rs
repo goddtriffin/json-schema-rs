@@ -55,6 +55,9 @@ thread_local! {
     /// How many nodes were evaluated in full on this thread, so tests can tell that the work
     /// grows with the instance and not with the ways through a recursive schema.
     pub(crate) static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many values the look at an instance's nesting read on this thread (see
+    /// [`Plan::fits`](super::plan::Plan::fits)), so tests can tell when it is cut short.
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How deeply schemas may nest during one evaluation (each subschema entered, in place or at a
@@ -1019,7 +1022,7 @@ impl CompiledSchema {
     /// `self.validate(instance).is_ok()`.
     #[must_use]
     pub fn is_valid<I: Instance>(&self, instance: &I) -> bool {
-        let mut cx: Context = self.context_for(&[self.root], instance);
+        let mut cx: Context = self.context_for::<Verdict, _>(&[self.root], instance);
         self.eval::<Verdict, _>(self.root, instance, &Location::ROOT, &mut cx, None)
             && cx.guard.is_none()
     }
@@ -1028,7 +1031,7 @@ impl CompiledSchema {
     /// [`CompiledSchema::with_entries`]): [`CompiledSchema::is_valid`] at each, stopping at the
     /// first that fails.
     pub(crate) fn is_valid_at<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
-        let mut cx: Context = self.context_for(nodes, instance);
+        let mut cx: Context = self.context_for::<Verdict, _>(nodes, instance);
         nodes.iter().all(|id| {
             self.eval::<Verdict, _>(*id, instance, &Location::ROOT, &mut cx, None)
                 && cx.guard.is_none()
@@ -1171,7 +1174,7 @@ impl CompiledSchema {
         }
         // `validate_unlimited`'s body, written out: calling it measured up to 10% slower on
         // valid instances (`make benchmark`).
-        let mut cx: Context = self.context_for(&[self.root], instance);
+        let mut cx: Context = self.context_for::<Collect, _>(&[self.root], instance);
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
         if cx.guard.is_some() {
@@ -1189,7 +1192,7 @@ impl CompiledSchema {
     ///
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     pub(crate) fn validate_unlimited<I: Instance>(&self, instance: &I) -> ValidationResult {
-        let mut cx: Context = self.context_for(&[self.root], instance);
+        let mut cx: Context = self.context_for::<Collect, _>(&[self.root], instance);
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
         self.collected(&[self.root], instance, valid, cx)
@@ -1199,7 +1202,7 @@ impl CompiledSchema {
     fn validate_limited<I: Instance>(&self, instance: &I, limit: usize) -> ValidationResult {
         let mut cx: Context = Context {
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            ..self.context_for(&[self.root], instance)
+            ..self.context_for::<Limited, _>(&[self.root], instance)
         };
         let mut valid: bool =
             self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
@@ -1267,7 +1270,7 @@ impl CompiledSchema {
     ) -> (ValidationResult, UnionChoices) {
         // Only a plan made for it records the choices.
         let mut cx: Context = if self.plan.as_ref().is_some_and(|plan| plan.chooses) {
-            self.context_for(nodes, instance)
+            self.context_for::<Collect, _>(nodes, instance)
         } else {
             self.context()
         };
@@ -1337,21 +1340,23 @@ impl CompiledSchema {
 
     /// [`CompiledSchema::context`] for `instance`, asking the plan where it may be.
     #[inline]
-    fn context_for<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> Context {
+    fn context_for<M: Mode, I: Instance>(&self, nodes: &[NodeId], instance: &I) -> Context {
         Context {
-            asks: self.asks(nodes, instance),
+            asks: self.asks::<M, _>(nodes, instance),
             ..self.context()
         }
     }
 
     /// Whether the validation of `instance` against `nodes` asks the [`plan`](super::plan).
     #[inline]
-    fn asks<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
+    fn asks<M: Mode, I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
         <I::Object as InstanceObject<I>>::UNIQUE_NAMES
-            && self
-                .plan
-                .as_ref()
-                .is_some_and(|plan| nodes.iter().all(|node| plan.fits(self, *node, instance)))
+            && self.plan.as_ref().is_some_and(|plan| {
+                let first: bool = !M::ALL || M::LIMITED;
+                nodes
+                    .iter()
+                    .all(|node| plan.fits(self, *node, instance, first))
+            })
     }
 
     /// Validates `instance` against every node of `nodes` (entry points from
@@ -1371,7 +1376,7 @@ impl CompiledSchema {
         {
             return Ok(());
         }
-        cx.asks = self.asks(nodes, instance);
+        cx.asks = self.asks::<Collect, _>(nodes, instance);
         let mut valid: bool = true;
         for id in nodes {
             valid &= self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
