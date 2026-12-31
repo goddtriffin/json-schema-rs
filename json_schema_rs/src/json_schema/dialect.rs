@@ -464,21 +464,69 @@ fn derive_keywords(base: &[Keyword], removed: &[&'static str], added: &[Keyword]
     by_name.into_values().collect()
 }
 
-static DRAFT4_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(DRAFT4_KEYWORDS, &[], &[]));
-static DRAFT3_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, DRAFT3_REMOVED, DRAFT3_ADDED));
+/// A draft's keywords, sorted by name.
+struct Table {
+    keywords: Vec<Keyword>,
+    /// Where the names that start with each byte up to `z` begin, by that byte, then the end.
+    /// Reading a schema looks up every key in it, and only a few names share a first letter.
+    starts: [u8; FIRST_BYTES + 1],
+}
+
+/// No keyword starts with a byte past `z`.
+const FIRST_BYTES: usize = b'z' as usize + 1;
+
+impl Table {
+    fn new(keywords: Vec<Keyword>) -> Table {
+        let starts: [u8; FIRST_BYTES + 1] = std::array::from_fn(|first| {
+            let before = |keyword: &Keyword| usize::from(keyword.name.as_bytes()[0]) < first;
+            u8::try_from(keywords.partition_point(before)).expect("a draft has few keywords")
+        });
+        Table { keywords, starts }
+    }
+
+    fn find(&self, name: &str) -> Option<&Keyword> {
+        let first: usize = usize::from(*name.as_bytes().first()?);
+        let start: usize = usize::from(self.starts[first.min(FIRST_BYTES)]);
+        let end: usize = usize::from(*self.starts.get(first + 1)?);
+        self.keywords[start..end].iter().find(|k| k.name == name)
+    }
+}
+
+static DRAFT4_TABLE: LazyLock<Table> =
+    LazyLock::new(|| Table::new(derive_keywords(DRAFT4_KEYWORDS, &[], &[])));
+static DRAFT3_TABLE: LazyLock<Table> = LazyLock::new(|| {
+    Table::new(derive_keywords(
+        &DRAFT4_TABLE.keywords,
+        DRAFT3_REMOVED,
+        DRAFT3_ADDED,
+    ))
+});
 /// Draft 3 with [`Dialect::lenient_draft3_keywords`]: draft 4's other keywords stay.
-static LENIENT_DRAFT3_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, &[], DRAFT3_ADDED));
-static DRAFT6_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, DRAFT6_REMOVED, DRAFT6_ADDED));
-static DRAFT7_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(&DRAFT6_TABLE, &[], DRAFT7_ADDED));
-static DRAFT201909_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(&DRAFT7_TABLE, &[], DRAFT201909_ADDED));
-static DRAFT202012_TABLE: LazyLock<Vec<Keyword>> =
-    LazyLock::new(|| derive_keywords(&DRAFT201909_TABLE, DRAFT202012_REMOVED, DRAFT202012_ADDED));
+static LENIENT_DRAFT3_TABLE: LazyLock<Table> =
+    LazyLock::new(|| Table::new(derive_keywords(&DRAFT4_TABLE.keywords, &[], DRAFT3_ADDED)));
+static DRAFT6_TABLE: LazyLock<Table> = LazyLock::new(|| {
+    Table::new(derive_keywords(
+        &DRAFT4_TABLE.keywords,
+        DRAFT6_REMOVED,
+        DRAFT6_ADDED,
+    ))
+});
+static DRAFT7_TABLE: LazyLock<Table> =
+    LazyLock::new(|| Table::new(derive_keywords(&DRAFT6_TABLE.keywords, &[], DRAFT7_ADDED)));
+static DRAFT201909_TABLE: LazyLock<Table> = LazyLock::new(|| {
+    Table::new(derive_keywords(
+        &DRAFT7_TABLE.keywords,
+        &[],
+        DRAFT201909_ADDED,
+    ))
+});
+static DRAFT202012_TABLE: LazyLock<Table> = LazyLock::new(|| {
+    Table::new(derive_keywords(
+        &DRAFT201909_TABLE.keywords,
+        DRAFT202012_REMOVED,
+        DRAFT202012_ADDED,
+    ))
+});
 /// The name of every keyword some draft defines, sorted: one lookup for
 /// [`Dialect::is_standard_keyword`].
 static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
@@ -490,7 +538,7 @@ static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         &DRAFT202012_TABLE,
     ]
     .into_iter()
-    .flat_map(|table| table.iter().map(|keyword| keyword.name))
+    .flat_map(|table| table.keywords.iter().map(|keyword| keyword.name))
     .collect();
     names.into_iter().collect()
 });
@@ -634,7 +682,11 @@ impl Dialect {
     /// Every keyword this dialect's metaschema defines, sorted by name.
     #[must_use]
     pub fn keywords(&self) -> &'static [Keyword] {
-        let table: &'static LazyLock<Vec<Keyword>> = match Draft::of(self.spec_version) {
+        &self.table().keywords
+    }
+
+    fn table(&self) -> &'static Table {
+        match Draft::of(self.spec_version) {
             Draft::Draft3 if self.lenient_draft3_keywords => &LENIENT_DRAFT3_TABLE,
             Draft::Draft3 => &DRAFT3_TABLE,
             Draft::Draft4 => &DRAFT4_TABLE,
@@ -642,8 +694,7 @@ impl Dialect {
             Draft::Draft7 => &DRAFT7_TABLE,
             Draft::Draft201909 => &DRAFT201909_TABLE,
             Draft::Draft202012 => &DRAFT202012_TABLE,
-        };
-        table.as_slice()
+        }
     }
 
     /// Whether some draft from 4 to 2020-12 defines the keyword `name` (draft 3's own `extends`,
@@ -663,11 +714,7 @@ impl Dialect {
     /// The keyword named `name`, when this dialect defines it.
     #[must_use]
     pub fn keyword(&self, name: &str) -> Option<&'static Keyword> {
-        let keywords: &'static [Keyword] = self.keywords();
-        keywords
-            .binary_search_by(|k| k.name.cmp(name))
-            .ok()
-            .map(|i| &keywords[i])
+        self.table().find(name)
     }
 
     /// The vocabularies the draft's metaschema declares (empty before 2019-09).

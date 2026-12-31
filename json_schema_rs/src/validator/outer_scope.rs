@@ -11,7 +11,7 @@
 //! matters (2020-12 core §8.2.3.2), so one that declares nothing new is left out.
 
 use super::compiled::{CompiledSchema, Keyword, NodeId, PropertiesId};
-use super::recursion::{leading_to, static_targets};
+use super::recursion::{Targets, leading_to, static_targets};
 use crate::json_schema::Scope;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +31,7 @@ pub(super) struct OuterScopes {
 
 impl OuterScopes {
     pub(super) fn new(schema: &CompiledSchema, types: &[Box<[NodeId]>]) -> OuterScopes {
-        let targets: Vec<Vec<(usize, bool)>> = static_targets(schema);
+        let targets: Targets = static_targets(schema);
         let redirectable: Vec<bool> = leading_to_dynamic_references(schema, &targets);
         let mut walk: Walk<'_> = Walk {
             schema,
@@ -63,7 +63,7 @@ impl OuterScopes {
                     found[node] = None;
                 }
             }
-            stack.extend(targets[node].iter().map(|(target, _)| (*target, inside)));
+            stack.extend(targets.of(node).iter().map(|(target, _)| (*target, inside)));
         }
         let mut scopes: HashMap<NodeId, Option<Vec<Box<[Scope]>>>> = HashMap::new();
         for entry in types.iter().flatten() {
@@ -285,10 +285,7 @@ impl Possible<'_> {
 
 /// Per node, whether it holds a dynamic reference or leads to one through `targets`: what an outer
 /// scope can change. What a dynamic reference leads to needs no look, as the reference counts.
-fn leading_to_dynamic_references(
-    schema: &CompiledSchema,
-    targets: &[Vec<(usize, bool)>],
-) -> Vec<bool> {
+fn leading_to_dynamic_references(schema: &CompiledSchema, targets: &Targets) -> Vec<bool> {
     let dynamic = |keyword: &Keyword| {
         matches!(
             keyword,

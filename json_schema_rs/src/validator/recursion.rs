@@ -568,44 +568,64 @@ fn shape(graph: &Graph, component: Option<&[usize]>) -> Option<Shape> {
 
 /// Per node, the subschemas it applies by itself, each with whether that is to members or items:
 /// `propertyNames` included, and no target of a dynamic reference.
-pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<(usize, bool)>> {
+#[derive(Default)]
+pub(super) struct Targets {
+    /// Those of every node end to end: `i`'s are `all[starts[i]..starts[i + 1]]`.
+    all: Vec<(usize, bool)>,
+    starts: Vec<usize>,
+}
+
+impl Targets {
+    pub(super) fn of(&self, node: usize) -> &[(usize, bool)] {
+        &self.all[self.starts[node]..self.starts[node + 1]]
+    }
+}
+
+pub(super) fn static_targets(schema: &CompiledSchema) -> Targets {
+    let count: usize = schema.nodes.len();
     let mut edges: Vec<Edge> = Vec::new();
-    schema
-        .nodes
-        .iter()
-        .map(|node: &Node| {
-            push_edges(schema, node, None, &mut edges);
-            let names = node
-                .keywords
-                .iter()
-                .filter_map(|keyword: &Keyword| match keyword {
-                    Keyword::PropertyNames(names) => Some((names.index(), false)),
-                    _ => None,
-                });
-            edges
-                .drain(..)
-                .map(|edge: Edge| (edge.target, edge.child))
-                .chain(names)
-                .collect()
-        })
-        .collect()
+    let mut all: Vec<(usize, bool)> = Vec::with_capacity(count);
+    let mut starts: Vec<usize> = Vec::with_capacity(count + 1);
+    for node in &schema.nodes {
+        starts.push(all.len());
+        push_edges(schema, node, None, &mut edges);
+        all.extend(edges.drain(..).map(|edge: Edge| (edge.target, edge.child)));
+        all.extend(node.keywords.iter().filter_map(|keyword| match keyword {
+            Keyword::PropertyNames(names) => Some((names.index(), false)),
+            _ => None,
+        }));
+    }
+    starts.push(all.len());
+    Targets { all, starts }
 }
 
 /// The nodes from which one of the `found` can be reached through
 /// `targets` (see [`static_targets`]), those included.
-pub(super) fn leading_to(targets: &[Vec<(usize, bool)>], mut found: Vec<bool>) -> Vec<bool> {
+pub(super) fn leading_to(targets: &Targets, mut found: Vec<bool>) -> Vec<bool> {
     let mut open: Vec<usize> = (0..found.len()).filter(|node| found[*node]).collect();
     if open.is_empty() {
         return found;
     }
-    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
-    for (node, targets) in targets.iter().enumerate() {
-        for (target, _) in targets {
-            parents[*target].push(node);
+    // The nodes that apply each one, end to end: `i`'s are `parents[starts[i]..starts[i + 1]]`
+    // once each start has moved back over them.
+    let mut starts: Vec<usize> = vec![0; found.len() + 1];
+    for (target, _) in &targets.all {
+        starts[*target] += 1;
+    }
+    let mut end: usize = 0;
+    for start in &mut starts {
+        end += *start;
+        *start = end;
+    }
+    let mut parents: Vec<usize> = vec![0; targets.all.len()];
+    for node in 0..found.len() {
+        for (target, _) in targets.of(node) {
+            starts[*target] -= 1;
+            parents[starts[*target]] = node;
         }
     }
     while let Some(node) = open.pop() {
-        for parent in &parents[node] {
+        for parent in &parents[starts[node]..starts[node + 1]] {
             if !std::mem::replace(&mut found[*parent], true) {
                 open.push(*parent);
             }

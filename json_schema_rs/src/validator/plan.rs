@@ -33,7 +33,7 @@ use super::eval::{At, Collect, Context, Location, SHORT, Verdict, Via, first_dup
 use super::format::Format;
 use super::instance::{Instance, InstanceObject, InstanceRef};
 use super::name_index::{Names, PropertyTable};
-use super::recursion::{self, Shape};
+use super::recursion::{self, Shape, Targets};
 use crate::json_schema::{IntegerSemantics, JsonType};
 use crate::number;
 use serde_json::Value;
@@ -416,7 +416,7 @@ struct Builder<'a> {
     /// The nodes that may lead to a cyclic one, if there is any.
     deep: Vec<bool>,
     /// What [`recursion::static_targets`] gives, if there is a node in `deep`.
-    targets: Vec<Vec<(usize, bool)>>,
+    targets: Targets,
     /// The members that several nodes apply to, by their positions in [`Plan::members`].
     shared: Vec<(usize, Vec<NodeId>)>,
     /// The position in [`Plan::rare`], the node and the keyword of each `propertyNames`.
@@ -440,34 +440,37 @@ impl Every {
         }
     }
 
-    fn never(&self) -> bool {
-        self.first == Op::Never
-    }
-
     fn add(&mut self, op: Op) {
-        if op == Op::Any || op == self.first || self.never() {
-        } else if op == Op::Never {
-            self.first = Op::Never;
-            self.more.clear();
-        } else if self.first == Op::Any {
-            self.first = op;
-        } else if !self
-            .more
-            .iter()
-            .take(MOST_COMPARED)
-            .any(|other| *other == op)
+        if let Some(op) = joined(&mut self.first, op)
+            && !self
+                .more
+                .iter()
+                .take(MOST_COMPARED)
+                .any(|other| *other == op)
         {
             self.more.push(op);
         }
     }
+}
 
-    fn append(&mut self, other: Every) {
-        self.add(other.first);
-        for op in other.more {
-            self.add(op);
+/// Makes `first` pass only when `op` does too, where one operation says so; gives `op` back
+/// where it takes both.
+#[inline]
+fn joined(first: &mut Op, op: Op) -> Option<Op> {
+    match (&*first, op) {
+        (Op::Never, _) | (_, Op::Any) => None,
+        (Op::Any, _) | (_, Op::Never) => {
+            *first = op;
+            None
         }
+        (first, op) => (*first != op).then_some(op),
     }
 }
+
+/// Where in a [`Draft`] an operation belongs: those of the node's own keywords come before those
+/// of the nodes it applies in place.
+const OWN: usize = 0;
+const APPLIED: usize = 1;
 
 /// What the keywords of a node ask of each kind of value, while they are read.
 #[expect(
@@ -475,8 +478,11 @@ impl Every {
     reason = "independent facts, each found by another keyword"
 )]
 struct Draft<'a> {
-    own: [Every; KINDS],
-    applied: [Every; KINDS],
+    /// The first operation for each kind of value, of [`OWN`] and of [`APPLIED`]: for most nodes
+    /// the only one.
+    first: [Kinds; 2],
+    /// Every other one, by its place and kind.
+    others: Vec<(usize, usize, Op)>,
     text: Text,
     integer: Option<IntegerSemantics>,
     /// The bounds that fit an `i64`, and whether every numeric keyword is one of them.
@@ -506,8 +512,8 @@ struct Draft<'a> {
 impl Draft<'_> {
     fn new() -> Self {
         Draft {
-            own: [const { Every::new() }; KINDS],
-            applied: [const { Every::new() }; KINDS],
+            first: [[Op::Any; KINDS]; 2],
+            others: Vec::new(),
             text: Text::none(),
             integer: None,
             range: (i64::MIN, i64::MAX),
@@ -531,10 +537,29 @@ impl Draft<'_> {
         }
     }
 
+    /// Whether the node's own keywords already refuse every value of `kind`.
+    fn never(&self, kind: usize) -> bool {
+        matches!(self.first[OWN][kind], Op::Never)
+    }
+
+    fn add(&mut self, place: usize, kind: usize, op: Op) {
+        if let Some(op) = joined(&mut self.first[place][kind], op) {
+            let other: (usize, usize, Op) = (place, kind, op);
+            if !self.others.iter().take(MOST_COMPARED).any(|o| *o == other) {
+                self.others.push(other);
+            }
+        }
+    }
+
+    /// Adds an operation for every kind of value.
+    fn add_all(&mut self, op: Op) {
+        (0..KINDS).for_each(|kind| self.add(OWN, kind, op));
+    }
+
     /// Adds the operations of a node applied in place.
     fn apply(&mut self, kinds: Kinds) {
-        for (every, op) in self.applied.iter_mut().zip(kinds) {
-            every.add(op);
+        for (kind, op) in kinds.into_iter().enumerate() {
+            self.add(APPLIED, kind, op);
         }
     }
 
@@ -603,10 +628,10 @@ impl Plan {
         let unplanned: Vec<bool> = unplanned(schema);
         // Most schemas need no look at what leads where.
         let looks: bool = recursive || unplanned.contains(&true);
-        let targets: Vec<Vec<(usize, bool)>> = if looks {
+        let targets: Targets = if looks {
             recursion::static_targets(schema)
         } else {
-            Vec::new()
+            Targets::default()
         };
         let unplanned: Vec<bool> = recursion::leading_to(&targets, unplanned);
         if unplanned.iter().all(|unplanned| *unplanned) {
@@ -952,7 +977,7 @@ impl Builder<'_> {
             _ => false,
         };
         match keyword {
-            Keyword::False => draft.own.iter_mut().for_each(|ops| ops.add(Op::Never)),
+            Keyword::False => draft.add_all(Op::Never),
             Keyword::Type {
                 types,
                 integer_semantics,
@@ -970,7 +995,7 @@ impl Builder<'_> {
                     } else if kind == NUMBER && types.contains(JsonType::Integer) {
                         draft.integer = Some(*integer_semantics);
                     } else {
-                        draft.own[kind].add(Op::Never);
+                        draft.add(OWN, kind, Op::Never);
                     }
                 }
             }
@@ -998,11 +1023,11 @@ impl Builder<'_> {
             | Keyword::MultipleOf(_) => (draft.numbers, draft.exact) = (true, false),
             Keyword::MinLength(n) => match length(*n) {
                 Some(n) => draft.text.min = n,
-                None => draft.own[STRING].add(by_evaluator),
+                None => draft.add(OWN, STRING, by_evaluator),
             },
             Keyword::MaxLength(n) => match length(*n) {
                 Some(n) => draft.text.max = n,
-                None => draft.own[STRING].add(by_evaluator),
+                None => draft.add(OWN, STRING, by_evaluator),
             },
             Keyword::Pattern(pattern) if draft.text.pattern.is_none() => {
                 draft.text.pattern = Some(*pattern);
@@ -1010,16 +1035,16 @@ impl Builder<'_> {
             Keyword::Format(format) if draft.text.format.is_none() => {
                 draft.text.format = Some(*format);
             }
-            Keyword::Pattern(_) | Keyword::Format(_) => draft.own[STRING].add(by_evaluator),
-            Keyword::Content(_) => draft.own[STRING].add(by_evaluator),
+            Keyword::Pattern(_) | Keyword::Format(_) => draft.add(OWN, STRING, by_evaluator),
+            Keyword::Content(_) => draft.add(OWN, STRING, by_evaluator),
             Keyword::UserFormat(format) => {
                 if let FormatCheck::String(_) = self.schema.user_format(*format).check {
-                    draft.own[STRING].add(by_evaluator);
+                    draft.add(OWN, STRING, by_evaluator);
                 } else {
-                    draft.own.iter_mut().for_each(|ops| ops.add(by_evaluator));
+                    draft.add_all(by_evaluator);
                 }
             }
-            Keyword::Custom(_) => draft.own.iter_mut().for_each(|ops| ops.add(by_evaluator)),
+            Keyword::Custom(_) => draft.add_all(by_evaluator),
             Keyword::MinItems(n) => {
                 draft.arrays = true;
                 match length(*n) {
@@ -1090,12 +1115,12 @@ impl Builder<'_> {
                     }
                 });
                 for kind in 0..KINDS {
-                    if draft.own[kind].never() {
+                    if draft.never(kind) {
                         continue;
                     }
                     let branches = branches.iter().map(|kinds| kinds[kind]);
                     let tag: Option<(NodeId, u16)> = (tagged == Some(kind)).then_some((id, index));
-                    draft.applied[kind].add(self.union(one, branches, tag));
+                    draft.add(APPLIED, kind, self.union(one, branches, tag));
                 }
             }
             Keyword::Not(node) => {
@@ -1117,7 +1142,7 @@ impl Builder<'_> {
                 };
                 let (then, otherwise): (Kinds, Kinds) = (branch(*then), branch(*otherwise));
                 for kind in 0..KINDS {
-                    if draft.own[kind].never() {
+                    if draft.never(kind) {
                         continue;
                     }
                     let op: Op = match (condition[kind], then[kind], otherwise[kind]) {
@@ -1128,7 +1153,7 @@ impl Builder<'_> {
                             Op::If(self.list(condition, &[then, otherwise]))
                         }
                     };
-                    draft.applied[kind].add(op);
+                    draft.add(APPLIED, kind, op);
                 }
             }
             Keyword::DynamicRef(_)
@@ -1136,7 +1161,7 @@ impl Builder<'_> {
             | Keyword::UnevaluatedProperties(_)
             | Keyword::UnevaluatedItems(_) => {
                 debug_assert!(false, "only the evaluator decides a node with {keyword:?}");
-                draft.own.iter_mut().for_each(|ops| ops.add(Op::Node(id)));
+                draft.add_all(Op::Node(id));
             }
         }
     }
@@ -1144,16 +1169,16 @@ impl Builder<'_> {
     /// Makes the operations of the node `id` from what its keywords ask.
     fn finish(&mut self, id: NodeId, mut draft: Draft<'_>) -> Kinds {
         let text: Text = std::mem::replace(&mut draft.text, Text::none());
-        if !draft.own[STRING].never()
+        if !draft.never(STRING)
             && (text.min > 0
                 || text.max < UNBOUNDED
                 || text.pattern.is_some()
                 || text.format.is_some())
         {
-            draft.own[STRING].add(Op::Text(push(&mut self.plan.texts, text)));
+            draft.add(OWN, STRING, Op::Text(push(&mut self.plan.texts, text)));
         }
         match draft.integer {
-            _ if draft.own[NUMBER].never() => {}
+            _ if draft.never(NUMBER) => {}
             Some(semantics) if draft.numbers && draft.exact => {
                 let range: Range = Range {
                     low: draft.range.0,
@@ -1161,14 +1186,14 @@ impl Builder<'_> {
                     semantics,
                     node: id,
                 };
-                draft.own[NUMBER].add(Op::Range(push(&mut self.plan.ranges, range)));
+                draft.add(OWN, NUMBER, Op::Range(push(&mut self.plan.ranges, range)));
             }
-            _ if draft.numbers => draft.own[NUMBER].add(Op::Leaf(id)),
-            Some(semantics) => draft.own[NUMBER].add(Op::Integer(semantics)),
+            _ if draft.numbers => draft.add(OWN, NUMBER, Op::Leaf(id)),
+            Some(semantics) => draft.add(OWN, NUMBER, Op::Integer(semantics)),
             None => {}
         }
         let remembers: bool = self.cyclic[id.index()];
-        if draft.arrays && !draft.own[ARRAY].never() {
+        if draft.arrays && !draft.never(ARRAY) {
             let more: &[Op] = &draft.more[0];
             let array: Array = Array {
                 node: id,
@@ -1183,16 +1208,30 @@ impl Builder<'_> {
                 remembers,
                 plain: draft.plain && more.is_empty(),
             };
-            draft.own[ARRAY].add(Op::Array(push(&mut self.plan.arrays, array)));
+            draft.add(OWN, ARRAY, Op::Array(push(&mut self.plan.arrays, array)));
         }
-        if draft.objects && !draft.own[OBJECT].never() {
+        if draft.objects && !draft.never(OBJECT) {
             let object: Op = self.object(id, &mut draft, remembers);
-            draft.own[OBJECT].add(object);
+            draft.add(OWN, OBJECT, object);
         }
-        let mut kinds: Kinds = [Op::Any; KINDS];
-        for (kind, (mut own, applied)) in draft.own.into_iter().zip(draft.applied).enumerate() {
-            own.append(applied);
-            kinds[kind] = self.all(&own);
+        let [mut kinds, applied]: [Kinds; 2] = draft.first;
+        for (kind, (first, applied)) in kinds.iter_mut().zip(applied).enumerate() {
+            let own: Op = *first;
+            let both: Option<Op> = joined(first, applied);
+            let others = || draft.others.iter().filter(|(_, of, _)| *of == kind);
+            if *first == Op::Never || both.is_none() && others().next().is_none() {
+                continue;
+            }
+            let of = |place: usize| {
+                let others = others().filter(move |(of, ..)| *of == place);
+                others.map(|(.., op)| *op)
+            };
+            let mut every: Every = Every::new();
+            every.add(own);
+            of(OWN).for_each(|op| every.add(op));
+            every.add(applied);
+            of(APPLIED).for_each(|op| every.add(op));
+            *first = self.all(&every);
         }
         kinds
     }
@@ -1408,7 +1447,9 @@ impl Builder<'_> {
             .iter()
             .map(|(_, node)| *node)
             .chain(draft.extra);
-        if self.targets[id.index()]
+        if self
+            .targets
+            .of(id.index())
             .iter()
             .any(|(target, child)| !child && self.deep[*target])
         {
@@ -1506,12 +1547,13 @@ impl Builder<'_> {
 /// Adds an `enum` or a `const` at the node `id`, whose values are of `kinds` (a bit each) and which
 /// `strings` decides for a string.
 fn constants(draft: &mut Draft<'_>, kinds: u8, id: NodeId, strings: Op) {
-    for (kind, ops) in draft.own.iter_mut().enumerate() {
-        ops.add(match kind {
+    for kind in 0..KINDS {
+        let op: Op = match kind {
             _ if kinds >> kind & 1 == 0 => Op::Never,
             STRING => strings,
             _ => Op::Leaf(id),
-        });
+        };
+        draft.add(OWN, kind, op);
     }
 }
 
