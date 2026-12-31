@@ -3085,13 +3085,19 @@ A schema is compiled once and validates any number of instances. Usage is in
   after the other would have given them. The plan also decides each union and `propertyNames` first, and the
   evaluator runs them only to describe a failure. Measured on the nine benchmark fixtures of
   [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
-  documents take 2 to 49% less time (median 25%), invalid ones 3 to 22% less (median 11%). A
+  documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
   small document that fails at once can take a fifth more: starting the walk and the look at the nesting are
   fixed costs.
-- **What it costs:** compiling a schema takes 17 to 30% longer, and the compiled schema 1.6 to 2.6 times the memory.
+- **What it costs:** building the plan is part of compiling a schema, and the compiled schema takes 1.14 to 1.30
+  times the memory. Keywords are looked up by their first letter, which saves more than the plan takes. Most of a
+  naive plan would be second copies, so it shares: the names of `properties` and their index are the evaluator's, and
+  the strings of an `enum` stay in its interned list. The rest sits in flat lists addressed by 32-bit positions, and
+  what few objects have (patterns, `propertyNames`, `dependent*`) in a list of its own. Sharing and packing cost a
+  small document up to a tenth of its `validate` time, against a plan with its own copy of everything.
 - **The evaluator alone decides** where the plan could not give the same answer or error location: a node that
   reaches a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its
-  members and items have plans); a schema with a loop that stays at one value; an instance type without
+  members and items have plans); a node with more than 1024 pairs of a listed name and a pattern, whose table would take
+  time and memory that grow with their product; a schema with a loop that stays at one value; an instance type without
   `UNIQUE_NAMES`; an instance that may reach the depth limit, which a look at its nesting rules out
   beforehand, only in the members that can lead to a loop; the limited and trace modes outside union branches;
   and generated types, which record union choices.
