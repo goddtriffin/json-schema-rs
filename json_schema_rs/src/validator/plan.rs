@@ -2032,11 +2032,10 @@ impl Plan {
         let start: usize = cx.errors.len();
         let names: &Names = self.names(schema, object);
         let listed: &[Member] = self.listed(object, names);
-        let properties: usize = object.properties as usize;
         let mut failures: Failures = Failures::default();
         let mut present: usize = 0;
         let via: Via<'_> = Via::Member(Kw::Properties);
-        if object.open && schema.looks_names_up::<I>(properties, members) {
+        if object.open && schema.looks_names_up::<I>(object.properties as usize, members) {
             for (position, (name, member)) in names.iter().zip(listed).enumerate() {
                 if !member.check.has(LISTED) {
                     continue;
@@ -2065,8 +2064,8 @@ impl Plan {
                     if member.check.has(LISTED) {
                         let step: (&Location<'_>, &str, Via<'_>) = (at.location, name, via);
                         if !self.member(schema, (&member.check, member.node), value, step, cx) {
-                            let by_name: bool = schema.looks_names_up::<I>(properties, members);
-                            let order: usize = if by_name { position } else { index };
+                            let order: usize =
+                                Self::order::<I>(schema, object, members, (position, index));
                             failures.note((Rank::Properties, order), cx);
                         }
                         continue;
@@ -2075,29 +2074,9 @@ impl Plan {
                 if object.open {
                     continue;
                 }
-                let mut matched: bool = false;
-                let patterns: &[(RegexId, Member)] =
-                    self.rare(object).map_or(&[], |rare| &rare.patterns);
-                for (pattern, member) in patterns {
-                    if schema.pattern(*pattern).is_match(name) == Some(true) {
-                        matched = true;
-                        let step: (&Location<'_>, &str, Via<'_>) =
-                            (at.location, name, Via::Pattern(*pattern));
-                        if !self.member(schema, (&member.check, member.node), value, step, cx) {
-                            failures.note((Rank::Patterns, index), cx);
-                        }
-                    }
-                }
-                if matched {
-                } else if object.closed {
-                    schema.unknown_member::<Collect>(at.location, name, cx);
-                    failures.note((Rank::Unknown, index), cx);
-                } else if object.extra.has(LINKED) {
-                    let step: (&Location<'_>, &str, Via<'_>) =
-                        (at.location, name, Via::Keyword(Kw::AdditionalProperties));
-                    if !self.member(schema, (&object.extra, object.extra_node), value, step, cx) {
-                        failures.note((Rank::Additional, index), cx);
-                    }
+                let step: (&str, &I) = (name, value);
+                if let Some(rank) = self.unlisted_member(schema, object, step, at.location, cx) {
+                    failures.note((rank, index), cx);
                 }
             }
         }
@@ -2114,6 +2093,60 @@ impl Plan {
             return false;
         }
         valid
+    }
+
+    /// Which of the positions of a failed member, that of its name and its own, orders its errors.
+    #[cold]
+    #[inline(never)]
+    fn order<I: Instance>(
+        schema: &CompiledSchema,
+        object: &Object,
+        members: &I::Object,
+        (by_name, by_member): (usize, usize),
+    ) -> usize {
+        if schema.looks_names_up::<I>(object.properties as usize, members) {
+            by_name
+        } else {
+            by_member
+        }
+    }
+
+    /// Evaluates the member `name`, which `properties` does not list, for [`Plan::members`]: the
+    /// place of its errors, if it fails. Out of line, so that the walk keeps what it needs for the
+    /// listed ones in registers.
+    #[inline(never)]
+    fn unlisted_member<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        object: &Object,
+        (name, value): (&str, &I),
+        location: &Location<'_>,
+        cx: &mut Context,
+    ) -> Option<Rank> {
+        let mut matched: bool = false;
+        let mut failed: Option<Rank> = None;
+        let patterns: &[(RegexId, Member)] = self.rare(object).map_or(&[], |rare| &rare.patterns);
+        for (pattern, member) in patterns {
+            if schema.pattern(*pattern).is_match(name) == Some(true) {
+                matched = true;
+                let step: (&Location<'_>, &str, Via<'_>) = (location, name, Via::Pattern(*pattern));
+                if !self.member(schema, (&member.check, member.node), value, step, cx) {
+                    failed = Some(Rank::Patterns);
+                }
+            }
+        }
+        if matched {
+            return failed;
+        }
+        if object.closed {
+            schema.unknown_member::<Collect>(location, name, cx);
+            return Some(Rank::Unknown);
+        }
+        let step: (&Location<'_>, &str, Via<'_>) =
+            (location, name, Via::Keyword(Kw::AdditionalProperties));
+        (object.extra.has(LINKED)
+            && !self.member(schema, (&object.extra, object.extra_node), value, step, cx))
+        .then_some(Rank::Additional)
     }
 
     /// Evaluates the member `value` against the node `check` is of, with its errors.
