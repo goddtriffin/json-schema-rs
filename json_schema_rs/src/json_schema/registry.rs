@@ -812,7 +812,18 @@ fn display_location(pointer: &str) -> Cow<'_, str> {
 /// dialect that applies. Obtained from [`Registry::root_scope`] and carried through
 /// [`Registry::enter`] and [`Registry::resolve`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Scope(usize);
+pub struct Scope(u32);
+
+impl Scope {
+    /// The scope of the resource at a position in [`Registry::resources`].
+    fn from_index(index: usize) -> Scope {
+        Scope(u32::try_from(index).unwrap_or(u32::MAX))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// A schema a `$ref` resolved to, and the scope to evaluate it in (pass both to
 /// [`Registry::enter`] before reading it).
@@ -1738,7 +1749,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Forgets the document discovered since `before`, as if it had not been added. A `$ref`
     /// taken back from `parked` for one of its URIs stays in `pending`.
     fn forget_since(&mut self, before: Lengths) {
-        let known = |scope: Scope| scope.0 < before.resources;
+        let known = |scope: Scope| scope.index() < before.resources;
         self.registry.documents.truncate(before.documents);
         self.registry.resources.truncate(before.resources);
         self.errors.truncate(before.errors);
@@ -2036,7 +2047,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     ) -> Scope {
         let mut duplicate: bool = false;
         if let Some(existing) = self.by_uri.get(&uri).copied() {
-            let resource: &Resource = &self.registry.resources[existing.0];
+            let resource: &Resource = &self.registry.resources[existing.index()];
             if resource.document != document || resource.pointer != pointer {
                 self.errors.push(RegistryError::DuplicateId {
                     uri: uri.to_string(),
@@ -2049,7 +2060,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             // URI. The `$id` resource replaces the retrieval one under that URI, so the root's
             // anchors are found there.
         }
-        let scope: Scope = Scope(self.registry.resources.len());
+        let scope: Scope = Scope::from_index(self.registry.resources.len());
         self.registry.resources.push(Resource {
             strict_uri: strict_spelling(&uri),
             uri: uri.clone(),
@@ -2083,7 +2094,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Records an anchor in `scope`. The same name at another location is a duplicate
     /// ([`RegistryError::DuplicateAnchor`]); the name keeps the first location.
     fn add_anchor(&mut self, scope: Scope, name: &str, pointer: Vec<String>, dynamic: bool) {
-        let resource: &mut Resource = &mut self.registry.resources[scope.0];
+        let resource: &mut Resource = &mut self.registry.resources[scope.index()];
         if let Some(existing) = resource.anchors.get(name)
             && *existing != pointer
         {
@@ -2106,7 +2117,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 origin: RefOrigin::Located(JsonPointer::from(pointer.clone()).to_string()),
             });
         }
-        let resource: &mut Resource = &mut self.registry.resources[scope.0];
+        let resource: &mut Resource = &mut self.registry.resources[scope.index()];
         resource.anchors.insert(name.to_string(), pointer);
     }
 
@@ -2172,10 +2183,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Records `id`, as written in the enclosing resource's id keyword, as the name of the
     /// resource `scope` (the first such name wins) and as a child of `parent_scope`.
     fn name_resource(&mut self, scope: Scope, parent_scope: Scope, id: &str) {
-        self.registry.resources[scope.0]
+        self.registry.resources[scope.index()]
             .id
             .get_or_insert_with(|| id.into());
-        self.registry.resources[parent_scope.0]
+        self.registry.resources[parent_scope.index()]
             .child_ids
             .insert(id.to_string(), scope);
     }
@@ -2206,7 +2217,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut visit: usize = 0;
         while let Some((node, path, parent_scope, depth, schema_position)) = stack.pop() {
             visit += 1;
-            let dialect: Dialect = self.registry.resources[parent_scope.0].dialect;
+            let dialect: Dialect = self.registry.resources[parent_scope.index()].dialect;
             let mut scope: Scope = parent_scope;
             if let Some(id) = node.effective_id(dialect) {
                 let (resource_part, fragment): (&str, Option<&str>) = match id.split_once('#') {
@@ -2214,7 +2225,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     None => (id, None),
                 };
                 let mut anchor: Option<&str> = fragment.filter(|_| reads_id_anchors(dialect));
-                let base: &Uri = &self.registry.resources[parent_scope.0].uri;
+                let base: &Uri = &self.registry.resources[parent_scope.index()].uri;
                 // The whole id is a URI reference, its fragment included (`#a b` is not one), in
                 // every draft, whether or not the draft reads the fragment.
                 let resolved: Result<Option<Uri>, String> = if resource_part.is_empty() {
@@ -2267,7 +2278,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 self.walks[walk].scope_changes.push((visit, scope));
             }
             let parent: Dialect = dialect;
-            let dialect: Dialect = self.registry.resources[scope.0].dialect;
+            let dialect: Dialect = self.registry.resources[scope.index()].dialect;
             // A document's schema positions only: a schema object under a keyword the dialect
             // does not define, or whose vocabulary is not in force, is data.
             if walk.is_some() && schema_position {
@@ -2356,7 +2367,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             if visits.contains(&visit) {
                 out.push((visit, encoded_pointer(&[], &paths, path)));
             }
-            let dialect: Dialect = self.registry.resources[scope.0].dialect;
+            let dialect: Dialect = self.registry.resources[scope.index()].dialect;
             let children: ChildrenOf = ChildrenOf::new(path, scope, dialect, schema_position);
             push_children(&mut stack, &mut paths, node, children, None);
         }
@@ -2372,7 +2383,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         document: usize,
         pointer: &[String],
     ) -> bool {
-        let resource: &Resource = &self.registry.resources[scope.0];
+        let resource: &Resource = &self.registry.resources[scope.index()];
         resource.uri == *uri && (resource.document != document || resource.pointer != pointer)
     }
 
@@ -2380,7 +2391,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// of the same schema), if any.
     fn existing_at(&self, uri: &Uri, document: usize, pointer: &[String]) -> Option<Scope> {
         self.by_uri.get(uri).copied().filter(|scope| {
-            let resource: &Resource = &self.registry.resources[scope.0];
+            let resource: &Resource = &self.registry.resources[scope.index()];
             resource.document == document && resource.pointer == pointer && !pointer.is_empty()
         })
     }
@@ -2394,7 +2405,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Resolves one queued `$ref` (once per resource and `$ref` string). When no resource has
     /// its URI, or the resource does not have its anchor, `step` says what happens: see [`RefStep`].
     fn resolve_pending(&mut self, pending: PendingRef, step: RefStep) -> Result<(), RegistryError> {
-        if self.registry.resources[pending.scope.0]
+        if self.registry.resources[pending.scope.index()]
             .refs
             .contains_key(&pending.ref_str)
         {
@@ -2417,7 +2428,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                         return Ok(());
                     }
                     (None, RefStep::Load) => {
-                        let referrer: Dialect = self.registry.resources[pending.scope.0].dialect;
+                        let referrer: Dialect =
+                            self.registry.resources[pending.scope.index()].dialect;
                         if let Ok(scope) = self.load(&resource_uri, referrer) {
                             Some(scope)
                         } else {
@@ -2474,7 +2486,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     fn standard_spelling(&mut self, scope: Scope, ref_str: &str) -> Option<String> {
         let encoded: Option<String> = encoded_spelling(ref_str);
         let (before, fragment) = encoded.as_deref().unwrap_or(ref_str).split_once('#')?;
-        let base: &Uri = &self.registry.resources[scope.0].uri;
+        let base: &Uri = &self.registry.resources[scope.index()].uri;
         let loaded = |before: &str| -> Option<Scope> {
             let uri: Uri = resolve_uri(base, &format!("{before}#")).ok()?;
             self.by_uri.get(&without_fragment(&uri)).copied()
@@ -2489,7 +2501,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             // The whole document or an anchor: only the `/` before the `#` can be wrong.
             let exists: bool = pointer.is_empty()
                 || target.is_none_or(|target| {
-                    self.registry.resources[self.registry.anchor_scope(target).0]
+                    self.registry.resources[self.registry.anchor_scope(target).index()]
                         .anchors
                         .contains_key(pointer.as_ref())
                 });
@@ -2538,7 +2550,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// tokens, unescaped) name there when a `/` may stand unescaped inside a key (see
     /// [`spelled_step`]); `None` when they name no schema.
     fn spelled_keys(&mut self, target: Scope, tokens: &[String]) -> Option<Vec<String>> {
-        let resource: &Resource = &self.registry.resources[target.0];
+        let resource: &Resource = &self.registry.resources[target.index()];
         let above: usize = resource.pointer.len();
         let document: &Document<'a> = &self.registry.documents[resource.document];
         let mut scope: Scope = document.scope;
@@ -2552,7 +2564,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             HINT_STEPS.with(|steps| steps.set(steps.get() + 1));
             step = self.classify(step, scope);
             scope = self.registry.enter_step(scope, step);
-            let dialect: Dialect = self.registry.resources[scope.0].dialect;
+            let dialect: Dialect = self.registry.resources[scope.index()].dialect;
             let (next, count) = spelled_step(step, &tokens[read..], dialect, &mut keys)?;
             step = next;
             read += count;
@@ -2615,7 +2627,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         } else {
             // Reporting a parked `$ref`: the load fails again with the same reason, as a failed
             // fetch is not retried and a parsed document is added once.
-            let referrer: Dialect = self.registry.resources[pending.scope.0].dialect;
+            let referrer: Dialect = self.registry.resources[pending.scope.index()].dialect;
             self.load(&resource_uri, referrer).map_err(unresolvable)?
         };
         let fragment: String = match target_uri.fragment() {
@@ -2626,7 +2638,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 .into_owned(),
             None => String::new(),
         };
-        let resource_data: &Resource = &self.registry.resources[resource.0];
+        let resource_data: &Resource = &self.registry.resources[resource.index()];
         let document: usize = resource_data.document;
         let pointer: Vec<String> = if fragment.is_empty() {
             resource_data.pointer.clone()
@@ -2637,7 +2649,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             pointer.extend(parsed.segments().map(str::to_string));
             pointer
         } else {
-            self.registry.resources[self.registry.anchor_scope(resource).0]
+            self.registry.resources[self.registry.anchor_scope(resource).index()]
                 .anchors
                 .get(&fragment)
                 .cloned()
@@ -2646,7 +2658,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 })?
         };
         let target: Target = self.locate(document, pointer, ref_str, &location, &target_uri)?;
-        self.registry.resources[pending.scope.0]
+        self.registry.resources[pending.scope.index()]
             .refs
             .insert(pending.ref_str, target);
         Ok(())
@@ -2661,7 +2673,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             .and_then(|fragment| fragment.decode().to_string().ok())
             .is_some_and(|name| {
                 !name.starts_with('/')
-                    && !self.registry.resources[self.registry.anchor_scope(resource).0]
+                    && !self.registry.resources[self.registry.anchor_scope(resource).index()]
                         .anchors
                         .contains_key(name.as_ref())
             })
@@ -2770,7 +2782,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             }
             // Enter the resource of the schema we are at before stepping into it.
             let scope: Scope = self.registry.enter_step(scope_before, step);
-            let dialect: Dialect = self.registry.resources[scope.0].dialect;
+            let dialect: Dialect = self.registry.resources[scope.index()].dialect;
             let next_seg: Option<&str> = pointer.get(i + 1).map(String::as_str);
             let Some((next, consumed)) =
                 next_step(step, &pointer[i], next_seg, dialect).filter(|(next, consumed)| {
@@ -2872,7 +2884,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// documents are never moved or dropped while the registry is built, so an address names one
     /// object.
     fn classify<'r>(&mut self, step: Step<'r>, scope: Scope) -> Step<'r> {
-        let dialect: Dialect = self.registry.resources[scope.0].dialect;
+        let dialect: Dialect = self.registry.resources[scope.index()].dialect;
         let schema: bool = match step {
             Step::RawUnknown(Value::Object(o)) => *self
                 .schema_content
@@ -2911,14 +2923,14 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         let mut stack: ClassifyStack<'_> = vec![(value, pointer.to_vec(), scope, false)];
         while let Some((value, at, scope, known_schema)) = stack.pop() {
-            let dialect: Dialect = self.registry.resources[scope.0].dialect;
+            let dialect: Dialect = self.registry.resources[scope.index()].dialect;
             match value {
                 Value::Object(o) if known_schema || is_schema_content(o, dialect) => {
                     if !known_schema {
                         self.discover(Node::Raw(o), document, &at, scope, None, false);
                     }
                     let inner: Scope = self.registry.enter_node(scope, Node::Raw(o));
-                    let dialect: Dialect = self.registry.resources[inner.0].dialect;
+                    let dialect: Dialect = self.registry.resources[inner.index()].dialect;
                     for (key, child) in o.iter().rev() {
                         let mut child_pointer: Vec<String> = at.clone();
                         child_pointer.push(key.clone());
@@ -2984,7 +2996,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // own parse never reached it): in its own `$schema`'s dialect when it opens a resource
         // (2020-12 core §8.1.1), else in the dialect of the resource it is in, and each resource
         // embedded in it in its own. Forcing a draft holds only where the document forced one.
-        let parent: Dialect = self.registry.resources[scope.0].dialect;
+        let parent: Dialect = self.registry.resources[scope.index()].dialect;
         let dialect: Dialect = match value {
             Value::Object(o)
                 if opens_embedded_resource(parent, o.contains_key("$ref"), |key: &str| {
@@ -3734,7 +3746,7 @@ impl<'a> Registry<'a> {
     /// resource the root enters, just as its JSON Pointer fragments walk into it. A resource
     /// nested under its own `$id` keeps its anchors to itself.
     fn anchor_scope(&self, scope: Scope) -> Scope {
-        let document: &Document<'a> = &self.documents[self.resources[scope.0].document];
+        let document: &Document<'a> = &self.documents[self.resources[scope.index()].document];
         match document.root.schema_ref() {
             SchemaRef::Object(root) if document.scope == scope => {
                 self.enter_node(scope, Node::Typed(root))
@@ -3754,7 +3766,7 @@ impl<'a> Registry<'a> {
     }
 
     fn enter_node(&self, scope: Scope, node: Node<'_>) -> Scope {
-        let resource: &Resource = &self.resources[scope.0];
+        let resource: &Resource = &self.resources[scope.index()];
         match node.effective_id(resource.dialect) {
             Some(id) => resource.child_ids.get(id).copied().unwrap_or(scope),
             None => scope,
@@ -3768,7 +3780,7 @@ impl<'a> Registry<'a> {
     /// inside a draft-4 one by its `id`.
     #[cfg(feature = "codegen")]
     pub(crate) fn resource_id(&self, scope: Scope, pointer: &str) -> Option<&str> {
-        let resource: &Resource = &self.resources[scope.0];
+        let resource: &Resource = &self.resources[scope.index()];
         let id: &str = resource.id.as_deref()?;
         (JsonPointer::from_segments(resource.pointer.iter().map(String::as_str)).as_str()
             == pointer)
@@ -3778,12 +3790,12 @@ impl<'a> Registry<'a> {
     /// Whether the `$ref`s of the document the resource `scope` is in are read leniently
     /// ([`JsonSchemaSettings::lenient_refs`]), as [`resolve_ref`] takes it.
     fn lenient_refs(&self, scope: Scope) -> bool {
-        self.documents[self.resources[scope.0].document].lenient_refs
+        self.documents[self.resources[scope.index()].document].lenient_refs
     }
 
     /// The URI that `reference`, a reference of a schema in `scope`, names.
     fn target_uri(&self, scope: Scope, reference: &str) -> Result<Uri, BadRef> {
-        let base: &Uri = &self.resources[scope.0].uri;
+        let base: &Uri = &self.resources[scope.index()].uri;
         let lenient: bool = self.lenient_refs(scope);
         let written: Uri = resolve_ref(base, reference, lenient)?;
         match self.converted_reference(scope, reference, &written) {
@@ -3797,7 +3809,7 @@ impl<'a> Registry<'a> {
     /// where the converted root holds the schema ([`OpenApiSource::convert_reference`]). Asked
     /// only of what the registry reads as a schema, so data spelled like a reference stays as it is.
     fn converted_reference(&self, scope: Scope, reference: &str, resolved: &Uri) -> Option<String> {
-        if !self.documents[self.resources[scope.0].document].loaded_openapi {
+        if !self.documents[self.resources[scope.index()].document].loaded_openapi {
             return None;
         }
         let root: &Document<'a> = &self.documents[0];
@@ -3806,25 +3818,25 @@ impl<'a> Registry<'a> {
             .as_object()?
             .openapi
             .as_ref()?
-            .convert_reference(&self.resources[root.scope.0].uri, reference, resolved)
+            .convert_reference(&self.resources[root.scope.index()].uri, reference, resolved)
     }
 
     /// The dialect of the resource `scope` is in.
     #[must_use]
     pub fn dialect(&self, scope: Scope) -> Dialect {
-        self.resources[scope.0].dialect
+        self.resources[scope.index()].dialect
     }
 
     /// The dialect settings the document `scope` is in was parsed with.
     pub(crate) fn dialect_settings(&self, scope: Scope) -> DialectSettings {
-        self.documents[self.resources[scope.0].document].dialect_settings()
+        self.documents[self.resources[scope.index()].document].dialect_settings()
     }
 
     /// The base URI of the resource `scope` is in, normalised and written as a strict URI (RFC
     /// 3987 §3.1: `https://example.com/%C3%BC.json` for the `$id` `https://example.com/ü.json`).
     #[must_use]
     pub fn base_uri(&self, scope: Scope) -> &str {
-        self.resources[scope.0].strict_uri()
+        self.resources[scope.index()].strict_uri()
     }
 
     /// The canonical URI of the schema at `pointer` (JSON Pointer segments from its document's
@@ -3840,7 +3852,7 @@ impl<'a> Registry<'a> {
     /// when the resource is the document's root; a resource a nested `$id` declares keeps its
     /// own pointers.
     pub(crate) fn canonical_uri(&self, scope: Scope, pointer: &[String]) -> Option<String> {
-        let resource: &Resource = &self.resources[scope.0];
+        let resource: &Resource = &self.resources[scope.index()];
         if resource.uri.as_str().starts_with("json-schema:") {
             return None;
         }
@@ -3864,7 +3876,7 @@ impl<'a> Registry<'a> {
     /// [`Registry::resolve`] in [`Registry::root_scope`] take back to the schema. `None` only when
     /// the schema does not sit under the resource's root.
     pub(crate) fn location_uri(&self, scope: Scope, pointer: &[String]) -> Option<String> {
-        let resource: &Resource = &self.resources[scope.0];
+        let resource: &Resource = &self.resources[scope.index()];
         let base: &str = resource.strict_uri();
         let base: &str = base.split_once('#').map_or(base, |(base, _)| base);
         let rest: &[String] = pointer.strip_prefix(resource.pointer.as_slice())?;
@@ -3880,7 +3892,7 @@ impl<'a> Registry<'a> {
     /// draft 3's forms. `None` also for a schema only the rewriting makes, which no document writes.
     #[cfg(feature = "codegen")]
     pub(crate) fn written_location_uri(&self, scope: Scope, pointer: &[String]) -> Option<String> {
-        let document: usize = self.resources[scope.0].document;
+        let document: usize = self.resources[scope.index()].document;
         // The innermost first: a target may lie in another, whose rewriting moves it.
         let mut around = self
             .written
@@ -3904,7 +3916,7 @@ impl<'a> Registry<'a> {
     /// document's root always does.
     #[cfg(feature = "codegen")]
     fn reachable_scope(&self, scope: Scope) -> Scope {
-        let resource: &Resource = &self.resources[scope.0];
+        let resource: &Resource = &self.resources[scope.index()];
         if resource.in_entered {
             self.documents[resource.document].scope
         } else {
@@ -3954,7 +3966,7 @@ impl<'a> Registry<'a> {
                 return None;
             };
             scope = self.enter_node(scope, Node::Raw(object));
-            let dialect: Dialect = self.resources[scope.0].dialect;
+            let dialect: Dialect = self.resources[scope.index()].dialect;
             if dialect.draft3_forms() {
                 let mut places = from.places.lock().unwrap_or_else(PoisonError::into_inner);
                 let places: &WrittenByRead = places.entry(place.clone()).or_insert_with(|| {
@@ -4006,7 +4018,7 @@ impl<'a> Registry<'a> {
     /// Returns [`UnknownRef`] when the registry has no such `$ref` in that scope: the schema
     /// being evaluated is not one the registry was built from.
     pub fn resolve(&self, scope: Scope, ref_str: &str) -> Result<Resolved<'_>, UnknownRef> {
-        self.resources[scope.0]
+        self.resources[scope.index()]
             .refs
             .get(ref_str)
             .and_then(|target| self.resolved(target))
@@ -4038,7 +4050,7 @@ impl<'a> Registry<'a> {
             .enumerate()
             .filter_map(|(index, document)| {
                 Some(RegistryDocument {
-                    uri: self.resources[document.scope.0].strict_uri(),
+                    uri: self.resources[document.scope.index()].strict_uri(),
                     schema: document.root.schema_ref(),
                     kind: document.kind?,
                     loaded_openapi: document.loaded_openapi.then_some(document.scope),
@@ -4066,7 +4078,7 @@ impl<'a> Registry<'a> {
         let mut targets: ReferenceTargets<'_> = HashMap::new();
         for target in self.resources.iter().flat_map(|r| r.refs.values()) {
             targets
-                .entry(self.resources[target.scope.0].document)
+                .entry(self.resources[target.scope.index()].document)
                 .or_default()
                 .push(&target.pointer);
         }
@@ -4119,9 +4131,9 @@ impl<'a> Registry<'a> {
     /// [`Registry::embeddable_documents`] gives it; `None` for an embedded standard metaschema.
     #[cfg(feature = "codegen")]
     pub(crate) fn document_uri(&self, scope: Scope) -> Option<&str> {
-        let document: &Document<'a> = &self.documents[self.resources[scope.0].document];
+        let document: &Document<'a> = &self.documents[self.resources[scope.index()].document];
         document.kind?;
-        Some(self.resources[document.scope.0].strict_uri())
+        Some(self.resources[document.scope.index()].strict_uri())
     }
 
     /// Where an identifier opens a resource: the retrieval URI of each document (as
@@ -4142,7 +4154,7 @@ impl<'a> Registry<'a> {
             .filter_map(|resource| {
                 let document: &Document<'a> = &self.documents[resource.document];
                 document.kind?;
-                let uri: &str = self.resources[document.scope.0].strict_uri();
+                let uri: &str = self.resources[document.scope.index()].strict_uri();
                 Some((uri, resource.pointer.as_slice()))
             })
             .chain(metaschemas)
@@ -4170,7 +4182,7 @@ impl<'a> Registry<'a> {
                     .is_ok_and(|after| strict(&after) == map(before))
             };
             resource.child_ids.iter().all(|(id, child)| {
-                let before: &str = self.resources[child.0].strict_uri();
+                let before: &str = self.resources[child.index()].strict_uri();
                 resolve_uri(&moved, id)
                     .is_ok_and(|after| strict(&without_fragment(&after)) == map(before))
             }) && resource.refs.keys().all(|reference| {
@@ -4202,14 +4214,16 @@ impl<'a> Registry<'a> {
     /// Whether the resource `scope` is in declares the `$dynamicAnchor` `name` (resolvable in
     /// that scope as `#name`).
     pub(crate) fn has_dynamic_anchor(&self, scope: Scope, name: &str) -> bool {
-        self.resources[scope.0].dynamic_anchors.contains_key(name)
+        self.resources[scope.index()]
+            .dynamic_anchors
+            .contains_key(name)
     }
 
     /// Whether a dynamic reference evaluated below the resource `scope` is in may resolve to that
     /// resource: it declares a `$dynamicAnchor`, or has `"$recursiveAnchor": true` at its root.
     #[cfg(feature = "codegen")]
     pub(crate) fn may_redirect_dynamic_references(&self, scope: Scope) -> bool {
-        !self.resources[scope.0].dynamic_anchors.is_empty()
+        !self.resources[scope.index()].dynamic_anchors.is_empty()
             || self
                 .resolve(scope, "#")
                 .is_ok_and(|root| self.has_recursive_anchor(&root))
@@ -4218,7 +4232,8 @@ impl<'a> Registry<'a> {
     /// Whether [`Registry::may_redirect_dynamic_references`] holds for any resource.
     #[cfg(feature = "codegen")]
     pub(crate) fn any_resource_may_redirect_dynamic_references(&self) -> bool {
-        (0..self.resources.len()).any(|index| self.may_redirect_dynamic_references(Scope(index)))
+        (0..self.resources.len())
+            .any(|index| self.may_redirect_dynamic_references(Scope::from_index(index)))
     }
 
     /// The schema `target` names, found by the steps [`Builder::locate`] took: each in the
@@ -4238,7 +4253,7 @@ impl<'a> Registry<'a> {
                         return None;
                     };
                     scope = self.enter_node(scope, Node::Typed(s));
-                    let dialect: Dialect = self.resources[scope.0].dialect;
+                    let dialect: Dialect = self.resources[scope.index()].dialect;
                     let next: Option<&str> = below.first().map(String::as_str);
                     let (Step::Typed(found), consumed) = typed_step(s, segment, next, dialect)
                     else {

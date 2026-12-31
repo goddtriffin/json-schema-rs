@@ -1940,7 +1940,7 @@ impl CompiledSchema {
             && evaluated.is_none()
             && let InstanceRef::Object(object) = instance.view()
             && let Some(plan) = self.plan.as_deref()
-            && let Some(table) = plan.table(id)
+            && let Some(table) = plan.table(node)
         {
             self.keywords_planned((plan, table), node, object, at, cx)
         } else if node.has_unevaluated {

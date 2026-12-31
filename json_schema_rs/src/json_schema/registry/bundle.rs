@@ -139,7 +139,7 @@ impl Registry<'_> {
                 SchemaRef::Object(schema) => serde_json::to_value(schema)?,
             };
             restore_draft4_bounds(&mut value, part.dialect);
-            let retrieval: Uri = without_fragment(&self.resources[document.scope.0].uri);
+            let retrieval: Uri = without_fragment(&self.resources[document.scope.index()].uri);
             if retrieval != part.canonical {
                 moved.insert(retrieval, Moved::Renamed(part.canonical.clone()));
             } else if parts.len() > 1 && moves_root_ref(&value, part.dialect) {
@@ -228,7 +228,7 @@ impl Registry<'_> {
             })
             .collect();
         let enters_value = |target: &Target| -> bool {
-            let document: usize = self.resources[target.scope.0].document;
+            let document: usize = self.resources[target.scope.index()].document;
             (0..=target.pointer.len())
                 .any(|end| entered.contains(&(document, &target.pointer[..end])))
         };
@@ -251,7 +251,7 @@ impl Registry<'_> {
             }
         }
         while let Some(target) = in_use.pop() {
-            let document: usize = self.resources[target.scope.0].document;
+            let document: usize = self.resources[target.scope.index()].document;
             if leads_to_sibling(&target.pointer)
                 && let Some(references) = waiting.remove(&document)
             {
@@ -285,7 +285,7 @@ impl Registry<'_> {
                     .collect();
                 refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
                 for (_, scope) in refs {
-                    let target: usize = self.resources[scope.0].document;
+                    let target: usize = self.resources[scope.index()].document;
                     if !seen[target] && self.documents[target].kind.is_some() {
                         seen[target] = true;
                         queue.push_back(target);
@@ -301,7 +301,7 @@ impl Registry<'_> {
                     SchemaRef::Object(schema) => self.enter_node(scope, Node::Typed(schema)),
                     SchemaRef::Bool(_) => scope,
                 };
-                let resource: &Resource = &self.resources[scope.0];
+                let resource: &Resource = &self.resources[scope.index()];
                 // Drafts 4 to 7 name the root with its id's fragment; later drafts keep their
                 // `$anchor` in the document itself.
                 let anchor: Option<String> = if resource.dialect.keyword("$anchor").is_none() {
@@ -596,7 +596,7 @@ pub(super) fn rewrite_refs<'r>(
     targets: &ReferenceTargets<'_>,
 ) -> Vec<Reference<'r>> {
     let mut references: Vec<Reference<'r>> = Vec::new();
-    let document: usize = registry.resources[scope.0].document;
+    let document: usize = registry.resources[scope.index()].document;
     let entered: EnteredValues = EnteredValues::new(registry, document, value, targets);
     let mut stack: Vec<Visit<'_>> = vec![Visit::root(value, scope)];
     while let Some(visit) = stack.pop() {
@@ -721,7 +721,10 @@ fn rewrite_references<'r>(
         if (keyword == "$ref" || dialect.keyword(keyword).is_some())
             && let Some(Value::String(reference)) = object.get_mut(keyword)
         {
-            if let Some(target) = registry.resources[scope.0].refs.get(reference.as_str()) {
+            if let Some(target) = registry.resources[scope.index()]
+                .refs
+                .get(reference.as_str())
+            {
                 references.push(Reference { sibling, target });
             }
             rewrite_reference(registry, scope, reference, moved);
@@ -743,7 +746,7 @@ fn rewrite_reference(
     reference: &mut String,
     moved: Option<&HashMap<Uri, Moved>>,
 ) {
-    let base: &Uri = &registry.resources[scope.0].uri;
+    let base: &Uri = &registry.resources[scope.index()].uri;
     let lenient: bool = registry.lenient_refs(scope);
     let Ok(mut resolved) = resolve_ref(base, reference, lenient) else {
         return;

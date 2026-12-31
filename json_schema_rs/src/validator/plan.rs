@@ -352,16 +352,12 @@ fn note(first: &mut Option<Failure>, place: Place, cx: &mut Context) {
 #[cold]
 #[inline(never)]
 fn settle(first: Failure, noted: usize, start: usize, cx: &mut Context) {
-    if cx.failures.len() == noted {
-        return;
-    }
-    cx.failures.insert(noted, first);
-    let failures: &[Failure] = &cx.failures[noted..];
-    if !failures.is_sorted_by(|a, b| a.0 <= b.0) {
+    let failures = || std::iter::once(&first).chain(&cx.failures[noted..]);
+    if !failures().is_sorted_by(|a, b| a.0 <= b.0) {
         let mut rest: std::vec::IntoIter<ValidationError> = cx.errors.split_off(start).into_iter();
         let mut from: usize = start;
-        let mut parts: Vec<(Place, Vec<ValidationError>)> = Vec::with_capacity(failures.len());
-        for (place, end) in failures {
+        let mut parts: Vec<(Place, Vec<ValidationError>)> = Vec::new();
+        for (place, end) in failures() {
             parts.push((*place, rest.by_ref().take(end - from).collect()));
             from = *end;
         }
@@ -682,6 +678,13 @@ impl Plan {
         Some(Box::new(builder.plan))
     }
 
+    /// Notes in each of `nodes` which table is its own.
+    pub(super) fn number_tables(&self, nodes: &mut [Node]) {
+        for (table, object) in (0..).zip(&self.objects) {
+            nodes[object.node.index()].table = table;
+        }
+    }
+
     /// Gives back the memory the lists do not use.
     fn shrink(&mut self) {
         self.splits.shrink_to_fit();
@@ -727,26 +730,10 @@ impl Plan {
         self.rare.get(object.rare as usize)
     }
 
-    /// What the node `id` has compiled its own keywords on an object to.
+    /// What `node` has compiled its own keywords on an object to.
     #[inline]
-    fn own_object(&self, id: NodeId) -> Option<&Object> {
-        let own = |object: u32| {
-            Some(&self.objects[object as usize]).filter(|object: &&Object| object.node == id)
-        };
-        let check: &Check = &self.checks[id.index()];
-        let op: Op = match check.op {
-            op if usize::from(check.kind) == OBJECT => op,
-            Op::All(split) if check.kind == SPLIT => self.splits[split as usize][OBJECT],
-            _ => return None,
-        };
-        match op {
-            Op::Object(object) => own(object),
-            Op::All(list) => self.list(list).iter().find_map(|op| match op {
-                Op::Object(object) => own(*object),
-                _ => None,
-            }),
-            _ => None,
-        }
+    fn own_object(&self, node: &Node) -> Option<&Object> {
+        self.objects.get(node.table as usize)
     }
 
     /// Whether no evaluation of `instance` against `node` can reach the depth limit, so that the
@@ -779,7 +766,7 @@ impl Plan {
             return nests_within(instance, most);
         };
         let Some(object) = self
-            .own_object(node)
+            .own_object(schema.node(node))
             .filter(|object| object.deep != Deep::Beside)
         else {
             return nests_within(instance, most);
@@ -2061,10 +2048,10 @@ impl Plan {
             .is_some_and(|op| members.iter().all(|(name, _)| self.text(schema, op, name)))
     }
 
-    /// The table of node `id`, when it has one that [`Plan::members`] can take.
+    /// The table of `node`, when it has one that [`Plan::members`] can take.
     #[inline]
-    pub(super) fn table(&self, id: NodeId) -> Option<Members<'_>> {
-        Members::of(self.own_object(id)?)
+    pub(super) fn table(&self, node: &Node) -> Option<Members<'_>> {
+        Members::of(self.own_object(node)?)
     }
 
     /// Evaluates `members` for the collect mode against `properties`, `patternProperties` and
@@ -2138,7 +2125,9 @@ impl Plan {
                 }
             }
         }
-        if let Some(first) = failed {
+        if cx.failures.len() > noted
+            && let Some(first) = failed
+        {
             settle(first, noted, start, cx);
         }
         if object.in_walk

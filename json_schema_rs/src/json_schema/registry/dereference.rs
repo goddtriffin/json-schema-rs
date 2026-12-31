@@ -288,7 +288,7 @@ impl Registry<'_> {
                     "$recursiveRef" => self.recursive_target(resolved, &scopes),
                     _ => resolved,
                 };
-                let target_document: usize = self.resources[resolved.scope.0].document;
+                let target_document: usize = self.resources[resolved.scope.index()].document;
                 // The dynamic scope the target is reached with: its identity's last part, as
                 // the target's own visit will compute it.
                 let target_scopes: Vec<Scope> = {
@@ -414,8 +414,8 @@ impl Registry<'_> {
     /// Whether the resource `scope` declares a `$dynamicAnchor`, or is a `$recursiveAnchor:
     /// true` resource: whether a dynamic reference could reach it through the dynamic scope.
     fn declares_dynamic_anchor(&self, scope: Scope) -> bool {
-        !self.resources[scope.0].dynamic_anchors.is_empty()
-            || self.resources[scope.0].refs.contains_key("#")
+        !self.resources[scope.index()].dynamic_anchors.is_empty()
+            || self.resources[scope.index()].refs.contains_key("#")
                 && matches!(
                     self.resolve(scope, "#").map(|resolved| resolved.schema),
                     Ok(SchemaRef::Object(root))

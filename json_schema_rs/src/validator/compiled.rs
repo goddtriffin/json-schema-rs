@@ -493,7 +493,13 @@ pub(crate) struct Node {
     /// the node at one location once per way through a recursive schema (see
     /// [`recursion`]).
     pub(crate) remembers: bool,
+    /// The position of its table among those of the [`plan`](super::plan), or [`NO_TABLE`]. Kept
+    /// here as the evaluator has the node at hand where it asks, and it takes only padding.
+    pub(crate) table: u32,
 }
+
+/// [`Node::table`] of a node without one.
+pub(crate) const NO_TABLE: u32 = u32::MAX;
 
 impl Node {
     /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
@@ -2665,6 +2671,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
         let shape: Option<recursion::Shape> = recursion::analyse(&mut compiled);
         compiled.plan = shape.and_then(|shape| super::plan::Plan::build(&compiled, shape));
+        if let Some(plan) = &compiled.plan {
+            plan.number_tables(&mut compiled.nodes);
+        }
         Ok(compiled)
     }
 
@@ -2822,6 +2831,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 chooses: false,
                 bounded: false,
                 remembers: false,
+                table: NO_TABLE,
             };
         }
         let dialect: Dialect = self.registry.dialect(scope);
@@ -2897,6 +2907,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             chooses: false,
             bounded: false,
             remembers: false,
+            table: NO_TABLE,
         }
     }
 
