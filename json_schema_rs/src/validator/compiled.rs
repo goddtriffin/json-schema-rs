@@ -944,38 +944,102 @@ impl Keyword {
     /// Whether the keyword asserts on the instance alone, without applying a subschema,
     /// collecting annotations or reading anything but the instance and its own payload.
     pub(super) fn is_leaf(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Keyword::False
-                | Keyword::Type { .. }
-                | Keyword::Const(_)
-                | Keyword::Enum(_)
-                | Keyword::Minimum(_)
-                | Keyword::Maximum(_)
-                | Keyword::ExclusiveMinimum(_)
-                | Keyword::ExclusiveMaximum(_)
-                | Keyword::MultipleOf(_)
-                | Keyword::MinLength(_)
-                | Keyword::MaxLength(_)
-                | Keyword::Pattern(_)
-                | Keyword::Format(_)
-                | Keyword::UserFormat(_)
-                | Keyword::Custom(_)
-        )
+            | Keyword::Type { .. }
+            | Keyword::Const(_)
+            | Keyword::Enum(_)
+            | Keyword::Minimum(_)
+            | Keyword::Maximum(_)
+            | Keyword::ExclusiveMinimum(_)
+            | Keyword::ExclusiveMaximum(_)
+            | Keyword::MultipleOf(_)
+            | Keyword::MinLength(_)
+            | Keyword::MaxLength(_)
+            | Keyword::Pattern(_)
+            | Keyword::Format(_)
+            | Keyword::UserFormat(_)
+            | Keyword::Custom(_) => true,
+            Keyword::Content(_)
+            | Keyword::MinItems(_)
+            | Keyword::MaxItems(_)
+            | Keyword::UniqueItems
+            | Keyword::Required(_)
+            | Keyword::MinProperties(_)
+            | Keyword::MaxProperties(_)
+            | Keyword::DependentRequired { .. }
+            | Keyword::NoAdditionalProperties(_)
+            | Keyword::Ref { .. }
+            | Keyword::DynamicRef(_)
+            | Keyword::RecursiveRef { .. }
+            | Keyword::Properties(_)
+            | Keyword::ClosedProperties(_)
+            | Keyword::PatternProperties(_)
+            | Keyword::AdditionalProperties { .. }
+            | Keyword::PropertyNames(_)
+            | Keyword::DependentSchemas { .. }
+            | Keyword::Items { .. }
+            | Keyword::PrefixItems(_)
+            | Keyword::Contains(_)
+            | Keyword::AllOf(_)
+            | Keyword::AnyOf(_)
+            | Keyword::OneOf(_)
+            | Keyword::Not(_)
+            | Keyword::IfThenElse { .. }
+            | Keyword::UnevaluatedProperties(_)
+            | Keyword::UnevaluatedItems(_) => false,
+        }
     }
 
     /// Whether the keyword is about members by their names, so that one walk of the
     /// [`plan`](super::plan) checks all such keywords of a node.
     #[inline]
     pub(super) fn checks_members(&self) -> bool {
-        matches!(
-            self,
-            Keyword::Properties(_)
-                | Keyword::ClosedProperties(_)
-                | Keyword::NoAdditionalProperties(_)
-                | Keyword::PatternProperties(_)
-                | Keyword::AdditionalProperties { .. }
-        )
+        match self {
+            Keyword::NoAdditionalProperties(_)
+            | Keyword::Properties(_)
+            | Keyword::ClosedProperties(_)
+            | Keyword::PatternProperties(_)
+            | Keyword::AdditionalProperties { .. } => true,
+            Keyword::False
+            | Keyword::Type { .. }
+            | Keyword::Const(_)
+            | Keyword::Enum(_)
+            | Keyword::Minimum(_)
+            | Keyword::Maximum(_)
+            | Keyword::ExclusiveMinimum(_)
+            | Keyword::ExclusiveMaximum(_)
+            | Keyword::MultipleOf(_)
+            | Keyword::MinLength(_)
+            | Keyword::MaxLength(_)
+            | Keyword::Pattern(_)
+            | Keyword::Format(_)
+            | Keyword::UserFormat(_)
+            | Keyword::Content(_)
+            | Keyword::MinItems(_)
+            | Keyword::MaxItems(_)
+            | Keyword::UniqueItems
+            | Keyword::Required(_)
+            | Keyword::MinProperties(_)
+            | Keyword::MaxProperties(_)
+            | Keyword::DependentRequired { .. }
+            | Keyword::Ref { .. }
+            | Keyword::DynamicRef(_)
+            | Keyword::RecursiveRef { .. }
+            | Keyword::PropertyNames(_)
+            | Keyword::DependentSchemas { .. }
+            | Keyword::Items { .. }
+            | Keyword::PrefixItems(_)
+            | Keyword::Contains(_)
+            | Keyword::AllOf(_)
+            | Keyword::AnyOf(_)
+            | Keyword::OneOf(_)
+            | Keyword::Not(_)
+            | Keyword::IfThenElse { .. }
+            | Keyword::UnevaluatedProperties(_)
+            | Keyword::UnevaluatedItems(_)
+            | Keyword::Custom(_) => false,
+        }
     }
 }
 

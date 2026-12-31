@@ -1009,6 +1009,12 @@ impl Builder<'_> {
         let by_evaluator: Op = Op::Keyword(id, index);
         if keyword.checks_members() {
             let first: u16 = draft.member_keywords.map_or(index, |(first, _)| first);
+            debug_assert!(
+                draft
+                    .member_keywords
+                    .is_none_or(|(_, last)| last + 1 == index),
+                "the walk over the members stands for every keyword between the first and the last"
+            );
             draft.member_keywords = Some((first, index));
         }
         draft.plain &= match keyword {
