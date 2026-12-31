@@ -700,16 +700,15 @@ fn a_branch_that_cannot_matter_still_reaches_the_depth_limit() {
     }
 }
 
-/// The errors found when the limit ends the walk over a closed object are not the evaluator's first
-/// ones.
-#[test]
-fn the_error_limit_gives_the_first_errors_of_a_closed_object() {
+/// The answers with the plan and without it on an object that fails in every way, at an error limit
+/// that cuts its errors at each place in turn.
+fn compare_limits_on_a_closed_object(required: &str) {
     let schema: Value = json!({
         "properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}},
-        "required": ["d"],
+        "required": [required],
         "additionalProperties": false
     });
-    let instance: Value = json!({"0": 0, "a": 1, "a1": 1, "b": 2, "b1": 2, "c": 3});
+    let instance: Value = json!({"0": 0, "a": 1, "a1": 1, "b": 2, "b1": 2});
     for limit in 1..8 {
         let limited: CompiledSchemaBuilder = builder().error_limit(NonZeroUsize::new(limit));
         let mut with: CompiledSchema = compile(&schema, &limited).expect("compiles");
@@ -719,6 +718,19 @@ fn the_error_limit_gives_the_first_errors_of_a_closed_object() {
         let actual: Answers = answers(&mut with, &instance);
         assert_eq!(expected, actual, "limit {limit}");
     }
+}
+
+/// The errors found when the limit ends the walk over a closed object are not the evaluator's first
+/// ones.
+#[test]
+fn the_error_limit_gives_the_first_errors_of_a_closed_object() {
+    compare_limits_on_a_closed_object("d");
+}
+
+/// The walk itself finds that a name in `properties` is missing, and reports it last.
+#[test]
+fn the_error_limit_gives_the_first_errors_of_a_closed_object_that_lacks_a_listed_name() {
+    compare_limits_on_a_closed_object("c");
 }
 
 /// Repeating the evaluation without the plan doubles the time of an instance with many errors.

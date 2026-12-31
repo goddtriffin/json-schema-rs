@@ -2240,6 +2240,8 @@ impl Plan {
             && let Some(required) = table.required()
         {
             schema.missing_first::<Collect, _>(required, members, at, cx, start);
+            // Its error may be the one past the limit.
+            cx.reordered |= failed.is_some() && !object.open && cx.guard.is_some();
             return false;
         }
         failed.is_none()
