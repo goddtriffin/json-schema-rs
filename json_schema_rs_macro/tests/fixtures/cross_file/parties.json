@@ -1,0 +1,15 @@
+{
+  "title": "Parties",
+  "type": "object",
+  "$defs": {
+    "Party": {
+      "$id": "https://example.com/party",
+      "title": "Party",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 }
+      },
+      "required": ["name"]
+    }
+  }
+}

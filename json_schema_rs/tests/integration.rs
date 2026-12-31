@@ -6817,9 +6817,10 @@ fn main() {
             (lib_rs.into_bytes(), extra, main_rs)
         }
         "cross_file_refs" => {
-            // Five documents at `file:` URIs that refer to each other by relative `$ref`: a
-            // sibling file's root, a fragment inside a sibling file, and two files referring
-            // to each other. Every input is reachable by its URI, so no retriever is needed.
+            // Documents at `file:` URIs that refer to each other: by relative `$ref` to a sibling
+            // file's root, to a fragment inside a sibling file, and two files to each other; and
+            // by an `$id` embedded in another file, whose schema names one embedded in a third,
+            // which has the same copy of the first. No retriever is needed.
             let documents: Vec<(&str, &str)> = vec![
                 (
                     "order",
@@ -6840,6 +6841,18 @@ fn main() {
                 (
                     "parent",
                     r#"{"title":"Parent","type":"object","properties":{"label":{"type":"string"},"tree":{"$ref":"tree.json"}},"required":["label"]}"#,
+                ),
+                (
+                    "shipment",
+                    r#"{"title":"Shipment","type":"object","properties":{"to":{"$ref":"https://example.com/address.json"}},"required":["to"]}"#,
+                ),
+                (
+                    "geography",
+                    r##"{"title":"Geography","type":"object","properties":{"home":{"$ref":"#/$defs/Address"}},"$defs":{"Address":{"$id":"https://example.com/address.json","title":"Address","type":"object","properties":{"zip":{"type":"string","minLength":5},"country":{"$ref":"country.json"}},"required":["zip"]}}}"##,
+                ),
+                (
+                    "atlas",
+                    r##"{"title":"Atlas","type":"object","properties":{"capital":{"$ref":"#/$defs/Address"}},"$defs":{"Address":{"$id":"https://example.com/address.json","title":"Address","type":"object","properties":{"zip":{"type":"string","minLength":5},"country":{"$ref":"country.json"}},"required":["zip"]},"Country":{"$id":"https://example.com/country.json","title":"Country","type":"string","minLength":2}}}"##,
                 ),
             ];
             let schemas: Vec<(&str, Schema)> = documents
@@ -6866,7 +6879,7 @@ fn main() {
             for ((name, _), bytes) in schemas.iter().zip(output.per_schema) {
                 extra.push((PathBuf::from(format!("{name}.rs")), bytes));
             }
-            let main_rs = r#"fn main() {
+            let main_rs = r##"fn main() {
     let order_json: serde_json::Value = serde_json::json!({
         "customer": {"name": "Ada"},
         "item": {"sku": "A-1"}
@@ -6886,6 +6899,27 @@ fn main() {
         .and_then(|parent: &compile_test::parent::Parent| parent.tree.as_ref())
         .and_then(|tree| tree.parent.as_ref())
         .map(|parent| parent.label.clone());
+    let shipment_json: serde_json::Value =
+        serde_json::json!({"to": {"zip": "10001", "country": "US"}});
+    let shipment: compile_test::shipment::Shipment =
+        serde_json::from_value(shipment_json.clone()).unwrap();
+    // The embedded schemas validate wherever they are reached from.
+    let refused: [bool; 3] = [
+        serde_json::from_str::<compile_test::shipment::Shipment>(
+            r#"{"to":{"zip":"10001","country":"U"}}"#,
+        )
+        .is_err(),
+        serde_json::from_str::<compile_test::geography::Geography>(r#"{"home":{"zip":"1"}}"#)
+            .is_err(),
+        serde_json::from_str::<compile_test::atlas::Atlas>(
+            r#"{"capital":{"zip":"10001","country":"U"}}"#,
+        )
+        .is_err(),
+    ];
+    assert_eq!(
+        (shipment_json, [true; 3]),
+        (serde_json::to_value(&shipment).unwrap(), refused),
+    );
     let expected: (String, String, Option<String>, serde_json::Value, serde_json::Value) = (
         "Ada".to_string(),
         "A-1".to_string(),
@@ -6902,7 +6936,7 @@ fn main() {
     );
     assert_eq!(expected, actual);
 }
-"#;
+"##;
             (lib_rs.into_bytes(), extra, main_rs)
         }
         #[cfg(feature = "uuid")]
