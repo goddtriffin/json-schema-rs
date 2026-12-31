@@ -4857,6 +4857,39 @@ pub struct Shapes {
         assert_eq!(expected, actual);
     }
 
+    /// Input sets at `https://example.com/s0.json`, `s1.json`, ... that hold equal JSON for `s2.json`
+    /// under two base URIs, with the `$ref`s to it in both orders: a relative `$ref` in it names two
+    /// schemas, an absolute or a local one the same.
+    fn sets_with_two_bases() -> Vec<Vec<serde_json::Value>> {
+        let mut sets: Vec<Vec<serde_json::Value>> = Vec::new();
+        for reference in ["other.json", "https://example.com/s3.json", "#/$defs/s"] {
+            for [first, second] in [["s1.json", "s2.json"], ["s2.json", "s1.json"]] {
+                let body = |id: &str| -> serde_json::Value {
+                    serde_json::json!({
+                        "$id": id,
+                        "type": "object",
+                        "properties": {"x": {"$ref": reference}},
+                        "$defs": {"s": {"type": "string"}}
+                    })
+                };
+                sets.push(vec![
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"$ref": first}, "b": {"$ref": second}}
+                    }),
+                    serde_json::json!({"type": "object", "$defs": {"i": body("s2.json")}}),
+                    body("https://example.com/canon/item"),
+                    serde_json::json!({"$id": "https://example.com/other.json", "type": "string"}),
+                    serde_json::json!({
+                        "$id": "https://example.com/canon/other.json",
+                        "type": "integer"
+                    }),
+                ]);
+            }
+        }
+        sets
+    }
+
     /// Each input set as codegen reads it and as the validator's registry reads it, with each
     /// input as the root and the others given: the same documents resolve or give the same errors.
     #[test]
@@ -4892,6 +4925,7 @@ pub struct Shapes {
                 sets.push(vec![users(&refs), embedded, with_id(canon, second)]);
             }
         }
+        sets.extend(sets_with_two_bases());
         sets.extend([
             vec![user.clone(), holding_id(zip, "string")],
             vec![
@@ -4949,8 +4983,8 @@ pub struct Shapes {
             (
                 expected,
                 vec![
-                    false, false, true, true, false, false, true, true, true, true, false, true,
-                    true, false
+                    false, false, true, true, false, false, true, true, false, false, true, true,
+                    true, true, true, true, false, true, true, false
                 ]
             ),
             (

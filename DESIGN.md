@@ -1116,11 +1116,14 @@ A URI no resource has is looked up, in order, in:
   once per inherited draft, and codegen shares the result between the registries of all its inputs. A build whose
   `$ref`s all resolve earlier pays nothing, unless one names a URI that two documents have (see *Copies*).
 - **Copies.** Vendored files often each hold a copy of one shared schema. Copies are the same when their JSON is
-  equal and they are read in the same draft; the spelling of the id and of `$schema` is left out, since `item` and
-  `https://example.com/item` name one URI. Equal JSON in two drafts is not the same schema: draft 7 ignores what is
-  beside a `$ref`, 2020-12 does not. Copies that differ are `DifferingCopies`, naming both documents, but only when a
-  `$ref` needs the URI: a file nobody asks about must not fail a build. A `$ref` inside a copy to its own URI stays in
-  that copy. A URI counts however a document has it: as an embedded `$id`, its root `$id` or its retrieval URI.
+  equal, they are read in the same draft and their references name the same URIs; the spelling of the id and of
+  `$schema` is left out, since `item` and `https://example.com/item` name one URI. Equal JSON in two drafts is not the
+  same schema: draft 7 ignores what is beside a `$ref`, 2020-12 does not. Nor is equal JSON under two base URIs, when
+  a relative reference in it names another URI under each: a document's root `$id` replaces its retrieval URI as the
+  base. The URIs the references give are compared, not the bases, so a copy without relative references may have any
+  base. Copies that differ are `DifferingCopies`, naming both documents, but only when a `$ref` needs the URI: a file
+  nobody asks about must not fail a build. A `$ref` inside a copy to its own URI stays in that copy. A URI counts
+  however a document has it: as an embedded `$id`, its root `$id` or its retrieval URI.
   Rejected: the first document given wins, which makes the meaning of a schema depend on argument order.
 - **Copies are compared once every `$ref` is resolved**, so neither the order of the `$ref`s nor that of the documents
   decides whether two are compared. Compared are the loaded documents, given or retrieved, and these given documents

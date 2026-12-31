@@ -10,7 +10,7 @@ use super::parse_uri;
 use super::{
     Builder, Document, DocumentRoot, OfflineRetriever, Registry, RegistryBuilder,
     RegistryDocumentKind, RegistryError, RegistryErrors, Resource, Schema, SchemaRef, Scope, Uri,
-    raw_get, references, without_fragment,
+    raw_get, references, resolve_ref, without_fragment,
 };
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::dialect::Dialect;
@@ -105,14 +105,56 @@ struct Declared {
     /// The id keyword of the enclosing resource, which names this one.
     id_keyword: &'static str,
     dialect: Dialect,
+    /// What its references resolve against. Not always the URI it is found by: a document's root
+    /// `$id` replaces its retrieval URI.
+    base: Uri,
+}
+
+/// What the resources of one URI are compared by.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Content {
+    dialect: Dialect,
+    /// The schema without how it spells its URI (the anchor in an id's fragment counts) and its
+    /// draft (`$schema`).
+    json: Value,
+    /// See [`targets`].
+    targets: BTreeMap<String, Uri>,
+}
+
+/// The URI that each reference and `$id` in `schema` gives against `base`, by how it is written:
+/// a relative one means another schema under another base. One that is only a fragment stays in the
+/// schema and is left out. One below a nested `$id` resolves against that instead of `base`, but
+/// nested `$id`s that give equal URIs here give what is below them equal bases. Strings under these keys in data (`const`, `enum`) are read too: that can
+/// only make equal copies with two bases differ, never hide a difference.
+fn targets(schema: &Value, base: &Uri) -> BTreeMap<String, Uri> {
+    let mut targets: BTreeMap<String, Uri> = BTreeMap::new();
+    let mut stack: Vec<&Value> = vec![schema];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(object) => {
+                for keyword in ["$ref", "$dynamicRef", "$recursiveRef", "$id", "id"] {
+                    if let Some(Value::String(written)) = object.get(keyword)
+                        && !written.is_empty()
+                        && !written.starts_with('#')
+                        && !targets.contains_key(written)
+                        && let Ok(target) = resolve_ref(base, written, true)
+                    {
+                        targets.insert(written.clone(), target);
+                    }
+                }
+                stack.extend(object.values());
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    targets
 }
 
 impl Declared {
-    /// What the resources of one URI are compared by, read from `document`, the JSON of the
-    /// document this one is in: the dialect it is read in, and its JSON without how it spells its
-    /// URI (the anchor in an id's fragment counts) and its draft (`$schema`). `None` when
-    /// `document` does not hold it.
-    fn content(&self, document: &Value) -> Option<(Dialect, Value)> {
+    /// What this resource is compared by, read from `document`, the JSON of the document it is in.
+    /// `None` when `document` does not hold it.
+    fn content(&self, document: &Value) -> Option<Content> {
         let mut schema: Value = self
             .pointer
             .iter()
@@ -128,10 +170,17 @@ impl Declared {
                 .map(|(_, anchor)| anchor)
                 .filter(|anchor| !anchor.is_empty());
             if let Some(anchor) = anchor {
-                object.insert(self.id_keyword.to_string(), Value::from(anchor));
+                object.insert(
+                    self.id_keyword.to_string(),
+                    Value::from(format!("#{anchor}")),
+                );
             }
         }
-        Some((self.dialect, schema))
+        Some(Content {
+            dialect: self.dialect,
+            targets: targets(&schema, &self.base),
+            json: schema,
+        })
     }
 }
 
@@ -147,7 +196,7 @@ impl Written {
         key: (Option<Dialect>, usize),
         root: &DocumentRoot<'_>,
         declared: &Declared,
-    ) -> Option<(Dialect, Value)> {
+    ) -> Option<Content> {
         let json: &Value = self
             .0
             .entry(key)
@@ -183,6 +232,7 @@ impl Registry<'_> {
                 .unwrap_or(&resource.dialect)
                 .id_keyword(),
             dialect: resource.dialect,
+            base: self.resources[self.anchor_scope(scope).0].uri.clone(),
         }
     }
 
@@ -294,13 +344,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut places: HashMap<Uri, Vec<Place>> = HashMap::with_capacity(found.len());
         for (uri, schemas) in found {
             let several: bool = schemas.len() > 1;
-            let mut classes: HashMap<Result<(Dialect, Value), usize>, usize> = HashMap::new();
+            let mut classes: HashMap<Result<Content, usize>, usize> = HashMap::new();
             let places: &mut Vec<Place> = places.entry(uri).or_default();
             for (document, declared) in schemas {
                 let class: usize = if several {
                     let next: usize = classes.len();
                     // One without content is like no other.
-                    let content: Result<(Dialect, Value), usize> = written
+                    let content: Result<Content, usize> = written
                         .content((None, document), &roots[document].1, &declared)
                         .ok_or(document);
                     *classes.entry(content).or_insert(next)
@@ -342,9 +392,6 @@ impl<'b> Builder<'b, 'b> {
         );
         // One nested past the limit is only partly read.
         let read: bool = self.too_deep.take().is_none();
-        if let Some(document) = self.registry.documents.pop() {
-            *root = document.root;
-        }
         // Taken, not cleared: clearing a map costs its largest size so far.
         let mut named: Vec<(Uri, Scope)> = std::mem::take(&mut self.by_uri)
             .into_iter()
@@ -356,6 +403,9 @@ impl<'b> Builder<'b, 'b> {
             .into_iter()
             .map(|(uri, scope)| (uri, self.registry.declared(scope, &enclosing)))
             .collect();
+        if let Some(document) = self.registry.documents.pop() {
+            *root = document.root;
+        }
         self.registry.resources.clear();
         self.pending.clear();
         self.errors.clear();
@@ -524,7 +574,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     ) -> HashMap<Uri, Differing> {
         let mut differing: HashMap<Uri, Differing> = HashMap::new();
         for (first, copy) in &self.copies {
-            let [one, other]: [Option<(Dialect, Value)>; 2] =
+            let [one, other]: [Option<Content>; 2] =
                 [*first, *copy].map(|scope| self.content(scope, enclosing, written));
             if one.is_none() || one != other {
                 let [first_uri, copy_uri]: [Uri; 2] =
@@ -543,7 +593,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         scope: Scope,
         enclosing: &HashMap<Scope, Dialect>,
         written: &mut Written,
-    ) -> Option<(Dialect, Value)> {
+    ) -> Option<Content> {
         let document: usize = self.registry.resources[scope.0].document;
         written.content(
             (None, document),
@@ -588,7 +638,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         self.registry.documents[document].kind?;
         let index: Arc<Index<'b>> = self.embedded_index(inherited);
         let mut classes: HashSet<usize> = HashSet::new();
-        let mut content: Option<Option<(Dialect, Value)>> = None;
+        let mut content: Option<Option<Content>> = None;
         for place in index.places.get(uri)? {
             let (given, root): &(Given, DocumentRoot<'b>) = &index.documents[place.document];
             let named: bool = place.declared.pointer.is_empty()
@@ -599,7 +649,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             {
                 continue;
             }
-            let content: &Option<(Dialect, Value)> =
+            let content: &Option<Content> =
                 content.get_or_insert_with(|| self.content(known, enclosing, written));
             let key: (Option<Dialect>, usize) = (Some(inherited), place.document);
             if content.is_none() || *content != written.content(key, root, &place.declared) {
@@ -1299,6 +1349,102 @@ mod tests {
                 .iter()
                 .map(in_every_order)
                 .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The outcomes in both orders of the `$ref`s when a document at [`ITEM`] with the root `$id`
+    /// `id` and one that embeds [`ITEM`] have equal JSON, whose property `x` is `x`. `other.json`
+    /// is a string beside [`ITEM`] and an integer in `canon/`.
+    fn copies_with_two_bases(id: &str, x: &Value) -> [[Outcome; 2]; 2] {
+        let body = |id: &str| -> Value {
+            json!({
+                "$id": id,
+                "properties": {"x": x},
+                "$defs": {"s": {"type": "string"}}
+            })
+        };
+        [[A, ITEM], [ITEM, A]].map(|refs| {
+            outcomes(
+                &json!({"allOf": [{"$ref": refs[0]}, {"$ref": refs[1]}]}),
+                &[
+                    (A, json!({"$defs": {"i": body("item")}})),
+                    (ITEM, body(id)),
+                    ("https://example.com/other.json", json!({"type": "string"})),
+                    (
+                        "https://example.com/canon/other.json",
+                        json!({"type": "integer"}),
+                    ),
+                ],
+                &[],
+                &[json!({"x": "s"}), json!({"x": 1})],
+            )
+        })
+    }
+
+    #[test]
+    fn equal_json_whose_relative_references_resolve_against_two_bases_differs() {
+        let relative: [Value; 4] = [
+            json!({"$ref": "other.json"}),
+            json!({"items": [{"$ref": "./other.json#"}]}),
+            json!({"$dynamicRef": "other.json"}),
+            json!({"$id": "nested", "type": "string"}),
+        ];
+        let expected: Vec<[[Outcome; 2]; 2]> = vec![
+            [
+                refused(&differing_item("/allOf/1", A, ITEM)),
+                refused(&differing_item("/allOf/0", ITEM, A)),
+            ];
+            4
+        ];
+        let actual: Vec<[[Outcome; 2]; 2]> = relative
+            .iter()
+            .map(|x| copies_with_two_bases(CANON, x))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The documents have no `$schema`: `id` gives the base only in the draft of the `$ref`.
+    #[test]
+    fn the_base_of_a_document_is_read_in_the_draft_it_inherits() {
+        let body = |id: &str| -> Value { json!({"id": id, "items": {"$ref": "other.json"}}) };
+        let expected: [Outcome; 2] = refused(&differing_item("/allOf/1", A, ITEM));
+        let actual: [Outcome; 2] = outcomes(
+            &json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "allOf": [{"$ref": A}, {"$ref": ITEM}]
+            }),
+            &[
+                (A, json!({"definitions": {"i": body("item")}})),
+                (ITEM, body(CANON)),
+                ("https://example.com/other.json", json!({"type": "string"})),
+                (
+                    "https://example.com/canon/other.json",
+                    json!({"type": "integer"}),
+                ),
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn equal_json_whose_references_name_the_same_under_two_bases_is_equal() {
+        let relative: Value = json!({"$ref": "other.json"});
+        let cases: [(&str, Value); 5] = [
+            (CANON, json!({"$ref": "https://example.com/other.json"})),
+            (CANON, json!({"$ref": "#/$defs/s"})),
+            (CANON, json!({"$ref": "/other.json"})),
+            // Another name in the same directory.
+            ("https://example.com/item.json", relative.clone()),
+            (ITEM, relative),
+        ];
+        let expected: Vec<[[Outcome; 2]; 2]> =
+            vec![[offline(&[true, false]), offline(&[true, false])]; 5];
+        let actual: Vec<[[Outcome; 2]; 2]> = cases
+            .iter()
+            .map(|(id, x)| copies_with_two_bases(id, x))
+            .collect();
         assert_eq!(expected, actual);
     }
 

@@ -2535,7 +2535,7 @@ enum Level {
         };
     DIFFERING_COPIES: "JSRS06021", "differing-copies", Error, Active,
         "A reference names a URI that two documents declare for different schemas.",
-        fix: "Make the two schemas the same, or give one of them another `$id`.",
+        fix: "Make the two schemas the same (if only their base URIs differ, write their relative references as absolute URIs), or give one of them another `$id`.",
         example: Example::File {
             command: "jsonschemars generate rust user.json shop.json office.json -o out",
             files: &[

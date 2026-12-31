@@ -610,7 +610,8 @@ pub enum RegistryError {
         second: String,
     },
     /// A `$ref` needs a resource URI that two documents have, by an `$id` or as retrieval URI, and
-    /// the two schemas differ: in their JSON, or in the draft they are read in.
+    /// the two schemas differ: in their JSON, in the draft they are read in, or in the base URI
+    /// their relative references resolve against, when that gives a reference another target.
     DifferingCopies {
         /// The `$ref` as written.
         ref_str: String,
@@ -772,7 +773,7 @@ impl fmt::Display for RegistryError {
                 second,
             } => write!(
                 f,
-                "$ref \"{ref_str}\" at {} needs \"{uri}\", which the documents \"{first}\" and \"{second}\" both declare, and the two schemas are not the same (in their JSON, or in the draft they are read in)",
+                "$ref \"{ref_str}\" at {} needs \"{uri}\", which the documents \"{first}\" and \"{second}\" both declare, and the two schemas are not the same (in their JSON, in the draft they are read in, or in the base URI their relative references resolve against)",
                 display_location(location)
             ),
             RegistryError::UnresolvableRef {

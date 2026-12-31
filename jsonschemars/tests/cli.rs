@@ -6524,7 +6524,7 @@ fn cli_generate_refuses_a_ref_to_differing_copies_in_two_inputs() {
         false,
         BTreeMap::new(),
         format!(
-            "error[JSRS06021] differing-copies: schema at index 0: $ref \"https://example.com/customer\" at /properties/customer needs \"https://example.com/customer\", which the documents \"file://{dir}/shapes.json\" and \"file://{dir}/other.json\" both declare, and the two schemas are not the same (in their JSON, or in the draft they are read in)\nFor more information about JSRS06021, see https://jsonschemars.com/diagnostics/jsrs06021-differing-copies\n",
+            "error[JSRS06021] differing-copies: schema at index 0: $ref \"https://example.com/customer\" at /properties/customer needs \"https://example.com/customer\", which the documents \"file://{dir}/shapes.json\" and \"file://{dir}/other.json\" both declare, and the two schemas are not the same (in their JSON, in the draft they are read in, or in the base URI their relative references resolve against)\nFor more information about JSRS06021, see https://jsonschemars.com/diagnostics/jsrs06021-differing-copies\n",
             dir = path.display()
         ),
     );
