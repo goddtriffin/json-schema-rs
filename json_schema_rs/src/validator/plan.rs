@@ -698,6 +698,12 @@ impl Plan {
         Some(Box::new(builder.plan))
     }
 
+    /// How many bytes the names it holds have, for tests of what a schema takes.
+    #[cfg(test)]
+    pub(super) fn copied_bytes(&self) -> usize {
+        self.names.iter().flat_map(Names::iter).map(str::len).sum()
+    }
+
     /// Notes in each of `nodes` which table is its own.
     pub(super) fn number_tables(&self, nodes: &mut [Node]) {
         for (table, object) in (0..).zip(&self.objects) {
