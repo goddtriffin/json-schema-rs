@@ -246,13 +246,51 @@ impl NameIndex {
     }
 }
 
+/// Names without duplicates, with an index of their positions.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Names {
+    names: Box<[Box<str>]>,
+    index: NameIndex,
+}
+
+impl Names {
+    pub(crate) fn new(names: Box<[Box<str>]>) -> Names {
+        Names {
+            index: NameIndex::new(names.iter().map(|name| Some(&**name))),
+            names,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(|name| &**name)
+    }
+
+    /// The position of `name`, if it is one of them.
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "as `NameIndex::find`")]
+    pub(crate) fn find(&self, name: &str) -> Option<usize> {
+        self.index.find(name, |position| &self.names[position])
+    }
+
+    /// [`Names::find`], trying the position `near` first.
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "as `NameIndex::find`")]
+    pub(crate) fn find_near(&self, name: &str, near: usize) -> Option<usize> {
+        self.index
+            .find_near(name, near, |position| &self.names[position])
+    }
+}
+
 /// A `properties` list: each name and its schema, sorted by name, with an index for lookup by
 /// name.
 #[derive(Debug, PartialEq)]
 pub(crate) struct PropertyTable {
-    names: Box<[Box<str>]>,
+    names: Names,
     nodes: Box<[Property]>,
-    index: NameIndex,
     /// The node's `required` list, when the walk over the members checks it too (see
     /// [`Required::in_walk`]).
     required: Option<Arc<Required>>,
@@ -270,17 +308,16 @@ impl PropertyTable {
     /// The table of `properties`, which must be sorted by name and free of duplicates.
     pub(crate) fn new(properties: Vec<(Box<str>, NodeId)>) -> PropertyTable {
         debug_assert!(properties.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        let (names, nodes): (Vec<Box<str>>, Vec<NodeId>) = properties.into_iter().unzip();
+        let nodes: Box<[Property]> = properties
+            .iter()
+            .map(|(_, node)| Property {
+                node: *node,
+                required: false,
+            })
+            .collect();
         PropertyTable {
-            index: NameIndex::new(names.iter().map(|name| Some(&**name))),
-            names: names.into_boxed_slice(),
-            nodes: nodes
-                .into_iter()
-                .map(|node| Property {
-                    node,
-                    required: false,
-                })
-                .collect(),
+            names: Names::new(properties.into_iter().map(|(name, _)| name).collect()),
+            nodes,
             required: None,
         }
     }
@@ -301,9 +338,15 @@ impl PropertyTable {
         self.required.as_deref()
     }
 
+    /// The names, sorted.
+    #[inline]
+    pub(crate) fn names(&self) -> &Names {
+        &self.names
+    }
+
     #[inline]
     fn find(&self, name: &str) -> Option<usize> {
-        self.index.find(name, |position| &self.names[position])
+        self.names.find(name)
     }
 
     /// Whether the table lists `name`.
@@ -337,10 +380,7 @@ impl PropertyTable {
 
     /// Each name with its schema and whether the walk requires it, sorted by name.
     pub(crate) fn properties(&self) -> impl Iterator<Item = (&str, Property)> {
-        self.names
-            .iter()
-            .map(|name| &**name)
-            .zip(self.nodes.iter().copied())
+        self.names.iter().zip(self.nodes.iter().copied())
     }
 }
 

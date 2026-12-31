@@ -503,31 +503,51 @@ pub(super) struct Shape {
     pub(super) segment: usize,
 }
 
-/// The [`Shape`] of `schema`; `None` when a cycle can stay at one value.
-pub(super) fn shape(schema: &CompiledSchema) -> Option<Shape> {
+/// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and gives the [`Shape`]
+/// of `schema`; `None` when a cycle can stay at one value.
+pub(super) fn analyse(schema: &mut CompiledSchema) -> Option<Shape> {
     let graph: Graph = Graph::new(schema);
+    let component: Option<Vec<usize>> = graph.may_have_cycles().then(|| graph.components());
+    if let Some(component) = &component {
+        schema.remembers = mark_remembered(schema, &graph, component);
+    }
+    shape(&graph, component.as_deref())
+}
+
+/// The [`Shape`] of `graph`, given the components of one that may have cycles; `None` when a
+/// cycle can stay at one value.
+fn shape(graph: &Graph, component: Option<&[usize]>) -> Option<Shape> {
     let count: usize = graph.starts.len() - 1;
     let mut cyclic: Vec<bool> = vec![false; count];
-    if graph.may_have_cycles() {
-        let component: Vec<usize> = graph.components();
-        let mut turns: Vec<bool> = vec![false; count];
+    let mut longest: Vec<usize> = vec![1; count];
+    let Some(component) = component else {
+        // Every edge goes to a later node.
         for node in 0..count {
-            let inside: bool = graph
-                .of(node)
-                .iter()
-                .any(|edge| component[edge.target] == component[node]);
-            turns[component[node]] |= inside;
+            for edge in graph.of(node) {
+                longest[edge.target] = longest[edge.target].max(longest[node] + 1);
+            }
         }
-        for node in 0..count {
-            cyclic[node] = turns[component[node]];
-        }
+        return Some(Shape {
+            segment: longest.into_iter().max().unwrap_or(1),
+            cyclic,
+        });
+    };
+    let mut turns: Vec<bool> = vec![false; count];
+    for node in 0..count {
+        let inside: bool = graph
+            .of(node)
+            .iter()
+            .any(|edge| component[edge.target] == component[node]);
+        turns[component[node]] |= inside;
+    }
+    for node in 0..count {
+        cyclic[node] = turns[component[node]];
     }
     let kept = |edge: &&Edge| !(edge.child && cyclic[edge.target]);
     let mut incoming: Vec<usize> = vec![0; count];
     for edge in graph.edges.iter().filter(kept) {
         incoming[edge.target] += 1;
     }
-    let mut longest: Vec<usize> = vec![1; count];
     let mut ready: Vec<usize> = (0..count).filter(|node| incoming[*node] == 0).collect();
     let mut done: usize = 0;
     while let Some(node) = ready.pop() {
@@ -611,23 +631,7 @@ pub(super) fn leading_to(targets: &[Vec<(usize, bool)>], mut found: Vec<bool>) -
 /// of many levels it spells out doubles its evaluations too: at most as often as it has levels,
 /// and telling it from the many that reach a definition by different members takes more than it
 /// is worth.
-pub(crate) fn mark_remembered(schema: &mut CompiledSchema) -> bool {
-    // Only a reference can close a cycle.
-    if !schema.nodes.iter().any(|node| {
-        node.keywords.iter().any(|keyword| {
-            matches!(
-                keyword,
-                Keyword::Ref { .. } | Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. }
-            )
-        })
-    }) {
-        return false;
-    }
-    let graph: Graph = Graph::new(schema);
-    if !graph.may_have_cycles() {
-        return false;
-    }
-    let component: Vec<usize> = graph.components();
+fn mark_remembered(schema: &mut CompiledSchema, graph: &Graph, component: &[usize]) -> bool {
     let count: usize = component.len();
     let inside = |node: usize, edge: &Edge| component[edge.target] == component[node];
     let mut cyclic: Vec<bool> = vec![false; count];

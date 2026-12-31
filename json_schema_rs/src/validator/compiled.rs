@@ -180,12 +180,6 @@ pub(crate) struct EnumId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PropertiesId(u32);
 
-impl PropertiesId {
-    pub(crate) fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
 /// The index of a user-defined format in a [`CompiledSchema`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UserFormatId(u32);
@@ -745,18 +739,40 @@ impl EnumList {
     #[inline]
     pub(crate) fn contains<I: Instance>(&self, instance: &I) -> bool {
         match instance.view() {
-            InstanceRef::String(string) => match &self.strings {
-                Some(index) => index
-                    .find(string, |position| {
-                        self.values[position].as_str().unwrap_or_default()
-                    })
-                    .is_some(),
-                None => self
-                    .values
-                    .iter()
-                    .any(|value| value.as_str() == Some(string)),
-            },
+            InstanceRef::String(string) => self.contains_string(string),
             _ => !self.only_strings && self.contains_other(instance),
+        }
+    }
+
+    /// The kinds of the values: a bit for each position in the order null, boolean, number, string,
+    /// array, object.
+    pub(crate) fn kinds(&self) -> u8 {
+        self.values.iter().fold(0, |kinds, value| {
+            kinds
+                | match value {
+                    Value::Null => 1,
+                    Value::Bool(_) => 1 << 1,
+                    Value::Number(_) => 1 << 2,
+                    Value::String(_) => 1 << 3,
+                    Value::Array(_) => 1 << 4,
+                    Value::Object(_) => 1 << 5,
+                }
+        })
+    }
+
+    /// Whether `string` is one of the values.
+    #[inline]
+    pub(crate) fn contains_string(&self, string: &str) -> bool {
+        match &self.strings {
+            Some(index) => index
+                .find(string, |position| {
+                    self.values[position].as_str().unwrap_or_default()
+                })
+                .is_some(),
+            None => self
+                .values
+                .iter()
+                .any(|value| value.as_str() == Some(string)),
         }
     }
 
@@ -2639,8 +2655,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_array_leaves(nodes);
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
-        compiled.remembers = recursion::mark_remembered(&mut compiled);
-        compiled.plan = super::plan::Plan::build(&compiled);
+        let shape: Option<recursion::Shape> = recursion::analyse(&mut compiled);
+        compiled.plan = shape.and_then(|shape| super::plan::Plan::build(&compiled, shape));
         Ok(compiled)
     }
 
