@@ -2213,7 +2213,7 @@ impl Plan {
                         let step: (&Location<'_>, &str, Via<'_>) = (at.location, name, via);
                         if !self.member(schema, (&member.check, member.node), value, step, cx) {
                             let order: usize =
-                                Self::order::<I>(schema, object, members, (position, index));
+                                self.order::<I>(schema, object, members, (position, index));
                             note(&mut failed, (Rank::Properties, order), cx);
                         }
                         continue;
@@ -2248,15 +2248,21 @@ impl Plan {
     }
 
     /// Which of the positions of a failed member, that of its name and its own, orders its errors.
+    /// The evaluator walks the members of [`Keyword::ClosedProperties`] however many there are.
     #[cold]
     #[inline(never)]
     fn order<I: Instance>(
+        &self,
         schema: &CompiledSchema,
         object: &Object,
         members: &I::Object,
         (by_name, by_member): (usize, usize),
     ) -> usize {
-        if schema.looks_names_up::<I>(object.properties as usize, members) {
+        let walks: bool = object.closed
+            && self
+                .rare(object)
+                .is_none_or(|rare| rare.patterns.is_empty());
+        if !walks && schema.looks_names_up::<I>(object.properties as usize, members) {
             by_name
         } else {
             by_member
