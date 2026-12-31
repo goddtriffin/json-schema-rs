@@ -3099,12 +3099,18 @@ A schema is compiled once and validates any number of instances. Usage is in
   members and items have plans); a node with more than 1024 pairs of a listed name and a pattern, whose table would take
   time and memory that grow with their product; a schema with a loop that stays at one value; an instance type without
   `UNIQUE_NAMES`; an instance that may reach the depth limit, which a look at its nesting rules out
-  beforehand, only in the members that can lead to a loop; the limited and trace modes outside union branches;
-  and generated types, which record union choices.
+  beforehand, only in the members that can lead to a loop; and the limited and trace modes outside union branches.
+- **Generated types use the same plan, and it records their union choices** (see
+  [Self-validating types](#self-validating-types)). In a schema compiled for them, a union on an object or an array
+  is an operation of its own (`Op::Choose`), which keeps every branch under its number and notes the one that
+  passed. Where the schema has a dynamic reference, the evaluator records alone, since there the dynamic scope is
+  part of the choice. A schema compiled for `validate` alone has none of this and takes no more memory.
+  Rejected: letting the evaluator decide every value that may hold a choice and the plan the rest. In a schema whose
+  unions nest (circleci), that is nearly every value.
 - **Recursive unions stay linear** as in the evaluator: both share one table of remembered verdicts (see
   [Remembered verdicts](#remembered-verdicts)).
 - **Kept equal by a test:** `tests_plan.rs` compares random schemas of every draft, with and without the plan:
-  verdicts, whole error lists, limits and output formats.
+  verdicts, whole error lists, limits, output formats, and the choices that generated types read.
 - Rejected:
   - Running the plan first and, for an invalid instance, the evaluator from the beginning: small invalid
     documents pay for two whole walks, up to a third more time than the evaluator alone.
@@ -3122,7 +3128,9 @@ A schema is compiled once and validates any number of instances. Usage is in
 ### Fast paths
 
 Each fast path gives exactly the result and errors of the general path. Reasons are qualitative; the
-measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/143).
+measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/143). The evaluator's own still
+count where it decides without [the plan](#the-plan): the metaschema check, schemas with a loop at one value, the
+limited mode.
 
 - **Leaf nodes.** A node whose keywords all assert on the instance alone (type, `const`, `enum`, numeric,
   string length, `pattern`, `format`, custom keywords, `false`) is decided by one small function. A passing

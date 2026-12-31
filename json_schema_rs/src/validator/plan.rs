@@ -13,6 +13,8 @@
 //!   the plain values, goes on into objects and arrays, and calls the evaluator for each value that
 //!   fails and for whatever has no table. No value is walked by the plan first and then again.
 //!
+//! For generated types it also records which branch each union chose ([`Plan::chooses`]).
+//!
 //! The evaluator alone decides, without a plan:
 //! - a node from which a dynamic reference can be reached, as its target depends on the way there,
 //!   or a pattern that may exceed the memory limit, whose error names its location;
@@ -24,7 +26,7 @@
 
 use super::compiled::{
     CompiledSchema, Discriminator, EnumId, FormatCheck, Keyword, Kw, Node, NodeId, Pick,
-    PropertiesId, RegexId,
+    PropertiesId, RegexId, Union,
 };
 use super::error::ValidationError;
 #[cfg(test)]
@@ -100,6 +102,9 @@ enum Op {
     /// A list of three: `if`, `then` and `else`.
     If(u32),
     Tagged(u32),
+    /// A union at a position in [`Plan::tagged`], whose choice of a branch is recorded (see
+    /// [`Plan::chooses`]).
+    Choose(u32),
 }
 
 /// The operation for each kind of value.
@@ -368,19 +373,25 @@ fn settle(first: Failure, noted: usize, start: usize, cx: &mut Context) {
     cx.failures.truncate(noted);
 }
 
-/// A union whose discriminator (that of the keyword at a position of a node) picks the branch.
+/// A union (the keyword at a position of a node) whose discriminator picks the branch, or whose
+/// choice is recorded.
 #[derive(Debug)]
 struct Tagged {
     node: NodeId,
     keyword: u16,
     /// The list of the operations of its branches.
     branches: u32,
+    /// For [`Op::Tagged`], when the discriminator picks none.
     undecided: Op,
 }
 
 /// The plan of a [`CompiledSchema`].
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
+    /// Whether a union on an array or an object records which branch it chose, when that is asked
+    /// for: only generated types ask, and a schema for them alone keeps what it takes. Not when a
+    /// dynamic scope is kept, as the scope is part of the choice.
+    pub(super) chooses: bool,
     /// By node.
     checks: Vec<Check>,
     splits: Vec<Kinds>,
@@ -614,7 +625,9 @@ fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
 
 impl Plan {
     /// The plan of `schema`, or `None` when the evaluator must decide everything.
-    pub(super) fn build(schema: &CompiledSchema, shape: Shape) -> Option<Box<Plan>> {
+    ///
+    /// `chooses` is for [`Plan::chooses`].
+    pub(super) fn build(schema: &CompiledSchema, shape: Shape, chooses: bool) -> Option<Box<Plan>> {
         let Shape { cyclic, segment }: Shape = shape;
         // A path this long can reach the limit on any instance.
         if 2 * segment > schema.max_depth {
@@ -647,6 +660,7 @@ impl Plan {
         let mut builder: Builder<'_> = Builder {
             schema,
             plan: Plan {
+                chooses: chooses && !schema.uses_dynamic_scope,
                 segment,
                 direct: !schema.uses_dynamic_scope,
                 recursive,
@@ -927,6 +941,21 @@ impl Builder<'_> {
         Op::Tagged(push(&mut self.plan.tagged, tagged))
     }
 
+    /// The operation of the union at `keyword` in `node` whose choice is recorded: all its
+    /// `branches`, as they are numbered.
+    fn choose(&mut self, branches: &[Op], node: NodeId, keyword: u16) -> Op {
+        if branches.iter().all(|op| *op == Op::Never) {
+            return Op::Never;
+        }
+        let tagged: Tagged = Tagged {
+            node,
+            keyword,
+            branches: self.list(branches[0], &branches[1..]),
+            undecided: Op::Never,
+        };
+        Op::Choose(push(&mut self.plan.tagged, tagged))
+    }
+
     /// The operations of `id` from its keywords.
     fn node(&mut self, id: NodeId) -> Kinds {
         let schema: &CompiledSchema = self.schema;
@@ -1107,6 +1136,12 @@ impl Builder<'_> {
                         continue;
                     }
                     let branches = branches.iter().map(|kinds| kinds[kind]);
+                    if self.plan.chooses && kind >= ARRAY {
+                        let branches: Vec<Op> = branches.collect();
+                        let op: Op = self.choose(&branches, id, index);
+                        draft.add(APPLIED, kind, op);
+                        continue;
+                    }
                     let tag: Option<(NodeId, u16)> = (tagged == Some(kind)).then_some((id, index));
                     draft.add(APPLIED, kind, self.union(one, branches, tag));
                 }
@@ -1721,7 +1756,55 @@ impl Plan {
                     Pick::Undecided => self.run(schema, tagged.undecided, instance, cx),
                 }
             }
+            Op::Choose(union) => self.choose(schema, &self.tagged[union as usize], instance, cx),
         }
+    }
+
+    /// Whether `instance` passes the union `tagged`, recording the branch it chooses: for an
+    /// `anyOf` the first that passes, for a `oneOf` the only one.
+    #[inline(never)]
+    fn choose<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        tagged: &Tagged,
+        instance: &I,
+        cx: &mut Context,
+    ) -> bool {
+        let (union, one): (&Union, bool) =
+            match &schema.nodes[tagged.node.index()].keywords[usize::from(tagged.keyword)] {
+                Keyword::AnyOf(union) => (union, false),
+                Keyword::OneOf(union) => (union, true),
+                _ => return false,
+            };
+        let ops: &[Op] = self.list(tagged.branches);
+        let mut chosen: Option<usize> = None;
+        match Self::pick(schema, tagged, instance) {
+            Pick::Branch(branch) => {
+                chosen = self
+                    .run(schema, ops[branch], instance, cx)
+                    .then_some(branch);
+            }
+            Pick::NoBranch => {}
+            Pick::Undecided => {
+                for (branch, op) in ops.iter().enumerate() {
+                    if *op == Op::Never || !self.run(schema, *op, instance, cx) {
+                        continue;
+                    }
+                    if chosen.is_some() {
+                        cx.passed_twice = true;
+                        return false;
+                    }
+                    chosen = Some(branch);
+                    if !one {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(branch) = chosen {
+            schema.record_choice(union, instance, branch, cx);
+        }
+        chosen.is_some()
     }
 
     fn pick<I: Instance>(schema: &CompiledSchema, tagged: &Tagged, instance: &I) -> Pick {
@@ -2297,7 +2380,7 @@ impl Plan {
         let target: Option<NodeId> = match op {
             Op::Object(object) if self.direct => Some(self.objects[object as usize].node),
             Op::Array(array) if self.direct => Some(self.arrays[array as usize].node),
-            Op::AnyOf(_) | Op::OneOf(_) | Op::Tagged(_) if cx.guard.is_none() => {
+            Op::AnyOf(_) | Op::OneOf(_) | Op::Tagged(_) | Op::Choose(_) if cx.guard.is_none() => {
                 cx.passed_twice = false;
                 if self.run(schema, op, value, cx) {
                     return true;

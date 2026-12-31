@@ -2325,6 +2325,10 @@ struct Compiler<'r, 'a> {
     annotations: IntMap<NodeId, NodeAnnotations>,
     /// See [`CompiledSchema::defaults`].
     defaults: IntMap<NodeId, Value>,
+    /// Whether generated types will ask for the union choices (see [`Plan::chooses`]).
+    ///
+    /// [`Plan::chooses`]: super::plan::Plan::chooses
+    chooses: bool,
     /// The custom keywords compiled so far, by [`CustomKeywordId`].
     custom_keywords: Vec<CompiledCustomKeyword>,
     errors: Vec<CompileError>,
@@ -2523,6 +2527,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             collect_annotations: false,
             annotations: IntMap::default(),
             defaults: IntMap::default(),
+            chooses: false,
         }
     }
 
@@ -2567,6 +2572,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         entries: &[&[&str]],
         inspect: impl FnOnce(&Compiler<'r, 'a>),
     ) -> Result<CompiledEntries, CompileErrors> {
+        self.chooses = true;
         let scope: Scope = self.registry.root_scope();
         let mut nodes: Vec<Box<[NodeId]>> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2670,7 +2676,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
         let shape: Option<recursion::Shape> = recursion::analyse(&mut compiled);
-        compiled.plan = shape.and_then(|shape| super::plan::Plan::build(&compiled, shape));
+        compiled.plan =
+            shape.and_then(|shape| super::plan::Plan::build(&compiled, shape, self.chooses));
         if let Some(plan) = &compiled.plan {
             plan.number_tables(&mut compiled.nodes);
         }

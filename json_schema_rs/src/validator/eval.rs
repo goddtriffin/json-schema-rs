@@ -1264,17 +1264,20 @@ impl CompiledSchema {
         nodes: &[NodeId],
         instance: &I,
     ) -> (ValidationResult, UnionChoices) {
-        let mut cx: Context = Context {
-            choices: Some(UnionChoices::default()),
-            ..self.context()
+        // Only a plan made for it records the choices.
+        let mut cx: Context = if self.plan.as_ref().is_some_and(|plan| plan.chooses) {
+            self.context_for(nodes, instance)
+        } else {
+            self.context()
         };
+        cx.choices = Some(UnionChoices::default());
         let mut valid: bool = true;
         for id in nodes {
             valid &= self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
         }
         let mut choices: UnionChoices = cx.choices.take().unwrap_or_default();
         choices.finish();
-        (self.collected(&[self.root], instance, valid, cx), choices)
+        (self.collected(nodes, instance, valid, cx), choices)
     }
 
     /// Whether `instance` satisfies `node` entered from the dynamic scope `scope` (outermost
@@ -1331,19 +1334,23 @@ impl CompiledSchema {
         }
     }
 
-    /// [`CompiledSchema::context`] for `instance`, asking the plan where it may be (see
-    /// [`plan`](super::plan)).
+    /// [`CompiledSchema::context`] for `instance`, asking the plan where it may be.
     #[inline]
     fn context_for<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> Context {
-        let asks: bool = <I::Object as InstanceObject<I>>::UNIQUE_NAMES
+        Context {
+            asks: self.asks(nodes, instance),
+            ..self.context()
+        }
+    }
+
+    /// Whether the validation of `instance` against `nodes` asks the [`plan`](super::plan).
+    #[inline]
+    fn asks<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
+        <I::Object as InstanceObject<I>>::UNIQUE_NAMES
             && self
                 .plan
                 .as_ref()
-                .is_some_and(|plan| nodes.iter().all(|node| plan.fits(self, *node, instance)));
-        Context {
-            asks,
-            ..self.context()
-        }
+                .is_some_and(|plan| nodes.iter().all(|node| plan.fits(self, *node, instance)))
     }
 
     /// Validates `instance` against every node of `nodes` (entry points from
@@ -1355,7 +1362,15 @@ impl CompiledSchema {
         nodes: &[NodeId],
         instance: &I,
     ) -> ValidationResult {
-        let mut cx: Context = self.context_for(nodes, instance);
+        let mut cx: Context = self.context();
+        // The value of a generated newtype is a leaf.
+        if nodes
+            .iter()
+            .all(|id| self.leaf_verdict::<Collect, _>(*id, instance, &cx) == Some(true))
+        {
+            return Ok(());
+        }
+        cx.asks = self.asks(nodes, instance);
         let mut valid: bool = true;
         for id in nodes {
             valid &= self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
@@ -4461,7 +4476,7 @@ impl CompiledSchema {
     /// Only objects and arrays: a generated union reads a recorded choice for no other value
     /// (see `ValueRef`).
     #[inline]
-    fn record_choice<I: Instance>(
+    pub(super) fn record_choice<I: Instance>(
         &self,
         union: &Union,
         instance: &I,

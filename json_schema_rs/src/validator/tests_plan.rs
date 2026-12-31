@@ -1,14 +1,18 @@
 //! Compares the plan with the evaluator: every result must be the one the evaluator gives when it
 //! asks the plan nothing.
 
-use super::compiled::NodeId;
-use super::eval::NODES;
+use super::compiled::{CompiledEntries, Keyword, NodeId, RegexId};
+use super::eval::{NODES, UnionChoice, UnionChoices, choice_key};
+use super::plan::Plan;
 use super::{
     CompiledSchema, CompiledSchemaBuilder, CustomKeyword, Output, OutputFormat, ValidationError,
     ValidationResult,
 };
-use crate::json_schema::{FormatMode, JsonSchemaSettings, Registry, Schema};
+use crate::json_schema::{
+    FormatMode, JsonSchemaSettings, Registry, RegistryBuilder, Schema, Scope,
+};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 /// A deterministic xorshift generator, so a failure is reproducible.
@@ -410,6 +414,234 @@ fn random_schemas_give_the_evaluators_answers() {
 #[ignore = "minutes: run it after a change to the plan"]
 fn many_random_schemas_give_the_evaluators_answers() {
     println!("{:?}", compare(4000..400_000));
+    println!("{:?}", compare_choices(4000..400_000));
+}
+
+/// The recorded branch of a union at a value and the dynamic scope it was chosen in, by the
+/// addresses of the two (see [`UnionChoices`]).
+type Read = ((usize, usize), Option<(u32, Vec<Scope>)>);
+
+/// Reads a value as a generated type does: the choices it looks up.
+struct Reader<'a> {
+    schema: &'a CompiledSchema,
+    choices: UnionChoices,
+    seen: HashSet<(usize, usize)>,
+    reads: Vec<Read>,
+}
+
+impl Reader<'_> {
+    /// Takes the value through each subschema that applies to it: of a union, the chosen branch.
+    fn read(&mut self, id: NodeId, value: &Value) {
+        if !self
+            .seen
+            .insert((id.index(), std::ptr::from_ref(value).addr()))
+        {
+            return;
+        }
+        let schema: &CompiledSchema = self.schema;
+        let matches =
+            |pattern: RegexId, name: &str| schema.pattern(pattern).is_match(name) == Some(true);
+        for keyword in &schema.node(id).keywords {
+            match (keyword, value) {
+                (Keyword::Ref { target, .. }, _) => self.read(*target, value),
+                (Keyword::AllOf(nodes), _) => {
+                    for node in nodes {
+                        self.read(*node, value);
+                    }
+                }
+                (
+                    Keyword::AnyOf(union) | Keyword::OneOf(union),
+                    Value::Object(_) | Value::Array(_),
+                ) => {
+                    let key: (usize, usize) = choice_key(value, union);
+                    let choice: Option<UnionChoice> = self.choices.get(key);
+                    let read: Option<(u32, Vec<Scope>)> =
+                        choice.map(|choice| (choice.branch, self.choices.scope(choice)));
+                    self.reads.push((key, read));
+                    if let Some(choice) = choice {
+                        self.read(union.nodes[choice.branch as usize], value);
+                    }
+                }
+                (Keyword::Items { node, .. }, Value::Array(items)) => {
+                    for item in items {
+                        self.read(*node, item);
+                    }
+                }
+                (Keyword::PrefixItems(prefix), Value::Array(items)) => {
+                    let listed = prefix.prefix.iter().copied().map(Some);
+                    for (node, item) in listed.chain(std::iter::repeat(prefix.rest)).zip(items) {
+                        if let Some(node) = node {
+                            self.read(node, item);
+                        }
+                    }
+                }
+                (
+                    Keyword::Properties(table) | Keyword::ClosedProperties(table),
+                    Value::Object(object),
+                ) => {
+                    for (name, node) in schema.property_table(*table).iter() {
+                        if let Some(member) = object.get(name) {
+                            self.read(node, member);
+                        }
+                    }
+                }
+                (Keyword::PatternProperties(patterns), Value::Object(object)) => {
+                    for (pattern, node) in patterns {
+                        for (_, member) in object.iter().filter(|(name, _)| matches(*pattern, name))
+                        {
+                            self.read(*node, member);
+                        }
+                    }
+                }
+                (Keyword::AdditionalProperties { node, known }, Value::Object(object)) => {
+                    for (name, member) in object {
+                        let listed: bool = known
+                            .names
+                            .is_some_and(|table| schema.property_table(table).contains(name));
+                        if !listed && !known.patterns.iter().any(|id| matches(*id, name)) {
+                            self.read(*node, member);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What reading `instance` as the type of `nodes` asks of its validation: the errors, or the
+/// choices. The entries themselves may differ: a branch that fails may record any of its own.
+fn recorded(
+    schema: &CompiledSchema,
+    nodes: &[NodeId],
+    instance: &Value,
+) -> Result<Vec<Read>, Vec<ValidationError>> {
+    let (result, choices): (ValidationResult, UnionChoices) =
+        schema.validate_recording_at(nodes, instance);
+    result?;
+    let mut reader: Reader<'_> = Reader {
+        schema,
+        choices,
+        seen: HashSet::new(),
+        reads: Vec::new(),
+    };
+    for node in nodes {
+        reader.read(*node, instance);
+    }
+    Ok(reader.reads)
+}
+
+/// `schema` compiled for generated types, each given by the URIs of its schemas.
+fn compile_types(schema: &Schema, types: &[&[&str]]) -> Option<CompiledEntries> {
+    let mut builder: RegistryBuilder<'_> = Registry::builder();
+    for uri in types.iter().copied().flatten() {
+        builder = builder.entry(*uri);
+    }
+    let registry: Registry<'_> = builder.build(schema).ok()?;
+    CompiledSchema::with_entries(&registry, types).ok()
+}
+
+/// How many instances [`compare_choices`] covered, those with choices, and the ones of a schema
+/// with a plan among these.
+#[derive(Debug, Default)]
+struct ChoiceTally {
+    instances: usize,
+    chosen: usize,
+    planned: usize,
+}
+
+/// Compares what the types generated for random schemas record, with and without the plan, and the
+/// errors of the root's type with the plain validator's.
+fn compare_choices(seeds: std::ops::Range<u64>) -> ChoiceTally {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    let mut tally: ChoiceTally = ChoiceTally::default();
+    for seed in seeds {
+        let random: &mut Random = &mut Random((seed + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let draft: &str = random.pick(&DRAFTS);
+        let mut document: Value = document(random, draft);
+        // Most random documents have no union: half get one for a member.
+        let has_union: bool = random.below(2) == 0;
+        if has_union {
+            document["properties"] = json!({"a": {"$ref": "#/$defs/a"}, "b": {
+                "anyOf": [schema(random, 1), {"$ref": "#/$defs/b"}, schema(random, 2)]
+            }});
+        }
+        let Ok(schema) = Schema::new_from_serde_value(&document, &settings) else {
+            continue;
+        };
+        let uris: [&[&str]; 3] = [&["#"], &["#", "#/$defs/a"], &["#/$defs/b"]];
+        let Some((mut compiled, types)) = compile_types(&schema, &uris) else {
+            continue;
+        };
+        let registry: Registry<'_> = Registry::new(&schema).expect("resolves");
+        let plain: CompiledSchema = CompiledSchema::new(&registry).expect("compiles");
+        for _ in 0..12 {
+            let mut instance: Value = value(random, 4);
+            if has_union && random.below(2) == 0 {
+                instance = json!({"b": instance});
+            }
+            let expected: ValidationResult = plain.validate(&instance);
+            let actual: [ValidationResult; 2] = [
+                recorded(&compiled, &types[0], &instance).map(drop),
+                compiled.validate_at(&types[0], &instance),
+            ];
+            assert_eq!(
+                [expected.clone(), expected],
+                actual,
+                "seed {seed}: {document}\non {instance}"
+            );
+            for nodes in &types {
+                let actual: Result<Vec<Read>, Vec<ValidationError>> =
+                    recorded(&compiled, nodes, &instance);
+                let kept: Option<Box<Plan>> = compiled.plan.take();
+                let expected: Result<Vec<Read>, Vec<ValidationError>> =
+                    recorded(&compiled, nodes, &instance);
+                compiled.plan = kept;
+                assert_eq!(expected, actual, "seed {seed}: {document}\non {instance}");
+                let chosen: bool = expected.is_ok_and(|choices| !choices.is_empty());
+                tally.instances += 1;
+                tally.chosen += usize::from(chosen);
+                tally.planned += usize::from(chosen && compiled.plan.is_some());
+            }
+        }
+    }
+    tally
+}
+
+#[test]
+fn generated_types_of_random_schemas_record_the_evaluators_choices() {
+    let tally: ChoiceTally = compare_choices(0..4000);
+    let expected: [bool; 2] = [true; 2];
+    let actual: [bool; 2] = [
+        tally.chosen * 20 > tally.instances,
+        tally.planned * 2 > tally.chosen,
+    ];
+    assert_eq!(expected, actual, "{tally:?}");
+}
+
+/// The plan passes an object of any kind here without a look at which branch takes it.
+#[test]
+fn a_union_that_passes_every_object_records_its_choice() {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    let union: Value = json!({"anyOf": [{"type": "string"}, {}]});
+    let instance: Value = json!({"union": {}, "list": [[], 1], "listed": {"red": 1}});
+    let schema: Schema = Schema::new_from_serde_value(
+        &json!({"properties": {
+            "union": union,
+            "list": {"type": "array", "items": union},
+            "listed": {"enum": [{"red": 1}, 2], "anyOf": [{"type": "string"}, {}]}
+        }}),
+        &settings,
+    )
+    .expect("parses");
+    let (compiled, types): CompiledEntries = compile_types(&schema, &[&["#"]]).expect("compiles");
+    let expected: Vec<Option<u32>> = vec![Some(1); 3];
+    let actual: Vec<Option<u32>> = recorded(&compiled, &types[0], &instance)
+        .expect("valid")
+        .into_iter()
+        .map(|(_, choice)| choice.map(|(branch, _)| branch))
+        .collect();
+    assert_eq!(expected, actual);
 }
 
 /// The missing name comes last, and the member before it holds many objects.
