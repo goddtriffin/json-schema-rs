@@ -57,9 +57,11 @@ const NONE: u32 = u32::MAX;
 /// The upper bound of a length: there is none. A greater one is left to the evaluator.
 const UNBOUNDED: u32 = u32::MAX;
 
-/// The most strings a union copies from the list of one branch, so that many unions of one long
-/// `enum` take memory in proportion to the schema.
+/// The most strings a union copies from one branch, and the most bytes they may have in all. A
+/// branch can be a reference to strings that other unions copy too, so without both limits the
+/// memory would grow with the number of unions times the length of what they share.
 const MOST_COPIED: usize = 64;
+const MOST_COPIED_BYTES: usize = 1024;
 
 /// How many members of an object can wait until its required names are found (see
 /// [`Plan::has_required`]).
@@ -884,6 +886,7 @@ impl Builder<'_> {
         let schema: &CompiledSchema = self.schema;
         let mut names: Vec<&str> = Vec::new();
         for op in ops {
+            let first: usize = names.len();
             match op {
                 Op::Enum(list) => {
                     let values: &[Value] = &schema.enum_list(*list).values;
@@ -901,6 +904,10 @@ impl Builder<'_> {
                     names.extend(words.iter());
                 }
                 _ => return None,
+            }
+            let bytes: usize = names[first..].iter().map(|name| name.len()).sum();
+            if bytes > MOST_COPIED_BYTES {
+                return None;
             }
         }
         let count: usize = names.len();
