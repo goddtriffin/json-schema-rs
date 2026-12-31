@@ -260,7 +260,8 @@ async fn join_all(mut futures: Vec<RetrieveFuture<'_>>) -> Vec<Result<Value, Ret
 mod tests {
     use super::{AsyncRetrieve, RetrieveFuture};
     use crate::{
-        CompiledSchema, JsonSchemaSettings, Registry, RegistryErrors, RetrieveError, Schema,
+        CompiledSchema, JsonSchemaSettings, Registry, RegistryError, RegistryErrors, RetrieveError,
+        Schema,
     };
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
@@ -378,6 +379,54 @@ mod tests {
         let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile");
         let expected: [bool; 3] = [false, true, false];
         let actual: [bool; 3] = ["", "a", "ab"].map(|text| compiled.is_valid(&json!(text)));
+        assert_eq!(expected, actual);
+    }
+
+    /// The copies are in two given documents, or in a given and a retrieved one; each row of
+    /// `expected` is a pair of types in both orders of the `$ref`s.
+    #[test]
+    fn build_async_compares_copies_of_one_id_in_either_order_of_the_refs() {
+        let item: &str = "https://example.com/item";
+        let holding = |schema_type: &str| -> Value {
+            json!({"$defs": {"i": {"$id": item, "type": schema_type}}})
+        };
+        let build = |given: &[Value], first: Value, refs: [&str; 2]| -> bool {
+            let root: Schema = schema(&json!({"allOf": [{"$ref": refs[0]}, {"$ref": refs[1]}]}));
+            let retriever: Documents = Documents::new(&[
+                ("https://example.com/r1", first),
+                ("https://example.com/r2", json!({"$ref": item})),
+            ]);
+            let mut builder = Registry::builder().async_retriever(&retriever);
+            for (index, document) in given.iter().enumerate() {
+                builder = builder.document(
+                    format!("https://example.com/given{index}"),
+                    document.clone(),
+                );
+            }
+            match block_on(builder.build_async(&root)) {
+                Ok(_) => true,
+                Err(errors) => {
+                    let differing: bool = errors
+                        .into_vec()
+                        .iter()
+                        .all(|error| matches!(error, RegistryError::DifferingCopies { .. }));
+                    assert!(differing, "another error");
+                    false
+                }
+            }
+        };
+        let expected: [[bool; 4]; 2] = [[false; 4], [true; 4]];
+        let actual: [[bool; 4]; 2] = ["integer", "string"].map(|second| {
+            let two_given: [Value; 2] = [holding("string"), holding(second)];
+            let referring: Value = json!({"$ref": "https://example.com/given0"});
+            let [r1, r2]: [&str; 2] = ["https://example.com/r1", "https://example.com/r2"];
+            [
+                build(&two_given, referring.clone(), [r1, r2]),
+                build(&two_given, referring, [r2, r1]),
+                build(&two_given[..1], holding(second), [r1, r2]),
+                build(&two_given[..1], holding(second), [r2, r1]),
+            ]
+        });
         assert_eq!(expected, actual);
     }
 

@@ -152,7 +152,9 @@ impl Registry<'_> {
             };
             restore_draft4_bounds(&mut value, part.dialect);
             let retrieval: Uri = without_fragment(&self.resources[document.scope.0].uri);
-            if retrieval != part.canonical {
+            if moves.copies.contains_key(&document.scope) {
+                // The URI names another document's schema.
+            } else if retrieval != part.canonical {
                 let place: Moved = Moved::Renamed(part.canonical.clone());
                 moves.documents.insert(retrieval, place);
             } else if parts.len() > 1 && moves_root_ref(&value, part.dialect) {
@@ -4973,6 +4975,43 @@ mod tests {
             ROOT_URI,
             &instances,
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// `b.json` has an `$id` of its own, and `a.json` embeds another schema under `b.json`.
+    #[test]
+    fn bundle_validates_like_documents_of_which_one_declares_the_uri_of_another() {
+        let documents: [(&str, Value); 2] = [
+            (
+                "https://example.com/a.json",
+                json!({
+                    "properties": {"v": {"$ref": "#/$defs/b"}},
+                    "$defs": {"b": {"$id": "b.json", "type": "string"}}
+                }),
+            ),
+            (
+                "https://example.com/b.json",
+                json!({
+                    "$id": "https://example.com/canon/b",
+                    "properties": {"v": {"$ref": "#/$defs/n"}},
+                    "$defs": {"n": {"type": "integer"}}
+                }),
+            ),
+        ];
+        let instances: [Value; 3] = [
+            json!({"a": {"v": "s"}, "b": {"v": 1}}),
+            json!({"a": {"v": 1}}),
+            json!({"b": {"v": "s"}}),
+        ];
+        let [a, b]: [Value; 2] =
+            ["a.json", "canon/b"].map(|uri| json!({"$ref": format!("https://example.com/{uri}")}));
+        let expected: [(Verdicts, Verdicts); 2] =
+            [(); 2].map(|()| (Ok(vec![true, false, false]), Ok(vec![true, false, false])));
+        let actual: [(Verdicts, Verdicts); 2] = [
+            json!({"properties": {"a": a, "b": b}}),
+            json!({"properties": {"b": b, "a": a}}),
+        ]
+        .map(|root| verdicts(&root, &documents, ROOT_URI, &instances));
         assert_eq!(expected, actual);
     }
 

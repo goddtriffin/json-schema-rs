@@ -20,8 +20,8 @@
 //!    names it, then the one the [`Retrieve`]r returns; the loaded document is
 //!    discovered in turn, and the loop repeats until every `$ref` is resolved. A URI that
 //!    cannot be loaded is reported only once nothing else is left, as a document loaded later
-//!    may still declare it. A document given for a URI that another given one, loaded later,
-//!    would declare is loaded first or not depending on order.
+//!    may still declare it. When two documents have the URI, their schemas must be equal
+//!    ([`RegistryError::DifferingCopies`]).
 //! 3. **Targets outside the typed model.** A `$ref` may point into a value the typed model
 //!    keeps as raw JSON (an unknown keyword, `examples`, a keyword the model does not hold).
 //!    That value is parsed into a [`Schema`] once, at build time, and kept by the registry.
@@ -64,7 +64,7 @@ use crate::shown::escaped;
 use fluent_uri::{Iri, IriRef};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
 #[cfg(feature = "codegen")]
@@ -587,9 +587,9 @@ pub enum RegistryError {
         /// Why it is not valid.
         reason: String,
     },
-    /// Two schemas of one document declare the same resource URI, or one declares the URI another
-    /// document was retrieved from. The same `$id` in two documents is
-    /// [`RegistryError::DifferingCopies`], if it is an error.
+    /// Two schemas of one document have the same resource URI, by an `$id` or as the document's
+    /// retrieval URI. The same URI in two documents is [`RegistryError::DifferingCopies`], if it is
+    /// an error.
     DuplicateId {
         /// The resource URI.
         uri: String,
@@ -609,8 +609,8 @@ pub enum RegistryError {
         /// JSON Pointer (within its document) of the schema that declared it again.
         second: String,
     },
-    /// A `$ref` needs a resource URI that two documents declare, and the two schemas differ: in
-    /// their JSON, or in the draft they are read in.
+    /// A `$ref` needs a resource URI that two documents have, by an `$id` or as retrieval URI, and
+    /// the two schemas differ: in their JSON, or in the draft they are read in.
     DifferingCopies {
         /// The `$ref` as written.
         ref_str: String,
@@ -1316,8 +1316,8 @@ impl<'b> RegistryBuilder<'b> {
 
     /// Adds an already parsed document the root may reference, retrieved from `uri` (absolute;
     /// normalised, and a fragment ignored). A `$ref` reaches it by `uri` or, when its root has an
-    /// `$id`, by that `$id` resolved against `uri`; when two documents claim one URI, the first
-    /// added keeps it. A `$ref` that no document's URI or root `$id` matches reaches it by an `$id`
+    /// `$id`, by that `$id` resolved against `uri`; two documents that claim one URI must hold
+    /// equal schemas for it ([`RegistryError::DifferingCopies`]). A `$ref` that no document's URI or root `$id` matches reaches it by an `$id`
     /// deeper in it. The registry borrows the document instead of parsing it again, so a
     /// consumer that walks it from several registries sees the same schema objects. It is
     /// discovered only if a `$ref` reaches it. A `uri` that is not an absolute URI makes
@@ -1550,9 +1550,9 @@ struct Builder<'a, 'b> {
     by_uri: HashMap<Uri, Scope>,
     root_base: Uri,
     documents: HashMap<String, Value>,
-    /// URIs of the documents given as JSON; [`Builder::fetch_uncached`] takes them out of
-    /// `documents`.
-    given_json: BTreeSet<String>,
+    /// The documents given as JSON, by URI: the URI, and whether the document was loaded.
+    /// [`Builder::fetch_uncached`] takes them out of `documents`.
+    given_json: BTreeMap<String, (Uri, bool)>,
     /// Parsed documents given to the builder: retrieval URI and root.
     parsed_documents: Vec<(Uri, SchemaRef<'b>)>,
     /// Where embedded `$id`s are looked for, if not in `parsed_documents`, and which of its
@@ -1561,10 +1561,10 @@ struct Builder<'a, 'b> {
     /// Index in `parsed_documents` by what [`EmbeddedIds`] knows a document by. The first search
     /// fills it, and adds the documents only `embedded_ids` has.
     parsed_at: Option<HashMap<ParsedKey, usize>>,
-    /// The first document loaded for an embedded `$id`; see [`Builder::differs_from_unloaded`].
-    searched_from: Option<usize>,
     /// Index in `parsed_documents` by retrieval URI and by root `$id`.
     parsed_by_uri: HashMap<Uri, usize>,
+    /// The URIs that two given documents have as retrieval URI or (parsed) root `$id`.
+    claimed_twice: Vec<Uri>,
     /// Whether each of `parsed_documents` has been added (discovered).
     parsed_added: Vec<bool>,
     retriever: Box<dyn Retrieve + 'b>,
@@ -1620,6 +1620,15 @@ struct Builder<'a, 'b> {
     too_deep: Option<RegistryError>,
 }
 
+/// The URI the root `$id` of the parsed `document` gives it, if any.
+fn root_id(document: SchemaRef<'_>, retrieval: &Uri) -> Option<Uri> {
+    let schema: &JsonSchema = document.as_object()?;
+    let id: &str = Node::Typed(schema).effective_id(schema.dialect())?;
+    resolve_uri(retrieval, id)
+        .ok()
+        .map(|uri| without_fragment(&uri))
+}
+
 impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Checks the builder's URIs; every one that is not an absolute URI is an error.
     fn new(options: RegistryBuilder<'b>) -> Result<Self, RegistryErrors> {
@@ -1637,16 +1646,26 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut given: Vec<(String, Value)> = options.documents.into_iter().collect();
         given.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut documents: HashMap<String, Value> = HashMap::new();
+        let mut given_json: BTreeMap<String, (Uri, bool)> = BTreeMap::new();
         for (uri, document) in given {
             match parse_uri(&uri) {
                 Ok(parsed) => {
-                    documents.insert(without_fragment(&parsed).to_string(), document);
+                    let parsed: Uri = without_fragment(&parsed);
+                    documents.insert(parsed.to_string(), document);
+                    given_json.insert(parsed.to_string(), (parsed, false));
                 }
                 Err(reason) => errors.push(invalid(&uri, reason)),
             }
         }
         let mut parsed_documents: Vec<(Uri, SchemaRef<'b>)> = Vec::new();
         let mut parsed_by_uri: HashMap<Uri, usize> = HashMap::new();
+        let mut claimed_twice: Vec<Uri> = Vec::new();
+        let mut claim = |uri: Uri, index: usize| {
+            let first: usize = *parsed_by_uri.entry(uri.clone()).or_insert(index);
+            if first != index || given_json.contains_key(uri.as_str()) {
+                claimed_twice.push(uri);
+            }
+        };
         for (uri, document) in options.parsed_documents {
             let retrieval: Uri = match parse_uri(&uri) {
                 Ok(parsed) => without_fragment(&parsed),
@@ -1656,16 +1675,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 }
             };
             let index: usize = parsed_documents.len();
-            parsed_by_uri.entry(retrieval.clone()).or_insert(index);
-            let id: Option<Uri> = document.as_object().and_then(|schema| {
-                let node: Node<'_> = Node::Typed(schema);
-                let id: &str = node.effective_id(schema.dialect())?;
-                resolve_uri(&retrieval, id)
-                    .ok()
-                    .map(|uri| without_fragment(&uri))
-            });
-            if let Some(id) = id {
-                parsed_by_uri.entry(id).or_insert(index);
+            claim(retrieval.clone(), index);
+            if let Some(id) = root_id(document, &retrieval) {
+                claim(id, index);
             }
             parsed_documents.push((retrieval, document));
         }
@@ -1686,12 +1698,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             },
             by_uri: HashMap::new(),
             root_base,
-            given_json: documents.keys().cloned().collect(),
+            given_json,
+            claimed_twice,
             documents,
             parsed_documents,
             embedded_ids: options.embedded_ids,
             parsed_at: None,
-            searched_from: None,
             parsed_by_uri,
             parsed_added,
             retriever: options.retriever,
@@ -1753,11 +1765,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // before an embedded `$id` is looked for, and that before anything is retrieved, so
         // which of two copies a URI names does not depend on the order of the `$ref`s.
         let mut reported: usize = 0;
-        loop {
+        let complete: bool = loop {
             // The walks over a document nested past the limit would recurse too deep.
             if let Some(error) = self.too_deep.take() {
                 self.errors.push(error);
-                break;
+                break false;
             }
             let (pending, step): (PendingRef, RefStep) =
                 if let Some(pending) = self.pending.pop_front() {
@@ -1775,7 +1787,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                         None => continue,
                     }
                 } else {
-                    break;
+                    break true;
                 };
             let walk_visit: Option<(usize, usize)> = match pending.origin {
                 RefOrigin::Walk { walk, visit } => Some((walk, visit)),
@@ -1789,9 +1801,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 }
                 self.errors.push(error);
             }
-        }
+        };
         self.locate_failed_refs(&unlocated);
-        self.check_copies();
+        if complete {
+            self.check_copies();
+        }
         // A schema discovered twice (through the typed model and as a `$ref` target) reports
         // its problems twice; keep the first of each.
         let mut errors: Vec<RegistryError> = Vec::with_capacity(self.errors.len());
@@ -2190,14 +2204,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 .unwrap_or(existing);
             let next: Scope = Scope(self.registry.resources.len());
             let resource: &mut Resource = &mut self.registry.resources[earlier.0];
-            // The resource of a document's own retrieval URI, registered before the document.
-            let retrieval: bool = self.registry.documents.len() == document;
-            if resource.document != document && !retrieval {
+            if resource.document != document {
                 resource.copies = Copies::Named;
                 copies = Copies::Unnamed;
                 self.copies.push((existing, next));
                 self.copy_at.insert((document, uri.clone()), next);
-            } else if resource.document != document || resource.pointer != pointer {
+            } else if resource.pointer != pointer {
                 self.errors.push(RegistryError::DuplicateId {
                     uri: uri.to_string(),
                     first: JsonPointer::from(resource.pointer.clone()).to_string(),
@@ -2600,15 +2612,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 // no `$ref` left before loading, and until nothing else is left before reporting
                 // a failed load.
                 match (known, step) {
-                    (Some(scope), _) => {
-                        if let Err(documents) =
-                            self.differs_from_unloaded(&resource_uri, scope, pending.scope)
-                        {
-                            return Err(differing_copies(pending, &resource_uri, &documents));
-                        }
-                        known
-                    }
-                    (None, RefStep::Report) => known,
+                    (Some(_), _) | (None, RefStep::Report) => known,
                     (None, RefStep::Resolve) => {
                         self.deferred.push_back(pending);
                         return Ok(());
@@ -2902,7 +2906,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 .is_some_and(|(ids, _)| ids.holds_several());
         !searchable
             || self.parsed_by_uri.contains_key(resource_uri)
-            || self.given_json.contains(resource_uri.as_str())
+            || self.given_json.contains_key(resource_uri.as_str())
             || METASCHEMAS
                 .iter()
                 .any(|(known, _)| *known == resource_uri.as_str())
@@ -2921,6 +2925,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 let schema: Arc<Schema> = self
                     .fetch(resource_uri, Some(referrer.spec_version))
                     .map_err(|e| e.to_string())?;
+                if let Some((_, loaded)) = self.given_json.get_mut(resource_uri.as_str()) {
+                    *loaded = true;
+                }
                 let metaschema: bool = METASCHEMAS
                     .iter()
                     .any(|(known, _)| *known == resource_uri.as_str());
@@ -4147,11 +4154,19 @@ impl<'a> Registry<'a> {
     #[cfg(feature = "codegen")]
     fn reachable_scope(&self, scope: Scope) -> Scope {
         let resource: &Resource = &self.resources[scope.0];
-        if resource.in_entered || resource.copies != Copies::None {
-            self.documents[resource.document].scope
-        } else {
-            scope
+        if !resource.in_entered && resource.copies == Copies::None {
+            return scope;
         }
+        let document: &Document<'a> = &self.documents[resource.document];
+        let named = |scope: &Scope| self.resources[scope.0].copies != Copies::Unnamed;
+        // By its root `$id` when its retrieval URI names another document's schema.
+        Some(document.scope)
+            .filter(named)
+            .or_else(|| {
+                let root: &JsonSchema = document.root.schema_ref().as_object()?;
+                Some(self.enter_node(document.scope, Node::Typed(root))).filter(named)
+            })
+            .unwrap_or(scope)
     }
 
     /// Sets [`Resource::in_entered`].
@@ -5840,10 +5855,11 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Known limit: when the builder has a document for the URI that another given document's
-    /// pointer `$ref` would declare, the outcome depends on which `$ref` is taken back first.
-    /// Taking back `https://example.com/r` first loads the document at it, which then differs
-    /// from the `$id` that `e` enters; taking back `e` first declares the `$id`, which wins.
+    /// Known limit: when the builder has a document for the URI of a schema that another given
+    /// document's pointer `$ref` enters in the document that asks for it, the outcome depends on
+    /// which `$ref` is taken back first. Taking back `https://example.com/r` first loads the
+    /// document at it, which then differs from the `$id` that `e` enters; taking back `e` first
+    /// declares the `$id`, and a document uses the schema of its own.
     #[test]
     fn ref_by_id_entered_only_from_a_given_document_races_another_one_for_its_uri() {
         let orders: [[&str; 2]; 2] = [
@@ -11453,22 +11469,42 @@ mod tests {
     }
 
     #[test]
-    fn first_parsed_document_keeps_a_uri_two_documents_claim() {
+    fn parsed_documents_that_claim_one_uri_must_be_equal_in_either_order() {
         let root: JsonSchema = parse(&json!({"$ref": "https://example.com/id.json"}));
         let first: JsonSchema =
             parse(&json!({"$id": "https://example.com/id.json", "type": "string"}));
         let second: JsonSchema =
             parse(&json!({"$id": "https://example.com/id.json", "type": "number"}));
-        let actual: ValidationResult = validate_with_parsed(
-            &root,
-            &[
-                ("file:///schemas/first.json", &first),
-                ("file:///schemas/second.json", &second),
-            ],
-            &json!(1),
-        );
-        let expected: ValidationResult =
-            expected_string_error("/$ref/type", "https://example.com/id.json#/type");
+        let documents: [(&str, &JsonSchema); 3] = [
+            ("file:///schemas/first.json", &first),
+            ("file:///schemas/second.json", &second),
+            ("file:///schemas/third.json", &first),
+        ];
+        let differing = |one: &str, other: &str| -> Option<Vec<RegistryError>> {
+            Some(vec![RegistryError::DifferingCopies {
+                ref_str: "https://example.com/id.json".to_string(),
+                location: String::new(),
+                uri: "https://example.com/id.json".to_string(),
+                first: one.to_string(),
+                second: other.to_string(),
+            }])
+        };
+        let expected: [Option<Vec<RegistryError>>; 3] = [
+            differing("file:///schemas/first.json", "file:///schemas/second.json"),
+            differing("file:///schemas/second.json", "file:///schemas/first.json"),
+            None,
+        ];
+        let actual: [Option<Vec<RegistryError>>; 3] = [[0, 1], [1, 0], [0, 2]].map(|order| {
+            order
+                .iter()
+                .fold(Registry::builder(), |builder, index| {
+                    let (uri, document): (&str, &JsonSchema) = documents[*index];
+                    builder.parsed_document(uri, document)
+                })
+                .build(&root)
+                .err()
+                .map(RegistryErrors::into_vec)
+        });
         assert_eq!(expected, actual);
     }
 

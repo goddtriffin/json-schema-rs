@@ -5,10 +5,12 @@
 //! each draft's rules on what is an id are stated once. The search reads every given document, so
 //! it waits for the first `$ref` that needs it.
 
+#[cfg(feature = "codegen")]
+use super::parse_uri;
 use super::{
-    Builder, DocumentRoot, OfflineRetriever, Registry, RegistryBuilder, RegistryDocumentKind,
-    RegistryError, RegistryErrors, Resource, Schema, SchemaRef, Scope, Uri, parse_uri, raw_get,
-    references, without_fragment,
+    Builder, Document, DocumentRoot, OfflineRetriever, Registry, RegistryBuilder,
+    RegistryDocumentKind, RegistryError, RegistryErrors, Resource, Schema, SchemaRef, Scope, Uri,
+    raw_get, references, without_fragment,
 };
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::dialect::Dialect;
@@ -36,7 +38,7 @@ pub(crate) struct EmbeddedIds<'b> {
     /// Every parsed document; `None` for one whose URI is not absolute.
     parsed: Vec<Option<(Uri, SchemaRef<'b>)>>,
     /// By the dialect a document without `$schema` is read in: that of the `$ref` that loads it.
-    found: Mutex<HashMap<Dialect, Arc<Index>>>,
+    found: Mutex<HashMap<Dialect, Arc<Index<'b>>>>,
 }
 
 #[cfg(feature = "codegen")]
@@ -78,25 +80,27 @@ impl Given {
     }
 }
 
-/// A schema that declares a URI.
-#[derive(Debug, Clone)]
+/// A schema that has a URI.
 struct Place {
-    /// The document it is in.
-    document: Given,
-    /// Equal for the same schemas ([`content`]) among those that declare the URI.
+    /// The document it is in, in [`Index::documents`].
+    document: usize,
+    declared: Declared,
+    /// Equal for the same schemas ([`Declared::content`]) among those that have the URI.
     class: usize,
 }
 
-/// The URIs that schemas of the given documents declare, but each document's retrieval URI.
-#[derive(Debug, Default)]
-pub(super) struct Index {
-    /// Parsed documents first, each kind in a stable order.
+/// The URIs of the schemas of the given documents: retrieval URIs and `$id`s.
+struct Index<'b> {
+    /// The documents, each with its root as it was read. Parsed documents first, each kind in a
+    /// stable order.
+    documents: Vec<(Given, DocumentRoot<'b>)>,
+    /// In the order of `documents`.
     places: HashMap<Uri, Vec<Place>>,
 }
 
 /// Where a resource is in its document, and how its root is read.
 #[derive(Debug, Clone)]
-pub(super) struct Declared {
+struct Declared {
     pointer: Vec<String>,
     /// The id keyword of the enclosing resource, which names this one.
     id_keyword: &'static str,
@@ -108,7 +112,7 @@ impl Declared {
     /// document this one is in: the dialect it is read in, and its JSON without how it spells its
     /// URI (the anchor in an id's fragment counts) and its draft (`$schema`). `None` when
     /// `document` does not hold it.
-    pub(super) fn content(&self, document: &Value) -> Option<(Dialect, Value)> {
+    fn content(&self, document: &Value) -> Option<(Dialect, Value)> {
         let mut schema: Value = self
             .pointer
             .iter()
@@ -131,11 +135,34 @@ impl Declared {
     }
 }
 
+/// The JSON of documents, each written once, to compare their resources by.
+#[derive(Default)]
+struct Written(HashMap<(Option<Dialect>, usize), Value>);
+
+impl Written {
+    /// [`Declared::content`] of `declared`, in the document `key` tells from the others, whose root
+    /// is `root`. One that cannot be written holds no resource.
+    fn content(
+        &mut self,
+        key: (Option<Dialect>, usize),
+        root: &DocumentRoot<'_>,
+        declared: &Declared,
+    ) -> Option<(Dialect, Value)> {
+        let json: &Value = self
+            .0
+            .entry(key)
+            .or_insert_with(|| match root.schema_ref() {
+                SchemaRef::Bool(value) => Value::Bool(value),
+                SchemaRef::Object(schema) => serde_json::to_value(schema).unwrap_or(Value::Null),
+            });
+        declared.content(json)
+    }
+}
+
 impl Registry<'_> {
-    /// Each of `scopes`, as [`Declared`].
-    pub(super) fn declared(&self, scopes: impl IntoIterator<Item = Scope>) -> Vec<Declared> {
-        let enclosing: HashMap<Scope, Dialect> = self
-            .resources
+    /// The dialect of the resource around each one that is in another.
+    fn enclosing_dialects(&self) -> HashMap<Scope, Dialect> {
+        self.resources
             .iter()
             .flat_map(|resource| {
                 resource
@@ -143,30 +170,26 @@ impl Registry<'_> {
                     .values()
                     .map(|child| (*child, resource.dialect))
             })
-            .collect();
-        scopes
-            .into_iter()
-            .map(|scope| {
-                let resource: &Resource = &self.resources[scope.0];
-                Declared {
-                    pointer: resource.pointer.clone(),
-                    id_keyword: enclosing
-                        .get(&scope)
-                        .unwrap_or(&resource.dialect)
-                        .id_keyword(),
-                    dialect: resource.dialect,
-                }
-            })
             .collect()
     }
-}
 
-/// The JSON of a document, to compare its resources by ([`Declared::content`]); `null` for one that
-/// cannot be written, which holds none.
-pub(super) fn document_value(root: SchemaRef<'_>) -> Value {
-    match root {
-        SchemaRef::Bool(value) => Value::Bool(value),
-        SchemaRef::Object(schema) => serde_json::to_value(schema).unwrap_or(Value::Null),
+    /// Where the resource `scope` is; `enclosing` is [`Registry::enclosing_dialects`].
+    fn declared(&self, scope: Scope, enclosing: &HashMap<Scope, Dialect>) -> Declared {
+        let resource: &Resource = &self.resources[scope.0];
+        Declared {
+            pointer: resource.pointer.clone(),
+            id_keyword: enclosing
+                .get(&scope)
+                .unwrap_or(&resource.dialect)
+                .id_keyword(),
+            dialect: resource.dialect,
+        }
+    }
+
+    /// The retrieval URI of the document `scope` is in.
+    fn retrieval_uri(&self, scope: Scope) -> &Uri {
+        let document: usize = self.resources[scope.0].document;
+        &self.resources[self.documents[document].scope.0].uri
     }
 }
 
@@ -176,14 +199,14 @@ pub(super) type Differing = Box<(Uri, Uri)>;
 impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// The ids embedded in the documents given to this builder, one without `$schema` read in
     /// `inherited`.
-    fn embedded_index(&mut self, inherited: Dialect) -> Arc<Index> {
+    fn embedded_index(&mut self, inherited: Dialect) -> Arc<Index<'b>> {
         let (ids, root): &(Arc<EmbeddedIds<'b>>, usize) =
             self.embedded_ids.get_or_insert_with(|| {
                 let parsed: Vec<Option<(Uri, SchemaRef<'b>)>> =
                     self.parsed_documents.iter().cloned().map(Some).collect();
                 // The root is none of them.
                 let root: usize = parsed.len();
-                let found: Mutex<HashMap<Dialect, Arc<Index>>> = Mutex::new(HashMap::new());
+                let found: Mutex<HashMap<Dialect, Arc<Index<'b>>>> = Mutex::new(HashMap::new());
                 (Arc::new(EmbeddedIds { parsed, found }), root)
             });
         let ids: Arc<EmbeddedIds<'b>> = Arc::clone(ids);
@@ -213,12 +236,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         if let Some(index) = found.get(&inherited) {
             return Arc::clone(index);
         }
-        let index: Index = self
+        let index: Index<'b> = self
             .find_embedded_ids(&ids.parsed, inherited)
             .unwrap_or_else(|errors| {
                 unreachable!("the URIs were read when they were given: {errors}")
             });
-        let index: Arc<Index> = Arc::new(index);
+        let index: Arc<Index<'b>> = Arc::new(index);
         found.insert(inherited, Arc::clone(&index));
         index
     }
@@ -230,7 +253,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         &self,
         parsed: &[Option<(Uri, SchemaRef<'b>)>],
         inherited: Dialect,
-    ) -> Result<Index, RegistryErrors> {
+    ) -> Result<Index<'b>, RegistryErrors> {
         let mut finder: Builder<'b, 'b> = Builder::new(RegistryBuilder {
             base_uri: Some(self.root_base.to_string()),
             documents: self.documents.clone(),
@@ -252,14 +275,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             let document: Given = Given::Parsed(parsed_key(uri, *schema));
             roots.push((document, DocumentRoot::Borrowed(*schema)));
         }
-        for uri in &self.given_json {
-            let Ok(uri) = parse_uri(uri) else {
-                unreachable!("a given document's URI was read when it was given");
-            };
+        for (uri, _) in self.given_json.values() {
             let fetched: Result<Arc<Schema>, RegistryError> =
-                finder.fetch(&uri, Some(inherited.spec_version));
+                finder.fetch(uri, Some(inherited.spec_version));
             match fetched {
-                Ok(schema) => roots.push((Given::Json(uri), DocumentRoot::Owned(schema))),
+                Ok(schema) => roots.push((Given::Json(uri.clone()), DocumentRoot::Owned(schema))),
                 Err(error) => log::debug!("not searched for embedded ids: {error}"),
             }
         }
@@ -270,39 +290,40 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             }
         }
         // Only a document that shares a URI with another is written as JSON.
-        let mut written: HashMap<usize, Value> = HashMap::new();
+        let mut written: Written = Written::default();
         let mut places: HashMap<Uri, Vec<Place>> = HashMap::with_capacity(found.len());
         for (uri, schemas) in found {
             let several: bool = schemas.len() > 1;
             let mut classes: HashMap<Result<(Dialect, Value), usize>, usize> = HashMap::new();
             let places: &mut Vec<Place> = places.entry(uri).or_default();
-            for (index, declared) in schemas {
-                let (document, root) = &roots[index];
+            for (document, declared) in schemas {
                 let class: usize = if several {
-                    let json: &Value = written
-                        .entry(index)
-                        .or_insert_with(|| document_value(root.schema_ref()));
                     let next: usize = classes.len();
                     // One without content is like no other.
-                    let content: Result<(Dialect, Value), usize> =
-                        declared.content(json).ok_or(index);
+                    let content: Result<(Dialect, Value), usize> = written
+                        .content((None, document), &roots[document].1, &declared)
+                        .ok_or(document);
                     *classes.entry(content).or_insert(next)
                 } else {
                     0
                 };
                 places.push(Place {
-                    document: document.clone(),
+                    document,
+                    declared,
                     class,
                 });
             }
         }
-        Ok(Index { places })
+        Ok(Index {
+            documents: roots,
+            places,
+        })
     }
 }
 
 impl<'b> Builder<'b, 'b> {
-    /// The resources that adding `document`, whose root is `root`, gives, by URI, but the one its
-    /// retrieval URI names. The builder forgets them again; `root` becomes the root as it was read.
+    /// The resources that adding `document`, whose root is `root`, gives, by URI. The builder forgets
+    /// them again; `root` becomes the root as it was read.
     fn resources_of(
         &mut self,
         document: &Given,
@@ -327,12 +348,14 @@ impl<'b> Builder<'b, 'b> {
         // Taken, not cleared: clearing a map costs its largest size so far.
         let mut named: Vec<(Uri, Scope)> = std::mem::take(&mut self.by_uri)
             .into_iter()
-            .filter(|(uri, _)| read && uri != document.uri())
+            .filter(|_| read)
             .collect();
         named.sort_unstable_by_key(|(_, scope)| *scope);
-        let declared: Vec<Declared> = self
-            .registry
-            .declared(named.iter().map(|(_, scope)| *scope));
+        let enclosing: HashMap<Scope, Dialect> = self.registry.enclosing_dialects();
+        let named: Vec<(Uri, Declared)> = named
+            .into_iter()
+            .map(|(uri, scope)| (uri, self.registry.declared(scope, &enclosing)))
+            .collect();
         self.registry.resources.clear();
         self.pending.clear();
         self.errors.clear();
@@ -341,89 +364,49 @@ impl<'b> Builder<'b, 'b> {
         self.discovered_unknown = HashSet::new();
         self.schema_content = HashMap::new();
         named
-            .into_iter()
-            .map(|(uri, _)| uri)
-            .zip(declared)
-            .collect()
     }
 }
 
 impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Loads the given document that declares `uri` in an embedded `$id`, for a `$ref` in a
     /// resource of `referrer`, and returns the resource with that URI; `None` when no document
-    /// does. With several it is the first, when their schemas are the same.
+    /// does. When several do and their schemas are the same, it is the one whose URI sorts first,
+    /// so the order the documents were given in does not matter.
     pub(super) fn load_embedded(
         &mut self,
         uri: &Uri,
         referrer: Dialect,
     ) -> Result<Option<Scope>, Differing> {
-        let index: Arc<Index> = self.embedded_index(referrer);
+        let index: Arc<Index<'b>> = self.embedded_index(referrer);
         let mut waiting = index
             .places
             .get(uri)
             .into_iter()
             .flatten()
-            .filter_map(|place| Some((place, self.unloaded(&place.document)?)));
-        let Some((first, load)) = waiting.next() else {
+            .filter_map(|place| {
+                let document: &Given = &index.documents[place.document].0;
+                Some((place.class, document.uri(), self.unloaded(document)?))
+            });
+        let Some((class, first, load)) = waiting.next() else {
             return Ok(None);
         };
-        if let Some((second, _)) = waiting.find(|(place, _)| place.class != first.class) {
-            return Err(Box::new((
-                first.document.uri().clone(),
-                second.document.uri().clone(),
-            )));
+        let (mut document, mut load): (&Uri, Unloaded) = (first, load);
+        for (other_class, other, load_other) in waiting {
+            if other_class != class {
+                return Err(Box::new((first.clone(), other.clone())));
+            }
+            if other.as_str() < document.as_str() {
+                (document, load) = (other, load_other);
+            }
         }
-        self.searched_from
-            .get_or_insert(self.registry.documents.len());
         match load {
             Unloaded::Parsed(index) => self.add_parsed(index, referrer),
             Unloaded::Json => {
                 // One that does not parse is not in the index.
-                self.load(first.document.uri(), referrer).ok();
+                self.load(document, referrer).ok();
             }
         }
         Ok(self.by_uri.get(uri).copied())
-    }
-
-    /// Whether a given document not loaded declares `uri` for another schema than the resource
-    /// `known` has: the two documents. Asked for a `$ref` from another document than that of
-    /// `known`, and only when that one was loaded once embedded `$id`s were searched: the `$ref`
-    /// would have found both, had it come first ([`Builder::load_embedded`]).
-    pub(super) fn differs_from_unloaded(
-        &mut self,
-        uri: &Uri,
-        known: Scope,
-        from: Scope,
-    ) -> Result<(), Differing> {
-        let resource: &Resource = &self.registry.resources[known.0];
-        let document: usize = resource.document;
-        if self.searched_from.is_none_or(|first| document < first)
-            || self.registry.resources[from.0].document == document
-            || self.names_given(uri)
-        {
-            return Ok(());
-        }
-        let dialect: Dialect = self.registry.resources[from.0].dialect;
-        let index: Arc<Index> = self.embedded_index(dialect);
-        let places: &[Place] = index.places.get(uri).map_or(&[], Vec::as_slice);
-        let scope: Scope = self.registry.documents[document].scope;
-        let loaded: &Uri = &self.registry.resources[scope.0].uri;
-        let Some(at) = places
-            .iter()
-            .position(|place| place.document.uri() == loaded)
-        else {
-            return Ok(());
-        };
-        let other: Option<usize> = places.iter().position(|place| {
-            place.class != places[at].class && self.unloaded(&place.document).is_some()
-        });
-        match other {
-            Some(other) => Err(Box::new((
-                places[at.min(other)].document.uri().clone(),
-                places[at.max(other)].document.uri().clone(),
-            ))),
-            None => Ok(()),
-        }
     }
 
     /// How to load `document`; `None` when it is loaded, or not given to this builder (another
@@ -437,93 +420,227 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 .copied()
                 .filter(|index| !self.parsed_added[*index])
                 .map(Unloaded::Parsed),
-            Given::Json(uri) => (!self.by_uri.contains_key(uri)).then_some(Unloaded::Json),
+            Given::Json(uri) => self
+                .given_json
+                .get(uri.as_str())
+                .is_some_and(|(_, loaded)| !loaded)
+                .then_some(Unloaded::Json),
         }
     }
 
-    /// Checks the resources whose URI more than one document declares: a `$ref` that needs the URI
-    /// is an error when their schemas differ. One inside a copy that names the copy itself does not
-    /// need it.
-    pub(super) fn check_copies(&mut self) {
-        if self.copies.is_empty() {
-            return;
-        }
-        let declared: Vec<Declared> = self
-            .registry
-            .declared(self.copies.iter().flat_map(|(first, copy)| [*first, *copy]));
-        let mut written: HashMap<usize, Value> = HashMap::new();
-        let mut contents = declared
+    /// The URIs of loaded resources that a given document not loaded has too, as its retrieval URI
+    /// or (parsed) its root `$id`: a `$ref` that came first would have loaded that one.
+    fn named_by_unloaded(&self) -> HashSet<Uri> {
+        let parsed = self
+            .parsed_by_uri
             .iter()
-            .zip(self.copies.iter().flat_map(|(first, copy)| [*first, *copy]))
-            .map(|(declared, scope)| {
-                let document: usize = self.registry.resources[scope.0].document;
-                let json: &Value = written.entry(document).or_insert_with(|| {
-                    document_value(self.registry.documents[document].root.schema_ref())
-                });
-                declared.content(json)
-            });
-        let mut differing: HashMap<&Uri, Differing> = HashMap::new();
-        for (first, copy) in &self.copies {
-            let (Some(one), Some(other)) = (contents.next(), contents.next()) else {
-                unreachable!("two contents for each pair");
-            };
-            if one.is_none() || one != other {
-                let uri_of = |scope: Scope| -> Uri {
-                    let document: usize = self.registry.resources[scope.0].document;
-                    let scope: Scope = self.registry.documents[document].scope;
-                    self.registry.resources[scope.0].uri.clone()
-                };
-                differing
-                    .entry(&self.registry.resources[first.0].uri)
-                    .or_insert_with(|| Box::new((uri_of(*first), uri_of(*copy))));
-            }
-        }
-        if differing.is_empty() {
+            .filter(|(_, index)| !self.parsed_added[**index])
+            .map(|(uri, _)| uri);
+        let json = self
+            .given_json
+            .values()
+            .filter(|(_, loaded)| !loaded)
+            .map(|(uri, _)| uri);
+        parsed
+            .chain(json)
+            .chain(&self.claimed_twice)
+            .filter(|uri| self.by_uri.contains_key(*uri))
+            .cloned()
+            .collect()
+    }
+
+    /// Checks the resources whose URI another document has too: a `$ref` that needs the URI is an
+    /// error when their schemas differ. Checked once every `$ref` is resolved, so the order of the
+    /// `$ref`s does not matter. Compared are the documents loaded, and the given ones not loaded
+    /// when embedded `$id`s were searched or when they are named by the URI: reading them for any
+    /// other build would cost those whose `$ref`s all resolve. A `$ref` needs no other document's
+    /// schema when it names the resource it is in, or, for one not loaded, a resource of its own
+    /// document.
+    pub(super) fn check_copies(&mut self) {
+        let named: HashSet<Uri> = self.named_by_unloaded();
+        let searched: bool = self.parsed_at.is_some();
+        if self.copies.is_empty() && named.is_empty() && !searched {
             return;
         }
-        // The `$ref`s that need one of them, each once per resource it is written in.
-        let mut needing: BTreeMap<(Scope, String), &Uri> = BTreeMap::new();
+        let enclosing: HashMap<Scope, Dialect> = self.registry.enclosing_dialects();
+        let mut written: Written = Written::default();
+        let loaded: HashMap<Uri, Differing> = self.differing_loaded(&enclosing, &mut written);
+        // The `$ref`s that need a URI another document may have, each once per resource it is
+        // written in.
+        let mut asked: Vec<(Scope, String, Uri)> = Vec::new();
         for (index, resource) in self.registry.resources.iter().enumerate() {
             for reference in resource.refs.keys() {
+                // One to its own resource, the most common, is told without reading its URI.
+                if reference.starts_with('#') {
+                    continue;
+                }
                 let Ok(target) = self.registry.target_uri(Scope(index), reference) else {
                     continue;
                 };
-                if let Some((uri, _)) = differing.get_key_value(&without_fragment(&target))
-                    && **uri != resource.uri
+                let uri: Uri = without_fragment(&target);
+                if uri != resource.uri
+                    && (searched || named.contains(&uri) || loaded.contains_key(&uri))
                 {
-                    needing.insert((Scope(index), reference.clone()), *uri);
+                    asked.push((Scope(index), reference.clone(), uri));
                 }
             }
         }
+        let mut unloaded: HashMap<(Uri, Dialect), Option<Differing>> = HashMap::new();
+        let mut needing: BTreeMap<(Scope, String), (Uri, Differing)> = BTreeMap::new();
+        for (from, reference, uri) in asked {
+            let differing: Option<Differing> = if let Some(differing) = loaded.get(&uri) {
+                Some(differing.clone())
+            } else if let Some(&known) = self.by_uri.get(&uri)
+                && !self.declares(from, known, &uri)
+            {
+                let inherited: Dialect = self.inherited_beside(known, from);
+                unloaded
+                    .entry((uri.clone(), inherited))
+                    .or_insert_with(|| {
+                        self.differs_from_unloaded(
+                            &uri,
+                            known,
+                            (inherited, searched),
+                            &enclosing,
+                            &mut written,
+                        )
+                    })
+                    .clone()
+            } else {
+                None
+            };
+            if let Some(differing) = differing {
+                needing.insert((from, reference), (uri, differing));
+            }
+        }
+        self.report_differing(needing);
+    }
+
+    /// The URIs that two loaded documents have for schemas that differ.
+    fn differing_loaded(
+        &self,
+        enclosing: &HashMap<Scope, Dialect>,
+        written: &mut Written,
+    ) -> HashMap<Uri, Differing> {
+        let mut differing: HashMap<Uri, Differing> = HashMap::new();
+        for (first, copy) in &self.copies {
+            let [one, other]: [Option<(Dialect, Value)>; 2] =
+                [*first, *copy].map(|scope| self.content(scope, enclosing, written));
+            if one.is_none() || one != other {
+                let [first_uri, copy_uri]: [Uri; 2] =
+                    [*first, *copy].map(|scope| self.registry.retrieval_uri(scope).clone());
+                differing
+                    .entry(self.registry.resources[first.0].uri.clone())
+                    .or_insert_with(|| Box::new((first_uri, copy_uri)));
+            }
+        }
+        differing
+    }
+
+    /// The resource `scope`, to compare; see [`Declared::content`].
+    fn content(
+        &self,
+        scope: Scope,
+        enclosing: &HashMap<Scope, Dialect>,
+        written: &mut Written,
+    ) -> Option<(Dialect, Value)> {
+        let document: usize = self.registry.resources[scope.0].document;
+        written.content(
+            (None, document),
+            &self.registry.documents[document].root,
+            &self.registry.declared(scope, enclosing),
+        )
+    }
+
+    /// Whether the document `from` is in has a resource with `uri`, which the resource `known` has.
+    fn declares(&self, from: Scope, known: Scope, uri: &Uri) -> bool {
+        let document: usize = self.registry.resources[from.0].document;
+        self.registry.resources[known.0].document == document
+            || self.copy_at.contains_key(&(document, uri.clone()))
+    }
+
+    /// The dialect a document without `$schema` is read in, to compare it with the resource `known`
+    /// that a `$ref` in `from` needs: the one the document of `known` was read in, if it has no
+    /// `$schema` either.
+    fn inherited_beside(&self, known: Scope, from: Scope) -> Dialect {
+        let document: usize = self.registry.resources[known.0].document;
+        let document: &Document<'_> = &self.registry.documents[document];
+        let scope: Scope = match document.root.schema_ref() {
+            SchemaRef::Object(root) if root.schema.is_some() => from,
+            _ => document.scope,
+        };
+        self.registry.resources[scope.0].dialect
+    }
+
+    /// The document of `known`, whose URI is `uri`, and the first given document not loaded that has
+    /// another schema for it, if any: one without `$schema` read in `inherited`, and unless the
+    /// embedded `$id`s were `searched`, only a document the URI names. A standard metaschema is its
+    /// URI's only schema.
+    fn differs_from_unloaded(
+        &mut self,
+        uri: &Uri,
+        known: Scope,
+        (inherited, searched): (Dialect, bool),
+        enclosing: &HashMap<Scope, Dialect>,
+        written: &mut Written,
+    ) -> Option<Differing> {
+        let document: usize = self.registry.resources[known.0].document;
+        self.registry.documents[document].kind?;
+        let index: Arc<Index<'b>> = self.embedded_index(inherited);
+        let mut classes: HashSet<usize> = HashSet::new();
+        let mut content: Option<Option<(Dialect, Value)>> = None;
+        for place in index.places.get(uri)? {
+            let (given, root): &(Given, DocumentRoot<'b>) = &index.documents[place.document];
+            let named: bool = place.declared.pointer.is_empty()
+                && (given.uri() == uri || matches!(given, Given::Parsed(_)));
+            if !(named || searched)
+                || self.unloaded(given).is_none()
+                || !classes.insert(place.class)
+            {
+                continue;
+            }
+            let content: &Option<(Dialect, Value)> =
+                content.get_or_insert_with(|| self.content(known, enclosing, written));
+            let key: (Option<Dialect>, usize) = (Some(inherited), place.document);
+            if content.is_none() || *content != written.content(key, root, &place.declared) {
+                let known: Uri = self.registry.retrieval_uri(known).clone();
+                return Some(Box::new((known, given.uri().clone())));
+            }
+        }
+        None
+    }
+
+    /// Reports each of `needing`: a `$ref`, by the resource it is in, with the URI it needs and the
+    /// documents that differ on it.
+    fn report_differing(&mut self, mut needing: BTreeMap<(Scope, String), (Uri, Differing)>) {
         if needing.is_empty() {
             return;
         }
         let mut errors: Vec<RegistryError> = Vec::with_capacity(needing.len());
-        let mut report = |reference: &str, uri: &Uri, location: String| {
-            let (first, second) = &*differing[uri];
+        let mut report = |reference: &str, (uri, differing): (Uri, Differing), location: String| {
             errors.push(RegistryError::DifferingCopies {
                 ref_str: reference.to_string(),
                 location,
                 uri: uri.to_string(),
-                first: first.to_string(),
-                second: second.to_string(),
+                first: differing.0.to_string(),
+                second: differing.1.to_string(),
             });
         };
         for walk in 0..self.walks.len() {
             self.replay_nodes(walk, |_, scope, node, location| {
                 let dialect: Dialect = self.registry.resources[scope.0].dialect;
                 for reference in references(node, dialect) {
-                    if let Some(uri) = needing.remove(&(scope, reference.to_string())) {
-                        report(reference, uri, location());
+                    if let Some(needed) = needing.remove(&(scope, reference.to_string())) {
+                        report(reference, needed, location());
                     }
                 }
             });
         }
         // Entries, and `$ref`s in values that only another `$ref` makes a schema.
-        for ((scope, reference), uri) in needing {
+        for ((scope, reference), needed) in needing {
             let pointer: &[String] = &self.registry.resources[scope.0].pointer;
             let pointer: JsonPointer = JsonPointer::from(pointer.to_vec());
-            report(&reference, uri, pointer.to_string());
+            report(&reference, needed, pointer.to_string());
         }
         self.errors.extend(errors);
     }
@@ -1080,6 +1197,168 @@ mod tests {
             &[(A, holding("string"))],
             &[(B, holding("integer"))],
             &[],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    const R1: &str = "https://example.com/r1";
+    const R2: &str = "https://example.com/r2";
+    const CANON: &str = "https://example.com/canon/item";
+
+    /// Documents that hold two schemas for [`ITEM`], and the `$ref`s that load both or need one.
+    struct Set {
+        refs: Vec<&'static str>,
+        given: Vec<(&'static str, Value)>,
+        remote: Vec<(&'static str, Value)>,
+    }
+
+    /// The ways two documents come to hold [`ITEM`], with the types `first` and `second`.
+    fn sets_with_two_copies(first: &str, second: &str) -> Vec<Set> {
+        let to = |uri: &str| -> Value { json!({"$ref": uri}) };
+        let typed = |schema_type: &str| -> Value { json!({"type": schema_type}) };
+        vec![
+            // Two given documents embed it; the `$ref` to it is in a retrieved one.
+            Set {
+                refs: vec![R1, R2],
+                given: vec![(A, holding(first)), (B, holding(second))],
+                remote: vec![(R1, to(A)), (R2, to(ITEM))],
+            },
+            // A given and a retrieved document embed it.
+            Set {
+                refs: vec![R1, R2],
+                given: vec![(A, holding(first))],
+                remote: vec![(R1, holding(second)), (R2, to(ITEM))],
+            },
+            // One is given for the URI itself.
+            Set {
+                refs: vec![A, ITEM],
+                given: vec![(A, holding(first)), (ITEM, typed(second))],
+                remote: Vec::new(),
+            },
+            // One is given for the URI, which its `$id` replaces.
+            Set {
+                refs: vec![A, CANON, ITEM],
+                given: vec![
+                    (A, holding(first)),
+                    (ITEM, json!({"$id": CANON, "type": second})),
+                ],
+                remote: Vec::new(),
+            },
+        ]
+    }
+
+    /// What `set` gives for each order of its `$ref`s and documents, given as JSON and parsed: the
+    /// verdicts on a string and an integer, or whether each error is a `DifferingCopies`.
+    fn in_every_order(set: &Set) -> Vec<Result<Vec<bool>, Vec<bool>>> {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .flat_map(|(refs_reversed, given_reversed)| {
+                let mut refs: Vec<Value> = set.refs.iter().map(|r| json!({"$ref": r})).collect();
+                let mut given: Vec<(&str, Value)> = set.given.clone();
+                if refs_reversed {
+                    refs.reverse();
+                }
+                if given_reversed {
+                    given.reverse();
+                }
+                outcomes(
+                    &json!({"allOf": refs}),
+                    &given,
+                    &set.remote,
+                    &[json!("s"), json!(1)],
+                )
+            })
+            .map(|outcome| {
+                outcome.verdicts.map_err(|errors| {
+                    errors
+                        .iter()
+                        .map(|error| matches!(error, RegistryError::DifferingCopies { .. }))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn differing_copies_are_an_error_however_and_in_whatever_order_they_are_loaded() {
+        let expected: Vec<Vec<Result<Vec<bool>, Vec<bool>>>> = vec![vec![Err(vec![true]); 8]; 4];
+        let actual: Vec<Vec<Result<Vec<bool>, Vec<bool>>>> =
+            sets_with_two_copies("string", "integer")
+                .iter()
+                .map(in_every_order)
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn equal_copies_resolve_however_and_in_whatever_order_they_are_loaded() {
+        let expected: Vec<Vec<Result<Vec<bool>, Vec<bool>>>> =
+            vec![vec![Ok(vec![true, false]); 8]; 4];
+        let actual: Vec<Vec<Result<Vec<bool>, Vec<bool>>>> =
+            sets_with_two_copies("string", "string")
+                .iter()
+                .map(in_every_order)
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Which one is loaded shows in the other errors: only `b.json` has a `$ref` to nothing.
+    #[test]
+    fn of_equal_copies_the_same_one_is_loaded_in_every_order_of_the_documents() {
+        let mut dangling: Value = holding("string");
+        dangling["items"] = json!({"$ref": "#/nope"});
+        let given: [(&str, Value); 2] = [(A, holding("string")), (B, dangling)];
+        let reversed: [(&str, Value); 2] = [given[1].clone(), given[0].clone()];
+        let expected: [[Outcome; 2]; 2] = [offline(&[true, false]), offline(&[true, false])];
+        let actual: [[Outcome; 2]; 2] = [given, reversed]
+            .map(|given| outcomes(&json!({"$ref": ITEM}), &given, &[], &[json!("s"), json!(1)]));
+        assert_eq!(expected, actual);
+    }
+
+    /// The document's retrieval URI names the other document's schema, which no `$ref` needs.
+    #[test]
+    fn a_document_whose_uri_another_one_declares_is_reached_by_its_id_in_every_order() {
+        let expected: Vec<[Outcome; 2]> = vec![offline(&[false, true]); 2];
+        let actual: Vec<[Outcome; 2]> = [[A, CANON], [CANON, A]]
+            .iter()
+            .map(|refs| {
+                outcomes(
+                    &json!({"allOf": [{"$ref": refs[0]}, {"$ref": refs[1]}]}),
+                    &[
+                        (A, holding("string")),
+                        (ITEM, json!({"$id": CANON, "type": "integer"})),
+                    ],
+                    &[],
+                    &[json!("s"), json!(1)],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_error_names_a_given_document_that_no_ref_loaded() {
+        let expected: [Outcome; 2] = refused(&differing_item("/allOf/1", A, ITEM));
+        let actual: [Outcome; 2] = outcomes(
+            &json!({"allOf": [{"$ref": A}, {"$ref": ITEM}]}),
+            &[(A, holding("string")), (ITEM, json!({"type": "integer"}))],
+            &[],
+            &[],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_document_that_declares_the_uri_itself_uses_its_own_schema() {
+        let expected: [Outcome; 2] = offline(&[true, false]);
+        let actual: [Outcome; 2] = outcomes(
+            &json!({
+                "allOf": [{"$ref": ITEM}],
+                "$defs": {"Item": {"$id": ITEM, "type": "string"}}
+            }),
+            &[(ITEM, json!({"type": "integer"}))],
+            &[],
+            &[json!("s"), json!(1)],
         );
         assert_eq!(expected, actual);
     }

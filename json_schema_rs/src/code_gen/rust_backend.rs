@@ -4864,7 +4864,35 @@ pub struct Shapes {
         let zip: &str = "https://example.com/zip";
         let user: serde_json::Value =
             serde_json::json!({"type": "object", "properties": {"zip": {"$ref": zip}}});
-        let sets: [Vec<serde_json::Value>; 6] = [
+        // The inputs are at `s0.json`, `s1.json`, ...
+        let users = |refs: &[&str]| -> serde_json::Value {
+            let properties: serde_json::Map<String, serde_json::Value> = refs
+                .iter()
+                .enumerate()
+                .map(|(index, uri)| (format!("p{index}"), serde_json::json!({"$ref": uri})))
+                .collect();
+            serde_json::json!({"type": "object", "properties": properties})
+        };
+        let with_id = |id: &str, schema_type: &str| -> serde_json::Value {
+            serde_json::json!({"$id": id, "title": "Zip", "type": schema_type})
+        };
+        let canon: &str = "https://example.com/canon/zip";
+        // Embedded in one input and the root `$id` of another, then embedded in one input and the
+        // URI of another, whose `$id` replaces it: each differing and equal, in both orders.
+        let mut sets: Vec<Vec<serde_json::Value>> = Vec::new();
+        for second in ["integer", "string"] {
+            for refs in [["s1.json", zip], [zip, "s1.json"]] {
+                let embedded: serde_json::Value = holding_id(zip, "string");
+                sets.push(vec![users(&refs), embedded, with_id(zip, second)]);
+            }
+        }
+        for second in ["integer", "string"] {
+            for refs in [["s1.json", canon, "s2.json"], ["s2.json", canon, "s1.json"]] {
+                let embedded: serde_json::Value = holding_id("s2.json", "string");
+                sets.push(vec![users(&refs), embedded, with_id(canon, second)]);
+            }
+        }
+        sets.extend([
             vec![user.clone(), holding_id(zip, "string")],
             vec![
                 user.clone(),
@@ -4879,7 +4907,7 @@ pub struct Shapes {
             vec![holding_id(zip, "string"), holding_id(zip, "integer")],
             vec![user.clone(), holding_id("zip", "string")],
             vec![user, holding_id("https://example.com/other", "string")],
-        ];
+        ]);
         let uri_of = |index: usize| -> String { format!("https://example.com/s{index}.json") };
         let expected: Vec<Result<(), Vec<RegistryError>>> = sets
             .iter()
@@ -4918,12 +4946,63 @@ pub struct Shapes {
             })
             .collect();
         assert_eq!(
-            (expected, vec![true, true, false, true, true, false]),
+            (
+                expected,
+                vec![
+                    false, false, true, true, false, false, true, true, true, true, false, true,
+                    true, false
+                ]
+            ),
             (
                 actual.clone(),
                 actual.iter().map(Result::is_ok).collect::<Vec<bool>>()
             )
         );
+    }
+
+    /// The copies are in two inputs, or in an input and a retrieved document; `r2` needs the id.
+    #[test]
+    fn copies_of_an_id_that_a_retrieved_document_needs_are_compared_in_either_order_of_the_refs() {
+        let zip: &str = "https://example.com/zip";
+        let [r1, r2]: [&str; 2] = ["https://example.com/r1", "https://example.com/r2"];
+        let generated = |others: &[serde_json::Value], first: &serde_json::Value| -> [bool; 2] {
+            [[r1, r2], [r2, r1]].map(|refs| {
+                let mut values: Vec<serde_json::Value> = vec![serde_json::json!({
+                    "type": "object",
+                    "properties": {"a": {"$ref": refs[0]}, "b": {"$ref": refs[1]}}
+                })];
+                values.extend_from_slice(others);
+                let schemas: Vec<Schema> = schemas_of(&values);
+                let retriever: std::collections::HashMap<String, serde_json::Value> =
+                    std::collections::HashMap::from([
+                        (r1.to_string(), first.clone()),
+                        (r2.to_string(), serde_json::json!({"$ref": zip})),
+                    ]);
+                let mut input: CodeGenInput<'_> = CodeGenInput::new().retriever(&retriever);
+                for (index, schema) in schemas.iter().enumerate() {
+                    input = input.schema_at(format!("https://example.com/s{index}.json"), schema);
+                }
+                match generate_rust(input, &default_settings()) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        assert!(error.to_string().contains("not the same"), "{error}");
+                        false
+                    }
+                }
+            })
+        };
+        let expected: [[bool; 2]; 4] = [[false; 2], [false; 2], [true; 2], [true; 2]];
+        let to_input: serde_json::Value =
+            serde_json::json!({"$ref": "https://example.com/s1.json"});
+        let one: serde_json::Value = holding_id(zip, "string");
+        let other: serde_json::Value = holding_id(zip, "integer");
+        let actual: [[bool; 2]; 4] = [
+            generated(&[one.clone(), other.clone()], &to_input),
+            generated(std::slice::from_ref(&one), &other),
+            generated(&[one.clone(), one.clone()], &to_input),
+            generated(std::slice::from_ref(&one), &one),
+        ];
+        assert_eq!(expected, actual);
     }
 
     #[test]

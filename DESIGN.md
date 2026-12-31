@@ -760,8 +760,8 @@ Spec: [2020-12 core §8.2.1](https://json-schema.org/draft/2020-12/draft-bhutton
 [draft 4 core §7.2](https://json-schema.org/draft-04/draft-zyp-json-schema-04.html#rfc.section.7.2)
 
 An id declares a schema resource in the [registry](#schema-registry): it resolves against the enclosing
-resource's base URI (RFC 3986) and becomes the base for relative `$ref`s inside it. Two schemas declaring
-the same resource URI are a `RegistryError::DuplicateId`. An `$id` in a data position (`enum`, `const`)
+resource's base URI (RFC 3986) and becomes the base for relative `$ref`s inside it. Two schemas of one
+document declaring the same resource URI are a `RegistryError::DuplicateId`. An `$id` in a data position (`enum`, `const`)
 is not an identifier ([Schema registry](#schema-registry) covers unknown keywords).
 
 | | Draft 4 | Draft 6, 7 | 2019-09, 2020-12 |
@@ -1054,7 +1054,8 @@ document declares the same URI with another schema, the result depends on order:
 first loads the other document, and the `$id` entered afterwards is a `DifferingCopies`; in the other order the
 `$id` wins. Removing this needs a rule for which source wins when one loaded document would shadow another (two
 documents can each declare the other's URI), so it is accepted. A retrieved document does not have it: given
-documents are loaded first, so both orders give `DifferingCopies`. Rejected:
+documents are loaded first, so both orders give `DifferingCopies`. [Loading](#loading) lists the order dependences
+that copies of one schema have. Rejected:
 
 - re-checking parked `$ref`s in rounds until none resolves: quadratic on chains;
 - loading given documents in a fixed order by URI: trades order dependence for dependence on URI spelling;
@@ -1090,9 +1091,9 @@ anchor.
 - **An embedded resource is read in its own dialect** (2020-12 core §9.3.2), including which id fragments
   declare anchors; see [$anchor and $dynamicAnchor](#anchor-and-dynamicanchor). This is what lets a bundle
   keep a draft 4–7 anchor inside a 2020-12 root.
-- **Collisions.** The same URI at two locations of one document is `DuplicateId`; in two documents it is two
-  copies of one schema (see *Copies* in [Loading](#loading)). The same anchor twice in one resource is
-  `DuplicateAnchor`.
+- **Collisions.** The same URI at two locations of one document is `DuplicateId`; in two documents, a
+  retrieval URI included, it is two copies of one schema (see *Copies* in [Loading](#loading)). The same anchor
+  twice in one resource is `DuplicateAnchor`.
 
 #### Loading
 
@@ -1113,13 +1114,33 @@ A URI no resource has is looked up, in order, in:
   keywords, a nested `$schema`, relative ids). A second reader of ids would drift from it.
 - **The search is lazy and linear.** It starts at the first URI steps 1 to 3 do not have, reads each document
   once per inherited draft, and codegen shares the result between the registries of all its inputs. A build whose
-  `$ref`s all resolve earlier pays nothing.
+  `$ref`s all resolve earlier pays nothing, unless one names a URI that two documents have (see *Copies*).
 - **Copies.** Vendored files often each hold a copy of one shared schema. Copies are the same when their JSON is
   equal and they are read in the same draft; the spelling of the id and of `$schema` is left out, since `item` and
   `https://example.com/item` name one URI. Equal JSON in two drafts is not the same schema: draft 7 ignores what is
   beside a `$ref`, 2020-12 does not. Copies that differ are `DifferingCopies`, naming both documents, but only when a
   `$ref` needs the URI: a file nobody asks about must not fail a build. A `$ref` inside a copy to its own URI stays in
-  that copy. Rejected: the first document given wins, which makes the meaning of a schema depend on argument order.
+  that copy. A URI counts however a document has it: as an embedded `$id`, its root `$id` or its retrieval URI.
+  Rejected: the first document given wins, which makes the meaning of a schema depend on argument order.
+- **Copies are compared once every `$ref` is resolved**, so neither the order of the `$ref`s nor that of the documents
+  decides whether two are compared. Compared are the loaded documents, given or retrieved, and these given documents
+  that no `$ref` loaded: all of them when embedded `$id`s were searched, else only those whose retrieval URI (or, when
+  parsed, root `$id`) a `$ref` names. When several documents hold equal copies, the one whose URI sorts first is loaded.
+- **Accepted: what a copy is not compared with.** Each of these uses the loaded schema without an error:
+  - a differing copy embedded in a given document that is not loaded, when every `$ref` resolves without a search.
+    Finding it means reading every given document in every build. A document given as JSON is not read either, so its
+    root `$id` is such a copy;
+  - a given document that is not loaded, for a `$ref` to a schema of the `$ref`'s own document;
+  - a document the `Retrieve`r has for a URI that a loaded document declares. It is never fetched, so of two
+    such documents that declare each other's URI, the one the first `$ref` names is used;
+  - a standard metaschema, for a `$ref` to its URI after a document that declares the URI was loaded. After the
+    metaschema was loaded, a differing copy is an error only once its document is loaded too.
+- **Accepted: which copy is loaded can depend on the order of the `$ref`s.** Only the document a copy is loaded from
+  brings its other schemas and `$ref`s. Example: D3 embeds `i1` and an `i0` that differs from the root's; D4 embeds an
+  equal `i1`, and `i2`. `$ref`s `[i1, i2]` load D3 for `i1` and fail on `i0`; `[i2, i1]` load D4 for `i2`, find `i1`
+  there, and build. In the same way a given document that a `$ref` names is not loaded when an equal copy of it already
+  is, so an error elsewhere in it shows in one order only; and a build with several errors can report other ones.
+  Loading every document that holds a copy would remove this, at the cost of failing builds on files no `$ref` needs.
 
 - **Offline by default.** The default `OfflineRetriever` retrieves nothing, so an unknown external URI is a
   typed error. `FileRetriever` and `HttpRetriever` exist but are used only when a caller passes one.
@@ -1128,8 +1149,8 @@ A URI no resource has is looked up, in order, in:
 - **Network is opt-in** (cargo feature `http`, off by default; see [README](README.md#cargo-features)),
   because retrieving a URL lets the schema make requests from the machine. No size or time caps beyond
   `reqwest`'s defaults (see [Principles](#principles)).
-- **Parsed documents are borrowed**, not parsed again, and are reached by retrieval URI and by root `$id` (the
-  first document given keeps a URI two claim). Codegen hands every input schema to every other input's
+- **Parsed documents are borrowed**, not parsed again, and are reached by retrieval URI and by root `$id` (two
+  that claim one URI are copies, see above). Codegen hands every input schema to every other input's
   registry, so each registry sees the same schema objects. A parsed document is discovered only when a `$ref`
   reaches it.
 - **Draft of a loaded document.** It is parsed with the builder's settings; without `$schema` it takes the
