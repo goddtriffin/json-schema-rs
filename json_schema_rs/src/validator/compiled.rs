@@ -180,6 +180,13 @@ pub(crate) struct EnumId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PropertiesId(u32);
 
+impl PropertiesId {
+    /// Its position in [`CompiledSchema::properties`].
+    pub(crate) fn position(self) -> u32 {
+        self.0
+    }
+}
+
 /// The index of a user-defined format in a [`CompiledSchema`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UserFormatId(u32);
@@ -761,7 +768,8 @@ impl EnumList {
     }
 
     /// Whether `string` is one of the values.
-    #[inline]
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "as `NameIndex::find`")]
     pub(crate) fn contains_string(&self, string: &str) -> bool {
         match &self.strings {
             Some(index) => index

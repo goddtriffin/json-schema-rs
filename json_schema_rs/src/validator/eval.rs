@@ -32,7 +32,7 @@ use super::instance::{
 };
 use super::name_index::{Property, PropertyTable};
 use super::packed::{self, Details, PackedKind, Packer, SchemaPath};
-use super::plan::{Members, Plan};
+use super::plan::{Failure, Members, Plan};
 use super::recursion::{self, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{Scope, TypeSet};
@@ -458,6 +458,8 @@ pub(super) struct Context {
     /// Whether, since this was last unset, the plan found a `oneOf` to fail as two of its branches
     /// passed: the errors then count every one that does.
     pub(super) passed_twice: bool,
+    /// The failed members of the objects that [`Plan::members`] is walking, the innermost last.
+    pub(super) failures: Vec<Failure>,
 }
 
 impl Context {

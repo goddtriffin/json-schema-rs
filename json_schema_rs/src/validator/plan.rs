@@ -219,15 +219,6 @@ enum Deep {
     Beside,
 }
 
-/// Where the names that an [`Object`] lists are: sorted, those of `properties` and `required`.
-#[derive(Debug, Clone, Copy)]
-enum Listed {
-    /// In the `properties` list, which has them all.
-    Properties(PropertiesId),
-    /// In [`Plan::names`].
-    Own(u32),
-}
-
 /// The keywords of a node on an object.
 #[derive(Debug)]
 #[expect(
@@ -236,7 +227,10 @@ enum Listed {
 )]
 struct Object {
     node: NodeId,
-    listed: Listed,
+    /// Where the names it lists are, sorted, those of `properties` and `required`: the position of
+    /// the `properties` list, when that has them all, or else, past the last of those, the one in
+    /// [`Plan::names`].
+    names: u32,
     /// Where its members start in [`Plan::members`], in the order of the names.
     members: u32,
     /// How many names are required.
@@ -327,7 +321,7 @@ impl<'a, I> Late<'a, I> {
 
 /// The keywords about members by their names, in the order of their errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rank {
+pub(super) enum Rank {
     Unknown,
     Properties,
     Patterns,
@@ -336,44 +330,46 @@ enum Rank {
 
 /// The place of a failed member's errors among those of its object: that of the keyword, then
 /// that of the member under it.
-type Place = (Rank, usize);
+pub(super) type Place = (Rank, usize);
 
-/// The failed members of an object, each with its place and where its errors end.
-#[derive(Default)]
-struct Failures {
-    first: Option<(Place, usize)>,
-    more: Vec<(Place, usize)>,
+/// A failed member of an object: its place, and where its errors end.
+pub(super) type Failure = (Place, usize);
+
+/// Notes that the last member evaluated failed: in `first` if none has yet, so that one failure, the
+/// most common number, takes no list.
+#[cold]
+#[inline(never)]
+fn note(first: &mut Option<Failure>, place: Place, cx: &mut Context) {
+    let failure: Failure = (place, cx.errors.len());
+    match first {
+        None => *first = Some(failure),
+        Some(_) => cx.failures.push(failure),
+    }
 }
 
-impl Failures {
-    #[cold]
-    fn note(&mut self, place: Place, cx: &Context) {
-        let failure: (Place, usize) = (place, cx.errors.len());
-        if self.first.is_none() {
-            self.first = Some(failure);
-        } else {
-            self.more.push(failure);
-        }
+/// Puts the errors from the `start`th on, those of `first` and the failures from the `noted`th on,
+/// in the order of their places, and forgets the failures.
+#[cold]
+#[inline(never)]
+fn settle(first: Failure, noted: usize, start: usize, cx: &mut Context) {
+    if cx.failures.len() == noted {
+        return;
     }
-
-    /// Puts the errors from the `start`th on, those of the failures, in the order of their places.
-    #[cold]
-    #[inline(never)]
-    fn sort(self, start: usize, errors: &mut Vec<ValidationError>) {
-        let ends: Vec<(Place, usize)> = self.first.into_iter().chain(self.more).collect();
-        if ends.is_sorted_by(|a, b| a.0 <= b.0) {
-            return;
-        }
-        let mut rest: std::vec::IntoIter<ValidationError> = errors.split_off(start).into_iter();
+    cx.failures.insert(noted, first);
+    let failures: &[Failure] = &cx.failures[noted..];
+    if !failures.is_sorted_by(|a, b| a.0 <= b.0) {
+        let mut rest: std::vec::IntoIter<ValidationError> = cx.errors.split_off(start).into_iter();
         let mut from: usize = start;
-        let mut parts: Vec<(Place, Vec<ValidationError>)> = Vec::with_capacity(ends.len());
-        for (place, end) in ends {
-            parts.push((place, rest.by_ref().take(end - from).collect()));
-            from = end;
+        let mut parts: Vec<(Place, Vec<ValidationError>)> = Vec::with_capacity(failures.len());
+        for (place, end) in failures {
+            parts.push((*place, rest.by_ref().take(end - from).collect()));
+            from = *end;
         }
         parts.sort_by_key(|(place, _)| *place);
-        errors.extend(parts.into_iter().flat_map(|(_, errors)| errors));
+        cx.errors
+            .extend(parts.into_iter().flat_map(|(_, errors)| errors));
     }
+    cx.failures.truncate(noted);
 }
 
 /// A union whose discriminator (that of the keyword at a position of a node) picks the branch.
@@ -687,9 +683,10 @@ impl Plan {
     /// The names of `object`.
     #[inline]
     fn names<'a>(&'a self, schema: &'a CompiledSchema, object: &Object) -> &'a Names {
-        match object.listed {
-            Listed::Properties(id) => schema.property_table(id).names(),
-            Listed::Own(names) => &self.names[names as usize],
+        let index: usize = object.names as usize;
+        match schema.properties.get(index) {
+            Some(table) => table.names(),
+            None => &self.names[index - schema.properties.len()],
         }
     }
 
@@ -708,23 +705,22 @@ impl Plan {
     /// What the node `id` has compiled its own keywords on an object to.
     #[inline]
     fn own_object(&self, id: NodeId) -> Option<&Object> {
-        let own = |op: &Op| match op {
-            Op::Object(object) => {
-                Some(&self.objects[*object as usize]).filter(|object| object.node == id)
-            }
-            _ => None,
+        let own = |object: u32| {
+            Some(&self.objects[object as usize]).filter(|object: &&Object| object.node == id)
         };
         let check: &Check = &self.checks[id.index()];
-        let op: Op = match (usize::from(check.kind), check.op) {
-            (OBJECT, op) => op,
-            (kind, Op::All(split)) if kind == usize::from(SPLIT) => {
-                self.splits[split as usize][OBJECT]
-            }
+        let op: Op = match check.op {
+            op if usize::from(check.kind) == OBJECT => op,
+            Op::All(split) if check.kind == SPLIT => self.splits[split as usize][OBJECT],
             _ => return None,
         };
         match op {
-            Op::All(list) => self.list(list).iter().find_map(own),
-            op => own(&op),
+            Op::Object(object) => own(object),
+            Op::All(list) => self.list(list).iter().find_map(|op| match op {
+                Op::Object(object) => own(*object),
+                _ => None,
+            }),
+            _ => None,
         }
     }
 
@@ -1203,8 +1199,9 @@ impl Builder<'_> {
 
     /// Adds the members that `draft` lists to [`Plan::members`]. Gives where their names are, and
     /// whether at most one node applies to each that `properties` lists.
-    fn listed(&mut self, draft: &Draft<'_>) -> (Listed, bool) {
+    fn listed(&mut self, draft: &Draft<'_>) -> (u32, bool) {
         let schema: &CompiledSchema = self.schema;
+        let tables: u32 = position(schema.properties.len());
         let start: usize = self.plan.members.len();
         let mut single: bool = true;
         if let Some(id) = draft.table {
@@ -1222,7 +1219,7 @@ impl Builder<'_> {
                     found.is_some()
                 });
             if all_listed {
-                return (Listed::Properties(id), single);
+                return (id.position(), single);
             }
             self.plan.members.truncate(start);
             self.shared.retain(|(member, _)| *member < start);
@@ -1231,7 +1228,7 @@ impl Builder<'_> {
             let none: u32 = *self
                 .nameless
                 .get_or_insert_with(|| push(names, Names::new(Box::new([]))));
-            return (Listed::Own(none), true);
+            return (tables + none, true);
         }
         // Each name with its node and whether it is required.
         let mut listed: Vec<(&str, Option<NodeId>, bool)> = Vec::new();
@@ -1256,7 +1253,7 @@ impl Builder<'_> {
         }
         let names: Box<[Box<str>]> = listed.iter().map(|(name, ..)| Box::from(*name)).collect();
         let names: u32 = push(&mut self.plan.names, Names::new(names));
-        (Listed::Own(names), single)
+        (tables + names, single)
     }
 
     /// Adds the member `name`, whose node in `properties` is `node`, to [`Plan::members`]. Gives
@@ -1334,7 +1331,7 @@ impl Builder<'_> {
     fn object(&mut self, id: NodeId, draft: &mut Draft<'_>, remembers: bool) -> Op {
         let keywords: &[Keyword] = &self.schema.node(id).keywords;
         let members: u32 = position(self.plan.members.len());
-        let (listed, single): (Listed, bool) = self.listed(draft);
+        let (names, single): (u32, bool) = self.listed(draft);
         let count: u32 = position(self.plan.members.len()) - members;
         let table: Option<&PropertyTable> = draft.table.map(|id| self.schema.property_table(id));
         let in_walk: bool = table.is_some_and(|table| table.required().is_some());
@@ -1375,7 +1372,7 @@ impl Builder<'_> {
         };
         let object: Object = Object {
             node: id,
-            listed,
+            names,
             members,
             required: position(draft.required.len()),
             min: draft.member_count.0.max(position(draft.required.len())),
@@ -1889,7 +1886,7 @@ impl Plan {
         members: &I::Object,
         cx: &mut Context,
     ) -> bool {
-        let listed: &[Member] = self.listed(object, names);
+        let first: usize = object.members as usize;
         let mut missing: u32 = object.required;
         let mut late: Late<'_, I> = Late::new();
         // Members mostly come in the order of the names.
@@ -1904,11 +1901,7 @@ impl Plan {
                 if object.open {
                     continue;
                 }
-                let bounded: bool = object.extra.kind == NO_KIND
-                    && self
-                        .rare(object)
-                        .is_none_or(|rare| rare.patterns.is_empty());
-                if missing != 0 && !bounded && !late.found {
+                if missing != 0 && !late.found && !self.has_bounded_rest(object) {
                     if !self.has_required::<I>((object, names), members) {
                         return false;
                     }
@@ -1919,7 +1912,7 @@ impl Plan {
                 }
                 continue;
             };
-            let member: &Member = &listed[position];
+            let member: &Member = &self.members[first + position];
             next = position + 1;
             missing -= u32::from(member.check.has(REQUIRED));
             if missing != 0 && !(member.check.has(BOUNDED) && is_short(value)) {
@@ -1952,8 +1945,18 @@ impl Plan {
             .all(|(check, value)| self.check(schema, check, *value, cx))
     }
 
-    /// Checks a member that the table does not list.
-    #[inline]
+    /// Whether checking a member that `object` does not list takes no time to speak of.
+    #[inline(never)]
+    fn has_bounded_rest(&self, object: &Object) -> bool {
+        object.extra.kind == NO_KIND
+            && self
+                .rare(object)
+                .is_none_or(|rare| rare.patterns.is_empty())
+    }
+
+    /// Checks a member that the table does not list. Out of line, so that the walk keeps what it
+    /// needs for the listed ones in registers.
+    #[inline(never)]
     fn unlisted<I: Instance>(
         &self,
         schema: &CompiledSchema,
@@ -2000,10 +2003,20 @@ impl Plan {
         members: &I::Object,
     ) -> bool {
         matches!(keyword, Keyword::PropertyNames(_))
-            && self
-                .rare(object)
-                .and_then(|rare| rare.name)
-                .is_some_and(|op| members.iter().all(|(name, _)| self.text(schema, op, name)))
+            && self.names_pass::<I>(schema, object, members)
+    }
+
+    /// Whether every name in `members` is known to pass the `propertyNames` of `object`.
+    #[inline(never)]
+    fn names_pass<I: Instance>(
+        &self,
+        schema: &CompiledSchema,
+        object: &Object,
+        members: &I::Object,
+    ) -> bool {
+        self.rare(object)
+            .and_then(|rare| rare.name)
+            .is_some_and(|op| members.iter().all(|(name, _)| self.text(schema, op, name)))
     }
 
     /// The table of node `id`, when it has one that [`Plan::members`] can take.
@@ -2031,12 +2044,14 @@ impl Plan {
     ) -> bool {
         let start: usize = cx.errors.len();
         let names: &Names = self.names(schema, object);
-        let listed: &[Member] = self.listed(object, names);
-        let mut failures: Failures = Failures::default();
+        let noted: usize = cx.failures.len();
+        let mut failed: Option<Failure> = None;
         let mut present: usize = 0;
         let via: Via<'_> = Via::Member(Kw::Properties);
         if object.open && schema.looks_names_up::<I>(object.properties as usize, members) {
-            for (position, (name, member)) in names.iter().zip(listed).enumerate() {
+            for (position, (name, member)) in
+                names.iter().zip(self.listed(object, names)).enumerate()
+            {
                 if !member.check.has(LISTED) {
                     continue;
                 }
@@ -2051,14 +2066,15 @@ impl Plan {
                     (at.location, name, via),
                     cx,
                 ) {
-                    failures.note((Rank::Properties, position), cx);
+                    note(&mut failed, (Rank::Properties, position), cx);
                 }
             }
         } else {
+            let first: usize = object.members as usize;
             let mut next: usize = 0;
             for (index, (name, value)) in members.iter().enumerate() {
                 if let Some(position) = names.find_near(name, next) {
-                    let member: &Member = &listed[position];
+                    let member: &Member = &self.members[first + position];
                     next = position + 1;
                     present += usize::from(member.check.has(REQUIRED));
                     if member.check.has(LISTED) {
@@ -2066,7 +2082,7 @@ impl Plan {
                         if !self.member(schema, (&member.check, member.node), value, step, cx) {
                             let order: usize =
                                 Self::order::<I>(schema, object, members, (position, index));
-                            failures.note((Rank::Properties, order), cx);
+                            note(&mut failed, (Rank::Properties, order), cx);
                         }
                         continue;
                     }
@@ -2076,23 +2092,22 @@ impl Plan {
                 }
                 let step: (&str, &I) = (name, value);
                 if let Some(rank) = self.unlisted_member(schema, object, step, at.location, cx) {
-                    failures.note((rank, index), cx);
+                    note(&mut failed, (rank, index), cx);
                 }
             }
         }
-        let valid: bool = failures.first.is_none();
-        if !failures.more.is_empty() {
-            failures.sort(start, &mut cx.errors);
+        if let Some(first) = failed {
+            settle(first, noted, start, cx);
         }
         if object.in_walk
             && present != object.required as usize
-            && let Listed::Properties(table) = object.listed
-            && let Some(required) = schema.property_table(table).required()
+            && let Some(table) = schema.properties.get(object.names as usize)
+            && let Some(required) = table.required()
         {
             schema.missing_first::<Collect, _>(required, members, at, cx, start);
             return false;
         }
-        valid
+        failed.is_none()
     }
 
     /// Which of the positions of a failed member, that of its name and its own, orders its errors.
