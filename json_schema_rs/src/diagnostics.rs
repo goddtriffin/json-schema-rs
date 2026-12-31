@@ -2533,6 +2533,31 @@ enum Level {
             failing: r##"{"$ref": "#/$defs/List<Item>", "$defs": {"List<Item>": {"type": "array"}}}"##,
             fixed: r##"{"$ref": "#/$defs/List%3CItem%3E", "$defs": {"List<Item>": {"type": "array"}}}"##,
         };
+    DIFFERING_COPIES: "JSRS06021", "differing-copies", Error, Active,
+        "A reference names a URI that two documents declare for different schemas.",
+        fix: "Make the two schemas the same, or give one of them another `$id`.",
+        example: Example::File {
+            command: "jsonschemars generate rust user.json shop.json office.json -o out",
+            files: &[
+                ExampleFile { path: "user.json", text: r#"{
+  "title": "User",
+  "properties": {"home": {"$ref": "https://example.com/address"}}
+}"# },
+                ExampleFile { path: "shop.json", text: r#"{
+  "title": "Shop",
+  "$defs": {"address": {"$id": "https://example.com/address", "type": "string"}}
+}"# },
+            ],
+            path: "office.json",
+            failing: r#"{
+  "title": "Office",
+  "$defs": {"address": {"$id": "https://example.com/address", "type": "object"}}
+}"#,
+            fixed: r#"{
+  "title": "Office",
+  "$defs": {"address": {"$id": "https://example.com/address", "type": "string"}}
+}"#,
+        };
 
     // 07 formats
     FORMAT: "JSRS07001", "format", Error, Active,

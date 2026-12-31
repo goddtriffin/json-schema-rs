@@ -58,6 +58,9 @@ pub(crate) struct EmbeddedSet {
     /// Per document URI as read, where an id opens a resource (JSON Pointer segments): the
     /// pruned document keeps those ids on the path to a compiled schema.
     resources: HashMap<String, Vec<Vec<String>>>,
+    /// Whether the documents are embedded unpruned: two declare the same URI, and equal schemas
+    /// could be pruned to different ones.
+    whole: bool,
     /// The changes the types make to a value before they validate it.
     mutations: Mutations,
 }
@@ -163,7 +166,7 @@ pub(crate) fn embedded_sets(
             };
             let mut root_bases: Vec<String> = Vec::new();
             for scope in [resource_scope, document_scope] {
-                if let Some(uri) = registry.location_uri(scope, &[]) {
+                if let Some(uri) = registry.resource_uri(scope) {
                     let base: String = uri.trim_end_matches('#').to_string();
                     if !base.is_empty() && !root_bases.contains(&base) {
                         root_bases.push(base);
@@ -191,6 +194,7 @@ pub(crate) fn embedded_sets(
                 rebase,
                 root_bases,
                 resources,
+                whole: registry.has_copies(),
                 mutations,
             })
         })
@@ -530,9 +534,10 @@ fn embedding(
         }
     }
     let keep_defaults: bool = set.mutations.apply_defaults;
-    let whole: bool = kept
-        .values()
-        .any(|kept| kept.enters_instances(keep_defaults));
+    let whole: bool = set.whole
+        || kept
+            .values()
+            .any(|kept| kept.enters_instances(keep_defaults));
     let documents: Vec<OwnedDocument> = set
         .documents
         .iter()

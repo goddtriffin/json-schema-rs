@@ -1,21 +1,24 @@
 //! What codegen reads: the input schemas, where each was retrieved from, and how to retrieve
 //! the documents their `$ref`s name.
 
-use crate::json_schema::registry::parse_uri;
+use crate::json_schema::registry::{EmbeddedIds, parse_uri};
 use crate::json_schema::{
     JsonSchemaSettings, OfflineRetriever, RegistryBuilder, Retrieve, RetrieveError, Schema,
+    SchemaRef,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// The schemas to generate code for, with what their `$ref`s may reach.
 ///
 /// Each schema gets one output buffer. A schema added with [`CodeGenInput::schema_at`] has a
 /// retrieval URI: its relative `$ref`s resolve against it (unless its root `$id` says otherwise),
 /// and the other input schemas reach it by that URI. Every input schema is also reachable by its
-/// root `$id`. A `$ref` to any other document goes to the [`Retrieve`]r (default:
+/// root `$id`, and a schema embedded in one by its own. A `$ref` to any other document goes to the [`Retrieve`]r (default:
 /// [`OfflineRetriever`], so it is an error naming the URI), and the types of a retrieved document
 /// are generated in the buffer of the schema that reaches it (or the shared buffer, when several
 /// do). See DESIGN.md, *$ref*.
@@ -106,37 +109,58 @@ impl<'a> CodeGenInput<'a> {
     /// A registry builder for input schema `index`, reading the input schemas as `schemas` (the
     /// same number, in the same order): its retrieval URI as the base, every other
     /// input schema as a parsed document (under its URI and, through the registry, its root
-    /// id, `$id` or draft 4's `id`; one without a URI only under an absolute root id), and
-    /// `retriever`.
+    /// id, `$id` or draft 4's `id`; one without a URI only under an absolute root id),
+    /// `embedded_ids` ([`CodeGenInput::embedded_ids`] of `schemas`), and `retriever`.
     pub(crate) fn registry_builder<'r>(
         &'r self,
         index: usize,
         schemas: &[&'r Schema],
+        embedded_ids: &Arc<EmbeddedIds<'r>>,
         retriever: &'r CachingRetriever<'r>,
     ) -> RegistryBuilder<'r> {
         let mut builder: RegistryBuilder<'r> = RegistryBuilder::default()
             .retriever(retriever)
-            .settings(self.settings.clone());
+            .settings(self.settings.clone())
+            .embedded_ids(Arc::clone(embedded_ids), index);
         if let Some(uri) = &self.schemas[index].1 {
             builder = builder.base_uri(uri.clone());
         }
-        for (other, (schema, (_, uri))) in schemas.iter().zip(&self.schemas).enumerate() {
-            if other == index {
-                continue;
-            }
-            // An invalid URI is reported by that schema's own registry (its base URI), so the
-            // error carries its index; the other registries leave it out.
-            let key: Option<&str> = uri
-                .as_deref()
-                .or(schema
-                    .as_object()
-                    .and_then(|object| object.id_in(object.dialect())))
-                .filter(|key| parse_uri(key).is_ok());
-            if let Some(key) = key {
-                builder = builder.parsed_document(key, *schema);
+        for (other, schema) in schemas.iter().enumerate() {
+            if other != index
+                && let Some(uri) = self.document_uri(other, schema)
+            {
+                builder = builder.parsed_document(uri, *schema);
             }
         }
         builder
+    }
+
+    /// The ids embedded in the input schemas, read as `schemas`, for every registry of a
+    /// generation to share. One that no `$ref` can name counts too, under a URI of its own.
+    pub(crate) fn embedded_ids<'r>(&self, schemas: &[&'r Schema]) -> Arc<EmbeddedIds<'r>> {
+        let documents = schemas.iter().enumerate().map(|(index, schema)| {
+            let uri: Cow<'_, str> = match (self.document_uri(index, schema), &self.schemas[index].1)
+            {
+                (Some(uri), _) => Cow::Borrowed(uri),
+                (None, Some(invalid)) => Cow::Borrowed(invalid.as_str()),
+                (None, None) => Cow::Owned(format!("json-schema://input-{index}/")),
+            };
+            (uri, SchemaRef::from(*schema))
+        });
+        Arc::new(EmbeddedIds::new(documents))
+    }
+
+    /// The URI the other input schemas reach input schema `index`, read as `schema`, by. An
+    /// invalid one is reported by that schema's own registry (its base URI), so the error carries
+    /// its index; the other registries leave it out.
+    fn document_uri<'s>(&'s self, index: usize, schema: &'s Schema) -> Option<&'s str> {
+        self.schemas[index]
+            .1
+            .as_deref()
+            .or(schema
+                .as_object()
+                .and_then(|object| object.id_in(object.dialect())))
+            .filter(|uri| parse_uri(uri).is_ok())
     }
 
     /// The input's retriever behind a cache shared by every schema's registry.

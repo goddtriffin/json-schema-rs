@@ -1092,7 +1092,7 @@ impl<'r> Builder<'_, 'r> {
             .first()
             .filter(|c| c.skips(skip::KEEPS_SCOPE))
         {
-            let uri: String = self.registry.location_uri(keeper.scope, &[])?;
+            let uri: String = self.registry.resource_uri(keeper.scope)?;
             let target: ValidationTarget = ValidationTarget {
                 schema: self.schema_index,
                 local: uri.starts_with("json-schema:"),

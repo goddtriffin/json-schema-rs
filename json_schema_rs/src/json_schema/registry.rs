@@ -15,12 +15,13 @@
 //!    §5.2); the fragment is a JSON Pointer from the target resource's root or an
 //!    anchor name. A URI that no loaded document defines waits until every `$ref` of the
 //!    documents loaded so far is resolved (a pointer `$ref` there into an unknown keyword may
-//!    still declare it), then is loaded: an embedded standard metaschema, a document given to
-//!    the [`RegistryBuilder`], or one the [`Retrieve`]r returns; the loaded document is
+//!    still declare it), then is loaded: a document given to the [`RegistryBuilder`] under that
+//!    URI or an embedded standard metaschema, then a given document with an embedded `$id` that
+//!    names it, then the one the [`Retrieve`]r returns; the loaded document is
 //!    discovered in turn, and the loop repeats until every `$ref` is resolved. A URI that
 //!    cannot be loaded is reported only once nothing else is left, as a document loaded later
-//!    may still declare it. A document the builder or retriever has for a URI that a document
-//!    loaded later would declare is loaded first or not depending on order.
+//!    may still declare it. A document given for a URI that another given one, loaded later,
+//!    would declare is loaded first or not depending on order.
 //! 3. **Targets outside the typed model.** A `$ref` may point into a value the typed model
 //!    keeps as raw JSON (an unknown keyword, `examples`, a keyword the model does not hold).
 //!    That value is parsed into a [`Schema`] once, at build time, and kept by the registry.
@@ -30,10 +31,13 @@
 //! retrieved or parsed, and a custom metaschema that requires an unknown vocabulary. Building
 //! does not stop at the first: it reports every problem, one [`RegistryError`] each, in the
 //! order found ([`RegistryErrors`]). After a problem it carries on with what does not depend on
-//! it: a duplicate `$id` keeps the first declaration under that URI, a duplicate anchor the
+//! it: an `$id` declared twice in one document keeps the first declaration under that URI, a duplicate anchor the
 //! first location, a `$id` that is not a URI reference leaves its subschema in the parent
 //! resource and declares no anchor, and an unsupported vocabulary leaves the resource in its
 //! fallback dialect.
+//!
+//! Two documents may declare the same `$id`, as copies of one schema. A `$ref` to it is a
+//! [`RegistryError::DifferingCopies`] when they are not the same; copies no `$ref` needs may differ.
 //!
 //! **Scopes.** A consumer walking a schema carries the [`Scope`] (resource) it is in. Before
 //! looking at a node it calls [`Registry::enter`], which moves into the node's own resource when
@@ -60,7 +64,7 @@ use crate::shown::escaped;
 use fluent_uri::{Iri, IriRef};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
 #[cfg(feature = "codegen")]
@@ -73,8 +77,12 @@ use std::sync::{Mutex, PoisonError};
 mod bundle;
 mod canonicalize;
 mod dereference;
+mod embedded_ids;
 #[cfg(feature = "async")]
 mod retrieve_async;
+
+pub(crate) use embedded_ids::EmbeddedIds;
+use embedded_ids::{Differing, ParsedKey};
 
 pub use dereference::DereferenceError;
 #[cfg(feature = "async")]
@@ -506,8 +514,9 @@ impl std::error::Error for RetrieveError {}
 /// Fetches schema documents that a registry needs and does not have.
 ///
 /// The registry asks only for absolute URIs without a fragment, at most once each, and only
-/// while it is being built. Embedded standard metaschemas and documents given to
-/// [`RegistryBuilder::document`] are never retrieved.
+/// while it is being built. Embedded standard metaschemas, documents given to
+/// [`RegistryBuilder::document`] or [`RegistryBuilder::parsed_document`] and schemas with an `$id`
+/// inside those are never retrieved.
 pub trait Retrieve {
     /// Returns the JSON document identified by `uri`. Read its text with
     /// [`schema_value_from_str`](crate::schema_value_from_str), which refuses a key repeated in
@@ -578,7 +587,9 @@ pub enum RegistryError {
         /// Why it is not valid.
         reason: String,
     },
-    /// Two different schemas declare the same resource URI.
+    /// Two schemas of one document declare the same resource URI, or one declares the URI another
+    /// document was retrieved from. The same `$id` in two documents is
+    /// [`RegistryError::DifferingCopies`], if it is an error.
     DuplicateId {
         /// The resource URI.
         uri: String,
@@ -596,6 +607,20 @@ pub enum RegistryError {
         /// JSON Pointer (within its document) of the schema that declared it first.
         first: String,
         /// JSON Pointer (within its document) of the schema that declared it again.
+        second: String,
+    },
+    /// A `$ref` needs a resource URI that two documents declare, and the two schemas differ: in
+    /// their JSON, or in the draft they are read in.
+    DifferingCopies {
+        /// The `$ref` as written.
+        ref_str: String,
+        /// JSON Pointer (within its document) of the schema that has the `$ref`.
+        location: String,
+        /// The resource URI.
+        uri: String,
+        /// URI of the document with the one schema.
+        first: String,
+        /// URI of the document with the other schema.
         second: String,
     },
     /// A `$ref` does not resolve to any schema.
@@ -685,6 +710,7 @@ impl RegistryError {
     pub fn ref_str(&self) -> Option<&str> {
         match self {
             RegistryError::UnresolvableRef { ref_str, .. }
+            | RegistryError::DifferingCopies { ref_str, .. }
             | RegistryError::RefTargetNotSchema { ref_str, .. }
             | RegistryError::RefNeedsEncoding { ref_str, .. } => Some(ref_str),
             RegistryError::NonStandardRef { error, .. } => error.ref_str(),
@@ -702,6 +728,7 @@ impl RegistryError {
     fn ref_location_mut(&mut self) -> Option<&mut String> {
         match self {
             RegistryError::UnresolvableRef { location, .. }
+            | RegistryError::DifferingCopies { location, .. }
             | RegistryError::RefTargetNotSchema { location, .. }
             | RegistryError::RefNeedsEncoding { location, .. } => Some(location),
             RegistryError::NonStandardRef { error, .. } => error.ref_location_mut(),
@@ -737,6 +764,17 @@ impl fmt::Display for RegistryError {
                     "duplicate anchor \"{anchor}\" in schema resource \"{uri}\": declared at \"{first}\" and at \"{second}\""
                 )
             }
+            RegistryError::DifferingCopies {
+                ref_str,
+                location,
+                uri,
+                first,
+                second,
+            } => write!(
+                f,
+                "$ref \"{ref_str}\" at {} needs \"{uri}\", which the documents \"{first}\" and \"{second}\" both declare, and the two schemas are not the same (in their JSON, or in the draft they are read in)",
+                display_location(location)
+            ),
             RegistryError::UnresolvableRef {
                 ref_str,
                 location,
@@ -995,10 +1033,24 @@ struct Resource {
     id: Option<Box<str>>,
     /// `$ref` as written in this resource → its target.
     refs: HashMap<String, Target>,
+    /// Whether another document declares its URI too.
+    copies: Copies,
     /// Whether it opens in a value outside the schema positions that a `$ref` entered
     /// ([`Document::entered`]); set once the registry is built.
     #[cfg(feature = "codegen")]
     in_entered: bool,
+}
+
+/// Whether schemas of several documents declare a [`Resource`]'s URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    /// Only this one.
+    None,
+    /// Several, and the URI names this one.
+    Named,
+    /// Several, and the URI names another one. Only references inside it whose base is its URI
+    /// reach it by that URI.
+    Unnamed,
 }
 
 impl Resource {
@@ -1200,6 +1252,8 @@ pub struct RegistryBuilder<'b> {
     entries: Vec<String>,
     /// See [`RegistryBuilder::vocabulary`].
     vocabularies: Vec<String>,
+    /// See [`RegistryBuilder::embedded_ids`].
+    embedded_ids: Option<(Arc<EmbeddedIds<'b>>, usize)>,
 }
 
 impl fmt::Debug for RegistryBuilder<'_> {
@@ -1234,6 +1288,7 @@ impl Default for RegistryBuilder<'_> {
             settings: JsonSchemaSettings::default(),
             entries: Vec::new(),
             vocabularies: Vec::new(),
+            embedded_ids: None,
         }
     }
 }
@@ -1248,7 +1303,8 @@ impl<'b> RegistryBuilder<'b> {
     }
 
     /// Adds a document the root may reference, identified by `uri` (absolute; normalised, and a
-    /// fragment ignored). It is parsed and discovered only if a `$ref` or `$schema` reaches it.
+    /// fragment ignored). A `$ref` reaches it by `uri` or by an `$id` in it. It is parsed only if a
+    /// `$ref` or `$schema` names it, or a `$ref` names no document given.
     /// A `uri` that is not an absolute URI makes [`RegistryBuilder::build`] fail. Read its text
     /// with [`schema_value_from_str`](crate::schema_value_from_str), which refuses a key repeated
     /// in one object: a [`Value`] cannot show one.
@@ -1261,7 +1317,8 @@ impl<'b> RegistryBuilder<'b> {
     /// Adds an already parsed document the root may reference, retrieved from `uri` (absolute;
     /// normalised, and a fragment ignored). A `$ref` reaches it by `uri` or, when its root has an
     /// `$id`, by that `$id` resolved against `uri`; when two documents claim one URI, the first
-    /// added keeps it. The registry borrows the document instead of parsing it again, so a
+    /// added keeps it. A `$ref` that no document's URI or root `$id` matches reaches it by an `$id`
+    /// deeper in it. The registry borrows the document instead of parsing it again, so a
     /// consumer that walks it from several registries sees the same schema objects. It is
     /// discovered only if a `$ref` reaches it. A `uri` that is not an absolute URI makes
     /// [`RegistryBuilder::build`] fail.
@@ -1276,7 +1333,8 @@ impl<'b> RegistryBuilder<'b> {
     }
 
     /// The retriever for referenced documents that are neither embedded metaschemas nor given
-    /// with [`RegistryBuilder::document`] or [`RegistryBuilder::parsed_document`]. Default:
+    /// with [`RegistryBuilder::document`] or [`RegistryBuilder::parsed_document`], nor declared by
+    /// an `$id` in one given. Default:
     /// [`OfflineRetriever`].
     #[must_use]
     pub fn retriever(mut self, retriever: impl Retrieve + 'b) -> Self {
@@ -1315,12 +1373,24 @@ impl<'b> RegistryBuilder<'b> {
         self
     }
 
+    /// Looks for embedded `$id`s in `ids`, whose document at `root` is the one to build for,
+    /// instead of in the parsed documents given to this builder: registries that share it search
+    /// its documents once. Each builder must have the same settings, and give a parsed document
+    /// under its URI in `ids`.
+    #[must_use]
+    #[cfg(feature = "codegen")]
+    pub(crate) fn embedded_ids(mut self, ids: Arc<EmbeddedIds<'b>>, root: usize) -> Self {
+        self.embedded_ids = Some((ids, root));
+        self
+    }
+
     /// Builds the registry for `root`.
     ///
     /// # Errors
     ///
     /// Returns every problem found ([`RegistryErrors`], one [`RegistryError`] each, in the
-    /// order found): a `$ref` that does not resolve, a resource or anchor declared twice, a
+    /// order found): a `$ref` that does not resolve, or whose URI two documents declare for
+    /// schemas that differ, a resource or anchor declared twice in one document, a
     /// referenced document that cannot be retrieved or parsed, a custom metaschema that requires
     /// an unknown vocabulary. A base or document URI given to the builder that is not an
     /// absolute URI is reported before the root is looked at, as the only errors.
@@ -1397,8 +1467,12 @@ struct PendingRef {
 enum RefStep {
     /// Defer it: a pointer `$ref` still queued may enter the unknown keyword that declares it.
     Resolve,
-    /// Load the document it names; when that fails, park it.
-    Load,
+    /// Load the document it names if that is one given to the builder or a standard metaschema.
+    Given,
+    /// Load the given document that declares its URI in an embedded `$id`.
+    Embedded,
+    /// Retrieve the document it names; when that fails, park it.
+    Retrieve,
     /// Report it unresolvable: nothing is left that could declare its URI.
     Report,
 }
@@ -1456,14 +1530,39 @@ fn unread_error(uri: &Uri, error: &JsonSchemaParseError) -> RegistryError {
     }
 }
 
+/// The error of `pending`, whose `uri` each of `documents` declares for another schema.
+fn differing_copies(pending: PendingRef, uri: &Uri, documents: &Differing) -> RegistryError {
+    RegistryError::DifferingCopies {
+        ref_str: pending.ref_str,
+        location: match pending.origin {
+            RefOrigin::Located(location) => location,
+            RefOrigin::Walk { .. } => String::new(),
+        },
+        uri: uri.to_string(),
+        first: documents.0.to_string(),
+        second: documents.1.to_string(),
+    }
+}
+
 /// Build-time state around the registry being built.
 struct Builder<'a, 'b> {
     registry: Registry<'a>,
     by_uri: HashMap<Uri, Scope>,
     root_base: Uri,
     documents: HashMap<String, Value>,
+    /// URIs of the documents given as JSON; [`Builder::fetch_uncached`] takes them out of
+    /// `documents`.
+    given_json: BTreeSet<String>,
     /// Parsed documents given to the builder: retrieval URI and root.
-    parsed_documents: Vec<(Uri, SchemaRef<'a>)>,
+    parsed_documents: Vec<(Uri, SchemaRef<'b>)>,
+    /// Where embedded `$id`s are looked for, if not in `parsed_documents`, and which of its
+    /// documents is the root. See [`Builder::load_embedded`].
+    embedded_ids: Option<(Arc<EmbeddedIds<'b>>, usize)>,
+    /// Index in `parsed_documents` by what [`EmbeddedIds`] knows a document by. The first search
+    /// fills it, and adds the documents only `embedded_ids` has.
+    parsed_at: Option<HashMap<ParsedKey, usize>>,
+    /// The first document loaded for an embedded `$id`; see [`Builder::differs_from_unloaded`].
+    searched_from: Option<usize>,
     /// Index in `parsed_documents` by retrieval URI and by root `$id`.
     parsed_by_uri: HashMap<Uri, usize>,
     /// Whether each of `parsed_documents` has been added (discovered).
@@ -1491,6 +1590,15 @@ struct Builder<'a, 'b> {
     /// `$ref`s to a URI no resource had when they were taken from `pending`, in that order.
     /// See [`Builder::build`].
     deferred: VecDeque<PendingRef>,
+    /// Deferred `$ref`s whose URI names no given document, waiting to be looked for among the
+    /// `$id`s embedded in them.
+    unnamed: VecDeque<PendingRef>,
+    /// `$ref`s whose URI no given document declares, waiting to be retrieved.
+    remote: VecDeque<PendingRef>,
+    /// Resources whose URI a resource of an earlier document has: that one and this one.
+    copies: Vec<(Scope, Scope)>,
+    /// The second of each of `copies`, by document and URI.
+    copy_at: HashMap<(usize, Uri), Scope>,
     /// Deferred `$ref`s whose document could not be loaded, in that order; `None` once a
     /// resource with the URI appeared and the `$ref` went back to `pending`. See
     /// [`Builder::build`].
@@ -1537,7 +1645,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 Err(reason) => errors.push(invalid(&uri, reason)),
             }
         }
-        let mut parsed_documents: Vec<(Uri, SchemaRef<'a>)> = Vec::new();
+        let mut parsed_documents: Vec<(Uri, SchemaRef<'b>)> = Vec::new();
         let mut parsed_by_uri: HashMap<Uri, usize> = HashMap::new();
         for (uri, document) in options.parsed_documents {
             let retrieval: Uri = match parse_uri(&uri) {
@@ -1578,8 +1686,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             },
             by_uri: HashMap::new(),
             root_base,
+            given_json: documents.keys().cloned().collect(),
             documents,
             parsed_documents,
+            embedded_ids: options.embedded_ids,
+            parsed_at: None,
+            searched_from: None,
             parsed_by_uri,
             parsed_added,
             retriever: options.retriever,
@@ -1591,6 +1703,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             schema_content: HashMap::new(),
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
+            unnamed: VecDeque::new(),
+            remote: VecDeque::new(),
+            copies: Vec::new(),
+            copy_at: HashMap::new(),
             parked: Vec::new(),
             parked_by_uri: HashMap::new(),
             fetch_failed: HashMap::new(),
@@ -1633,7 +1749,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // parked once nothing else is left are reported, in parking order. A `$ref` to an anchor
         // its resource does not declare yet is parked too, and resolves then if a pointer `$ref`
         // entered the unknown keyword that declares it. Each `$ref` is deferred, parked and
-        // reported at most once.
+        // reported at most once. The documents given are loaded for every `$ref` that names one
+        // before an embedded `$id` is looked for, and that before anything is retrieved, so
+        // which of two copies a URI names does not depend on the order of the `$ref`s.
         let mut reported: usize = 0;
         loop {
             // The walks over a document nested past the limit would recurse too deep.
@@ -1645,7 +1763,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 if let Some(pending) = self.pending.pop_front() {
                     (pending, RefStep::Resolve)
                 } else if let Some(pending) = self.deferred.pop_front() {
-                    (pending, RefStep::Load)
+                    (pending, RefStep::Given)
+                } else if let Some(pending) = self.unnamed.pop_front() {
+                    (pending, RefStep::Embedded)
+                } else if let Some(pending) = self.remote.pop_front() {
+                    (pending, RefStep::Retrieve)
                 } else if let Some(slot) = self.parked.get_mut(reported) {
                     reported += 1;
                     match slot.take() {
@@ -1669,6 +1791,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             }
         }
         self.locate_failed_refs(&unlocated);
+        self.check_copies();
         // A schema discovered twice (through the typed model and as a `$ref` target) reports
         // its problems twice; keep the first of each.
         let mut errors: Vec<RegistryError> = Vec::with_capacity(self.errors.len());
@@ -1744,6 +1867,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         self.errors.truncate(before.errors);
         self.walks.truncate(before.walks);
         self.by_uri.retain(|_, scope| known(*scope));
+        self.copies.retain(|(_, copy)| known(*copy));
+        self.copy_at.retain(|_, copy| known(*copy));
         self.pending.retain(|pending| known(pending.scope));
     }
 
@@ -1981,18 +2106,36 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     error: e,
                 })?
         };
-        // A loaded document follows its own `$schema`; without one it takes `draft` (the
-        // referencing resource's). Forcing a draft applies to the root document only.
+        self.parse_loaded(uri, value, draft, embedded.is_some())
+    }
+
+    /// The builder's settings, as lenient as those the root document was parsed with: a loaded
+    /// document is read as leniently as the root.
+    fn lenient_settings(&self) -> JsonSchemaSettings {
         let mut settings: JsonSchemaSettings = self.settings.clone();
-        settings.forced_spec_version = None;
-        settings.default_spec_version = draft.or(settings.default_spec_version);
-        // A loaded document is read as leniently as the root document.
         if !self.registry.documents.is_empty() {
             let root: DialectSettings = self.dialect_settings(0);
             settings.lenient_refs |= root.lenient_refs;
             settings.lenient_booleans |= root.lenient_booleans;
             settings.lenient_draft3_keywords |= root.lenient_draft3_keywords;
         }
+        settings
+    }
+
+    /// Parses `value`, the document at `uri`; see [`Builder::fetch`]. `standard`: it is an embedded
+    /// standard metaschema.
+    fn parse_loaded(
+        &self,
+        uri: &Uri,
+        value: Value,
+        draft: Option<SpecVersion>,
+        standard: bool,
+    ) -> Result<Arc<Schema>, RegistryError> {
+        // A loaded document follows its own `$schema`; without one it takes `draft` (the
+        // referencing resource's). Forcing a draft applies to the root document only.
+        let mut settings: JsonSchemaSettings = self.lenient_settings();
+        settings.forced_spec_version = None;
+        settings.default_spec_version = draft.or(settings.default_spec_version);
         settings.unknown_schema_uri = super::settings::UnknownSchemaUri::Fallback;
         // A loaded document is JSON Schema, whatever the root was read as.
         settings.input_format = super::settings::InputFormat::JsonSchema;
@@ -2000,13 +2143,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         settings.openapi_document_uri = None;
         settings.openapi_nullable_ref = super::settings::NullableRef::Ignored;
         settings.openapi_operation_schemas = super::settings::OperationSchemas::Ignored;
-        if embedded.is_some() {
+        if standard {
             // A standard metaschema conforms to its own draft's metaschema.
             settings.metaschema_check = super::settings::MetaschemaCheck::Skip;
         }
         // Under a root read from OpenAPI, an OpenAPI document is read as one, in place.
         let parsed: JsonSchemaParseResult<Schema> = match &self.openapi {
-            Some(source) if embedded.is_none() && super::openapi::is_openapi_document(&value) => {
+            Some(source) if !standard && super::openapi::is_openapi_document(&value) => {
                 super::json_schema::parse_loaded_openapi(
                     value,
                     uri,
@@ -2024,9 +2167,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         Ok(Arc::new(schema))
     }
 
-    /// Registers a resource. A URI declared at another location is a duplicate
-    /// ([`RegistryError::DuplicateId`]): the duplicate still gets a resource of its own (its
-    /// anchors and relative `$ref`s are its own), but the URI keeps naming the first.
+    /// Registers a resource. A URI declared at another location is a duplicate: in one document
+    /// a [`RegistryError::DuplicateId`], in two a copy ([`Builder::check_copies`]). It still gets a
+    /// resource of its own (its anchors and relative `$ref`s are its own), but the URI keeps
+    /// naming the first.
     fn add_resource(
         &mut self,
         uri: Uri,
@@ -2034,21 +2178,40 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         pointer: Vec<String>,
         dialect: Dialect,
     ) -> Scope {
+        // Whether the URI keeps naming another resource.
         let mut duplicate: bool = false;
+        let mut copies: Copies = Copies::None;
         if let Some(existing) = self.by_uri.get(&uri).copied() {
-            let resource: &Resource = &self.registry.resources[existing.0];
-            if resource.document != document || resource.pointer != pointer {
+            // This document may have a copy of the URI already: the location is compared with it.
+            let earlier: Scope = self
+                .copy_at
+                .get(&(document, uri.clone()))
+                .copied()
+                .unwrap_or(existing);
+            let next: Scope = Scope(self.registry.resources.len());
+            let resource: &mut Resource = &mut self.registry.resources[earlier.0];
+            // The resource of a document's own retrieval URI, registered before the document.
+            let retrieval: bool = self.registry.documents.len() == document;
+            if resource.document != document && !retrieval {
+                resource.copies = Copies::Named;
+                copies = Copies::Unnamed;
+                self.copies.push((existing, next));
+                self.copy_at.insert((document, uri.clone()), next);
+            } else if resource.document != document || resource.pointer != pointer {
                 self.errors.push(RegistryError::DuplicateId {
                     uri: uri.to_string(),
                     first: JsonPointer::from(resource.pointer.clone()).to_string(),
                     second: JsonPointer::from(pointer.clone()).to_string(),
                 });
                 duplicate = true;
+            } else {
+                // The same location again: a document root whose `$id` is its retrieval URI. The
+                // `$id` resource replaces the retrieval one under that URI, so the root's anchors
+                // are found there.
+                copies = resource.copies;
             }
-            // Otherwise the same location again: a document root whose `$id` is its retrieval
-            // URI. The `$id` resource replaces the retrieval one under that URI, so the root's
-            // anchors are found there.
         }
+        duplicate |= copies == Copies::Unnamed;
         let scope: Scope = Scope(self.registry.resources.len());
         self.registry.resources.push(Resource {
             strict_uri: strict_spelling(&uri),
@@ -2061,6 +2224,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             child_ids: HashMap::new(),
             id: None,
             refs: HashMap::new(),
+            copies,
             #[cfg(feature = "codegen")]
             in_entered: false,
         });
@@ -2329,10 +2493,25 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
     }
 
-    /// Walks a document again exactly as [`Builder::discover`] did (same children, same order,
-    /// the scopes it recorded) and returns the encoded JSON Pointer of each node whose visit
-    /// number is in `visits`.
+    /// The encoded JSON Pointer of each node of `walk` whose visit number is in `visits`.
     fn replay(&self, walk: usize, visits: &[usize]) -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = Vec::new();
+        self.replay_nodes(walk, |visit, _, _, location| {
+            if visits.contains(&visit) {
+                out.push((visit, location()));
+            }
+        });
+        out
+    }
+
+    /// Walks a document again exactly as [`Builder::discover`] did (same children, same order,
+    /// the scopes it recorded), and calls `on_node` with each node: its visit number, the scope it
+    /// is in, the node, and what gives its encoded JSON Pointer.
+    fn replay_nodes(
+        &self,
+        walk: usize,
+        mut on_node: impl FnMut(usize, Scope, Node<'_>, &dyn Fn() -> String),
+    ) {
         let Walk {
             document,
             scope_changes,
@@ -2340,9 +2519,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let document: &Document<'a> = &self.registry.documents[*document];
         let root: DocumentRoot<'a> = document.root.clone();
         let Some(node) = root.schema_ref().as_object().map(Node::Typed) else {
-            return Vec::new();
+            return;
         };
-        let mut out: Vec<(usize, String)> = Vec::new();
         let mut changes = scope_changes.iter().peekable();
         let mut paths: Vec<(usize, Segment<'_>)> = Vec::new();
         let mut stack: DiscoveryStack<'_> = vec![(node, None, document.scope, 1, true)];
@@ -2353,14 +2531,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 Some((_, scope)) => *scope,
                 None => parent_scope,
             };
-            if visits.contains(&visit) {
-                out.push((visit, encoded_pointer(&[], &paths, path)));
-            }
+            on_node(visit, scope, node, &|| encoded_pointer(&[], &paths, path));
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
             let children: ChildrenOf = ChildrenOf::new(path, scope, dialect, schema_position);
             push_children(&mut stack, &mut paths, node, children, None);
         }
-        out
     }
 
     /// Whether `uri` is the URI of `scope`, the resource enclosing the schema at `pointer` in
@@ -2379,10 +2554,17 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// The resource already registered for `uri` at exactly this location (a second discovery
     /// of the same schema), if any.
     fn existing_at(&self, uri: &Uri, document: usize, pointer: &[String]) -> Option<Scope> {
-        self.by_uri.get(uri).copied().filter(|scope| {
-            let resource: &Resource = &self.registry.resources[scope.0];
-            resource.document == document && resource.pointer == pointer && !pointer.is_empty()
-        })
+        let copy: Option<&Scope> = if self.copy_at.is_empty() {
+            None
+        } else {
+            self.copy_at.get(&(document, uri.clone()))
+        };
+        copy.or_else(|| self.by_uri.get(uri))
+            .copied()
+            .filter(|scope| {
+                let resource: &Resource = &self.registry.resources[scope.0];
+                resource.document == document && resource.pointer == pointer && !pointer.is_empty()
+            })
     }
 
     /// The dialect settings `document`'s root was parsed with: a forced draft covers every
@@ -2405,19 +2587,50 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let known: Option<Scope> = match &target_uri {
             Ok(target_uri) => {
                 let resource_uri: Uri = without_fragment(target_uri);
-                let known: Option<Scope> = self.by_uri.get(&resource_uri).copied();
+                let own: &Resource = &self.registry.resources[pending.scope.0];
+                // A copy the URI does not name reads what it says of itself in itself.
+                let known: Option<Scope> =
+                    if own.copies == Copies::Unnamed && own.uri == resource_uri {
+                        Some(pending.scope)
+                    } else {
+                        self.by_uri.get(&resource_uri).copied()
+                    };
                 // No resource has the URI. A pointer `$ref` resolved later may still enter
                 // the unknown keyword that declares it, so wait until the documents at hand have
                 // no `$ref` left before loading, and until nothing else is left before reporting
                 // a failed load.
                 match (known, step) {
-                    (Some(_), _) | (None, RefStep::Report) => known,
+                    (Some(scope), _) => {
+                        if let Err(documents) =
+                            self.differs_from_unloaded(&resource_uri, scope, pending.scope)
+                        {
+                            return Err(differing_copies(pending, &resource_uri, &documents));
+                        }
+                        known
+                    }
+                    (None, RefStep::Report) => known,
                     (None, RefStep::Resolve) => {
                         self.deferred.push_back(pending);
                         return Ok(());
                     }
-                    (None, RefStep::Load) => {
-                        let referrer: Dialect = self.registry.resources[pending.scope.0].dialect;
+                    (None, RefStep::Given) if !self.names_given(&resource_uri) => {
+                        self.unnamed.push_back(pending);
+                        return Ok(());
+                    }
+                    (None, RefStep::Embedded) => {
+                        match self.load_embedded(&resource_uri, own.dialect) {
+                            Ok(Some(scope)) => Some(scope),
+                            Ok(None) => {
+                                self.remote.push_back(pending);
+                                return Ok(());
+                            }
+                            Err(documents) => {
+                                return Err(differing_copies(pending, &resource_uri, &documents));
+                            }
+                        }
+                    }
+                    (None, RefStep::Given | RefStep::Retrieve) => {
+                        let referrer: Dialect = own.dialect;
                         if let Ok(scope) = self.load(&resource_uri, referrer) {
                             Some(scope)
                         } else {
@@ -2678,23 +2891,30 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         self.parked.push(Some(pending));
     }
 
+    /// Whether `resource_uri` names a document that needs no search of the given ones for embedded
+    /// `$id`s: a given document, a standard metaschema, or, when none is given, any document.
+    fn names_given(&self, resource_uri: &Uri) -> bool {
+        let searchable: bool = !self.parsed_documents.is_empty()
+            || !self.given_json.is_empty()
+            || self
+                .embedded_ids
+                .as_ref()
+                .is_some_and(|(ids, _)| ids.holds_several());
+        !searchable
+            || self.parsed_by_uri.contains_key(resource_uri)
+            || self.given_json.contains(resource_uri.as_str())
+            || METASCHEMAS
+                .iter()
+                .any(|(known, _)| *known == resource_uri.as_str())
+    }
+
     /// Loads the document `resource_uri` names (a parsed document given to the builder, an
     /// embedded metaschema, or a given or retrieved one) for a `$ref` in a resource of
     /// `referrer`, and returns the resource with that URI; the error is why there is none.
     fn load(&mut self, resource_uri: &Uri, referrer: Dialect) -> Result<Scope, String> {
         let parsed: Option<usize> = self.parsed_by_uri.get(resource_uri).copied();
         match parsed {
-            Some(index) if !self.parsed_added[index] => {
-                // Added under its retrieval URI; discovery registers its root `$id`.
-                self.parsed_added[index] = true;
-                let (uri, document): (Uri, SchemaRef<'a>) = self.parsed_documents[index].clone();
-                self.add_document(
-                    uri,
-                    DocumentRoot::Borrowed(document),
-                    Some(referrer),
-                    Some(RegistryDocumentKind::Parsed),
-                );
-            }
+            Some(index) if !self.parsed_added[index] => self.add_parsed(index, referrer),
             // Added already, but not under this URI: its `$id` is a duplicate.
             Some(_) => {}
             None => {
@@ -2718,6 +2938,19 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             .get(resource_uri)
             .copied()
             .ok_or_else(|| "no schema resource has this URI".to_string())
+    }
+
+    /// Adds the parsed document at `index`, for a `$ref` in a resource of `referrer`, under its
+    /// retrieval URI; discovery registers its root `$id`.
+    fn add_parsed(&mut self, index: usize, referrer: Dialect) {
+        self.parsed_added[index] = true;
+        let (uri, document): (Uri, SchemaRef<'a>) = self.parsed_documents[index].clone();
+        self.add_document(
+            uri,
+            DocumentRoot::Borrowed(document),
+            Some(referrer),
+            Some(RegistryDocumentKind::Parsed),
+        );
     }
 
     /// Walks `pointer` from `document`'s root, tracking the scope, and returns the target of
@@ -3875,6 +4108,14 @@ impl<'a> Registry<'a> {
         Some(uri)
     }
 
+    /// The URI of the resource `scope` is in, ending in `#`, as [`Registry::location_uri`] writes
+    /// it, or of its document when a reference to that URI may reach another resource.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn resource_uri(&self, scope: Scope) -> Option<String> {
+        let pointer: &[String] = &self.resources[scope.0].pointer;
+        self.location_uri(self.reachable_scope(scope), pointer)
+    }
+
     /// [`Registry::location_uri`] of a schema at `pointer` of the parsed schemas, naming it where
     /// its document writes it: the two differ below a `$ref` target that parsing rewrote from
     /// draft 3's forms. `None` also for a schema only the rewriting makes, which no document writes.
@@ -3901,11 +4142,12 @@ impl<'a> Registry<'a> {
 
     /// `scope`, or its document's when its resource opens below a keyword the dialect does not
     /// define or in data: only a `$ref` leading there finds its id, a JSON Pointer from the
-    /// document's root always does.
+    /// document's root always does. Also its document's when another document declares its URI: the
+    /// two may differ, and a `$ref` by that URI is then an error.
     #[cfg(feature = "codegen")]
     fn reachable_scope(&self, scope: Scope) -> Scope {
         let resource: &Resource = &self.resources[scope.0];
-        if resource.in_entered {
+        if resource.in_entered || resource.copies != Copies::None {
             self.documents[resource.document].scope
         } else {
             scope
@@ -4149,6 +4391,13 @@ impl<'a> Registry<'a> {
             .collect()
     }
 
+    /// Whether two documents declare the same resource URI.
+    pub(crate) fn has_copies(&self) -> bool {
+        self.resources
+            .iter()
+            .any(|resource| resource.copies != Copies::None)
+    }
+
     /// Whether the registry stays the same with every document moved to `map(uri)` (`uri` its
     /// retrieval URI, a strict URI): every `$id` and `$ref`, as written, resolves against its
     /// moved resource to the moved URI of what it named before, and no `$schema` names a moved
@@ -4280,6 +4529,7 @@ impl crate::diagnostics::HasDiagnostic for RegistryError {
             RegistryError::InvalidUri { .. } => crate::diagnostics::INVALID_URI,
             RegistryError::DuplicateId { .. } => crate::diagnostics::DUPLICATE_ID,
             RegistryError::DuplicateAnchor { .. } => crate::diagnostics::DUPLICATE_ANCHOR,
+            RegistryError::DifferingCopies { .. } => crate::diagnostics::DIFFERING_COPIES,
             RegistryError::UnresolvableRef { .. } => crate::diagnostics::UNRESOLVABLE_REF,
             RegistryError::RefTargetNotSchema { .. } => crate::diagnostics::REF_TARGET_NOT_SCHEMA,
             RegistryError::RefNeedsEncoding { .. } => crate::diagnostics::REF_NEEDS_ENCODING,
@@ -5557,12 +5807,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Known limit: when the builder (or retriever) has a document for the URI a loaded
-    /// document's pointer `$ref` would declare, the outcome depends on which `$ref` is taken back
-    /// first. Taking back `https://example.com/r` first loads the given document, and the `$id`
-    /// that `e` then enters is a duplicate; taking back `e` first declares the `$id`, which wins.
     #[test]
-    fn ref_by_id_entered_only_from_a_loaded_document_races_a_given_document_for_its_uri() {
+    fn id_entered_only_from_a_retrieved_document_differs_from_a_given_document_in_either_order() {
         let orders: [[&str; 2]; 2] = [
             ["https://example.com/e", "https://example.com/r"],
             ["https://example.com/r", "https://example.com/e"],
@@ -5579,12 +5825,54 @@ mod tests {
                 )
             })
             .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = ["/allOf/1", "/allOf/0"]
+            .into_iter()
+            .map(|location| {
+                Err(vec![RegistryError::DifferingCopies {
+                    ref_str: "https://example.com/r".to_string(),
+                    location: location.to_string(),
+                    uri: "https://example.com/r".to_string(),
+                    first: "https://example.com/r".to_string(),
+                    second: "json-schema:///".to_string(),
+                }])
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Known limit: when the builder has a document for the URI that another given document's
+    /// pointer `$ref` would declare, the outcome depends on which `$ref` is taken back first.
+    /// Taking back `https://example.com/r` first loads the document at it, which then differs
+    /// from the `$id` that `e` enters; taking back `e` first declares the `$id`, which wins.
+    #[test]
+    fn ref_by_id_entered_only_from_a_given_document_races_another_one_for_its_uri() {
+        let orders: [[&str; 2]; 2] = [
+            ["https://example.com/e", "https://example.com/r"],
+            ["https://example.com/r", "https://example.com/e"],
+        ];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = orders
+            .iter()
+            .map(|refs| {
+                let schema: Value = entered_from_a_loaded_document(None, "$id", refs);
+                loaded_verdicts(
+                    &schema,
+                    &[
+                        ("https://example.com/r", json!({"type": "integer"})),
+                        entering_document(),
+                    ],
+                    None,
+                    &[json!("s"), json!(1)],
+                )
+            })
+            .collect();
         let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![
             Ok(vec![true, false]),
-            Err(vec![RegistryError::DuplicateId {
+            Err(vec![RegistryError::DifferingCopies {
+                ref_str: "https://example.com/r".to_string(),
+                location: "/allOf/0".to_string(),
                 uri: "https://example.com/r".to_string(),
-                first: String::new(),
-                second: "/x-defs/R".to_string(),
+                first: "https://example.com/r".to_string(),
+                second: "json-schema:///".to_string(),
             }]),
         ];
         assert_eq!(expected, actual);

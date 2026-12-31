@@ -28,7 +28,8 @@ pub type RetrieveFuture<'a> =
 ///
 /// The registry asks only for absolute URIs without a fragment, at most once each, and only
 /// while it is being built; documents found in the same round are fetched concurrently.
-/// Embedded standard metaschemas and documents given to [`RegistryBuilder::document`] are never
+/// Embedded standard metaschemas, documents given to [`RegistryBuilder::document`] or
+/// [`RegistryBuilder::parsed_document`] and schemas with an `$id` inside those are never
 /// retrieved.
 ///
 /// ```
@@ -126,6 +127,7 @@ impl<'b> RegistryBuilder<'b> {
             settings,
             entries,
             vocabularies,
+            embedded_ids: _,
         } = self;
         // Only what is `Send` is moved into the future: the synchronous retriever is not.
         let plan: Plan<'a> = match async_retriever {
@@ -140,6 +142,7 @@ impl<'b> RegistryBuilder<'b> {
                     settings: settings.clone(),
                     entries: entries.clone(),
                     vocabularies: vocabularies.clone(),
+                    embedded_ids: None,
                 }
                 .build(root),
             ),
@@ -220,6 +223,7 @@ impl<'a> RoundInputs<'a> {
             settings: self.settings.clone(),
             entries: self.entries.clone(),
             vocabularies: self.vocabularies.clone(),
+            embedded_ids: None,
         };
         Builder::new(round)?.build(DocumentRoot::Borrowed(root))
     }
@@ -347,6 +351,34 @@ mod tests {
             ),
         ];
         (root, documents)
+    }
+
+    /// The retrieved document's own `$ref`, met in the second round, finds the given copy too.
+    #[test]
+    fn build_async_finds_embedded_ids_of_given_documents_in_every_round() {
+        let root: Schema = schema(&json!({"allOf": [
+            {"$ref": "https://example.com/first"},
+            {"$ref": "https://example.com/remote"}
+        ]}));
+        let given: Value = json!({"$defs": {
+            "f": {"$id": "https://example.com/first", "minLength": 1},
+            "s": {"$id": "https://example.com/second", "maxLength": 1}
+        }});
+        let retriever: Documents = Documents::new(&[(
+            "https://example.com/remote",
+            json!({"$ref": "https://example.com/second"}),
+        )]);
+        let registry: Registry<'_> = block_on(
+            Registry::builder()
+                .document("https://example.com/given", given)
+                .async_retriever(&retriever)
+                .build_async(&root),
+        )
+        .expect("async build");
+        let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile");
+        let expected: [bool; 3] = [false, true, false];
+        let actual: [bool; 3] = ["", "a", "ab"].map(|text| compiled.is_valid(&json!(text)));
+        assert_eq!(expected, actual);
     }
 
     #[test]
