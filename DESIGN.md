@@ -332,7 +332,8 @@ keywords.
   a schema goes, typed or raw (`not`), to `{}` for `true` and `{"not": {}}` for `false`, the forms draft 6
   later gave them, so every consumer sees a plain draft-4 schema. Strict stays the default because a
   draft-4 validator must reject these documents. The setting is recorded in the root's dialect settings, so
-  a document a `$ref` loads is read the same way.
+  a document a `$ref` loads is read the same way. It does nothing in draft 3, where a boolean schema is an
+  error (`InvalidKeywordValue`) with or without it ([Draft 3](#draft-3)).
 - **A key given twice in one object is an error**, with no setting: parsers disagree on which value wins
   (Todd, 2026-12-20, #779). It holds at every depth of a schema document: a keyword, a name in `properties`
   or `$defs`, a key inside an unknown keyword's value or inside `enum`, `const`, `default` and `examples`
@@ -359,7 +360,8 @@ keywords.
   the format vocabularies and `definitions` / `dependencies` to the standard metaschemas, not to core, so
   an unknown `$schema` leaves them unchecked too.
 - **An array `items` is left to the compiler**, in 2020-12 too, where it is not a schema: reverse codegen
-  reads draft-less standalone documents, whose tuple `items` a 2020-12 default would otherwise refuse.
+  reads draft-less standalone documents, whose tuple `items` a 2020-12 default would otherwise refuse. In
+  draft 3 its entries are checked at load.
 - **A model read straight through serde** (`serde_json::from_str::<Schema>`) or built in code skips the
   walk. Codegen reads each input as parsing would (`read_unparsed_model`, in the draft its `$schema` and
   `dialect_settings` give) and returns `CodeGenError::InvalidSchema` in the input's `Batch` error. The
@@ -485,29 +487,56 @@ stack, pre-order):
 | a type name draft 3 does not define (§5.1: a validator may allow any value) | as `type`, any value; in `disallow`, no value | |
 | `type` holding schemas | a `type` of one schema per entry (`{"type": name}` or the schema) | `any_of` |
 | a string `dependencies` value (§5.8) | a one-name array | `extensions` |
+| a negative `maxLength` (§5.18) | `maxLength: 0` with a `minLength` of at least 1: no string is that short | `max_length`, `min_length` |
 | `extends` (§5.26), one schema or an array | an array | `all_of` |
 | `disallow` (§5.25) | an array of schemas, each forbidden | `extensions` |
 | `divisibleBy` (§5.24) | as written | `multiple_of` |
 
+- **The official metaschema decides what loads**
+  ([draft-03 schema](http://json-schema.org/draft-03/schema#)). A value it refuses is an
+  `InvalidKeywordValue` at load, one for each wrong value, and what it accepts loads:
+  - `type` and `disallow` are a name or an array of distinct names and schemas. One bare schema object is
+    an error whose message says to put it in an array; so is a repeated entry, and a boolean schema.
+  - `enum` has at least one value, and no two equal ones. Equal is JSON equality, as for `uniqueItems`: `1`
+    and `1.0` are one value.
+  - `required` is a boolean. `exclusiveMinimum` and `exclusiveMaximum` are booleans and need `minimum` and
+    `maximum` beside them.
+  - `"type": []` is allowed and rejects every value, since none is of a listed type. `"disallow": []` is
+    allowed and forbids nothing.
+  - Not checked at load: a `pattern` that is no regular expression and a `$ref` that finds nothing, which
+    are found when the schema is compiled or resolved.
+
+  One check (`keyword_value::ValueShape`) serves the parser, the registry and codegen, so a model read
+  straight through serde is refused where a parsed one is. `tests/draft3_metaschema.rs` holds the loader to
+  the metaschema. What draft 3 does not define is not checked where it stands, `definitions` included; the
+  compiler refuses a wrong value there when a `$ref` reaches it, and codegen compiles a registry with such
+  a `$ref` so that it refuses the same. Drafts 0 to 2 follow draft 4's rules.
+- **What we write is held to the same rule.** Rewriting a form can make two entries of a `type` or
+  `disallow` equal (`["string", {"type": "string"}]`), as can pruning, canonicalising, dereferencing and
+  writing draft 3 from a Rust type. A later one then gets `extends` entries that say nothing (`{}`), so the
+  output loads and the entries keep their places. Rejected: dropping it (every `$ref` and location after it
+  would name another entry).
 - **The fields hold what a form means, the mark says how it is written.** The validator and codegen read
   `all_of`, `any_of` and `multiple_of` and need no draft-3 case. An object whose fields came from draft 3's
-  forms is marked (`JsonSchema::draft3_forms`), and serialising it writes `extends`, `type` and
-  `divisibleBy` again, so a parsed schema written out means the same when it is read. A draft 4 keyword the
-  document wrote is an unknown one and stays in `extensions` as written; that is how it is told from ours,
-  also in a model read through serde and in a schema already rewritten. Rejected: rewriting into draft 4's
-  keywords and renaming the user's (the written schema would then have names nobody wrote), and rewriting
-  in place without a mark (a model could not say which `allOf` counts).
+  forms is marked (`JsonSchema::draft3_forms`), and serialising it writes `extends`, `type`,
+  `divisibleBy`, a boolean `required` on each property and boolean exclusive bounds again, so a parsed
+  schema written out means the same when it is read. A draft 4 keyword the document wrote is an unknown one
+  and stays in `extensions` as written; that is how it is told from ours, also in a model read through
+  serde and in a schema already rewritten. Rejected: rewriting into draft 4's keywords and renaming the
+  user's (the written schema would then have names nobody wrote), and rewriting in place without a mark (a
+  model could not say which `allOf` counts).
 - **The setting `lenient_draft3_keywords` (opt-in)** makes draft 3 a superset: draft 4's keywords apply as
   well, and `definitions` is a keyword. The forms then become draft 4's keywords themselves (`anyOf`,
   `allOf`, `not`, `multipleOf`), and one whose keyword is there already joins `allOf` as a schema of its
   own, so both apply. Schemas that name draft 3 but were written for draft 4 need it. It is a dialect
-  setting, so documents a `$ref` loads inherit it. Lint judges no draft-3 keyword under it.
+  setting, so documents a `$ref` loads inherit it. Lint judges no draft-3 keyword under it. Where the two
+  drafts give a keyword different values, both are taken: `required` as a boolean or an array of names, the
+  exclusive bounds as booleans or numbers. The other rules above hold.
 - **Drafts mix by resource.** A draft-3 resource in a newer root, or a document reached by `$ref` without
   `$schema`, ignores what draft 3 lacks; a newer resource in a draft-3 root keeps its keywords. A pointer
   that crosses from one into the other takes each step in the draft of the schema it is in.
-- **Wrong shapes stay.** A value without its keyword's draft-3 shape is left as written, and the
-  [keyword-value check](#keyword-values) reports it ("a boolean or an array of strings" for `required`).
-  Under `lenient_booleans`, a boolean as a schema in `extends` or `disallow` is still wrong.
+- **Wrong shapes stay.** The rewriting leaves a value without its keyword's draft-3 shape as written, so
+  what a `$ref` reaches below an unknown keyword is refused with the value its document has.
 - **When it runs.** After the keyword checks (which read the forms as written) and before the model is
   built. Lenient parsing takes the `Value` path for a draft-3 root, or when the text names draft 3; a
   borrowed `Value` is copied only when a draft-3 object is in it. Documents the registry loads go through
@@ -537,8 +566,8 @@ stack, pre-order):
   written with its empty lists and maps, which serialising a schema otherwise leaves out: an `anyOf` of `[]`
   allows nothing. The registry looks for the forms only in a document with a draft-3 resource, so other
   documents pay one look at each resource's flags. A count written `2.0` in a typed field is lost before
-  that: the model holds 2. In a model read with lenient booleans, a `type` holding `{}` or `{"not": {}}` is
-  left as it is: the parser may have written it for a boolean.
+  that: the model holds 2. A name given twice in a `type` is not: `TypeSet` keeps which ones were, outside
+  the set it compares and prints as, because the other drafts read repeats as one name.
 - **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
   field is `serde_json::Value`.
 
@@ -1836,7 +1865,7 @@ Draft differences:
 | Drafts | `type` |
 |---|---|
 | 00 – 02 | Allow schema objects and `"any"` in the array. Both are parse errors: these drafts take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)). |
-| 3 | Schema objects in the array work as `anyOf`'s; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
+| 3 | Schema objects in the array work as `anyOf`'s; a bare one and repeated entries are errors; `[]` rejects every value; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
 | 4 | `integer` is lexical (no fraction or exponent written). |
 | 6 – 2020-12 | `integer` is any number with a zero fractional part. |
 
@@ -5359,8 +5388,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   `UnrepresentableKeyword`: it would name nothing, or the schema another keyword puts at that place.
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
   (`draft_03.rs`, explicit stack) over the draft-4 JSON. What it writes uses only keywords draft 3 defines, so
-  it reads back the same with the default settings. Its tests read it back through a test-only
-  translator into draft 4 (the parser's own reading is in [Draft 3](#draft-3)):
+  it reads back the same with the default settings: equal entries of a `type` or `disallow` are made
+  distinct, and an exclusive bound without its bound is dropped ([Draft 3](#draft-3)). Its tests read it
+  back through a test-only translator into draft 4 (the parser's own reading is in [Draft 3](#draft-3)):
   the draft-03 metaschema, translated, checks each document (every unit-test golden too), and the
   translated document must accept and reject what the model does.
 
