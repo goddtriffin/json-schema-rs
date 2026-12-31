@@ -696,8 +696,8 @@ registry! {
 }"##,
         };
     BOOLEAN_SUBSCHEMA: "JSRS01026", "boolean-subschema", Error, Active,
-        "A draft 4 (or earlier) schema holds a boolean subschema, which came in draft 6.",
-        fix: "Write `true` as `{}` and `false` as `{\"not\": {}}` (in draft 3, which has no `not`, `{\"disallow\": \"any\"}`), or turn on lenient booleans (`--jss-lenient-booleans`, `JsonSchemaSettings::lenient_booleans`, the macro's `lenient_booleans = true`) to read them that way.",
+        "A draft 4 schema holds a boolean subschema, which came in draft 6.",
+        fix: "Write `true` as `{}` and `false` as `{\"not\": {}}`, or turn on lenient booleans (`--jss-lenient-booleans`, `JsonSchemaSettings::lenient_booleans`, the macro's `lenient_booleans = true`) to read them that way.",
         example: Example::Schema {
             failing: r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"name": true}}"#,
             fixed: r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"name": {}}}"#,

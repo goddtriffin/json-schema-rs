@@ -7,7 +7,9 @@ use crate::validator::{Instance, InstanceRef};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 /// One of the seven JSON Schema primitive types (the `simpleTypes` of every draft's metaschema).
@@ -106,25 +108,88 @@ impl FromStr for JsonType {
 ///
 /// Serializes as a string when it holds one type and as an array in name order otherwise, so a
 /// round trip normalises the written order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TypeSet(u8);
+#[derive(Clone, Copy, Default)]
+pub struct TypeSet {
+    names: u8,
+    /// The names the array it was read from holds more than once, which draft 3 refuses. Not part
+    /// of the set: two sets of the same types are equal.
+    repeated: u8,
+}
+
+impl fmt::Debug for TypeSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("TypeSet").field(&self.names).finish()
+    }
+}
+
+impl PartialEq for TypeSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names
+    }
+}
+
+impl Eq for TypeSet {}
+
+impl PartialOrd for TypeSet {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TypeSet {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.names.cmp(&other.names)
+    }
+}
+
+impl Hash for TypeSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.names.hash(state);
+    }
+}
 
 impl TypeSet {
     /// The set with no types.
     #[must_use]
     pub const fn empty() -> Self {
-        TypeSet(0)
+        TypeSet::of_names(0)
+    }
+
+    const fn of_names(names: u8) -> Self {
+        TypeSet { names, repeated: 0 }
+    }
+
+    /// Adds `ty`, the next name of the array the set is read from.
+    pub(super) fn insert_read(&mut self, ty: JsonType) {
+        self.repeated |= self.names & ty.bit();
+        self.insert(ty);
+    }
+
+    /// Whether the array the set was read from holds a name more than once.
+    pub(crate) const fn repeats_a_name(self) -> bool {
+        self.repeated != 0
+    }
+
+    /// The array the set was read from as far as it is known, its names in name order, if it holds
+    /// a name more than once.
+    pub(super) fn repeated_names(self) -> Option<Vec<&'static str>> {
+        self.repeats_a_name().then(|| {
+            self.iter()
+                .chain(TypeSet::of_names(self.repeated).iter())
+                .map(JsonType::as_str)
+                .collect()
+        })
     }
 
     /// Whether `ty` is in the set.
     #[must_use]
     pub const fn contains(self, ty: JsonType) -> bool {
-        self.0 & ty.bit() != 0
+        self.names & ty.bit() != 0
     }
 
     /// Adds `ty` to the set.
     pub const fn insert(&mut self, ty: JsonType) {
-        self.0 |= ty.bit();
+        self.names |= ty.bit();
     }
 
     /// The set with `ty` added.
@@ -137,19 +202,19 @@ impl TypeSet {
     /// The set with `ty` removed.
     #[must_use]
     pub const fn without(self, ty: JsonType) -> Self {
-        TypeSet(self.0 & !ty.bit())
+        TypeSet::of_names(self.names & !ty.bit())
     }
 
     /// Whether the set has no types.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.names == 0
     }
 
     /// The number of types in the set.
     #[must_use]
     pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
+        self.names.count_ones() as usize
     }
 
     /// The set's only type, when it holds exactly one.
@@ -225,7 +290,7 @@ fn is_integer<I: Instance>(instance: &I, semantics: IntegerSemantics) -> bool {
 
 impl From<JsonType> for TypeSet {
     fn from(ty: JsonType) -> Self {
-        TypeSet(ty.bit())
+        TypeSet::of_names(ty.bit())
     }
 }
 
@@ -293,7 +358,7 @@ impl<'de> Visitor<'de> for TypeSetVisitor {
         let _level: Level = Level::enter()?;
         let mut set: TypeSet = TypeSet::empty();
         while let Some(name) = seq.next_element::<TypeName>()? {
-            set.insert(name.0);
+            set.insert_read(name.0);
         }
         Ok(set)
     }

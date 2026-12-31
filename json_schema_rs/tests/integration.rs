@@ -7233,16 +7233,15 @@ fn the_readme_openapi_example_runs_as_written() {
 const DRAFT3_FORMS: &str = r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object",
  "properties":{"a":{"type":"any","required":true},"b":{"type":"string"}},"dependencies":{"a":"b"}}"#;
 
-/// Draft 3's forms read as the draft-4 forms they mean: `required` lifted into the parent's
-/// array, `"any"` dropped, a lone dependency name made an array.
+/// A parsed draft-3 schema is written in draft 3's own forms: `required` as the property's
+/// boolean, `"any"` left out, a lone dependency name as an array.
 #[test]
-fn draft3_forms_parse_as_their_draft4_meaning() {
+fn draft3_forms_are_written_as_draft3_allows() {
     let schema: Schema = Schema::try_from(DRAFT3_FORMS).expect("parse schema");
     let expected: serde_json::Value = serde_json::json!({
         "$schema": "http://json-schema.org/draft-03/schema#",
         "dependencies": {"a": ["b"]},
-        "properties": {"a": {}, "b": {"type": "string"}},
-        "required": ["a"],
+        "properties": {"a": {"required": true}, "b": {"type": "string"}},
         "type": "object",
     });
     let actual: serde_json::Value = serde_json::to_value(&schema).expect("serialize");

@@ -305,6 +305,10 @@ impl Registry<'_> {
                 let target_identity: Identity =
                     (target_document, resolved.pointer.to_vec(), target_scopes);
                 object.remove(keyword);
+                // Beside a `$ref` too, draft 3's says the property must be there: it is read by
+                // the schema that holds this one as a property.
+                let required: bool =
+                    dialect.strict_draft3() && object.get("required") == Some(&Value::Bool(true));
                 if let Some(ancestor) = ancestors.get(&target_identity) {
                     // Recursive: point at the ancestor where it is in the output.
                     let pointer: String = fragment(ancestor);
@@ -312,15 +316,17 @@ impl Registry<'_> {
                         object.clear();
                     }
                     object.insert("$ref".to_string(), Value::String(pointer));
+                    if required {
+                        object.insert("required".to_string(), Value::Bool(true));
+                    }
                 } else {
                     let mut target: Value = self
                         .document_value(&mut documents, target_document)?
                         .pointer(&pointer_string(resolved.pointer))
                         .cloned()
                         .ok_or_else(unknown)?;
-                    if dialect.draft3_forms() {
-                        self.read_draft3_forms(&mut target, &resolved);
-                    }
+                    let in_draft3: bool =
+                        dialect.draft3_forms() && self.read_draft3_forms(&mut target, &resolved);
                     let target_visit = |out: Vec<String>| -> Step {
                         Step::Visit(Visit {
                             out,
@@ -330,6 +336,21 @@ impl Registry<'_> {
                             dynamic,
                         })
                     };
+                    if required {
+                        if in_draft3 && let Value::Object(target) = &mut target {
+                            target.insert("required".to_string(), Value::Bool(true));
+                        } else {
+                            // The target reads `required` in a draft of its own.
+                            object.clear();
+                            object.insert("required".to_string(), Value::Bool(true));
+                            let index: usize = push_all_of(object, all_of, target);
+                            stack.push(target_visit(child(
+                                &visit.out,
+                                &[all_of, &index.to_string()],
+                            )));
+                            continue;
+                        }
+                    }
                     if dialect.ref_siblings == RefSiblings::Ignored || object.is_empty() {
                         stack.push(target_visit(visit.out.clone()));
                         if let Some(slot) = at_mut(&mut output, &visit.out) {
@@ -394,21 +415,32 @@ impl Registry<'_> {
             out.extend(std::mem::take(object));
             *object = out;
         }
+        if root_dialect.strict_draft3() {
+            // Two references may name equal schemas.
+            draft3::keep_distinct(&mut output, root_dialect, &JsonSchemaSettings::default());
+        }
         Ok(output)
     }
 
-    /// Rewrites draft 3's own forms in `target`, the JSON of `resolved`, as parsing does. Below an
-    /// unknown keyword they are still as the document wrote them, and where the target goes one
-    /// may mean something else: a boolean `required` would make a property required.
-    fn read_draft3_forms(&self, target: &mut Value, resolved: &Resolved<'_>) {
+    /// Rewrites draft 3's own forms in `target`, the JSON of `resolved`, as parsing does, and
+    /// returns whether it is read in draft 3. Below an unknown keyword they are still as the
+    /// document wrote them. The target's own boolean `required` goes: it is about the property
+    /// the target is, not the one that refers to it.
+    fn read_draft3_forms(&self, target: &mut Value, resolved: &Resolved<'_>) -> bool {
         let Value::Object(object) = &*target else {
-            return;
+            return false;
         };
         let dialect: Dialect = self.dialect(self.enter_raw(resolved.scope, object));
         let mut settings: JsonSchemaSettings =
             JsonSchemaSettings::from_dialect_settings(self.dialect_settings(resolved.scope));
         settings.lenient_draft3_keywords = dialect.lenient_draft3_keywords;
         draft3::normalize(target, dialect, &settings);
+        if dialect.strict_draft3()
+            && let Value::Object(object) = target
+        {
+            object.remove("required");
+        }
+        dialect.draft3_forms()
     }
 
     /// Whether the resource `scope` declares a `$dynamicAnchor`, or is a `$recursiveAnchor:

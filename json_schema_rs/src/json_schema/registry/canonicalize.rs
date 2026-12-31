@@ -4,6 +4,7 @@ use super::bundle::{Moves, rewrite_refs};
 use super::dereference::{at_mut, subschema_paths};
 use super::{Registry, Scope};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, VocabularyKind};
+use crate::json_schema::draft3;
 use crate::number::{JsonEqKey, as_integer, cmp_num};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
@@ -138,6 +139,13 @@ impl Registry<'_> {
                     };
                     if let Value::Object(object) = slot {
                         rewrite(object, dialect);
+                        if dialect.strict_draft3() {
+                            for keyword in ["type", "disallow"] {
+                                if let Some(Value::Array(schemas)) = object.get_mut(keyword) {
+                                    draft3::make_distinct(schemas);
+                                }
+                            }
+                        }
                         if object.is_empty() && dialect.boolean_schemas() {
                             *slot = Value::Bool(true);
                         }
@@ -192,6 +200,10 @@ fn rewrite_assertions(object: &mut Map<String, Value>, dialect: Dialect) {
         if names.is_empty() {
             object.remove("required");
         }
+    }
+    // Draft 3's own, in the schema of a property.
+    if dialect.strict_draft3() && object.get("required") == Some(&Value::Bool(false)) {
+        object.remove("required");
     }
     if defines("dependentRequired")
         && let Some(Value::Object(map)) = object.get_mut("dependentRequired")

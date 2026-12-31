@@ -31,6 +31,7 @@ pub(crate) use float::{integer_lower_bound, integer_upper_bound};
 
 use crate::validator::{Instance, InstanceObject, InstanceRef, name_slot};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// Whether two JSON values are equal as JSON Schema defines it (`const`, `enum`, `uniqueItems`):
@@ -304,6 +305,33 @@ pub(crate) fn json_hash<I: Instance, H: Hasher>(value: &I, state: &mut H) {
             }
         }
     }
+}
+
+/// Arrays up to this length are checked pairwise for equal elements; longer ones through a hash
+/// set (the pairwise scan does no hashing or allocation, which wins on short arrays; jsonschema-rs
+/// switches at the same size).
+const UNIQUE_ITEMS_PAIRWISE_MAX: usize = 15;
+
+/// Whether `n` is an integer below zero.
+pub(crate) fn is_negative_integer(
+    n: &serde_json::Number,
+    semantics: crate::IntegerSemantics,
+) -> bool {
+    is_integer(n, semantics) && cmp_num(n, &serde_json::Number::from(0)).is_lt()
+}
+
+/// The first element of `items` equal (by [`json_equal`]) to an earlier one.
+pub(crate) fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
+    if items.len() <= UNIQUE_ITEMS_PAIRWISE_MAX {
+        return items.iter().enumerate().find_map(|(j, later)| {
+            items[..j]
+                .iter()
+                .any(|earlier| json_equal(earlier, later))
+                .then_some(later)
+        });
+    }
+    let mut seen: HashSet<JsonEqKey<'_, I>> = HashSet::with_capacity(items.len());
+    items.iter().find(|item| !seen.insert(JsonEqKey(item)))
 }
 
 /// A JSON value compared with [`json_equal`] and hashed with [`json_hash`], for hash sets keyed

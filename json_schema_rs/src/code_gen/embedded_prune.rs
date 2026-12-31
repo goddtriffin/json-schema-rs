@@ -13,6 +13,7 @@
 //! `default` too, so it then stays at each compiled position. The suite-wide tests in
 //! `embedding_check_tests` check it.
 
+use crate::json_pointer::JsonPointer;
 use crate::json_schema::registry::INSTANCE_KEYWORDS;
 use crate::json_schema::{SubschemaPosition, draft3};
 use crate::validator::Reading;
@@ -253,7 +254,7 @@ pub(crate) fn prune(
 ) {
     kept.add_written_places(document);
     kept.mark_resources(resources);
-    let mut stack: Vec<(&mut Value, &Kept<'_>, Mode)> = vec![(document, kept, Mode::Path)];
+    let mut stack: Vec<(&mut Value, &Kept<'_>, Mode)> = vec![(&mut *document, kept, Mode::Path)];
     while let Some((value, node, mode)) = stack.pop() {
         match (value, mode) {
             (Value::Object(map), Mode::Schemas(SubschemaPosition::Map)) => {
@@ -299,6 +300,30 @@ pub(crate) fn prune(
                 }
             }
             _ => {}
+        }
+    }
+    keep_distinct(document, kept);
+}
+
+/// Makes the schemas of the `type` and `disallow` arrays at the positions read in draft 3 distinct
+/// again: without their annotations two may be equal, which draft 3 refuses.
+fn keep_distinct(document: &mut Value, kept: &Kept<'_>) {
+    // Each list after the ones it is inside.
+    let mut lists: Vec<JsonPointer> = Vec::new();
+    let mut stack: Vec<(&Kept<'_>, JsonPointer)> = vec![(kept, JsonPointer::root())];
+    while let Some((node, at)) = stack.pop() {
+        if !node.draft3 {
+            continue;
+        }
+        if node.reading.is_some_and(|r| r.dialect.draft3_forms()) {
+            lists.extend(["type", "disallow"].map(|key| at.push(key)));
+        }
+        let children = node.children.iter();
+        stack.extend(children.map(|(segment, child)| (child, at.push(segment))));
+    }
+    for list in lists.iter().rev() {
+        if let Some(Value::Array(items)) = document.pointer_mut(list.as_str()) {
+            draft3::make_distinct(items);
         }
     }
 }
@@ -674,7 +699,7 @@ mod tests {
         let draft3: Reading = read_in(SpecVersion::Draft03);
         let actual: Value = pruned_as_read(
             json!({
-                "extends": {"title": "E", "disallow": {"title": "D", "minimum": 1}},
+                "extends": {"title": "E", "disallow": [{"title": "D", "minimum": 1}]},
                 "disallow": ["string", {"title": "X", "maximum": 5}]
             }),
             &[
@@ -688,7 +713,7 @@ mod tests {
             false,
         );
         let expected: Value = json!({
-            "extends": {"disallow": {"minimum": 1}},
+            "extends": {"disallow": [{"minimum": 1}]},
             "disallow": ["string", {"maximum": 5}]
         });
         assert_eq!(expected, actual);

@@ -4273,6 +4273,14 @@ impl<'a> Registry<'a> {
             })
     }
 
+    /// Whether a resource is read in draft 3.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn holds_draft3(&self) -> bool {
+        self.resources
+            .iter()
+            .any(|resource| resource.dialect.draft3_forms())
+    }
+
     /// The target of every `$ref` the registry resolved (one per resource and reference string,
     /// so a target may repeat): every schema [`Registry::resolve`] can return.
     pub(crate) fn ref_targets(&self) -> impl Iterator<Item = Resolved<'_>> {
@@ -11868,7 +11876,7 @@ mod tests {
     #[test]
     fn written_locations_of_a_draft3_form_with_many_schemas() {
         let mut entries: Vec<Value> = vec![json!("null")];
-        entries.extend((1..12).map(|_| json!({"extends": {}})));
+        entries.extend((1..12).map(|i| json!({"extends": {"minimum": i}})));
         let x: Value = json!({"A": {"type": entries}});
         let expected: Vec<Option<String>> = (0..12)
             .map(|i| {

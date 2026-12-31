@@ -9,6 +9,8 @@ pub mod json_schema;
 mod keyword_value;
 mod model_traits;
 mod openapi;
+#[cfg(feature = "codegen")]
+pub(crate) use model_traits::to_value_as_modelled;
 pub(crate) use model_traits::to_value_unchecked;
 pub mod registry;
 pub mod retrievers;
@@ -27,16 +29,16 @@ pub use dialect::{
 };
 pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError};
 pub(crate) use json_schema::embedded_spec_version;
-pub(crate) use json_schema::opens_embedded_resource;
 #[cfg(feature = "codegen")]
 pub(crate) use json_schema::read_unparsed_model;
+pub(crate) use json_schema::{BOOLEAN_BOUNDS, opens_embedded_resource};
 pub use json_schema::{
     JsonSchema, Schema, SchemaRef, schema_value_from_slice, schema_value_from_str, skip_bom,
     skip_bom_bytes,
 };
 #[cfg(feature = "codegen")]
 pub(crate) use keyword_value::evaluated;
-pub(crate) use keyword_value::{ValueShape, vocabulary_read};
+pub(crate) use keyword_value::{ValueShape, checked_shape, takes_boolean_schemas, vocabulary_read};
 pub use openapi::OpenApiSource;
 pub(crate) use openapi::{OpenApiKeywords, SchemaObjects, enum_allows_null, schema_objects};
 #[cfg(feature = "async")]

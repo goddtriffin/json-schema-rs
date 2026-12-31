@@ -23,9 +23,10 @@ use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::draft3;
 use crate::json_schema::{
-    ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, JsonSchema, JsonType,
-    Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef, Scope, SpecVersion,
-    TypeSet, UnknownFormats, ValueShape, VocabularyKind, vocabulary_read,
+    BOOLEAN_BOUNDS, ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics,
+    JsonSchema, JsonType, Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef,
+    Scope, SpecVersion, TypeSet, UnknownFormats, ValueShape, VocabularyKind, checked_shape,
+    takes_boolean_schemas, vocabulary_read,
 };
 use crate::number;
 use crate::shown::escaped;
@@ -2423,6 +2424,57 @@ fn metaschema_shape(
     }
 }
 
+/// Adds to `errors` each keyword of `source`, a schema object read in draft 3 (`dialect`), whose
+/// value draft 3 refuses, unless it is there already. Parsing has checked every schema it knows to
+/// be one; a `$ref` may reach another (under `definitions`, which draft 3 does not define).
+fn check_draft3_values(
+    source: Source<'_>,
+    dialect: Dialect,
+    errors: &mut Vec<(&'static str, &'static str)>,
+) {
+    let mut wrong = |keyword: &'static str, expected: &'static str| {
+        if !errors.iter().any(|(reported, _)| *reported == keyword) {
+            errors.push((keyword, expected));
+        }
+    };
+    let entries: Option<Box<dyn Iterator<Item = (&String, &Value)> + '_>> = match source {
+        Source::Bool(_) => None,
+        Source::Typed(s) => Some(Box::new(s.extensions.iter())),
+        Source::Raw(o) => Some(Box::new(o.iter())),
+    };
+    for (key, value) in entries.into_iter().flatten() {
+        if let Some(keyword) = dialect.keyword(key)
+            && let Some(shape) = checked_shape(keyword, dialect, true)
+        {
+            let boolean_schemas: bool = takes_boolean_schemas(key, dialect);
+            if !shape.fits_in(value, boolean_schemas) {
+                wrong(keyword.name, shape.expected_in(boolean_schemas));
+            }
+        }
+    }
+    for (modifier, bound, expected) in BOOLEAN_BOUNDS {
+        let has_bound: bool = source.raw(bound).is_some()
+            || matches!(source, Source::Typed(s) if match bound {
+                "minimum" => s.minimum.is_some(),
+                _ => s.maximum.is_some(),
+            });
+        if !has_bound && source.raw(modifier).is_some_and(Value::is_boolean) {
+            wrong(modifier, expected);
+        }
+    }
+    if let Source::Typed(s) = source {
+        if s.type_.is_some_and(TypeSet::repeats_a_name) {
+            wrong("type", ValueShape::TypesOrSchemas.expected());
+        }
+        if s.enum_values
+            .as_ref()
+            .is_some_and(|values| values.is_empty() || number::first_duplicate(values).is_some())
+        {
+            wrong("enum", ValueShape::DistinctValues.expected());
+        }
+    }
+}
+
 #[cfg(all(test, feature = "codegen"))]
 thread_local! {
     /// How many schemas this thread has compiled: a test's measure of work that no other load on
@@ -2778,7 +2830,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
             };
         }
         let dialect: Dialect = self.registry.dialect(scope);
-        let mut parts: Parts<'r> = self.read_parts(pending.source, dialect, pending.location);
+        let mut parts: Parts<'r> =
+            self.read_parts(pending.source, dialect, scope, pending.location);
         let siblings_ignored: bool =
             parts.ref_.is_some() && dialect.ref_siblings == RefSiblings::Ignored;
         if siblings_ignored {
@@ -2929,12 +2982,18 @@ impl<'r, 'a> Compiler<'r, 'a> {
         });
     }
 
-    /// Reads every keyword of `source` that `dialect` defines.
+    /// Reads every keyword of `source`, a schema of the resource `scope`, that `dialect` defines.
     #[expect(
         clippy::too_many_lines,
         reason = "one statement per keyword; splitting would scatter the keyword list"
     )]
-    fn read_parts(&mut self, source: Source<'r>, dialect: Dialect, location: usize) -> Parts<'r> {
+    fn read_parts(
+        &mut self,
+        source: Source<'r>,
+        dialect: Dialect,
+        scope: Scope,
+        location: usize,
+    ) -> Parts<'r> {
         let defined = |name: &str| -> Option<&'static DialectKeyword> { dialect.keyword(name) };
         let mut parts: Parts<'r> = Parts::default();
         let DialectFacts {
@@ -3131,6 +3190,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     .filter(|types| !(is_raw && strict_draft3 && draft3::is_union(types)));
                 match type_names.map(TypeSet::deserialize) {
                     Some(Ok(types)) => parts.types = Some(types),
+                    // Draft 3's `type` has a check of its own ([`check_draft3_values`]).
+                    Some(Err(_)) if dialect.draft3_forms() => {}
                     Some(Err(_)) => errors.push(("type", "a type name or an array of type names")),
                     None => {}
                 }
@@ -3198,11 +3259,17 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     Some(_) => errors.push(("uniqueItems", "a boolean")),
                     None => {}
                 }
-                if let Some(v) = get("required") {
-                    match strings(v) {
+                match get("required") {
+                    // Strict draft 3's is read by the schema that holds this one as a property.
+                    Some(_) if strict_draft3 => {}
+                    Some(v) => match strings(v) {
                         Some(names) => parts.required = names,
                         None => errors.push(("required", "an array of strings")),
-                    }
+                    },
+                    None => {}
+                }
+                if strict_draft3 && let Some(Value::Object(properties)) = get("properties") {
+                    parts.required = self.required_properties(properties, scope);
                 }
             }
         }
@@ -3273,10 +3340,36 @@ impl<'r, 'a> Compiler<'r, 'a> {
             parts.unevaluated_properties = schema_at("unevaluatedProperties", &mut errors);
             parts.unevaluated_items = schema_at("unevaluatedItems", &mut errors);
         }
+        if dialect.draft3_forms() {
+            check_draft3_values(source, dialect, &mut errors);
+        }
         for (keyword, expected) in errors {
             self.invalid(location, keyword, expected);
         }
         parts
+    }
+
+    /// The names of `properties`, raw ones of a strict draft-3 schema of the resource `scope`,
+    /// whose schema says `"required": true` (draft-03 §5.7). One that is a resource of another
+    /// draft says nothing about its presence.
+    fn required_properties(
+        &self,
+        properties: &'r Map<String, Value>,
+        scope: Scope,
+    ) -> Vec<&'r str> {
+        properties
+            .iter()
+            .filter(|(_, property)| {
+                property.as_object().is_some_and(|property| {
+                    property.get("required") == Some(&Value::Bool(true))
+                        && self
+                            .registry
+                            .dialect(self.registry.enter_raw(scope, property))
+                            .draft3_forms()
+                })
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
 
     /// Compiles `pattern`, written under `keyword` of the schema at `location` (`pattern`, or

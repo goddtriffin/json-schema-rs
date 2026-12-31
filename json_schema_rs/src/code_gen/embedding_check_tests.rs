@@ -484,20 +484,20 @@ fn draft3_forms() -> Vec<Value> {
         let wrapped: Vec<Value> = vec![
             json!({"extends": schema}),
             json!({"extends": [schema, {"title": "T", "divisibleBy": 3}]}),
-            json!({"type": schema}),
+            json!({"type": [schema]}),
             json!({"type": ["integer", schema]}),
             json!({"type": [schema, "null"]}),
             json!({"type": ["any", schema]}),
-            json!({"disallow": schema}),
+            json!({"disallow": [schema]}),
             json!({"disallow": ["string", schema]}),
             json!({"disallow": "string", "extends": {"extends": schema}}),
             json!({"items": schema}),
             json!({"items": [schema], "additionalItems": {"type": ["null", schema]}}),
             json!({"dependencies": {"a": schema, "b": "a"}}),
-            json!({"additionalProperties": {"disallow": schema}}),
+            json!({"additionalProperties": {"disallow": [schema]}}),
             json!({"patternProperties": {"^b": {"extends": schema}}}),
             json!({"extends": {"type": ["integer", {"extends": schema}]}, "disallow": [schema]}),
-            json!({"extends": schema, "type": [schema], "disallow": schema,
+            json!({"extends": schema, "type": [schema], "disallow": [schema],
                 "allOf": [schema], "anyOf": [schema, {}], "not": schema}),
         ];
         forms.extend(wrapped);
@@ -531,7 +531,7 @@ fn number_ids(form: &mut Value) {
 /// property, a `$ref` target below an unknown keyword, and one a second `$ref` enters.
 fn draft3_roots() -> Vec<(String, Value)> {
     let definitions: Value = json!({
-        "Named": {"type": ["object", "string"], "disallow": {"divisibleBy": 5}},
+        "Named": {"type": ["object", "string"], "disallow": [{"divisibleBy": 5}]},
         "Only": {"type": "object"},
         "In": {"type": "string"}
     });

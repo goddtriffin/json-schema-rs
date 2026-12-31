@@ -35,12 +35,12 @@ use super::packed::{self, Details, PackedKind, Packer, SchemaPath};
 use super::recursion::{self, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{Scope, TypeSet};
-use crate::number::{self, JsonEqKey};
+use crate::number;
 use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -859,25 +859,6 @@ fn names_at<I: Instance>(object: &I::Object, at: impl Fn(usize) -> bool) -> Valu
             .map(|(_, (key, _))| Value::String(key.to_string()))
             .collect(),
     )
-}
-
-/// Arrays up to this length are checked pairwise for `uniqueItems`; longer ones through a hash
-/// set (the pairwise scan does no hashing or allocation, which wins on short arrays; jsonschema-rs
-/// switches at the same size).
-const UNIQUE_ITEMS_PAIRWISE_MAX: usize = 15;
-
-/// The first element of `items` equal (by [`number::json_equal`]) to an earlier one.
-fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
-    if items.len() <= UNIQUE_ITEMS_PAIRWISE_MAX {
-        return items.iter().enumerate().find_map(|(j, later)| {
-            items[..j]
-                .iter()
-                .any(|earlier| number::json_equal(earlier, later))
-                .then_some(later)
-        });
-    }
-    let mut seen: HashSet<JsonEqKey<'_, I>> = HashSet::with_capacity(items.len());
-    items.iter().find(|item| !seen.insert(JsonEqKey(item)))
 }
 
 /// Walking an object and a name list together (or looking each member up in the list) pays off
@@ -3179,7 +3160,7 @@ impl CompiledSchema {
                         }
                     )
             }
-            Keyword::UniqueItems => match first_duplicate(items) {
+            Keyword::UniqueItems => match number::first_duplicate(items) {
                 None => true,
                 Some(duplicate) => {
                     fail_packed!(

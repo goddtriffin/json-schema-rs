@@ -75,6 +75,7 @@ use crate::json_pointer::{
     decode_token, fragment_to_pointer, pointer_to_fragment, push_fragment_char,
     push_percent_encoded,
 };
+use crate::json_schema::{Dialect, JsonSchemaSettings, SpecVersion, draft3};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -170,6 +171,16 @@ pub(super) fn rewrite(
         };
         if let Some(Value::Object(object)) = holder {
             pass.rewrite_ref(object, &site);
+        }
+    }
+    if dialect == TargetDialect::Draft03 {
+        // Its `type` refuses two equal schemas, which `anyOf` may hold.
+        for schema in std::iter::once(body).chain(definitions.values_mut()) {
+            draft3::keep_distinct(
+                schema,
+                Dialect::for_spec_version(SpecVersion::Draft03),
+                &JsonSchemaSettings::default(),
+            );
         }
     }
 }
@@ -458,6 +469,19 @@ impl Pass<'_> {
                 // Drafts 00 to 02 define no host name format.
                 "hostname" if !before_03 => *format = "host-name".to_string(),
                 _ => {}
+            }
+        }
+        if self.dialect == TargetDialect::Draft03 {
+            // Its metaschema refuses an exclusive bound without its bound, which says nothing.
+            for (exclusive, bound) in [
+                ("exclusiveMinimum", "minimum"),
+                ("exclusiveMaximum", "maximum"),
+            ] {
+                if !object.contains_key(bound)
+                    && object.get(exclusive).is_some_and(Value::is_boolean)
+                {
+                    object.remove(exclusive);
+                }
             }
         }
         let mut additional_old: &str = "/additionalProperties";
@@ -1382,6 +1406,30 @@ mod tests {
         );
         let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"anyOf": [{"type": "string"}, {"type": "null"}]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn equal_any_of_branches_become_distinct_schemas() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"type": [{"type": "string"}, {"type": "string", "extends": [{}]}]}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
+            rewritten(json!({"anyOf": [{"type": "string"}, {"type": "string"}]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_exclusive_bound_without_its_bound_is_dropped() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"maximum": 3, "exclusiveMaximum": true}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
+            rewritten(json!({"exclusiveMinimum": true, "maximum": 3, "exclusiveMaximum": true}));
         assert_eq!(expected, actual);
     }
 

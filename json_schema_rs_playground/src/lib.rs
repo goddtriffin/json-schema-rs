@@ -183,7 +183,7 @@ pub struct Settings {
     /// [`JsonSchemaSettings::lenient_refs`]: percent-encode the characters a `$ref` may not hold.
     #[serde(default)]
     pub lenient_refs: bool,
-    /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas before draft 6.
+    /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas in draft 4.
     #[serde(default)]
     pub lenient_booleans: bool,
     /// [`JsonSchemaSettings::lenient_draft3_keywords`]: apply draft 4's keywords in draft 3.

@@ -39,8 +39,8 @@ pub enum JsonSchemaParseError {
         /// What the dialect allows.
         expected: &'static str,
     },
-    /// A keyword of a draft without boolean schemas (draft 4 and earlier) holds a boolean
-    /// subschema, e.g. `"properties": {"a": true}`, and
+    /// A keyword of draft 4, which has no boolean schemas, holds a boolean subschema, e.g.
+    /// `"properties": {"a": true}`, and
     /// [`lenient_booleans`](crate::JsonSchemaSettings::lenient_booleans) is off. Its message
     /// names that setting.
     BooleanSubschema {

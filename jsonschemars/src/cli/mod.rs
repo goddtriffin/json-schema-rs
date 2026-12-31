@@ -88,7 +88,7 @@ fn jss_args() -> [Arg; 18] {
             .long("jss-lenient-booleans")
             .action(clap::ArgAction::SetTrue)
             .help(
-                "JSON Schema Settings: in drafts before 6, read a boolean where a schema goes as a schema: true as {} and false as {\"not\": {}} (default: an error)",
+                "JSON Schema Settings: in draft 4, read a boolean where a schema goes as a schema: true as {} and false as {\"not\": {}} (default: an error)",
             ),
         Arg::new("jss-lenient-draft3-keywords")
             .long("jss-lenient-draft3-keywords")
