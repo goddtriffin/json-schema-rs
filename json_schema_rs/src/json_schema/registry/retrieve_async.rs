@@ -28,7 +28,8 @@ pub type RetrieveFuture<'a> =
 ///
 /// The registry asks only for absolute URIs without a fragment, at most once each, and only
 /// while it is being built; documents found in the same round are fetched concurrently.
-/// Embedded standard metaschemas and documents given to [`RegistryBuilder::document`] are never
+/// Embedded standard metaschemas, documents given to [`RegistryBuilder::document`] or
+/// [`RegistryBuilder::parsed_document`] and schemas with an `$id` inside those are never
 /// retrieved.
 ///
 /// ```
@@ -126,6 +127,7 @@ impl<'b> RegistryBuilder<'b> {
             settings,
             entries,
             vocabularies,
+            embedded_ids: _,
         } = self;
         // Only what is `Send` is moved into the future: the synchronous retriever is not.
         let plan: Plan<'a> = match async_retriever {
@@ -140,6 +142,7 @@ impl<'b> RegistryBuilder<'b> {
                     settings: settings.clone(),
                     entries: entries.clone(),
                     vocabularies: vocabularies.clone(),
+                    embedded_ids: None,
                 }
                 .build(root),
             ),
@@ -220,6 +223,7 @@ impl<'a> RoundInputs<'a> {
             settings: self.settings.clone(),
             entries: self.entries.clone(),
             vocabularies: self.vocabularies.clone(),
+            embedded_ids: None,
         };
         Builder::new(round)?.build(DocumentRoot::Borrowed(root))
     }
@@ -256,7 +260,8 @@ async fn join_all(mut futures: Vec<RetrieveFuture<'_>>) -> Vec<Result<Value, Ret
 mod tests {
     use super::{AsyncRetrieve, RetrieveFuture};
     use crate::{
-        CompiledSchema, JsonSchemaSettings, Registry, RegistryErrors, RetrieveError, Schema,
+        CompiledSchema, JsonSchemaSettings, Registry, RegistryError, RegistryErrors, RetrieveError,
+        Schema,
     };
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
@@ -347,6 +352,82 @@ mod tests {
             ),
         ];
         (root, documents)
+    }
+
+    /// The retrieved document's own `$ref`, met in the second round, finds the given copy too.
+    #[test]
+    fn build_async_finds_embedded_ids_of_given_documents_in_every_round() {
+        let root: Schema = schema(&json!({"allOf": [
+            {"$ref": "https://example.com/first"},
+            {"$ref": "https://example.com/remote"}
+        ]}));
+        let given: Value = json!({"$defs": {
+            "f": {"$id": "https://example.com/first", "minLength": 1},
+            "s": {"$id": "https://example.com/second", "maxLength": 1}
+        }});
+        let retriever: Documents = Documents::new(&[(
+            "https://example.com/remote",
+            json!({"$ref": "https://example.com/second"}),
+        )]);
+        let registry: Registry<'_> = block_on(
+            Registry::builder()
+                .document("https://example.com/given", given)
+                .async_retriever(&retriever)
+                .build_async(&root),
+        )
+        .expect("async build");
+        let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile");
+        let expected: [bool; 3] = [false, true, false];
+        let actual: [bool; 3] = ["", "a", "ab"].map(|text| compiled.is_valid(&json!(text)));
+        assert_eq!(expected, actual);
+    }
+
+    /// The copies are in two given documents, or in a given and a retrieved one; each row of
+    /// `expected` is a pair of types in both orders of the `$ref`s.
+    #[test]
+    fn build_async_compares_copies_of_one_id_in_either_order_of_the_refs() {
+        let item: &str = "https://example.com/item";
+        let holding = |schema_type: &str| -> Value {
+            json!({"$defs": {"i": {"$id": item, "type": schema_type}}})
+        };
+        let build = |given: &[Value], first: Value, refs: [&str; 2]| -> bool {
+            let root: Schema = schema(&json!({"allOf": [{"$ref": refs[0]}, {"$ref": refs[1]}]}));
+            let retriever: Documents = Documents::new(&[
+                ("https://example.com/r1", first),
+                ("https://example.com/r2", json!({"$ref": item})),
+            ]);
+            let mut builder = Registry::builder().async_retriever(&retriever);
+            for (index, document) in given.iter().enumerate() {
+                builder = builder.document(
+                    format!("https://example.com/given{index}"),
+                    document.clone(),
+                );
+            }
+            match block_on(builder.build_async(&root)) {
+                Ok(_) => true,
+                Err(errors) => {
+                    let differing: bool = errors
+                        .into_vec()
+                        .iter()
+                        .all(|error| matches!(error, RegistryError::DifferingCopies { .. }));
+                    assert!(differing, "another error");
+                    false
+                }
+            }
+        };
+        let expected: [[bool; 4]; 2] = [[false; 4], [true; 4]];
+        let actual: [[bool; 4]; 2] = ["integer", "string"].map(|second| {
+            let two_given: [Value; 2] = [holding("string"), holding(second)];
+            let referring: Value = json!({"$ref": "https://example.com/given0"});
+            let [r1, r2]: [&str; 2] = ["https://example.com/r1", "https://example.com/r2"];
+            [
+                build(&two_given, referring.clone(), [r1, r2]),
+                build(&two_given, referring, [r2, r1]),
+                build(&two_given[..1], holding(second), [r1, r2]),
+                build(&two_given[..1], holding(second), [r2, r1]),
+            ]
+        });
+        assert_eq!(expected, actual);
     }
 
     #[test]

@@ -21,7 +21,9 @@
 //!   tracks it) and `errors`: every line of the failure must contain one of these texts, and each
 //!   text must be in some line, so another failure of the same file still shows;
 //! - `settings`: files read with an opt-in leniency on (`lenient_refs`, `lenient_booleans`),
-//!   because the competitor reads their non-standard spelling; every other file gets none.
+//!   because the competitor reads their non-standard spelling, or with other files of their
+//!   directory as further inputs (`inputs`), because a `$ref` names an `$id` inside one; every
+//!   other file gets none.
 //!
 //! The run fails on an unexpected failure (another error than an `xfail` entry lists included), an
 //! unexpected pass (an `xfail` entry that now generates: remove it), and a stale entry (an
@@ -75,14 +77,17 @@ impl KnownFailure {
     }
 }
 
-/// The opt-in leniencies one file is read with.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+/// How one file is read.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileSettings {
     #[serde(default)]
     lenient_refs: bool,
     #[serde(default)]
     lenient_booleans: bool,
+    /// Files of the same directory given to codegen beside it.
+    #[serde(default)]
+    inputs: Vec<String>,
 }
 
 /// One competitor's test schemas.
@@ -217,7 +222,7 @@ fn generate(
     clone_root: &Path,
     ids: Arc<IdIndex>,
     default_draft: SpecVersion,
-    file_settings: FileSettings,
+    file_settings: &FileSettings,
 ) -> Result<(), String> {
     let text: String =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -226,10 +231,20 @@ fn generate(
         .lenient_refs(file_settings.lenient_refs)
         .lenient_booleans(file_settings.lenient_booleans)
         .build();
+    let uri_of = |path: &Path| -> Result<String, String> {
+        file_uri(path).ok_or_else(|| format!("no file URI for {}", path.display()))
+    };
     let schema: Schema = Schema::new_from_str(&text, &settings).map_err(|e| e.to_string())?;
-    let uri: String =
-        file_uri(path).ok_or_else(|| format!("no file URI for {}", path.display()))?;
-    let input: CodeGenInput<'_> = CodeGenInput::new()
+    let uri: String = uri_of(path)?;
+    let mut others: Vec<(String, Schema)> = Vec::new();
+    for name in &file_settings.inputs {
+        let path: PathBuf = path.with_file_name(name);
+        let text: String =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let schema: Schema = Schema::new_from_str(&text, &settings).map_err(|e| e.to_string())?;
+        others.push((uri_of(&path)?, schema));
+    }
+    let mut input: CodeGenInput<'_> = CodeGenInput::new()
         .retriever(HarvestRetriever {
             schema: uri.clone(),
             ids,
@@ -237,6 +252,9 @@ fn generate(
         })
         .settings(settings)
         .schema_at(uri, &schema);
+    for (uri, schema) in &others {
+        input = input.schema_at(uri.clone(), schema);
+    }
     generate_rust(input, &CodeGenSettings::default())
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -265,7 +283,7 @@ fn trial(case: Case) -> Trial {
         xfail,
     } = case;
     Trial::test(name, move || {
-        let result: Result<(), String> = generate(&path, &clone_root, ids, draft, settings);
+        let result: Result<(), String> = generate(&path, &clone_root, ids, draft, &settings);
         match (result, xfail) {
             (Ok(()), None) => Ok(()),
             (Err(error), None) => Err(Failed::from(error)),
@@ -374,7 +392,7 @@ fn main() {
                 continue;
             }
             let xfail: Option<KnownFailure> = manifest.xfail.get(&name).cloned();
-            let settings: FileSettings = manifest.settings.get(&name).copied().unwrap_or_default();
+            let settings: FileSettings = manifest.settings.get(&name).cloned().unwrap_or_default();
             trials.push(trial(Case {
                 name,
                 path,

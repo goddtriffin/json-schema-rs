@@ -2,9 +2,9 @@
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
 use super::{
-    Document, Entered, INSTANCE_KEYWORDS, Node, ReferenceTargets, Registry, Resource, Scope,
-    Segment, Target, Uri, encoded_spelling, holds_subschemas, is_schema_content, raw_entries_mut,
-    raw_get, resolve_ref, resolve_uri, without_fragment,
+    Copies, Document, Entered, INSTANCE_KEYWORDS, Node, ReferenceTargets, Registry, Resource,
+    Scope, Segment, Target, Uri, encoded_spelling, holds_subschemas, is_schema_content, parse_uri,
+    raw_entries_mut, raw_get, resolve_ref, resolve_uri, without_fragment,
 };
 use crate::json_pointer::{fragment_to_pointer, push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
@@ -35,6 +35,16 @@ pub(super) enum Moved {
     /// The keywords beside the document's root `$ref` are under this name in its `definitions`
     /// ([`ref_into_all_of`]), all but `definitions` itself.
     Siblings(String),
+}
+
+/// What the bundle names otherwise than the registry.
+#[derive(Default)]
+pub(super) struct Moves {
+    /// Where references by a document's retrieval URI go when not to that URI.
+    documents: HashMap<Uri, Moved>,
+    /// The URI of each resource whose own URI another document declares too: one document cannot
+    /// hold both under it.
+    copies: HashMap<Scope, Uri>,
 }
 
 /// A resolved reference [`rewrite_refs`] came upon.
@@ -126,9 +136,11 @@ impl Registry<'_> {
     ///
     /// Returns the [`serde_json::Error`] of a document that cannot be serialized to JSON.
     pub fn bundle(&self) -> Result<Value, serde_json::Error> {
-        let parts: Vec<Part> = self.bundle_parts();
-        // Where references by a document's retrieval URI go when not to that URI.
-        let mut moved: HashMap<Uri, Moved> = HashMap::new();
+        let mut moves: Moves = Moves {
+            documents: HashMap::new(),
+            copies: self.copy_uris(),
+        };
+        let parts: Vec<Part> = self.bundle_parts(&moves.copies);
         let targets: ReferenceTargets<'_> = self.reference_targets();
         let root: &Part = &parts[0];
         let mut values: Vec<Value> = Vec::with_capacity(parts.len());
@@ -140,19 +152,24 @@ impl Registry<'_> {
             };
             restore_draft4_bounds(&mut value, part.dialect);
             let retrieval: Uri = without_fragment(&self.resources[document.scope.0].uri);
-            if retrieval != part.canonical {
-                moved.insert(retrieval, Moved::Renamed(part.canonical.clone()));
+            if moves.copies.contains_key(&document.scope) {
+                // The URI names another document's schema.
+            } else if retrieval != part.canonical {
+                let place: Moved = Moved::Renamed(part.canonical.clone());
+                moves.documents.insert(retrieval, place);
             } else if parts.len() > 1 && moves_root_ref(&value, part.dialect) {
-                moved.insert(retrieval, Moved::Siblings(siblings_name(&value)));
+                let place: Moved = Moved::Siblings(siblings_name(&value));
+                moves.documents.insert(retrieval, place);
             }
             values.push(value);
         }
+        let moving: bool = !moves.documents.is_empty() || !moves.copies.is_empty();
         let mut references: Vec<Vec<Reference<'_>>> = Vec::with_capacity(parts.len());
         for (part, value) in parts.iter().zip(&mut values) {
             let document: &Document<'_> = &self.documents[part.document];
             references.push(
-                if !moved.is_empty() || document.lenient_refs || document.loaded_openapi {
-                    rewrite_refs(self, value, document.scope, Some(&moved), &targets)
+                if moving || document.lenient_refs || document.loaded_openapi {
+                    rewrite_refs(self, value, document.scope, Some(&moves), &targets)
                 } else {
                     Vec::new()
                 },
@@ -262,10 +279,46 @@ impl Registry<'_> {
         used
     }
 
+    /// The URI a bundle gives each resource that a `$ref` by its URI does not reach, since an
+    /// earlier document declares it: its own with a `copy` query, so relative references in it
+    /// resolve as before.
+    fn copy_uris(&self) -> HashMap<Scope, Uri> {
+        let mut copies: HashMap<Scope, Uri> = HashMap::new();
+        if !self.has_copies() {
+            return copies;
+        }
+        let mut used: HashSet<Uri> = self
+            .resources
+            .iter()
+            .map(|resource| without_fragment(&resource.uri))
+            .collect();
+        let mut next: HashMap<Uri, usize> = HashMap::new();
+        for (index, resource) in self.resources.iter().enumerate() {
+            if resource.copies != Copies::Unnamed {
+                continue;
+            }
+            let own: Uri = without_fragment(&resource.uri);
+            let separator: char = if own.query().is_some() { '&' } else { '?' };
+            let number: &mut usize = next.entry(own.clone()).or_insert(2);
+            loop {
+                let uri: String = format!("{own}{separator}copy={number}");
+                *number += 1;
+                let Ok(uri) = parse_uri(&uri) else {
+                    unreachable!("a URI with a longer query is one");
+                };
+                if used.insert(uri.clone()) {
+                    copies.insert(Scope(index), uri);
+                    break;
+                }
+            }
+        }
+        copies
+    }
+
     /// The documents of the bundle, in order: the root, then each document a reference
     /// reaches, breadth first (references in the order written). The standard metaschemas are
-    /// left out: every implementation has them.
-    fn bundle_parts(&self) -> Vec<Part> {
+    /// left out: every implementation has them. `copies` is [`Moves::copies`].
+    fn bundle_parts(&self, copies: &HashMap<Scope, Uri>) -> Vec<Part> {
         let mut seen: Vec<bool> = vec![false; self.documents.len()];
         let mut order: Vec<usize> = Vec::new();
         let mut queue: VecDeque<usize> = VecDeque::from([0]);
@@ -317,7 +370,10 @@ impl Registry<'_> {
                 };
                 Part {
                     document,
-                    canonical: without_fragment(&resource.uri),
+                    canonical: copies
+                        .get(&scope)
+                        .cloned()
+                        .unwrap_or_else(|| without_fragment(&resource.uri)),
                     dialect: resource.dialect,
                     anchor,
                 }
@@ -592,7 +648,7 @@ pub(super) fn rewrite_refs<'r>(
     registry: &'r Registry<'_>,
     value: &mut Value,
     scope: Scope,
-    moved: Option<&HashMap<Uri, Moved>>,
+    moves: Option<&Moves>,
     targets: &ReferenceTargets<'_>,
 ) -> Vec<Reference<'r>> {
     let mut references: Vec<Reference<'r>> = Vec::new();
@@ -641,10 +697,11 @@ pub(super) fn rewrite_refs<'r>(
         if read {
             references.extend(rewrite_references(
                 registry,
+                parent,
                 scope,
                 object,
                 entry.sibling == Some(true),
-                moved,
+                moves,
             ));
         }
         for (key, child) in object.iter_mut() {
@@ -707,13 +764,15 @@ pub(super) fn rewrite_refs<'r>(
 }
 
 /// Rewrites the references of the schema `object` itself, in `scope` ([`rewrite_reference`]), and
-/// returns them, each with `sibling`.
+/// returns them, each with `sibling`. An object that opens a renamed copy, in the scope `parent`,
+/// gets its new id ([`rename_copy`]).
 fn rewrite_references<'r>(
     registry: &'r Registry<'_>,
+    parent: Scope,
     scope: Scope,
     object: &mut Map<String, Value>,
     sibling: bool,
-    moved: Option<&HashMap<Uri, Moved>>,
+    moves: Option<&Moves>,
 ) -> Vec<Reference<'r>> {
     let dialect: Dialect = registry.dialect(scope);
     let mut references: Vec<Reference<'r>> = Vec::new();
@@ -724,24 +783,55 @@ fn rewrite_references<'r>(
             if let Some(target) = registry.resources[scope.0].refs.get(reference.as_str()) {
                 references.push(Reference { sibling, target });
             }
-            rewrite_reference(registry, scope, reference, moved);
+            rewrite_reference(registry, scope, reference, moves);
         }
+    }
+    if scope != parent
+        && let Some(moves) = moves
+    {
+        rename_copy(registry, parent, scope, object, &moves.copies);
     }
     references
 }
 
+/// Writes the URI `copies` ([`Moves::copies`]) has for the resource `scope`, if any, as the id of
+/// `object`, its root, in the resource `parent`.
+fn rename_copy(
+    registry: &Registry<'_>,
+    parent: Scope,
+    scope: Scope,
+    object: &mut Map<String, Value>,
+    copies: &HashMap<Scope, Uri>,
+) {
+    if let Some(uri) = copies.get(&scope)
+        && let Some(Value::String(id)) = object.get_mut(registry.dialect(parent).id_keyword())
+    {
+        let base: Uri = copies
+            .get(&parent)
+            .cloned()
+            .unwrap_or_else(|| without_fragment(&registry.resources[parent.0].uri));
+        let mut renamed: String = strict_reference(relative_uri(&base, uri));
+        // The plain-name anchor of a draft 4–7 id.
+        if let Some((_, anchor)) = id.split_once('#') {
+            renamed.push('#');
+            renamed.push_str(anchor);
+        }
+        *id = renamed;
+    }
+}
+
 /// Rewrites `reference`, of a schema in `scope`: one from a loaded `OpenAPI` document back into
 /// the root as written, to where the converted root holds the schema
-/// ([`Registry::converted_reference`]). With `moved`, for a strict reader, also one read leniently
-/// ([`encoded_spelling`]) to its encoded spelling, and one whose URI without fragment is a key of
-/// it to where the bundle holds what it names: a [`Moved::Renamed`] URI is written relative to the
-/// base the reference is resolved against, and a JSON Pointer into [`Moved::Siblings`] gains their
-/// place in front (an anchor still names its schema there).
+/// ([`Registry::converted_reference`]). With `moves`, for a strict reader, also one read leniently
+/// ([`encoded_spelling`]) to its encoded spelling, and one whose URI without fragment is a key
+/// of [`Moves::documents`] to where the bundle holds what it names: a [`Moved::Renamed`] URI is
+/// written relative to the base the reference is resolved against, and a JSON Pointer into
+/// [`Moved::Siblings`] gains their place in front (an anchor still names its schema there).
 fn rewrite_reference(
     registry: &Registry<'_>,
     scope: Scope,
     reference: &mut String,
-    moved: Option<&HashMap<Uri, Moved>>,
+    moves: Option<&Moves>,
 ) {
     let base: &Uri = &registry.resources[scope.0].uri;
     let lenient: bool = registry.lenient_refs(scope);
@@ -750,15 +840,21 @@ fn rewrite_reference(
     };
     if let Some(converted) = registry.converted_reference(scope, reference, &resolved) {
         *reference = converted;
-        let Ok(moved) = resolve_ref(base, reference, lenient) else {
+        let Ok(in_root) = resolve_ref(base, reference, lenient) else {
             return;
         };
-        resolved = moved;
+        resolved = in_root;
     }
-    let Some(moved) = moved else {
+    let Some(moves) = moves else {
         return;
     };
-    let place: Option<&Moved> = moved.get(&without_fragment(&resolved));
+    // A copy naming itself.
+    if moves.copies.contains_key(&scope) && without_fragment(&resolved) == without_fragment(base) {
+        let fragment: &str = resolved.fragment().map_or("", |fragment| fragment.as_str());
+        *reference = strict_reference(format!("#{fragment}"));
+        return;
+    }
+    let place: Option<&Moved> = moves.documents.get(&without_fragment(&resolved));
     if let Some(Moved::Renamed(target)) = place {
         let mut rewritten: String = relative_uri(&without_fragment(base), target);
         if let Some(fragment) = resolved.fragment() {
@@ -4813,6 +4909,122 @@ mod tests {
                 document
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Two documents with a schema of their own for one `$id`, which only their own `$ref`s name.
+    fn documents_with_differing_copies() -> [(&'static str, Value); 2] {
+        ["string", "integer"].map(|schema_type| {
+            let uri: &str = if schema_type == "string" {
+                "https://example.com/a.json"
+            } else {
+                "https://example.com/b.json"
+            };
+            let document: Value = json!({
+                "properties": {"v": {"$ref": "#/$defs/Item"}},
+                "$defs": {"Item": {"$id": "https://example.com/item", "type": schema_type}}
+            });
+            (uri, document)
+        })
+    }
+
+    #[test]
+    fn differing_copies_of_one_id_get_uris_of_their_own() {
+        let root: Value = json!({"properties": {
+            "a": {"$ref": "https://example.com/a.json"},
+            "b": {"$ref": "https://example.com/b.json"}
+        }});
+        let expected: Value = json!({
+            "$defs": {
+                "../a.json": {
+                    "$id": "../a.json",
+                    "properties": {"v": {"$ref": "#/$defs/Item"}},
+                    "$defs": {"Item": {"$id": "https://example.com/item", "type": "string"}}
+                },
+                "../b.json": {
+                    "$id": "../b.json",
+                    "properties": {"v": {"$ref": "#/$defs/Item"}},
+                    "$defs": {"Item": {"$id": "item?copy=2", "type": "integer"}}
+                }
+            },
+            "properties": {
+                "a": {"$ref": "https://example.com/a.json"},
+                "b": {"$ref": "https://example.com/b.json"}
+            }
+        });
+        let actual: Value = bundle(&root, &documents_with_differing_copies());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn bundle_with_differing_copies_validates_like_the_documents() {
+        let root: Value = json!({"properties": {
+            "a": {"$ref": "https://example.com/a.json"},
+            "b": {"$ref": "https://example.com/b.json"}
+        }});
+        let instances: [Value; 3] = [
+            json!({"a": {"v": "s"}, "b": {"v": 1}}),
+            json!({"a": {"v": 1}}),
+            json!({"b": {"v": "s"}}),
+        ];
+        let expected: (Verdicts, Verdicts) =
+            (Ok(vec![true, false, false]), Ok(vec![true, false, false]));
+        let actual: (Verdicts, Verdicts) = verdicts(
+            &root,
+            &documents_with_differing_copies(),
+            ROOT_URI,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// `b.json` has an `$id` of its own, and `a.json` embeds another schema under `b.json`.
+    #[test]
+    fn bundle_validates_like_documents_of_which_one_declares_the_uri_of_another() {
+        let documents: [(&str, Value); 2] = [
+            (
+                "https://example.com/a.json",
+                json!({
+                    "properties": {"v": {"$ref": "#/$defs/b"}},
+                    "$defs": {"b": {"$id": "b.json", "type": "string"}}
+                }),
+            ),
+            (
+                "https://example.com/b.json",
+                json!({
+                    "$id": "https://example.com/canon/b",
+                    "properties": {"v": {"$ref": "#/$defs/n"}},
+                    "$defs": {"n": {"type": "integer"}}
+                }),
+            ),
+        ];
+        let instances: [Value; 3] = [
+            json!({"a": {"v": "s"}, "b": {"v": 1}}),
+            json!({"a": {"v": 1}}),
+            json!({"b": {"v": "s"}}),
+        ];
+        let [a, b]: [Value; 2] =
+            ["a.json", "canon/b"].map(|uri| json!({"$ref": format!("https://example.com/{uri}")}));
+        let expected: [(Verdicts, Verdicts); 2] =
+            [(); 2].map(|()| (Ok(vec![true, false, false]), Ok(vec![true, false, false])));
+        let actual: [(Verdicts, Verdicts); 2] = [
+            json!({"properties": {"a": a, "b": b}}),
+            json!({"properties": {"b": b, "a": a}}),
+        ]
+        .map(|root| verdicts(&root, &documents, ROOT_URI, &instances));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn bundle_embeds_the_document_that_holds_the_id_a_ref_names() {
+        let instances: [Value; 2] = [json!("s"), json!(1)];
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = verdicts(
+            &json!({"$ref": "https://example.com/item"}),
+            &documents_with_differing_copies()[..1],
+            ROOT_URI,
+            &instances,
+        );
         assert_eq!(expected, actual);
     }
 }

@@ -705,6 +705,20 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_to_an_id_embedded_in_a_given_document_is_replaced_by_its_target() {
+        let expected: Value = json!({"properties": {"a": {"type": "string"}}});
+        let actual: Value = dereference(
+            &json!({"properties": {"a": {"$ref": "https://example.com/item"}}}),
+            &[(
+                "https://example.com/a.json",
+                json!({"$defs": {"i": {"$id": "https://example.com/item", "type": "string"}}}),
+            )],
+        )
+        .expect("dereference");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn references_inside_a_target_are_replaced_too() {
         let root: Value = json!({"$ref": "#/$defs/a", "$defs": {
             "a": {"items": {"$ref": "#/$defs/b"}},

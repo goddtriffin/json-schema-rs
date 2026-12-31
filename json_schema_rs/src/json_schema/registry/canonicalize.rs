@@ -1,13 +1,13 @@
 //! [`Registry::canonicalize`]: the root document in one normal form.
 
-use super::bundle::rewrite_refs;
+use super::bundle::{Moves, rewrite_refs};
 use super::dereference::{at_mut, subschema_paths};
 use super::{Registry, Scope};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, VocabularyKind};
 use crate::number::{JsonEqKey, as_integer, cmp_num};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// One step of the walk over the document's subschemas.
 enum Step {
@@ -107,7 +107,7 @@ impl Registry<'_> {
                 self,
                 &mut output,
                 self.root_scope(),
-                Some(&HashMap::new()),
+                Some(&Moves::default()),
                 &self.reference_targets(),
             );
         }

@@ -10,6 +10,27 @@ json_schema_to_rust!(
     "tests/fixtures/cross_file/catalog.json"
 );
 
+/// Another invocation in a module of its own: a `$ref` by an `$id` embedded in the other input.
+mod by_embedded_id {
+    json_schema_rs_macro::json_schema_to_rust!(
+        "tests/fixtures/cross_file/invoice.json",
+        "tests/fixtures/cross_file/parties.json"
+    );
+}
+
+#[test]
+fn a_ref_by_an_id_embedded_in_another_input_validates_by_its_schema() {
+    let expected: (Option<String>, bool) = (Some("Ada".to_string()), true);
+    let actual: (Option<String>, bool) = (
+        serde_json::from_str::<by_embedded_id::invoice::Invoice>(r#"{"payer":{"name":"Ada"}}"#)
+            .ok()
+            .map(|invoice| invoice.payer.name.to_string()),
+        serde_json::from_str::<by_embedded_id::invoice::Invoice>(r#"{"payer":{"name":""}}"#)
+            .is_err(),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn sibling_file_types_are_the_referenced_documents_types() {
     let json = r#"{"customer":{"name":"Ada"},"item":{"sku":"A-1"}}"#;

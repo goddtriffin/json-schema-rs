@@ -193,6 +193,7 @@ JSRS06017 mixed-dialects active
 JSRS06018 ref-cycle active
 JSRS06019 schema-serialize-failed active
 JSRS06020 ref-needs-encoding active
+JSRS06021 differing-copies active
 JSRS07001 format active
 JSRS07002 unknown-format active
 JSRS08001 usage active
