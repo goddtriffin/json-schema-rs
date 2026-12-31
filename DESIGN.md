@@ -3088,6 +3088,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
   small document that fails at once can take a fifth more: starting the walk and the look at the nesting are
   fixed costs.
+- **At the error limit** the errors found so far may not be the first ones where the walk took an object's errors out
+  of the evaluator's order: one with patterns, or with rules for unlisted members. Only then does the evaluator
+  start again without the plan. Repeating after every reached limit doubled the time of such an instance.
 - **What it costs:** building the plan is part of compiling a schema, and the compiled schema takes 1.14 to 1.30
   times the memory. Keywords are looked up by their first letter, which saves more than the plan takes. Most of a
   naive plan would be second copies, so it shares: the names of `properties` and their index are the evaluator's, and
@@ -3108,7 +3111,8 @@ A schema is compiled once and validates any number of instances. Usage is in
   Rejected: letting the evaluator decide every value that may hold a choice and the plan the rest. In a schema whose
   unions nest (circleci), that is nearly every value.
 - **Recursive unions stay linear** as in the evaluator: both share one table of remembered verdicts (see
-  [Remembered verdicts](#remembered-verdicts)).
+  [Remembered verdicts](#remembered-verdicts)). A value reached through a spliced reference counts as the two nodes
+  the evaluator would enter, so that remembering starts at the same point.
 - **Kept equal by a test:** `tests_plan.rs` compares random schemas of every draft, with and without the plan:
   verdicts, whole error lists, limits, output formats, and the choices that generated types read.
 - Rejected:

@@ -458,6 +458,9 @@ pub(super) struct Context {
     /// Whether, since this was last unset, the plan found a `oneOf` to fail as two of its branches
     /// passed: the errors then count every one that does.
     pub(super) passed_twice: bool,
+    /// Whether a guard fired in an object whose errors [`Plan::members`] finds in another order
+    /// than the evaluator, so that those found before it may not be the first ones.
+    pub(super) reordered: bool,
     /// The failed members of the objects that [`Plan::members`] is walking, the innermost last.
     pub(super) failures: Vec<Failure>,
 }
@@ -1056,9 +1059,7 @@ impl CompiledSchema {
         instance: &I,
         mut cx: Context,
     ) -> Vec<ValidationError> {
-        // The plan finds the errors of an object in another order, so those found before the limit
-        // may not be the first ones.
-        if cx.asks && cx.guard.is_some() {
+        if cx.reordered {
             cx = self.context();
             for id in nodes {
                 self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
@@ -1203,7 +1204,7 @@ impl CompiledSchema {
         let mut valid: bool =
             self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
         // As in `refused`: a union's causes may be the errors that reached the error limit.
-        if cx.asks && cx.guard.is_some() {
+        if cx.reordered {
             cx = Context {
                 limit: cx.limit,
                 ..self.context()

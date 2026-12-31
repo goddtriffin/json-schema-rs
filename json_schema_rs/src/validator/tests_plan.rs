@@ -2,7 +2,7 @@
 //! asks the plan nothing.
 
 use super::compiled::{CompiledEntries, Keyword, NodeId, RegexId};
-use super::eval::{NODES, UnionChoice, UnionChoices, choice_key};
+use super::eval::{EVALUATIONS, NODES, UnionChoice, UnionChoices, choice_key};
 use super::plan::Plan;
 use super::{
     CompiledSchema, CompiledSchemaBuilder, CustomKeyword, Output, OutputFormat, ValidationError,
@@ -698,6 +698,44 @@ fn a_branch_that_cannot_matter_still_reaches_the_depth_limit() {
         assert_eq!(expected, actual, "{schema}");
         assert!(!actual.valid, "{schema}");
     }
+}
+
+/// The errors found when the limit ends the walk over a closed object are not the evaluator's first
+/// ones.
+#[test]
+fn the_error_limit_gives_the_first_errors_of_a_closed_object() {
+    let schema: Value = json!({
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}},
+        "required": ["d"],
+        "additionalProperties": false
+    });
+    let instance: Value = json!({"0": 0, "a": 1, "a1": 1, "b": 2, "b1": 2, "c": 3});
+    for limit in 1..8 {
+        let limited: CompiledSchemaBuilder = builder().error_limit(NonZeroUsize::new(limit));
+        let mut with: CompiledSchema = compile(&schema, &limited).expect("compiles");
+        let mut without: CompiledSchema = compile(&schema, &limited).expect("compiles");
+        without.plan = None;
+        let expected: Answers = answers(&mut without, &instance);
+        let actual: Answers = answers(&mut with, &instance);
+        assert_eq!(expected, actual, "limit {limit}");
+    }
+}
+
+/// Repeating the evaluation without the plan doubles the time of an instance with many errors.
+#[test]
+fn the_error_limit_on_open_objects_does_not_repeat_the_evaluation() {
+    let schema: Value = json!({"items": {
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+    }});
+    let limited: CompiledSchemaBuilder = builder().error_limit(NonZeroUsize::new(3));
+    let schema: CompiledSchema = compile(&schema, &limited).expect("compiles");
+    let instance: Value = json!([{"a": 1, "b": 2}, {"a": 1, "b": 2}, {"a": 1, "b": 2}]);
+    let before: usize = EVALUATIONS.with(std::cell::Cell::get);
+    let errors: usize = schema.validate(&instance).expect_err("invalid").len();
+    let evaluations: usize = EVALUATIONS.with(std::cell::Cell::get) - before;
+    let expected: (usize, usize) = (4, 1);
+    let actual: (usize, usize) = (errors, evaluations);
+    assert_eq!(expected, actual);
 }
 
 /// Large enough for verdicts to be remembered, which small instances never reach.

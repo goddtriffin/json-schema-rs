@@ -2211,10 +2211,11 @@ impl Plan {
                 }
             }
         }
-        if cx.failures.len() > noted
-            && let Some(first) = failed
-        {
-            settle(first, noted, start, cx);
+        if let Some(first) = failed {
+            if cx.failures.len() > noted {
+                settle(first, noted, start, cx);
+            }
+            cx.reordered |= !object.open && cx.guard.is_some();
         }
         if object.in_walk
             && present != object.required as usize
@@ -2371,16 +2372,16 @@ impl Plan {
         location: &Location<'_>,
         cx: &mut Context,
     ) -> bool {
-        if schema.remembers {
-            if cx.remembers() && schema.node(node).remembers {
-                return schema.eval::<Collect, _>(node, value, location, cx, None);
-            }
-            CompiledSchema::count(1 + size(value), cx);
+        if schema.remembers && cx.remembers() && schema.node(node).remembers {
+            return schema.eval::<Collect, _>(node, value, location, cx, None);
         }
         let target: Option<NodeId> = match op {
             Op::Object(object) if self.direct => Some(self.objects[object as usize].node),
             Op::Array(array) if self.direct => Some(self.arrays[array as usize].node),
             Op::AnyOf(_) | Op::OneOf(_) | Op::Tagged(_) | Op::Choose(_) if cx.guard.is_none() => {
+                if schema.remembers {
+                    CompiledSchema::count(1 + size(value), cx);
+                }
                 cx.passed_twice = false;
                 if self.run(schema, op, value, cx) {
                     return true;
@@ -2392,7 +2393,7 @@ impl Plan {
         };
         if let Some(target) = target {
             if target == node {
-                if let Some(valid) = self.own(schema, (op, node), value, location, cx) {
+                if let Some(valid) = self.own(schema, (op, node), 1, (value, location), cx) {
                     return valid;
                 }
             } else if let [
@@ -2406,8 +2407,8 @@ impl Plan {
                 && let Some(valid) = self.own(
                     schema,
                     (op, target),
-                    value,
-                    &location.referred(to, keyword),
+                    2,
+                    (value, &location.referred(to, keyword)),
                     cx,
                 )
             {
@@ -2418,15 +2419,15 @@ impl Plan {
     }
 
     /// [`Plan::container`] for the node that `op` was compiled from; `None` leaves it to the
-    /// evaluator.
+    /// evaluator. `nodes` is how many the evaluator would enter for it, which count as work.
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "one frame per level of the instance")]
     fn own<I: Instance>(
         &self,
         schema: &CompiledSchema,
         (op, node): (Op, NodeId),
-        value: &I,
-        location: &Location<'_>,
+        nodes: u64,
+        (value, location): (&I, &Location<'_>),
         cx: &mut Context,
     ) -> Option<bool> {
         let at: At<'_, '_, I> = At {
@@ -2438,6 +2439,9 @@ impl Plan {
                 let table: Members<'_> = Members::of(&self.objects[object as usize])?;
                 #[cfg(test)]
                 NODES.with(|count| count.set(count.get() + 1));
+                if schema.remembers {
+                    CompiledSchema::count(nodes * (1 + members.len() as u64), cx);
+                }
                 Some(schema.keywords_planned((self, table), schema.node(node), members, at, cx))
             }
             (Op::Array(array), InstanceRef::Array(items)) => {
@@ -2448,6 +2452,9 @@ impl Plan {
                 }
                 #[cfg(test)]
                 NODES.with(|count| count.set(count.get() + 1));
+                if schema.remembers {
+                    CompiledSchema::count(nodes * (1 + items.len() as u64), cx);
+                }
                 let mut valid: bool = true;
                 for (index, item) in items.iter().enumerate() {
                     valid &= self.item(schema, (check, array.item), item, (location, index), cx);
