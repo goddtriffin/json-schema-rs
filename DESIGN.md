@@ -4561,7 +4561,9 @@ these lints includes it as is. The generated-code workspace test enforces it for
   - **Descriptions written twice**, as `///` docs and in `#[json_schema(description = "...")]` where the docs do not
     hold the exact text (22.6% on `k8s-deployment`, 11.2% on `package-json`, under 1% elsewhere): the attribute is
     what reverse codegen reads back, so dropping it changes the derived schema. A shorter form needs a new
-    public derive attribute.
+    public derive attribute. An attribute macro that writes the doc comments from `description = "..."` was turned
+    down ([#883](https://github.com/goddtriffin/json-schema-rs/issues/883)): it only saves source size, and adds a
+    macro step and a public feature.
   - **Sharing the embedded schema between files:** each file's validators compile on their own; sharing is a
     redesign of the runtime's documents. Within a file it is already pruned to what the types reach.
   - **Entry URIs** repeat no base URI: they are written as fragments of the first document.
