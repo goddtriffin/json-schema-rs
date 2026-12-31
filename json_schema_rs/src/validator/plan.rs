@@ -63,9 +63,10 @@ const UNBOUNDED: u32 = u32::MAX;
 const MOST_COPIED: usize = 64;
 const MOST_COPIED_BYTES: usize = 1024;
 
-/// How many values the look at an instance's nesting may read. So few are still in the processor's
-/// cache when the plan reads them again. A larger instance would come from memory twice, which costs
-/// more than the plan saves, so the evaluator takes it.
+/// How many values the look at an instance's nesting may read, not counting what is in small flat
+/// ones (`is_flat`), which adds a few reads for each. So few are still in the processor's cache when
+/// the plan reads them again. A larger instance would come from memory twice, which costs more than
+/// the plan saves, so the evaluator takes it.
 pub(super) const MOST_LOOKED: usize = 16_384;
 
 /// How many arrays and objects may nest in an instance that the plan takes. In a longer

@@ -543,6 +543,7 @@ fn compare(seeds: std::ops::Range<u64>) -> Tally {
                 [&without, &with].map(|schema| changed(schema, &instance));
             assert_eq!(expected, actual, "seed {seed}: {document}\non {instance}");
             let unsorted: Loose<true> = Loose::shuffled(random, &instance);
+            // The plan leaves these to the evaluator, so this checks only that it does.
             let repeating: Loose<false> = Loose::shuffled(random, &instance);
             let expected: [Answers; 2] = [
                 answers(&mut without, &unsorted),

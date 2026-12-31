@@ -3087,8 +3087,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
   documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
   small document that fails at once can take a quarter more instructions to start the walk.
-- **The look at the nesting** comes first in a recursive schema, and reads the values that can lead to a loop. The
-  evaluator alone takes an instance of more than 16,384 such values or 256 nested ones. A larger instance does not
+- **The look at the nesting** comes first in a recursive schema, and reads the objects and arrays that can lead to a
+  loop, with all their members. The evaluator alone takes an instance where that is more than 16,384 values (small
+  flat members are not counted) or more than 256 nested ones. A larger instance does not
   stay in the processor's cache, so after the look the plan would fetch it from memory again: on trees of 300,000
   values that made `validate` up to 40% slower than the evaluator alone, though it ran a quarter fewer instructions.
   In a long chain of small objects the look itself costs more than the plan saves. The bound also limits what an
