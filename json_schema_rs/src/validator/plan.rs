@@ -796,7 +796,10 @@ impl Plan {
         };
         most > 0
             && members.iter().all(|(name, value)| {
-                is_scalar(value) || !is_deep(name) || nests_within(value, most - 1)
+                is_scalar(value)
+                    || most > 1 && is_flat(value)
+                    || !is_deep(name)
+                    || nests_within(value, most - 1)
             })
     }
 }
@@ -806,6 +809,20 @@ impl Plan {
 #[expect(clippy::inline_always, reason = "spares most values a call")]
 fn is_scalar<I: Instance>(value: &I) -> bool {
     !matches!(value.view(), InstanceRef::Array(_) | InstanceRef::Object(_))
+}
+
+/// Whether `value` is a small array or object of values that hold no others: quicker to see than
+/// whether its name leads to a cyclic node.
+#[inline]
+fn is_flat<I: Instance>(value: &I) -> bool {
+    const FEW: usize = 4;
+    match value.view() {
+        InstanceRef::Array(items) => items.len() <= FEW && items.iter().all(is_scalar),
+        InstanceRef::Object(members) => {
+            members.len() <= FEW && members.iter().all(|(_, value)| is_scalar(value))
+        }
+        _ => true,
+    }
 }
 
 /// Whether `instance` nests at most `most` arrays and objects.

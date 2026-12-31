@@ -3086,8 +3086,8 @@ A schema is compiled once and validates any number of instances. Usage is in
   evaluator runs them only to describe a failure. Measured on the nine benchmark fixtures of
   [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
   documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
-  small document that fails at once can take a fifth more: starting the walk and the look at the nesting are
-  fixed costs.
+  small document that fails at once can take a quarter more instructions: starting the walk and the look at the
+  nesting are fixed costs.
 - **At the error limit** the errors found so far may not be the first ones where the walk took an object's errors out
   of the evaluator's order: one with patterns, or with rules for unlisted members. Only then does the evaluator
   start again without the plan. Repeating after every reached limit doubled the time of such an instance.
@@ -3128,6 +3128,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   - Counting the depth inside the plan instead of looking at the nesting: a branch that the plan drops or leaves
     early may be the one in which the evaluator reaches the limit.
   - A compiled unit for chains of `if`/`then`/`else`: no gain.
+  - Leaving objects of at most one member to the evaluator's keyword loop, or compiling its dispatch into that loop,
+    to spare small invalid documents the fixed costs: the first made them slower, the second sped up two of them and
+    slowed most others by up to 15%.
 
 ### Fast paths
 
