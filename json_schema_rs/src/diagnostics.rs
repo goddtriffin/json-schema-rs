@@ -490,9 +490,9 @@ registry! {
             failing: r#"{"$schema": "https://example.com/my-dialect", "type": "string"}"#,
             fixed: r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}"#,
         };
-    UNSUPPORTED_DRAFT: "JSRS01007", "unsupported-draft", Warning, Active,
-        "The draft (00 to 02) has no rule set of its own, so draft 4's rules apply.",
-        fix: "Move the schema to draft 4 or later, and set `$schema` to match.",
+    UNSUPPORTED_DRAFT: "JSRS01007", "unsupported-draft", Warning, Removed,
+        "The draft had no rule set of its own, so draft 4's rules applied. Every draft has its own rules.",
+        fix: "Nothing: the draft's own rules apply.",
         example: Example::Command {
             files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
             failing: "jsonschemars generate rust user.json -o out --jss-default-spec-version draft-02",

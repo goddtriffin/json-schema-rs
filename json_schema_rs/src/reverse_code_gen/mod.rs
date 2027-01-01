@@ -6417,7 +6417,7 @@ fn for_each_ref(
 /// data, so it is not visited.
 ///
 /// Returns whether a typed schema it visited holds draft 3's own forms
-/// ([`JsonSchema::draft3_forms`]), so a caller that needs to know walks the schema once.
+/// ([`JsonSchema::forms_of`]), so a caller that needs to know walks the schema once.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
@@ -6438,7 +6438,7 @@ fn for_each_ref_of(
                 if skip_resources && resource_uri::is_resource(current) {
                     continue;
                 }
-                holds_draft3_forms |= current.draft3_forms;
+                holds_draft3_forms |= current.forms_of.is_some();
                 if let Some(reference) = current.ref_.as_mut() {
                     visit(reference);
                 }

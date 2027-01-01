@@ -493,13 +493,17 @@ impl DialectSettings {
         if let Some(integer_semantics) = self.integer_semantics {
             dialect.integer_semantics = integer_semantics;
         }
-        if let Some(exclusive_bounds) = self.exclusive_bounds {
+        // Drafts 0 to 2 have neither keyword the setting is about.
+        if let Some(exclusive_bounds) = self.exclusive_bounds
+            && !dialect.before_draft3()
+        {
             dialect.exclusive_bounds = exclusive_bounds;
         }
         if let Some(ref_siblings) = self.ref_siblings {
             dialect.ref_siblings = ref_siblings;
         }
-        dialect.lenient_draft3_keywords = self.lenient_draft3_keywords && dialect.draft3_forms();
+        dialect.lenient_draft3_keywords =
+            self.lenient_draft3_keywords && dialect.draft3_forms() && !dialect.before_draft3();
         dialect
     }
 }
@@ -607,12 +611,6 @@ pub(crate) fn resolve_dialect_for_uri(
             },
         },
     };
-    if matches!(
-        spec_version,
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02
-    ) {
-        warnings.push(DialectWarning::UnsupportedDraft { spec_version });
-    }
     let dialect: Dialect = settings
         .dialect_settings()
         .apply_overrides(Dialect::for_spec_version(spec_version));
@@ -946,13 +944,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dialect_pre_draft3_warns_and_uses_draft4_rules() {
-        let schema: JsonSchema = schema_with_uri("http://json-schema.org/draft-02/hyper-schema#");
+    fn resolve_dialect_draft2_has_rules_of_its_own() {
+        let schema: JsonSchema = schema_with_uri("http://json-schema.org/draft-02/schema#");
         let expected: ResolvedDialect = ResolvedDialect {
             dialect: Dialect::for_spec_version(SpecVersion::Draft02),
-            warnings: vec![DialectWarning::UnsupportedDraft {
-                spec_version: SpecVersion::Draft02,
-            }],
+            warnings: vec![],
         };
         let actual: ResolvedDialect =
             resolve_dialect(&schema, &JsonSchemaSettings::default()).expect("resolve");

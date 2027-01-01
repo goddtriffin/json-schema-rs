@@ -50,8 +50,7 @@ use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, Vocabu
 use super::draft3::{has_draft3_object, rewritten_places, subschemas_under, write_type_branches};
 use super::error::{JsonSchemaParseError, JsonSchemaParseResult};
 use super::json_schema::{
-    JsonSchema, Schema, SchemaRef, boolean_draft3_document, opens_embedded_resource,
-    read_unparsed_model,
+    JsonSchema, Schema, SchemaRef, boolean_document, opens_embedded_resource, read_unparsed_model,
 };
 use super::keyword_value::checked_shape;
 use super::openapi::OpenApiSource;
@@ -59,7 +58,8 @@ use super::settings::{DialectSettings, JsonSchemaSettings};
 use super::spec_version::SpecVersion;
 use crate::error_list::ErrorList;
 use crate::json_pointer::{
-    JsonPointer, decode_token, fragment_to_pointer, push_percent_encoded, push_uri_fragment,
+    JsonPointer, decode_token, delimited_segments, fragment_to_pointer, push_delimited_fragment,
+    push_percent_encoded, push_uri_fragment,
 };
 use crate::shown::escaped;
 use fluent_uri::{Iri, IriRef};
@@ -1850,7 +1850,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let dialect: Dialect = self.registry.resources[before.resources].dialect;
         let Some(schema) = document.root.schema_ref().as_object() else {
             self.errors
-                .push(unread_error(&uri, &boolean_draft3_document()));
+                .push(unread_error(&uri, &boolean_document(dialect.spec_version)));
             return;
         };
         match read_unparsed_model(schema, Some(dialect)) {
@@ -2687,7 +2687,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// resolve, when it is in a non-standard form some other tools resolve: `/` unescaped inside a
     /// key (`#/$defs/a/b` for the key `a/b`), a fragment without its leading `/`
     /// (`#definitions/a`), `#/` for the document root (`a.json#/`), a `/` before the `#`
-    /// (`a.json/#/x`), an empty token in a pointer (`#/definitions//a`).
+    /// (`a.json/#/x`), an empty token in a pointer (`#/definitions//a`). In a document of drafts 0
+    /// to 2, whose fragments are property names joined by `.` or `/`, it is that spelling of a
+    /// fragment written for another draft (`#/definitions/a`).
     ///
     /// `None` when it is in none of them, or when the document it would name is loaded and has no
     /// schema there. A document that is not loaded cannot be checked, so there the spelling alone
@@ -2705,6 +2707,30 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 (None, Some(file)) => (file, loaded(file)),
                 (target, _) => (before, target),
             };
+        let target_dialect: Dialect = self.registry.resources[target.unwrap_or(scope).0].dialect;
+        if let Some(delimiter) = target_dialect.fragment_delimiter() {
+            let written: char = if fragment.contains('/') { '/' } else { '.' };
+            let names: Vec<String> = delimited_segments(fragment.trim_start_matches('/'), written)?
+                .iter()
+                .map(|name| {
+                    if written == '/' {
+                        decode_token(name).ok()
+                    } else {
+                        Some(name.clone())
+                    }
+                })
+                .collect::<Option<Vec<String>>>()?;
+            let keys: Vec<String> = match target {
+                Some(target) => self.spelled_keys(target, &names)?,
+                None => names,
+            };
+            if keys.iter().any(String::is_empty) {
+                return None;
+            }
+            let mut spelling: String = format!("{document}#");
+            push_delimited_fragment(keys.iter().map(String::as_str), delimiter, &mut spelling);
+            return (spelling != ref_str).then_some(spelling);
+        }
         let pointer: Cow<'_, str> = fragment_to_pointer(fragment)?;
         if !pointer.contains('/') {
             // The whole document or an anchor: only the `/` before the `#` can be wrong.
@@ -2851,6 +2877,15 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let document: usize = resource_data.document;
         let pointer: Vec<String> = if fragment.is_empty() {
             resource_data.pointer.clone()
+        } else if let Some(delimiter) = resource_data.dialect.fragment_delimiter() {
+            // From the `$ref` as written: normalizing the URI decodes the `.` of a name.
+            let names: Vec<String> = ref_str
+                .split_once('#')
+                .and_then(|(_, fragment)| delimited_segments(fragment, delimiter))
+                .unwrap_or_default();
+            let mut pointer: Vec<String> = resource_data.pointer.clone();
+            pointer.extend(names);
+            pointer
         } else if fragment.starts_with('/') {
             let parsed: JsonPointer = JsonPointer::try_from(fragment.as_str())
                 .map_err(|e| unresolvable(e.to_string()))?;
@@ -2876,6 +2911,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// Whether the fragment of `target_uri` is a plain name that `resource` declares no anchor for
     /// so far.
     fn misses_anchor(&self, resource: Scope, target_uri: &Uri) -> bool {
+        // Drafts 0 to 2 have no anchors.
+        if self.registry.resources[resource.0].dialect.before_draft3() {
+            return false;
+        }
         target_uri
             .fragment()
             .filter(|fragment| !fragment.as_str().is_empty())
@@ -3482,7 +3521,7 @@ fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
         examples,
         // Checked as they are walked.
         extensions: _,
-        draft3_forms: _,
+        forms_of: _,
         draft3_numeric_bounds: _,
         dialect_settings: _,
         openapi: _,
@@ -3725,8 +3764,8 @@ fn typed_step<'r>(
         "definitions" => in_map(s.definitions.as_ref()),
         // Strict draft 3 has its own forms in those fields, and the draft 4 keywords, which it
         // does not know, in `extensions`.
-        "extends" if s.draft3_forms && s.all_of.is_some() => in_list(s.all_of.as_ref()),
-        "type" if s.draft3_forms && s.any_of.is_some() => in_list(s.any_of.as_ref()),
+        "extends" if s.forms_of.is_some() && s.all_of.is_some() => in_list(s.all_of.as_ref()),
+        "type" if s.forms_of.is_some() && s.any_of.is_some() => in_list(s.any_of.as_ref()),
         "allOf" if !dialect.strict_draft3() => in_list(s.all_of.as_ref()),
         "anyOf" if !dialect.strict_draft3() => in_list(s.any_of.as_ref()),
         "oneOf" if !dialect.strict_draft3() => in_list(s.one_of.as_ref()),
@@ -4075,7 +4114,8 @@ impl<'a> Registry<'a> {
     /// The canonical URI of the schema at `pointer` (JSON Pointer segments from its document's
     /// root) in the resource `scope` (after [`Registry::enter`] on that schema): the resource's
     /// URI with the pointer from the resource's root as its fragment
-    /// (`https://example.com/polygon#/$defs/point`), a strict URI (non-ASCII characters
+    /// (`https://example.com/polygon#/$defs/point`; in drafts 0 to 2 the names a `$ref` joins,
+    /// `#properties.point`), a strict URI (non-ASCII characters
     /// percent-encoded in the base and the fragment). `None` when the resource's URI is the
     /// placeholder [`DEFAULT_BASE_URI`] (the schema declares no absolute URI) or the schema does
     /// not sit under the resource's root.
@@ -4116,7 +4156,11 @@ impl<'a> Registry<'a> {
         let mut uri: String = String::with_capacity(base.len() + 1 + rest.len() * 8);
         uri.push_str(base);
         uri.push('#');
-        push_uri_fragment(rest.iter().map(String::as_str), &mut uri);
+        let segments = rest.iter().map(String::as_str);
+        match resource.dialect.fragment_delimiter() {
+            Some(delimiter) => push_delimited_fragment(segments, delimiter, &mut uri),
+            None => push_uri_fragment(segments, &mut uri),
+        }
         Some(uri)
     }
 

@@ -31,11 +31,11 @@ pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResu
 pub(crate) use json_schema::embedded_spec_version;
 #[cfg(feature = "codegen")]
 pub(crate) use json_schema::read_unparsed_model;
-pub(crate) use json_schema::{BOOLEAN_BOUNDS, opens_embedded_resource};
 pub use json_schema::{
     JsonSchema, Schema, SchemaRef, schema_value_from_slice, schema_value_from_str, skip_bom,
     skip_bom_bytes,
 };
+pub(crate) use json_schema::{boolean_bounds, opens_embedded_resource};
 #[cfg(feature = "codegen")]
 pub(crate) use keyword_value::evaluated;
 pub(crate) use keyword_value::{ValueShape, checked_shape, takes_boolean_schemas, vocabulary_read};

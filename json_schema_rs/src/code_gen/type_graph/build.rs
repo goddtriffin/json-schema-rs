@@ -466,9 +466,11 @@ impl RawSubschemas {
                             .map(|(a, _)| Schema::Object(Box::new(a.clone())))
                             .collect(),
                     ),
-                    // In draft 3's own form where the holder is read in draft 3: it has no
-                    // `anyOf`.
-                    draft3_forms: registry.dialect(scope).strict_draft3(),
+                    // In the draft's own form where the holder is read in a draft before 4,
+                    // which has no `anyOf`.
+                    forms_of: Some(registry.dialect(scope))
+                        .filter(|dialect| dialect.strict_draft3())
+                        .map(|dialect| dialect.spec_version),
                     ..Default::default()
                 };
                 unnamed.push((std::ptr::from_ref(s) as usize, any_of));

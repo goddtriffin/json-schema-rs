@@ -1,6 +1,6 @@
 //! Integration test: the `jsonschemars` binary.
 
-use json_schema_rs::diagnostics::{Area, Example, ExampleFile};
+use json_schema_rs::diagnostics::{Area, Diagnostic, Example, ExampleFile, Lifecycle};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -98,7 +98,10 @@ fn cli_registry_examples_report_their_diagnostic_and_their_fix_does_not() {
     let mut expected: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
     let mut actual: Vec<(&str, Vec<String>, Outcome)> = Vec::new();
     let mut rust_examples: usize = 0;
-    for diagnostic in json_schema_rs::diagnostics::ALL {
+    let reported = json_schema_rs::diagnostics::ALL
+        .iter()
+        .filter(|diagnostic: &&&Diagnostic| diagnostic.lifecycle != Lifecycle::Removed);
+    for diagnostic in reported {
         let (failing, fixed): (Outcome, Outcome) = match diagnostic.example() {
             Some(Example::Command {
                 files,
@@ -5276,19 +5279,21 @@ fn cli_generate_metaschema_check_rejects_a_nonconforming_schema() {
 }
 
 #[test]
-fn cli_validate_pre_draft4_schema_warns() {
+fn cli_validate_reads_a_draft2_schema_by_its_own_rules() {
     let (path, actual): (String, (i32, String)) = run_cli_validate(
-        r#"{"$schema":"http://json-schema.org/draft-02/hyper-schema#","type":"string"}"#,
-        r#""ok""#,
+        r#"{"$schema":"http://json-schema.org/draft-02/hyper-schema#","minimum":1,"minimumCanEqual":false}"#,
+        "1",
         &[],
     );
     let expected: (i32, String) = (
-        0,
-        format!(
-            "warning[JSRS01007] unsupported-draft: {path}: Draft02 has no rule set of its own; using JSON Schema Draft 4 rules\nFor more information about JSRS01007, see https://jsonschemars.com/diagnostics/jsrs01007-unsupported-draft\n"
-        ),
+        1,
+        "error[JSRS04012] exclusive-minimum: root: value 1 is not above exclusiveMinimum 1\n\
+error[JSRS08008] payloads-invalid: validation failed with 1 error(s)\n\
+For more information about JSRS04012, see https://jsonschemars.com/diagnostics/jsrs04012-exclusive-minimum\n\
+For more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
+            .to_string(),
     );
-    assert_eq!(expected, actual);
+    assert_eq!(expected, actual, "{path}");
 }
 
 #[test]

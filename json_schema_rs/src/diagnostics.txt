@@ -9,7 +9,7 @@ JSRS01003 invalid-keyword-value active
 JSRS01004 read-failed active
 JSRS01005 unknown-schema-uri active
 JSRS01006 unknown-schema-uri-fallback active
-JSRS01007 unsupported-draft active
+JSRS01007 unsupported-draft removed
 JSRS01008 metaschema-violation active
 JSRS01009 schema-nesting-limit active
 JSRS01010 invalid-json-pointer active

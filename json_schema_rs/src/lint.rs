@@ -788,9 +788,9 @@ fn root_dialect(schema_uri: Option<&str>, settings: &JsonSchemaSettings) -> (Dia
     (dialect, known && judges_keywords(dialect))
 }
 
-/// Whether the keyword rules judge a schema read in `dialect`: drafts 3 to 2020-12. The others are
-/// read with a keyword table no draft describes: drafts 0 to 2 with draft 4's, and draft 3 with
-/// [`JsonSchemaSettings::lenient_draft3_keywords`] with its own and draft 4's.
+/// Whether the keyword rules judge a schema read in `dialect`: drafts 3 to 2020-12, but not draft 3
+/// with [`JsonSchemaSettings::lenient_draft3_keywords`], whose keyword table no draft describes. The
+/// rules do not know the keywords of drafts 0 to 2.
 fn judges_keywords(dialect: Dialect) -> bool {
     match dialect.spec_version {
         SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 => false,

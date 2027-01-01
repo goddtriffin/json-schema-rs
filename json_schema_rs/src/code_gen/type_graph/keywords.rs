@@ -224,7 +224,7 @@ impl<'r> Keywords<'r> {
     /// Whether `allOf`, `anyOf` and `multipleOf` count. Strict draft 3 has `extends`, `type` and
     /// `divisibleBy` in their place, which the model holds in the same fields and marks.
     fn draft_forms(&self) -> bool {
-        self.schema.draft3_forms || !self.dialect.strict_draft3()
+        self.schema.forms_of.is_some() || !self.dialect.strict_draft3()
     }
 
     /// Whether the dialect evaluates `keyword`, one the model keeps raw: it defines the keyword,

@@ -2,6 +2,7 @@
 //! do not resolve references (see [`Registry::dereference`]).
 
 use super::{Registry, Resolved, Scope};
+use crate::json_pointer::{push_delimited_fragment, push_uri_fragment};
 use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
 use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
@@ -334,12 +335,14 @@ impl Registry<'_> {
                     (target_document, resolved.pointer.to_vec(), target_scopes);
                 object.remove(keyword);
                 // Beside a `$ref` too, draft 3's says the property must be there: it is read by
-                // the schema that holds this one as a property.
-                let required: bool =
-                    dialect.strict_draft3() && object.get("required") == Some(&Value::Bool(true));
+                // the schema that holds this one as a property. Drafts 0 to 2 have no such keyword:
+                // there the target's own `optional` counts, and it comes with the target.
+                let required: bool = !dialect.before_draft3()
+                    && dialect.strict_draft3()
+                    && object.get("required") == Some(&Value::Bool(true));
                 if let Some(ancestor) = ancestors.get(&target_identity) {
                     // Recursive: point at the ancestor where it is in the output.
-                    let pointer: String = fragment(ancestor);
+                    let pointer: String = fragment(ancestor, dialect);
                     if dialect.ref_siblings == RefSiblings::Ignored {
                         object.clear();
                     }
@@ -464,6 +467,7 @@ impl Registry<'_> {
         settings.lenient_draft3_keywords = dialect.lenient_draft3_keywords;
         draft3::normalize(target, dialect, &settings);
         if dialect.strict_draft3()
+            && !dialect.before_draft3()
             && let Value::Object(object) = target
         {
             object.remove("required");
@@ -672,9 +676,13 @@ fn pointer_string(path: &[String]) -> String {
 }
 
 /// `path` as a URI fragment reference (`#/properties/a`).
-fn fragment(path: &[String]) -> String {
+fn fragment(path: &[String], dialect: Dialect) -> String {
     let mut out: String = String::from("#");
-    crate::json_pointer::push_uri_fragment(path.iter().map(String::as_str), &mut out);
+    if let Some(delimiter) = dialect.fragment_delimiter() {
+        push_delimited_fragment(path.iter().map(String::as_str), delimiter, &mut out);
+        return out;
+    }
+    push_uri_fragment(path.iter().map(String::as_str), &mut out);
     out
 }
 

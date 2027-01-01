@@ -235,7 +235,7 @@ impl<'k> Kept<'k> {
                 key == "$ref"
                     || (ANCHORS.contains(&key) && dialect.keyword(key).is_some())
                     // The schema that holds the property reads it, whatever is beside it.
-                    || (key == "required" && *value == Value::Bool(true) && dialect.draft3_forms())
+                    || (key == "required" && *value == Value::Bool(true) && dialect.draft3_forms() && !dialect.before_draft3())
             }
             _ => self.reads(key, keep_defaults),
         }
@@ -305,8 +305,8 @@ pub(crate) fn prune(
     keep_distinct(document, kept);
 }
 
-/// Makes the schemas of the `type` and `disallow` arrays at the positions read in draft 3 distinct
-/// again: without their annotations two may be equal, which draft 3 refuses.
+/// Makes the schemas of the `type` and `disallow` arrays at the positions read in draft 2 or 3 distinct
+/// again: without their annotations two may be equal, which those drafts refuse.
 fn keep_distinct(document: &mut Value, kept: &Kept<'_>) {
     // Each list after the ones it is inside.
     let mut lists: Vec<JsonPointer> = Vec::new();
@@ -315,7 +315,10 @@ fn keep_distinct(document: &mut Value, kept: &Kept<'_>) {
         if !node.draft3 {
             continue;
         }
-        if node.reading.is_some_and(|r| r.dialect.draft3_forms()) {
+        if node
+            .reading
+            .is_some_and(|r| r.dialect.draft3_forms() && !r.dialect.before_draft2())
+        {
             lists.extend(["type", "disallow"].map(|key| at.push(key)));
         }
         let children = node.children.iter();

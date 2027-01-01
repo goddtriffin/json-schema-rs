@@ -18,7 +18,7 @@
 //! - Two values never share an address in a way that matters: an instance is borrowed throughout,
 //!   and values of a type without a size, which may share one, have nothing to differ by.
 
-use super::compiled::{CompiledSchema, IntHasher, Keyword, MOST_LEAF_LEVELS, Node, NodeId};
+use super::compiled::{Asked, CompiledSchema, IntHasher, Keyword, MOST_LEAF_LEVELS, Node, NodeId};
 use super::eval::DEPTH_LIMIT;
 use crate::json_schema::Scope;
 use std::collections::HashMap;
@@ -309,6 +309,14 @@ fn push_edges(
                     push(target.index(), group, false);
                 }
             }
+            Keyword::Requires(requires) => {
+                for entry in requires {
+                    if let Asked::Schema(target) = &entry.asks {
+                        group += 1;
+                        push(target.index(), group, false);
+                    }
+                }
+            }
             Keyword::AllOf(nodes) => {
                 for target in nodes {
                     group += 1;
@@ -343,6 +351,7 @@ fn push_edges(
             | Keyword::ExclusiveMinimum(_)
             | Keyword::ExclusiveMaximum(_)
             | Keyword::MultipleOf(_)
+            | Keyword::Renamed(_)
             | Keyword::MinLength(_)
             | Keyword::MaxLength(_)
             | Keyword::Pattern(_)

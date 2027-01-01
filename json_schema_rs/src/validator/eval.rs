@@ -20,9 +20,10 @@
 //! evaluated again in the collect mode, only to attach their errors as the failure's causes.
 
 use super::compiled::{
-    CompiledCustomKeyword, CompiledSchema, ConstValue, Contains, CustomKeywordId, DynamicRef,
-    EnumId, EnumList, Keyword, KnownProperties, Kw, Node, NodeAnnotation, NodeAnnotations, NodeId,
-    Pattern, Pick, PrefixItems, RegexId, Required, Union, UserFormat, UserFormatId,
+    Asked, CompiledCustomKeyword, CompiledSchema, ConstValue, Contains, CustomKeywordId,
+    DynamicRef, EnumId, EnumList, Keyword, KnownProperties, Kw, Node, NodeAnnotation,
+    NodeAnnotations, NodeId, Pattern, Pick, PrefixItems, RegexId, Renamed, Required, Requires,
+    RequiringMember, StandsFor, Union, UserFormat, UserFormatId,
 };
 use super::content::{Content, ContentFailure};
 use super::ecma_regex;
@@ -2424,6 +2425,7 @@ impl CompiledSchema {
             Keyword::ExclusiveMinimum(_) => names[0] = Some(KeywordName::Kw(Kw::ExclusiveMinimum)),
             Keyword::ExclusiveMaximum(_) => names[0] = Some(KeywordName::Kw(Kw::ExclusiveMaximum)),
             Keyword::MultipleOf(_) => names[0] = Some(KeywordName::Kw(Kw::MultipleOf)),
+            Keyword::Renamed(renamed) => names[0] = Some(KeywordName::Kw(renamed.name)),
             Keyword::MinLength(_) => names[0] = Some(KeywordName::Kw(Kw::MinLength)),
             Keyword::MaxLength(_) => names[0] = Some(KeywordName::Kw(Kw::MaxLength)),
             Keyword::Pattern(_) => names[0] = Some(KeywordName::Kw(Kw::Pattern)),
@@ -2486,7 +2488,8 @@ impl CompiledSchema {
             | Keyword::Maximum(_)
             | Keyword::ExclusiveMinimum(_)
             | Keyword::ExclusiveMaximum(_)
-            | Keyword::MultipleOf(_) => match instance.view() {
+            | Keyword::MultipleOf(_)
+            | Keyword::Renamed(_) => match instance.view() {
                 InstanceRef::Number(n) => self.numeric::<M, _>(keyword, &n, at, cx),
                 _ => true,
             },
@@ -2584,6 +2587,12 @@ impl CompiledSchema {
                     cx,
                     evaluated,
                 ),
+                _ => true,
+            },
+            Keyword::Requires(requires) => match instance.view() {
+                InstanceRef::Object(object) => {
+                    self.requires::<M, _>(requires, object, at, cx, evaluated)
+                }
                 _ => true,
             },
             Keyword::UnevaluatedProperties(node) => match instance.view() {
@@ -3011,6 +3020,62 @@ impl CompiledSchema {
                         Kw::MultipleOf,
                         ValidationErrorKind::NotMultipleOf {
                             multiple_of: multiple_of.clone(),
+                            actual: n.clone(),
+                        }
+                    )
+            }
+            Keyword::Renamed(renamed) => self.renamed::<M, I>(renamed, n, at, cx),
+            _ => true,
+        }
+    }
+
+    /// A bound of drafts 0 to 2, named in an error by the keyword the schema writes.
+    fn renamed<M: Mode, I: Instance>(
+        &self,
+        renamed: &Renamed,
+        n: &Number,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        match &renamed.check {
+            Keyword::ExclusiveMinimum(limit) => {
+                number::cmp_num(n, limit) == Ordering::Greater
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        renamed.name,
+                        ValidationErrorKind::NotAboveExclusiveMinimum {
+                            exclusive_minimum: limit.clone(),
+                            actual: n.clone(),
+                        }
+                    )
+            }
+            Keyword::ExclusiveMaximum(limit) => {
+                number::cmp_num(n, limit) == Ordering::Less
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        renamed.name,
+                        ValidationErrorKind::NotBelowExclusiveMaximum {
+                            exclusive_maximum: limit.clone(),
+                            actual: n.clone(),
+                        }
+                    )
+            }
+            Keyword::MultipleOf(limit) => {
+                number::is_multiple_of(n, limit)
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        renamed.name,
+                        ValidationErrorKind::NotMultipleOf {
+                            multiple_of: limit.clone(),
                             actual: n.clone(),
                         }
                     )
@@ -3950,6 +4015,98 @@ impl CompiledSchema {
                 self.in_place::<M, _>(*node, at.instance, &branch, cx, evaluated.as_deref_mut())
             }
         )
+    }
+
+    /// The `requires` of drafts 0 to 2.
+    fn requires<M: Mode, I: Instance>(
+        &self,
+        requires: &[Requires],
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        mut evaluated: Option<&mut Evaluated>,
+    ) -> bool {
+        each!(M, requires, |entry| {
+            let (member, via): (Option<&str>, Via<'_>) = match &entry.member {
+                RequiringMember::Named(name) => (
+                    object.contains_key(name).then_some(&**name),
+                    Via::Name(Kw::Properties, name),
+                ),
+                RequiringMember::Additional(known) => (
+                    object
+                        .iter()
+                        .map(|(key, _)| key)
+                        .find(|key| self.is_known(known, key) == Ok(false)),
+                    Via::Keyword(Kw::AdditionalProperties),
+                ),
+            };
+            member.is_none_or(|member| {
+                let location: Location<'_> = at.location.in_place(via);
+                // Each step on the way is a level, as it is for the member's own value.
+                if cx.depth + entry.path.len() >= DEPTH_LIMIT {
+                    self.depth_exceeded(&location, cx);
+                    return false;
+                }
+                self.required_by::<M, _>(
+                    (member, &entry.path, &entry.asks),
+                    object,
+                    At {
+                        location: &location,
+                        ..at
+                    },
+                    cx,
+                    evaluated.as_deref_mut(),
+                )
+            })
+        })
+    }
+
+    /// Checks what the `requires` in the schema of `member` asks for, `path` below the
+    /// location. Recursive, since each location borrows the one above it.
+    fn required_by<M: Mode, I: Instance>(
+        &self,
+        (member, path, asks): (&str, &[StandsFor], &Asked),
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        evaluated: Option<&mut Evaluated>,
+    ) -> bool {
+        if let Some((step, rest)) = path.split_first() {
+            let location: Location<'_> = at.location.in_place(match step {
+                StandsFor::Ref => Via::Keyword(Kw::Ref),
+                StandsFor::Base(index) => Via::Index(Kw::AllOf, *index),
+            });
+            return self.required_by::<M, _>(
+                (member, rest, asks),
+                object,
+                At {
+                    location: &location,
+                    ..at
+                },
+                cx,
+                evaluated,
+            );
+        }
+        match asks {
+            Asked::Property(property) => {
+                object.contains_key(property)
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        Kw::Requires,
+                        ValidationErrorKind::MissingDependentProperty {
+                            property: property.to_string(),
+                            required_by: member.to_string(),
+                        }
+                    )
+            }
+            Asked::Schema(node) => {
+                let location: Location<'_> = at.location.in_place(Via::Keyword(Kw::Requires));
+                self.in_place::<M, _>(*node, at.instance, &location, cx, evaluated)
+            }
+        }
     }
 
     fn unevaluated_properties<M: Mode, I: Instance>(
