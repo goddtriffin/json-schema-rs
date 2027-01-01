@@ -243,6 +243,14 @@ fn early_assertion(random: &mut Random, schema: &mut Map<String, Value>) {
             }
             (keyword, bound(random))
         }
+        // Only the lenient setting reads these in draft 3, and the strict one refuses the last two.
+        7 if draft == DRAFT3 => match random.below(12) {
+            0..=3 => ("minProperties", json!(random.below(4))),
+            4..=6 => ("maxProperties", json!(random.below(4))),
+            7..=9 => ("multipleOf", json!(random.pick(&[2.0, 0.5, 1e10]))),
+            10 => ("exclusiveMinimum", bound(random)),
+            _ => ("required", json!([random.pick(&NAMES)])),
+        },
         7 => ("maxDecimal", json!(random.below(3))),
         8 => ("divisibleBy", json!(random.pick(&[2.0, 0.5, 1e10]))),
         9 => ("minLength", json!(random.below(5))),
@@ -299,6 +307,12 @@ fn early_schema(random: &mut Random, depth: usize) -> Value {
                 json!({random.pick(&["^a", "^x-", "e"]): early_schema(random, below)}),
             ),
             16 => ("$ref", reference(random)),
+            // Only the lenient setting reads these in draft 3.
+            17 if draft == DRAFT3 => (
+                random.pick(&["anyOf", "oneOf", "allOf"]),
+                list(random, below),
+            ),
+            18 if draft == DRAFT3 => ("not", early_schema(random, below)),
             _ => {
                 early_assertion(random, &mut schema);
                 continue;
@@ -617,8 +631,18 @@ fn builder() -> CompiledSchemaBuilder {
 }
 
 fn compile(schema: &Value, builder: &CompiledSchemaBuilder) -> Option<CompiledSchema> {
+    compile_as(schema, false, builder)
+}
+
+/// [`compile`], with or without the lenient draft 3 keywords.
+fn compile_as(
+    schema: &Value,
+    lenient: bool,
+    builder: &CompiledSchemaBuilder,
+) -> Option<CompiledSchema> {
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
         .format_mode(FormatMode::Assertion)
+        .lenient_draft3_keywords(lenient)
         .build();
     let schema: Schema = Schema::new_from_serde_value(schema, &settings).ok()?;
     let registry: Registry<'_> = Registry::new(&schema).ok()?;
@@ -637,7 +661,8 @@ struct Answers {
     limited: Vec<ValidationError>,
     iterated: Vec<ValidationError>,
     /// Not for a schema with a `requires` that asks for a schema: an output names a wrong keyword
-    /// location for what is under it, which the trace's own check in the tests refuses.
+    /// location for what is under it (<https://github.com/goddtriffin/json-schema-rs/issues/918>),
+    /// which the trace's own check in the tests refuses.
     outputs: Option<[Output; 3]>,
 }
 
@@ -705,12 +730,15 @@ struct Tally {
     /// Those of each of the [`DRAFTS`].
     schemas: [usize; DRAFTS.len()],
     planned: [usize; DRAFTS.len()],
+    /// The documents of draft 3 read with the lenient keywords, which are not in the counts above.
+    lenient: usize,
+    lenient_planned: usize,
     instances: usize,
     valid: usize,
 }
 
 /// Compares the answers of random schemas of every draft about random instances, with and without
-/// the plan, for the seeds of `seeds`.
+/// the plan, for the seeds of `seeds`. Those of draft 3 are read leniently too.
 fn compare(seeds: std::ops::Range<u64>) -> Tally {
     let mut tally: Tally = Tally::default();
     for seed in seeds {
@@ -723,46 +751,75 @@ fn compare(seeds: std::ops::Range<u64>) -> Tally {
             _ => builder(),
         };
         let builder: CompiledSchemaBuilder = changing(random, builder);
-        let Some(mut with) = compile(&document, &builder) else {
-            continue;
-        };
-        let mut without: CompiledSchema = compile(&document, &builder).expect("compiles again");
-        without.plan = None;
-        // As when `serde_json`'s `preserve_order` keeps maps in insertion order.
-        let sorted: bool = random.below(4) != 0;
-        for schema in [&mut with, &mut without] {
-            schema.sorted_maps &= sorted;
-        }
-        tally.schemas[random.draft] += 1;
-        tally.planned[random.draft] += usize::from(with.plan.is_some());
-        for _ in 0..12 {
-            let instance: Value = value(random, 4);
-            let expected: Answers = answers(&mut without, &instance);
-            let actual: Answers = answers(&mut with, &instance);
-            assert_eq!(expected, actual, "seed {seed}: {document}\non {instance}");
-            tally.instances += 1;
-            tally.valid += usize::from(actual.valid);
-            let [expected, actual]: [(Value, Vec<ValidationError>); 2] =
-                [&without, &with].map(|schema| changed(schema, &instance));
-            assert_eq!(expected, actual, "seed {seed}: {document}\non {instance}");
-            let unsorted: Loose<true> = Loose::shuffled(random, &instance);
-            // The plan leaves these to the evaluator, so this checks only that it does.
-            let repeating: Loose<false> = Loose::shuffled(random, &instance);
-            let expected: [Answers; 2] = [
-                answers(&mut without, &unsorted),
-                answers(&mut without, &repeating),
-            ];
-            let actual: [Answers; 2] = [
-                answers(&mut with, &unsorted),
-                answers(&mut with, &repeating),
-            ];
-            assert_eq!(
-                expected, actual,
-                "seed {seed}: {document}\non {unsorted:?}\nand {repeating:?}"
-            );
+        compare_document(random, seed, (&document, false), &builder, &mut tally);
+        if random.draft == DRAFT3 {
+            compare_document(random, seed, (&document, true), &builder, &mut tally);
         }
     }
     tally
+}
+
+/// [`compare`] for one document, read with or without the lenient draft 3 keywords.
+fn compare_document(
+    random: &mut Random,
+    seed: u64,
+    (document, lenient): (&Value, bool),
+    builder: &CompiledSchemaBuilder,
+    tally: &mut Tally,
+) {
+    let Some(mut with) = compile_as(document, lenient, builder) else {
+        return;
+    };
+    let mut without: CompiledSchema =
+        compile_as(document, lenient, builder).expect("compiles again");
+    without.plan = None;
+    // As when `serde_json`'s `preserve_order` keeps maps in insertion order.
+    let sorted: bool = random.below(4) != 0;
+    for schema in [&mut with, &mut without] {
+        schema.sorted_maps &= sorted;
+    }
+    let (schemas, planned): (&mut usize, &mut usize) = if lenient {
+        (&mut tally.lenient, &mut tally.lenient_planned)
+    } else {
+        (
+            &mut tally.schemas[random.draft],
+            &mut tally.planned[random.draft],
+        )
+    };
+    *schemas += 1;
+    *planned += usize::from(with.plan.is_some());
+    for _ in 0..12 {
+        let instance: Value = value(random, 4);
+        let expected: Answers = answers(&mut without, &instance);
+        let actual: Answers = answers(&mut with, &instance);
+        assert_eq!(
+            expected, actual,
+            "seed {seed}, lenient {lenient}: {document}\non {instance}"
+        );
+        tally.instances += 1;
+        tally.valid += usize::from(actual.valid);
+        let [expected, actual]: [(Value, Vec<ValidationError>); 2] =
+            [&without, &with].map(|schema| changed(schema, &instance));
+        assert_eq!(
+            expected, actual,
+            "seed {seed}, lenient {lenient}: {document}\non {instance}"
+        );
+        let unsorted: Loose<true> = Loose::shuffled(random, &instance);
+        // The plan leaves these to the evaluator, so this checks only that it does.
+        let repeating: Loose<false> = Loose::shuffled(random, &instance);
+        let expected: [Answers; 2] = [
+            answers(&mut without, &unsorted),
+            answers(&mut without, &repeating),
+        ];
+        let actual: [Answers; 2] = [
+            answers(&mut with, &unsorted),
+            answers(&mut with, &repeating),
+        ];
+        assert_eq!(
+            expected, actual,
+            "seed {seed}, lenient {lenient}: {document}\non {unsorted:?}\nand {repeating:?}"
+        );
+    }
 }
 
 #[test]
@@ -771,8 +828,9 @@ fn random_schemas_give_the_evaluators_answers() {
     // Most must reach the plan, and the instances must not all fail.
     let expected: [bool; 3] = [true; 3];
     let actual: [bool; 3] = [
-        tally.schemas.iter().all(|schemas| *schemas > 60),
-        std::iter::zip(tally.planned, tally.schemas).all(|(planned, all)| planned * 2 > all),
+        tally.schemas.iter().all(|schemas| *schemas > 60) && tally.lenient > 60,
+        std::iter::zip(tally.planned, tally.schemas).all(|(planned, all)| planned * 2 > all)
+            && tally.lenient_planned * 2 > tally.lenient,
         tally.valid * 10 > tally.instances,
     ];
     assert_eq!(expected, actual, "{tally:?}");
@@ -921,7 +979,6 @@ struct ChoiceTally {
 /// Compares what the types generated for random schemas record, with and without the plan, and the
 /// errors of the root's type with the plain validator's.
 fn compare_choices(seeds: std::ops::Range<u64>) -> ChoiceTally {
-    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
     let mut tally: ChoiceTally = ChoiceTally::default();
     for seed in seeds {
         let random: &mut Random = &mut Random::new((seed + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
@@ -944,6 +1001,9 @@ fn compare_choices(seeds: std::ops::Range<u64>) -> ChoiceTally {
                 document["properties"]["b"]["optional"] = json!(true);
             }
         }
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .lenient_draft3_keywords(random.draft == DRAFT3 && random.below(2) == 0)
+            .build();
         let Ok(schema) = Schema::new_from_serde_value(&document, &settings) else {
             continue;
         };
