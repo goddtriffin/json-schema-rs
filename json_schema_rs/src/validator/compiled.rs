@@ -14,6 +14,7 @@ use super::format::Format;
 use super::instance::{Instance, InstanceObject, InstanceRef};
 #[cfg(feature = "linear-regex")]
 use super::linear_regex;
+use super::member_summary::{MemberSummaries, MemberSummary};
 use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
 use super::name_index::{NameIndex, PropertyTable};
 use super::recursion;
@@ -2139,7 +2140,7 @@ impl CompiledSchema {
 /// A schema position seen while compiling: a boolean schema, a schema object of the typed model,
 /// or a raw schema object the model keeps in `extensions` (under `not`, `if`, ...).
 #[derive(Debug, Clone, Copy)]
-enum Source<'r> {
+pub(super) enum Source<'r> {
     Bool(bool),
     Typed(&'r JsonSchema),
     Raw(&'r Map<String, Value>),
@@ -2155,7 +2156,7 @@ fn default_of(source: Source<'_>) -> Option<Value> {
 }
 
 impl<'r> Source<'r> {
-    fn from_schema_ref(schema: SchemaRef<'r>) -> Source<'r> {
+    pub(super) fn from_schema_ref(schema: SchemaRef<'r>) -> Source<'r> {
         match schema {
             SchemaRef::Bool(b) => Source::Bool(b),
             SchemaRef::Object(o) => Source::Typed(o),
@@ -2176,7 +2177,7 @@ impl<'r> Source<'r> {
 
     /// The key compiled nodes are shared by: the schema object's address (a boolean schema
     /// gets a fixed key).
-    fn key(self) -> usize {
+    pub(super) fn key(self) -> usize {
         match self {
             Source::Bool(b) => usize::from(b),
             Source::Typed(s) => std::ptr::from_ref(s) as usize,
@@ -2185,7 +2186,7 @@ impl<'r> Source<'r> {
     }
 
     /// A keyword the typed model does not hold (or any keyword of a raw object).
-    fn raw(self, key: &str) -> Option<&'r Value> {
+    pub(super) fn raw(self, key: &str) -> Option<&'r Value> {
         match self {
             Source::Bool(_) => None,
             Source::Typed(s) => s.extensions.get(key),
@@ -2194,7 +2195,7 @@ impl<'r> Source<'r> {
     }
 
     /// Its `$ref`.
-    fn reference(self) -> Option<&'r str> {
+    pub(super) fn reference(self) -> Option<&'r str> {
         match self {
             Source::Bool(_) => None,
             Source::Typed(s) => s.ref_.as_deref(),
@@ -2202,8 +2203,25 @@ impl<'r> Source<'r> {
         }
     }
 
+    /// The resource it is read in, met in the resource `scope`.
+    pub(super) fn enter(self, registry: &Registry<'_>, scope: Scope) -> Scope {
+        match self {
+            Source::Bool(_) => scope,
+            Source::Typed(s) => registry.enter(scope, s),
+            Source::Raw(o) => registry.enter_raw(scope, o),
+        }
+    }
+
+    /// The other schemas it stands for as a property schema read in `dialect`.
+    pub(super) fn others(self, dialect: Dialect) -> draft3::Others {
+        draft3::Others {
+            named: self.reference().is_some(),
+            extended: dialect.before_draft3() && !self.bases().is_empty(),
+        }
+    }
+
     /// The schemas it `extends`, read as one of drafts 0 to 2.
-    fn bases(self) -> Vec<Source<'r>> {
+    pub(super) fn bases(self) -> Vec<Source<'r>> {
         match self {
             Source::Typed(s) if s.forms_of.is_some() => {
                 s.all_of.iter().flatten().map(Source::from_schema).collect()
@@ -2331,6 +2349,8 @@ struct Compiler<'r, 'a> {
     /// Interned `enum` lists by the hash of their values.
     enum_ids: IntMap<u64, Vec<EnumId>>,
     properties: Vec<PropertyTable>,
+    /// What the member schemas of drafts 0 to 2 say of their object, each worked out once.
+    member_summaries: MemberSummaries,
     /// [`DialectFacts`] of each dialect met so far.
     facts: Vec<(Dialect, DialectFacts)>,
     /// See [`maps_are_sorted`].
@@ -2486,16 +2506,6 @@ struct MemberSchema<'r> {
     path: Vec<StandsFor>,
     /// Where the schema the last `$ref` of `path` names is in its document.
     target: &'r [String],
-    /// Whether no schema on the way says whether the member is optional.
-    unstated: bool,
-}
-
-/// What the schema of a member says of the object that has it, in drafts 0 to 2.
-struct MemberForms<'r> {
-    /// The value of its `optional`, when it or a schema it stands for has one.
-    optional: Option<bool>,
-    /// Each `requires`, with the schema that holds it.
-    requires: Vec<(&'r Value, MemberSchema<'r>)>,
 }
 
 /// The draft-3 forms of a schema object that hold schemas, as [`draft3::normalize`] writes them.
@@ -2674,6 +2684,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             enums: Vec::new(),
             enum_ids: IntMap::default(),
             properties: Vec::new(),
+            member_summaries: MemberSummaries::default(),
             facts: Vec::new(),
             sorted_maps: maps_are_sorted(),
             dynamic_names: BTreeSet::new(),
@@ -3598,30 +3609,24 @@ impl<'r, 'a> Compiler<'r, 'a> {
             .map(|(name, source)| (Some(*name), *source))
             .chain(parts.additional_properties.map(|source| (None, source)));
         for (property, source) in members {
-            let scope: Scope = self.enter(source, scope);
+            let scope: Scope = source.enter(self.registry, scope);
             let own: Dialect = self.registry.dialect(scope);
-            let others: draft3::Others = draft3::Others {
-                named: source.reference().is_some(),
-                extended: own.before_draft3() && !source.bases().is_empty(),
-            };
+            let others: draft3::Others = source.others(own);
             let stated: Option<bool> =
                 draft3::is_required_property(own, dialect, others, |keyword| source.raw(keyword));
             let mut required: bool = is_raw && dialect.strict_draft3() && stated == Some(true);
             if own.before_draft3() {
-                let forms: MemberForms<'r> = self.member_forms(source, scope);
-                required |= stated.is_none() && forms.optional != Some(true);
-                parts
-                    .requires
-                    .extend(
-                        forms
-                            .requires
-                            .into_iter()
-                            .map(|(value, holder)| RequiresPart {
-                                property,
-                                value,
-                                holder,
-                            }),
-                    );
+                let summary: MemberSummary = self.member_summaries.of(self.registry, source, scope);
+                required |= stated.is_none() && summary.optional != Some(true);
+                if summary.requires {
+                    for (value, holder) in self.member_requires(source, scope) {
+                        parts.requires.push(RequiresPart {
+                            property,
+                            value,
+                            holder,
+                        });
+                    }
+                }
             }
             if let Some(name) = property
                 && required
@@ -3631,48 +3636,35 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
     }
 
-    /// The resource `source` is read in, met in the resource `scope`.
-    fn enter(&self, source: Source<'r>, scope: Scope) -> Scope {
-        match source {
-            Source::Bool(_) => scope,
-            Source::Typed(s) => self.registry.enter(scope, s),
-            Source::Raw(o) => self.registry.enter_raw(scope, o),
-        }
-    }
-
-    /// Reads what `source`, the schema of a member in the resource `scope`, says of the object:
-    /// itself, or through the schemas that speak for it in drafts 0 to 2. A `$ref` stands for the
-    /// schema it names, and a schema inherits from those it `extends`: each of their `requires`
-    /// holds too, and the nearest `optional` on each way counts, a false one over a true one.
-    /// One that leads to others is read once for its `optional` and once without, so circles end;
-    /// compiling or evaluating the schema reports them, and the `$ref`s that lead nowhere.
-    fn member_forms(&self, source: Source<'r>, scope: Scope) -> MemberForms<'r> {
-        let mut forms: MemberForms<'r> = MemberForms {
-            optional: None,
-            requires: Vec::new(),
-        };
-        let mut seen: IntSet<(usize, Scope, bool)> = IntSet::default();
+    /// Every `requires` that holds for the object whose member has the schema `source`, in the
+    /// resource `scope`: its own and those of the schemas that speak for it (see
+    /// [`MemberSummaries`]), each with the schema that holds it. One that leads to others is read
+    /// once, so circles end; compiling or evaluating the schema reports them, and the `$ref`s
+    /// that lead nowhere.
+    fn member_requires(
+        &self,
+        source: Source<'r>,
+        scope: Scope,
+    ) -> Vec<(&'r Value, MemberSchema<'r>)> {
+        let mut requires: Vec<(&'r Value, MemberSchema<'r>)> = Vec::new();
+        let mut seen: IntSet<(usize, Scope)> = IntSet::default();
         let mut stack: Vec<MemberSchema<'r>> = vec![MemberSchema {
             source,
             scope,
             path: Vec::new(),
             target: &[],
-            unstated: true,
         }];
         while let Some(mut at) = stack.pop() {
-            at.scope = self.enter(at.source, at.scope);
-            let dialect: Dialect = self.registry.dialect(at.scope);
-            if !dialect.before_draft3() {
-                continue;
-            }
-            let reference: Option<&'r str> = at.source.reference();
-            let bases: Vec<Source<'r>> = at.source.bases();
-            if (reference.is_some() || !bases.is_empty())
-                && !seen.insert((at.source.key(), at.scope, at.unstated))
+            at.scope = at.source.enter(self.registry, at.scope);
+            if !seen.insert((at.source.key(), at.scope))
+                || !self
+                    .member_summaries
+                    .of(self.registry, at.source, at.scope)
+                    .requires
             {
                 continue;
             }
-            if let Some(ref_str) = reference {
+            if let Some(ref_str) = at.source.reference() {
                 if let Ok(resolved) = self.registry.resolve(at.scope, ref_str) {
                     at.path.push(StandsFor::Ref);
                     stack.push(MemberSchema {
@@ -3684,13 +3676,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 }
                 continue;
             }
-            if at.unstated
-                && let Some(&Value::Bool(optional)) = at.source.raw("optional")
-            {
-                forms.optional = Some(optional && forms.optional != Some(false));
-                at.unstated = false;
-            }
-            for (index, base) in bases.into_iter().enumerate().rev() {
+            for (index, base) in at.source.bases().into_iter().enumerate().rev() {
                 let mut path: Vec<StandsFor> = at.path.clone();
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -3704,10 +3690,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 });
             }
             if let Some(value) = at.source.raw("requires") {
-                forms.requires.push((value, at));
+                requires.push((value, at));
             }
         }
-        forms
+        requires
     }
 
     /// Compiles `pattern`, written under `keyword` of the schema at `location` (`pattern`, or

@@ -1,11 +1,12 @@
 //! Generating Rust takes time close to linear in the size of a schema whose one keyword lists
 //! many values or subschemas (`enum`, `oneOf`, `allOf`), whose many types all want one name, or
-//! whose definitions form a long `$ref` chain.
+//! whose definitions form a long `$ref` chain, which in drafts 0 to 2 decides of each member
+//! whether the object must have it.
 //!
 //! These tests time themselves, so they are ignored by default: in a debug build, or next to other
 //! tests, noise decides the ratio. `make test_codegen_linear` runs them in release, one at a time.
 
-use json_schema_rs::{CodeGenSettings, Schema, generate_rust};
+use json_schema_rs::{CodeGenSettings, CompiledSchema, Registry, Schema, generate_rust};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
@@ -23,14 +24,26 @@ const ONE_OF_N: usize = 2_000;
 const ALL_OF_N: usize = 8_000;
 const SAME_N: usize = 4_000;
 const REF_CHAIN_N: usize = 500;
+const MEMBERS_N: usize = 250;
 
-/// The fastest of three generations of `document`.
-fn fastest_generation(document: &Value) -> Duration {
+/// Generates Rust from `schema`.
+fn generation(schema: &Schema) {
+    generate_rust(&[schema.clone()][..], &CodeGenSettings::default()).expect("generate");
+}
+
+/// Compiles the validator of `schema`.
+fn compilation(schema: &Schema) {
+    let registry: Registry<'_> = Registry::new(schema).expect("registry");
+    CompiledSchema::new(&registry).expect("compile");
+}
+
+/// The fastest of three runs of `work` on `document`.
+fn fastest(document: &Value, work: fn(&Schema)) -> Duration {
     let schema: Schema = Schema::try_from(document).expect("parse schema");
     (0..3)
         .map(|_| {
             let start: Instant = Instant::now();
-            generate_rust(&[schema.clone()][..], &CodeGenSettings::default()).expect("generate");
+            work(&schema);
             start.elapsed()
         })
         .min()
@@ -39,8 +52,13 @@ fn fastest_generation(document: &Value) -> Duration {
 
 /// How many times longer `build(GROWTH * n)` takes to generate than `build(n)`.
 fn growth(n: usize, build: impl Fn(usize) -> Value) -> f64 {
-    let small: Duration = fastest_generation(&build(n));
-    let large: Duration = fastest_generation(&build(GROWTH * n));
+    growth_of(generation, n, build)
+}
+
+/// How many times longer `work` takes on `build(GROWTH * n)` than on `build(n)`.
+fn growth_of(work: fn(&Schema), n: usize, build: impl Fn(usize) -> Value) -> f64 {
+    let small: Duration = fastest(&build(n), work);
+    let large: Duration = fastest(&build(GROWTH * n), work);
     let ratio: f64 = large.as_secs_f64() / small.as_secs_f64();
     eprintln!("n = {n}: {small:?} -> {large:?}, {ratio:.1}x");
     ratio
@@ -171,4 +189,38 @@ fn ref_chain_generation_time_grows_linearly_with_definitions() {
         expected, actual,
         "{GROWTH}x the definitions took {ratio:.1}x as long"
     );
+}
+
+/// A draft-2 object of `n` members, each a `$ref` to the first of `n` definitions, which are each
+/// a `$ref` to the next, the last optional.
+fn members_of_one_chain(n: usize) -> Value {
+    let to = |i: usize| json!({"$ref": format!("#definitions/D{i}")});
+    let members: Map<String, Value> = (0..n).map(|i| (format!("m{i}"), to(0))).collect();
+    let mut definitions: Map<String, Value> =
+        (0..n).map(|i| (format!("D{i}"), to(i + 1))).collect();
+    definitions.insert(format!("D{n}"), json!({"type": "string", "optional": true}));
+    json!({
+        "$schema": "http://json-schema.org/draft-02/schema#",
+        "type": "object",
+        "properties": members,
+        "definitions": definitions
+    })
+}
+
+#[test]
+#[ignore = "timing"]
+fn compile_time_grows_linearly_with_members_of_one_ref_chain() {
+    let ratio: f64 = growth_of(compilation, MEMBERS_N, members_of_one_chain);
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(expected, actual, "{ratio:.1}x");
+}
+
+#[test]
+#[ignore = "timing"]
+fn generation_time_grows_linearly_with_members_of_one_ref_chain() {
+    let ratio: f64 = growth(MEMBERS_N, members_of_one_chain);
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(expected, actual, "{ratio:.1}x");
 }
