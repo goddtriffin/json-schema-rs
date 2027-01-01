@@ -15698,6 +15698,43 @@ pub struct Root {{
         assert_eq!(expected, actual);
     }
 
+    /// What checks nothing of the value leaves a string property a `String`: `optional`, which
+    /// speaks of the object, and a format the draft lists without a grammar.
+    #[test]
+    fn string_property_with_nothing_to_check_in_drafts_0_to_3_is_a_string() {
+        let cases: [(&str, &str); 7] = [
+            ("draft-00", r#""optional":true"#),
+            ("draft-01", r#""optional":true"#),
+            ("draft-02", r#""optional":true"#),
+            ("draft-00", r#""optional":true,"format":"color""#),
+            ("draft-02", r#""optional":true,"format":"image/png""#),
+            ("draft-03", r#""format":"phone""#),
+            ("draft-03", r#""format":"hostname""#),
+        ];
+        let expected: Vec<Vec<&str>> = vec![vec!["    pub nick: Option<String>,"]; cases.len()];
+        let generated: Vec<String> = cases
+            .iter()
+            .map(|(draft, member)| {
+                generated_under(
+                    &format!("http://json-schema.org/{draft}/schema#"),
+                    &format!(
+                        r#""type":"object","properties":{{"nick":{{"type":"string",{member}}}}}"#
+                    ),
+                    &CodeGenSettings::builder().build(),
+                )
+            })
+            .collect();
+        let actual: Vec<Vec<&str>> = generated
+            .iter()
+            .map(|code: &String| {
+                code.lines()
+                    .filter(|line| line.contains("nick:") || line.contains("struct Nick"))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// From draft 6 `const` is a one-value enum: the root `"const": "a"` is the enum `A`.
     #[test]
     fn const_is_honoured_in_drafts_with_it() {

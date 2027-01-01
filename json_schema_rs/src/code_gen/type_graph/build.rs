@@ -33,6 +33,7 @@ use crate::json_schema::{
 };
 use crate::number;
 use crate::validator::content::{Content, ContentCodecs};
+use crate::validator::format::Format;
 use crate::validator::{CompiledSchema, MemberSummaries};
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
@@ -2266,7 +2267,8 @@ impl<'r> Builder<'_, 'r> {
             keywords.format().is_some_and(|name| {
                 StringFormat::of(name) == format && {
                     let dialect: Dialect = keywords.dialect();
-                    dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
+                    dialect.format_mode == FormatMode::Assertion
+                        && Format::in_dialect(name, dialect).is_some()
                 }
             })
         });
@@ -2296,7 +2298,7 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// Whether validating a string checks a `format` keyword of the conjunction: its dialect
-    /// asserts formats and defines the named one. A typed format is checked too: its type's
+    /// asserts formats and has a check for the named one. A typed format is checked too: its type's
     /// parser accepts strings the format does not (`uuid::Uuid` reads `{...}` and `urn:uuid:`
     /// forms, `chrono` an unpadded `1963-6-19`).
     fn checks_format(&self, flat: &Flat<'r>) -> bool {
@@ -2304,7 +2306,8 @@ impl<'r> Builder<'_, 'r> {
             let keywords: Keywords<'r> = c.keywords(self.registry);
             keywords.format().is_some_and(|name| {
                 let dialect: Dialect = keywords.dialect();
-                dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
+                dialect.format_mode == FormatMode::Assertion
+                    && Format::in_dialect(name, dialect).is_some()
             })
         })
     }
@@ -3939,9 +3942,12 @@ fn asserts_beyond_shape(s: &Keywords<'_>) -> bool {
 }
 
 /// Keywords kept in `extensions` that never decide whether an instance is valid.
-const ANNOTATION_KEYWORDS: [&str; 6] = [
+/// `optional` (drafts 0 to 2) speaks of the object that holds the property, which the object's
+/// own `required` says.
+const ANNOTATION_KEYWORDS: [&str; 7] = [
     "$anchor",
     "id",
+    "optional",
     "$vocabulary",
     "readOnly",
     "writeOnly",
