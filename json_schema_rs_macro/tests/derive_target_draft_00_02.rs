@@ -1,8 +1,6 @@
 //! Integration test: `TargetDialect::Draft00`, `Draft01` and `Draft02` write the schema of a
-//! derived type in those drafts' keywords. The validator reads none of them, so test-only
-//! translators read each document back as draft-03, then draft-04: the draft's metaschema,
-//! translated, checks each document, and the translated document accepts and rejects what the
-//! in-memory model does.
+//! derived type in those drafts' keywords: each document conforms to the draft's metaschema, and
+//! accepts and rejects what the draft 2020-12 document of the same type does.
 
 use json_schema_rs::{
     GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, Schema, SchemaGenerator,
@@ -176,7 +174,7 @@ const DRAFTS: [TargetDialect; 3] = [
     TargetDialect::Draft02,
 ];
 
-/// The number of `dialect`, as the readers take it.
+/// The number of `dialect`, as [`draft_00_02::schema_text`] takes it.
 fn number(dialect: TargetDialect) -> u8 {
     match dialect {
         TargetDialect::Draft00 => 0,
@@ -213,24 +211,14 @@ fn generated<T: ToJsonSchema>(dialect: TargetDialect) -> GeneratedSchema {
         .expect("schema")
 }
 
-/// The draft-03 reader, which reads the drafts 00 to 02 reader's output on as draft-04.
-#[path = "../../json_schema_rs/tests/draft_03/mod.rs"]
-#[expect(dead_code, reason = "this test reads no draft-03 metaschema")]
-mod draft_03;
-
-/// The drafts 00 to 02 reader, shared with the target's unit tests.
+/// The official metaschemas, shared with the target's unit tests.
 #[path = "../../json_schema_rs/tests/draft_00_02/mod.rs"]
+#[expect(dead_code, reason = "these tests read only `schema_text`")]
 mod draft_00_02;
 
-/// `document`, written in `dialect`, read as draft-04.
-fn read(document: Value, dialect: TargetDialect) -> Value {
-    draft_03::to_draft_04(draft_00_02::to_draft_03(document, number(dialect)))
-}
-
-/// The metaschema of `dialect`, read as draft-04.
+/// The metaschema of `dialect`.
 fn metaschema(dialect: TargetDialect) -> Schema {
-    let document: Value = draft_03::to_draft_04(draft_00_02::metaschema(number(dialect)));
-    Schema::try_from(document.to_string()).expect("parse")
+    Schema::try_from(draft_00_02::schema_text(number(dialect))).expect("parse")
 }
 
 /// Whether `T` written in `dialect` conforms to the metaschema of `dialect`.
@@ -247,20 +235,19 @@ fn conforms_in_each<T: ToJsonSchema>() -> Vec<bool> {
         .collect()
 }
 
-/// Whether the in-memory 2020-12 model of `T` accepts `instance`.
+/// Whether the JSON of `T` written in draft 2020-12 accepts `instance`.
 fn model_accepts<T: ToJsonSchema>(instance: &Value) -> bool {
-    let schema: Schema = Schema::from(generated::<T>(TargetDialect::Draft02).into_schema());
-    json_schema_rs::validate(&schema, instance).is_ok()
+    target_accepts::<T>(TargetDialect::Draft202012, instance)
 }
 
-/// Whether the JSON of `T` written in `dialect`, read as draft-04, accepts `instance`.
+/// Whether the JSON of `T` written in `dialect` accepts `instance`.
 fn target_accepts<T: ToJsonSchema>(dialect: TargetDialect, instance: &Value) -> bool {
-    let document: Value = read(generated::<T>(dialect).to_value(), dialect);
+    let document: Value = generated::<T>(dialect).to_value();
     let schema: Schema = Schema::try_from(document.to_string()).expect("parse");
     json_schema_rs::validate(&schema, instance).is_ok()
 }
 
-/// The model's verdicts on `instances`, once for each draft.
+/// The verdicts of `T` written in draft 2020-12 on `instances`, once for each draft.
 fn model_verdicts<T: ToJsonSchema>(instances: &[Value]) -> Vec<Vec<bool>> {
     let verdicts: Vec<bool> = instances.iter().map(model_accepts::<T>).collect();
     vec![verdicts; DRAFTS.len()]
@@ -308,20 +295,6 @@ fn order_in(dialect: TargetDialect, delimiter: char, integer: (&str, u8)) -> Val
             "backup": {"deprecated": true, "extends": [{"$ref": address}]}
         }
     })
-}
-
-#[test]
-fn the_translator_reads_each_metaschema_back_as_draft_04_keywords() {
-    let expected: Vec<Value> = vec![json!({"anyOf": [{"type": "string"}, {"$ref": "#"}]}); 3];
-    let actual: Vec<Value> = DRAFTS
-        .iter()
-        .map(|dialect: &TargetDialect| {
-            draft_03::to_draft_04(draft_00_02::metaschema(number(*dialect)))["properties"]["type"]
-                ["items"]
-                .clone()
-        })
-        .collect();
-    assert_eq!(expected, actual);
 }
 
 // --- what drafts 00 to 02 write ---
@@ -461,7 +434,7 @@ fn an_untagged_enum_conforms_to_each_metaschema() {
     assert_eq!(expected, actual);
 }
 
-// --- the JSON accepts and rejects what the model does ---
+// --- the JSON accepts and rejects what draft 2020-12 does ---
 
 /// An instance of `Plain` that every bound accepts.
 fn valid_plain() -> Value {
@@ -519,7 +492,7 @@ fn plain_instances() -> Vec<Value> {
 }
 
 #[test]
-fn the_json_accepts_and_rejects_a_struct_as_the_model_does() {
+fn the_json_accepts_and_rejects_a_struct_as_draft_2020_12_does() {
     let instances: Vec<Value> = plain_instances();
     let expected: Vec<Vec<bool>> = model_verdicts::<Plain>(&instances);
     let actual: Vec<Vec<bool>> = target_verdicts::<Plain>(&instances);
@@ -527,7 +500,7 @@ fn the_json_accepts_and_rejects_a_struct_as_the_model_does() {
 }
 
 #[test]
-fn the_model_tells_the_plain_instances_apart() {
+fn draft_2020_12_tells_the_plain_instances_apart() {
     let mut expected: Vec<bool> = vec![false; 25];
     for accepted in [0, 1, 16, 24] {
         expected[accepted] = true;
@@ -540,7 +513,7 @@ fn the_model_tells_the_plain_instances_apart() {
 }
 
 #[test]
-fn the_draft_02_json_accepts_and_rejects_a_set_as_the_model_does() {
+fn the_draft_02_json_accepts_and_rejects_a_set_as_draft_2020_12_does() {
     let instances: Vec<Value> = vec![
         json!({"tags": ["a", "b"]}),
         json!({"tags": ["a", "a"]}),
@@ -569,7 +542,7 @@ fn flat_instances() -> Vec<Value> {
 }
 
 #[test]
-fn the_json_accepts_and_rejects_a_flattened_enum_as_the_model_does() {
+fn the_json_accepts_and_rejects_a_flattened_enum_as_draft_2020_12_does() {
     let instances: Vec<Value> = flat_instances();
     let expected: Vec<Vec<bool>> = model_verdicts::<Flat>(&instances);
     let actual: Vec<Vec<bool>> = target_verdicts::<Flat>(&instances);
@@ -587,7 +560,7 @@ fn node_instances() -> Vec<Value> {
 }
 
 #[test]
-fn the_json_accepts_and_rejects_a_recursive_type_as_the_model_does() {
+fn the_json_accepts_and_rejects_a_recursive_type_as_draft_2020_12_does() {
     let instances: Vec<Value> = node_instances();
     let expected: Vec<Vec<bool>> = model_verdicts::<Node>(&instances);
     let actual: Vec<Vec<bool>> = target_verdicts::<Node>(&instances);
@@ -607,7 +580,7 @@ fn tagged_instances() -> Vec<Value> {
 }
 
 #[test]
-fn the_json_accepts_and_rejects_tagged_enums_as_the_model_does() {
+fn the_json_accepts_and_rejects_tagged_enums_as_draft_2020_12_does() {
     let instances: Vec<Value> = tagged_instances();
     let expected: Vec<Vec<bool>> = model_verdicts::<Tagged>(&instances);
     let actual: Vec<Vec<bool>> = target_verdicts::<Tagged>(&instances);
@@ -615,7 +588,7 @@ fn the_json_accepts_and_rejects_tagged_enums_as_the_model_does() {
 }
 
 #[test]
-fn the_json_accepts_and_rejects_an_untagged_enum_as_the_model_does() {
+fn the_json_accepts_and_rejects_an_untagged_enum_as_draft_2020_12_does() {
     let instances: Vec<Value> = vec![json!(1), json!(300), json!(70000), json!(1.5), json!(-1)];
     let expected: Vec<Vec<bool>> = model_verdicts::<Loose>(&instances);
     let actual: Vec<Vec<bool>> = target_verdicts::<Loose>(&instances);

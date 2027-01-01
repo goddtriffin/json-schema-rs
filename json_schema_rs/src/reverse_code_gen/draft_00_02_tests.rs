@@ -2,8 +2,7 @@
 //! official metaschema of its draft, and where the rewrite changes keywords, the written
 //! document read back accepts and rejects what the draft-04 document does.
 
-use super::draft_00_02_reader::{metaschema, to_draft_03};
-use super::draft_03_reader::to_draft_04;
+use super::draft_00_02_metaschemas::schema_text;
 use super::*;
 use crate::json_schema::Schema;
 use std::sync::OnceLock;
@@ -18,7 +17,7 @@ const DRAFTS: [TargetDialect; 3] = [
     TargetDialect::Draft02,
 ];
 
-/// The number of `dialect`, as the readers take it.
+/// The number of `dialect`, as [`schema_text`] takes it.
 fn number(dialect: TargetDialect) -> u8 {
     match dialect {
         TargetDialect::Draft00 => 0,
@@ -53,9 +52,8 @@ fn rewritten_in_each(body: &Value) -> Vec<Outcome> {
 fn conforms(dialect: TargetDialect, document: &Value) -> bool {
     static METASCHEMAS: [OnceLock<Schema>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let draft: u8 = number(dialect);
-    let metaschema: &Schema = METASCHEMAS[usize::from(draft)].get_or_init(|| {
-        Schema::try_from(to_draft_04(metaschema(draft)).to_string()).expect("metaschema")
-    });
+    let metaschema: &Schema = METASCHEMAS[usize::from(draft)]
+        .get_or_init(|| Schema::try_from(schema_text(draft)).expect("metaschema"));
     crate::validate(metaschema, document).is_ok()
 }
 
@@ -67,9 +65,9 @@ fn unrepresentable(dialect: TargetDialect, keyword: &str, pointer: &str) -> Reve
     }
 }
 
-/// Whether the draft-04 `document` accepts `instance`.
-fn draft_04_accepts(mut document: Value, instance: &Value) -> bool {
-    document["$schema"] = json!("http://json-schema.org/draft-04/schema#");
+/// Whether `document`, read in draft `draft`, accepts `instance`.
+fn accepts(draft: u8, mut document: Value, instance: &Value) -> bool {
+    document["$schema"] = json!(format!("http://json-schema.org/draft-0{draft}/schema#"));
     let schema: Schema = Schema::try_from(document.to_string()).expect("schema");
     crate::validate(&schema, instance).is_ok()
 }
@@ -79,16 +77,15 @@ fn draft_04_accepts(mut document: Value, instance: &Value) -> bool {
 fn verdicts(body: &Value, instances: &[Value]) -> (Vec<bool>, Vec<Vec<bool>>) {
     let model: Vec<bool> = instances
         .iter()
-        .map(|instance: &Value| draft_04_accepts(body.clone(), instance))
+        .map(|instance: &Value| accepts(4, body.clone(), instance))
         .collect();
     let targets: Vec<Vec<bool>> = DRAFTS
         .iter()
         .map(|dialect: &TargetDialect| {
             let (document, _, _): Outcome = rewritten(*dialect, body.clone());
-            let read: Value = to_draft_04(to_draft_03(document, number(*dialect)));
             instances
                 .iter()
-                .map(|instance: &Value| draft_04_accepts(read.clone(), instance))
+                .map(|instance: &Value| accepts(number(*dialect), document.clone(), instance))
                 .collect()
         })
         .collect();
@@ -101,21 +98,7 @@ fn expected_and_actual(body: &Value, instances: &[Value]) -> (Vec<Vec<bool>>, Ve
     (vec![model; 3], targets)
 }
 
-// --- the readers ---
-
-#[test]
-fn the_reader_reads_a_property_without_optional_as_required() {
-    let expected: Value = json!({
-        "$schema": "http://json-schema.org/draft-04/schema#",
-        "properties": {"a": {}, "b": {}},
-        "required": ["a"]
-    });
-    let actual: Value = to_draft_04(to_draft_03(
-        json!({"properties": {"a": {}, "b": {"optional": true}}}),
-        0,
-    ));
-    assert_eq!(expected, actual);
-}
+// --- the metaschemas ---
 
 #[test]
 fn each_metaschema_rejects_a_boolean_property_schema() {
