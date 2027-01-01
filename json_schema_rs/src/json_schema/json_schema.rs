@@ -2102,7 +2102,7 @@ fn finish_checked(
 /// Validates `value` against the metaschema of the draft `resolved` parses it in, and each
 /// embedded resource of another draft against its own draft's (see
 /// [`crate::meta::validate_resources`]). A root whose `$schema` was not recognised (parsed in a
-/// fallback draft), or parsed under a draft with no embedded metaschema (0 to 3), is not
+/// fallback draft), or parsed under a draft with no embedded metaschema (3), is not
 /// checked: its own metaschema is not the one at hand.
 fn check_metaschema(
     value: &Value,
@@ -8388,9 +8388,32 @@ mod metaschema_check_tests {
     fn validate_skips_a_draft_without_an_embedded_metaschema() {
         let expected: Result<(), Vec<String>> = Ok(());
         let actual: Result<(), Vec<String>> = parse(
-            r#"{"$schema":"http://json-schema.org/draft-02/schema#","required":["a","a"]}"#,
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"required":true}}}"#,
             &validating(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_a_schema_of_drafts_0_to_2() {
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Err(vec![
+                "does not conform to its metaschema: /title: expected string, got number"
+                    .to_string(),
+            ]);
+            3
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = ["00", "01", "02"]
+            .iter()
+            .map(|draft| {
+                parse(
+                    &format!(
+                        r#"{{"$schema":"http://json-schema.org/draft-{draft}/schema#","title":1,"properties":{{"a":{{"optional":true,"requires":"b"}}}}}}"#
+                    ),
+                    &validating(),
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

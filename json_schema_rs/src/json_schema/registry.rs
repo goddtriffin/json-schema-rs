@@ -300,6 +300,18 @@ fn spelled_step<'r>(
 /// network: `(URI without fragment, document text)`.
 pub(crate) const METASCHEMAS: &[(&str, &str)] = &[
     (
+        "http://json-schema.org/draft-00/schema",
+        include_str!("../../metaschemas/draft-00/schema.json"),
+    ),
+    (
+        "http://json-schema.org/draft-01/schema",
+        include_str!("../../metaschemas/draft-01/schema.json"),
+    ),
+    (
+        "http://json-schema.org/draft-02/schema",
+        include_str!("../../metaschemas/draft-02/schema.json"),
+    ),
+    (
         "http://json-schema.org/draft-04/schema",
         include_str!("../../metaschemas/draft-04/schema.json"),
     ),

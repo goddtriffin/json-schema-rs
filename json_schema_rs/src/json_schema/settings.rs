@@ -26,12 +26,12 @@ pub enum MetaschemaCheck {
     /// metaschema forbids it (`"required": ["a", "a"]`, `"enum": []`).
     #[default]
     Skip,
-    /// Validate the document against the metaschema of the draft it is parsed in (drafts 4 to
-    /// 2020-12) before building the model, and refuse it with one
+    /// Validate the document against the metaschema of the draft it is parsed in (every
+    /// draft but 3) before building the model, and refuse it with one
     /// [`JsonSchemaParseError::Metaschema`] per failure. An embedded schema resource whose own
     /// `$schema` names another draft is validated against that draft's metaschema instead. A
-    /// document whose `$schema` this library does not recognise, or that is parsed under drafts
-    /// 0 to 3, is not checked, except for the embedded resources of drafts 4 to 2020-12 it holds.
+    /// document whose `$schema` this library does not recognise, or that is parsed under draft
+    /// 3, is not checked, except for the embedded resources of other drafts it holds.
     Validate,
 }
 

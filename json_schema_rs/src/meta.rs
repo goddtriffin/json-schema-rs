@@ -1,6 +1,6 @@
 //! Checking a schema document against its draft's metaschema.
 //!
-//! The metaschema of each draft (4 to 2020-12) is embedded and compiled once, on first use.
+//! The metaschema of each draft but 3 is embedded and compiled once, on first use.
 //! [`JsonSchemaSettings::metaschema_check`](crate::JsonSchemaSettings::metaschema_check) runs the
 //! same check while parsing.
 //!
@@ -29,7 +29,7 @@ use crate::json_schema::{JsonSchemaSettings, Registry, Schema, SpecVersion};
 use crate::validator::{CompiledSchema, ValidationError, ValidationResult};
 
 /// Validates `schema` against the metaschema of the draft its `$schema` names, or of Draft
-/// 2020-12 when `$schema` is absent or names no draft from 4 to 2020-12. An embedded schema
+/// 2020-12 when `$schema` is absent or names none of them, or draft 3. An embedded schema
 /// resource whose own `$schema` names another draft (2020-12 core §8.1.1) is validated against
 /// that draft's metaschema instead. Every failure is listed; its instance location points into
 /// `schema`.
@@ -111,7 +111,7 @@ struct CheckedResource<'a> {
 /// breadth first. Each part holds `{}` in place of the resources of other metaschemas it
 /// embeds, which every metaschema accepts as a subschema, so each resource is checked once, by
 /// its own draft's rules; the resource of the same metaschema stays part of the enclosing one. A
-/// part of drafts 0 to 3, whose metaschemas are not embedded, is left out, but the resources of
+/// part of draft 3, whose metaschema is not embedded, is left out, but the resources of
 /// other drafts in it are not. A document with no `$schema` below its root is one part, not
 /// copied. Iterative.
 fn resources<'a>(
@@ -267,49 +267,45 @@ fn draft_of(schema: &Value) -> SpecVersion {
         .unwrap_or(SpecVersion::Draft202012)
 }
 
-/// Whether the metaschema of `version` is embedded: drafts 4 (and 5, its editorial revision) to
-/// 2020-12.
+/// Whether the metaschema of `version` is embedded: every draft's but draft 3's (draft 5, an
+/// editorial revision, has draft 4's).
 pub(crate) fn has_metaschema(version: SpecVersion) -> bool {
-    !matches!(
-        version,
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 | SpecVersion::Draft03
-    )
+    version != SpecVersion::Draft03
 }
 
-/// The compiled metaschema of `version` (draft 4's for drafts 0 to 5).
+/// The compiled metaschema of `version` (draft 4's for drafts 3 to 5).
 pub(crate) fn metaschema(version: SpecVersion) -> &'static CompiledSchema {
-    static COMPILED: [OnceLock<CompiledSchema>; 5] = [const { OnceLock::new() }; 5];
+    static COMPILED: [OnceLock<CompiledSchema>; 8] = [const { OnceLock::new() }; 8];
     let uri: &'static str = metaschema_uri(version);
     let slot: usize = match version {
-        SpecVersion::Draft00
-        | SpecVersion::Draft01
-        | SpecVersion::Draft02
-        | SpecVersion::Draft03
-        | SpecVersion::Draft04
-        | SpecVersion::Draft05 => 0,
-        SpecVersion::Draft06 => 1,
-        SpecVersion::Draft07 => 2,
-        SpecVersion::Draft201909 => 3,
-        SpecVersion::Draft202012 => 4,
+        SpecVersion::Draft00 => 0,
+        SpecVersion::Draft01 => 1,
+        SpecVersion::Draft02 => 2,
+        SpecVersion::Draft03 | SpecVersion::Draft04 | SpecVersion::Draft05 => 3,
+        SpecVersion::Draft06 => 4,
+        SpecVersion::Draft07 => 5,
+        SpecVersion::Draft201909 => 6,
+        SpecVersion::Draft202012 => 7,
     };
     COMPILED[slot].get_or_init(|| compile(uri))
 }
 
-/// The URI of `version`'s own embedded metaschema; `None` for drafts 0 to 3, which have none.
+/// The URI of `version`'s own embedded metaschema; `None` for draft 3, which has none.
 fn own_metaschema(version: SpecVersion) -> Option<&'static str> {
     has_metaschema(version).then(|| metaschema_uri(version))
 }
 
-/// The URI of the embedded metaschema [`metaschema`] gives for `version` (draft 4's for drafts 0
-/// to 5).
+/// The URI of the embedded metaschema [`metaschema`] gives for `version` (draft 4's for drafts 3
+/// to 5). Drafts 0 to 2 have a `hyper-schema` too, which only adds keywords that are not for
+/// validation, `$ref` among them: `schema` lets them be.
 fn metaschema_uri(version: SpecVersion) -> &'static str {
     match version {
-        SpecVersion::Draft00
-        | SpecVersion::Draft01
-        | SpecVersion::Draft02
-        | SpecVersion::Draft03
-        | SpecVersion::Draft04
-        | SpecVersion::Draft05 => "http://json-schema.org/draft-04/schema",
+        SpecVersion::Draft00 => "http://json-schema.org/draft-00/schema",
+        SpecVersion::Draft01 => "http://json-schema.org/draft-01/schema",
+        SpecVersion::Draft02 => "http://json-schema.org/draft-02/schema",
+        SpecVersion::Draft03 | SpecVersion::Draft04 | SpecVersion::Draft05 => {
+            "http://json-schema.org/draft-04/schema"
+        }
         SpecVersion::Draft06 => "http://json-schema.org/draft-06/schema",
         SpecVersion::Draft07 => "http://json-schema.org/draft-07/schema",
         SpecVersion::Draft201909 => "https://json-schema.org/draft/2019-09/schema",
@@ -540,6 +536,42 @@ mod tests {
         schema["$defs"]["b"]["required"] = json!(["x"]);
         let expected: (bool, bool) = (true, true);
         let actual: (bool, bool) = (validate(&schema).is_ok(), is_valid(&schema));
+        assert_eq!(expected, actual);
+    }
+
+    /// Each breaks a rule of one metaschema of its own: `requires` beside a CanEqual modifier, the
+    /// names `disallow` takes, and the distinct values draft 2 alone asks for. Drafts 0 and 1
+    /// have no `uniqueItems`.
+    #[test]
+    fn validate_checks_drafts_0_to_2_against_their_own_metaschema() {
+        let bodies: [Value; 6] = [
+            json!({"properties": {"a": {"type": "string", "optional": true, "requires": "b"}}}),
+            json!({"items": {"$ref": "#definitions.a"}, "required": "any value"}),
+            json!({"minimumCanEqual": false}),
+            json!({"disallow": [{"type": "string"}]}),
+            json!({"enum": [1, 1]}),
+            json!({"properties": {"a": {"optional": "yes"}}}),
+        ];
+        let expected: Vec<(&str, Vec<bool>)> = vec![
+            ("00", vec![true, true, false, false, true, false]),
+            ("01", vec![true, true, false, false, true, false]),
+            ("02", vec![true, true, false, false, false, false]),
+        ];
+        let actual: Vec<(&str, Vec<bool>)> = ["00", "01", "02"]
+            .into_iter()
+            .map(|draft| {
+                let verdicts: Vec<bool> = bodies
+                    .iter()
+                    .map(|body| {
+                        let mut schema: Value = body.clone();
+                        schema["$schema"] =
+                            json!(format!("http://json-schema.org/draft-{draft}/schema#"));
+                        is_valid(&schema)
+                    })
+                    .collect();
+                (draft, verdicts)
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 }
