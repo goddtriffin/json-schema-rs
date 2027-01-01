@@ -54,7 +54,11 @@ fn forced(dialect: Dialect) -> Settings {
     }
 }
 
-const DRAFT_URIS: [(Dialect, &str); 5] = [
+const DRAFT_URIS: [(Dialect, &str); 9] = [
+    (Dialect::Draft00, "http://json-schema.org/draft-00/schema#"),
+    (Dialect::Draft01, "http://json-schema.org/draft-01/schema#"),
+    (Dialect::Draft02, "http://json-schema.org/draft-02/schema#"),
+    (Dialect::Draft03, "http://json-schema.org/draft-03/schema#"),
     (Dialect::Draft04, "http://json-schema.org/draft-04/schema#"),
     (Dialect::Draft06, "http://json-schema.org/draft-06/schema#"),
     (Dialect::Draft07, "http://json-schema.org/draft-07/schema#"),
@@ -114,8 +118,12 @@ fn every_draft_rejects_an_invalid_instance_at_its_location() {
 }
 
 #[test]
-fn forced_dialect_draft4_rejects_a_float_integer_that_later_drafts_accept() {
+fn forced_dialect_rejects_a_float_integer_up_to_draft_4_and_accepts_it_later() {
     let expected: Vec<(Dialect, bool)> = vec![
+        (Dialect::Draft00, false),
+        (Dialect::Draft01, false),
+        (Dialect::Draft02, false),
+        (Dialect::Draft03, false),
         (Dialect::Draft04, false),
         (Dialect::Draft06, true),
         (Dialect::Draft07, true),
@@ -131,6 +139,71 @@ fn forced_dialect_draft4_rejects_a_float_integer_that_later_drafts_accept() {
                 forced(*dialect),
             ));
             (*dialect, is_valid(&report, 0))
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// The instances `{}`, `{"a": "x"}` and `{"a": "x", "b": 1}` of a schema that says `optional`
+/// and `requires`, which only drafts 0 to 2 define.
+#[test]
+fn forced_drafts_0_to_2_apply_optional_and_requires() {
+    let schema: &str = r#"{"properties": {
+        "a": {"type": "string", "requires": "b"},
+        "b": {"type": "integer", "optional": true}
+    }}"#;
+    let expected: Vec<(Dialect, [bool; 3])> = DRAFT_URIS
+        .iter()
+        .map(|(dialect, _): &(Dialect, &str)| {
+            let old: bool = matches!(
+                dialect,
+                Dialect::Draft00 | Dialect::Draft01 | Dialect::Draft02
+            );
+            (*dialect, [!old, !old, true])
+        })
+        .collect();
+    let actual: Vec<(Dialect, [bool; 3])> = DRAFT_URIS
+        .iter()
+        .map(|(dialect, _): &(Dialect, &str)| {
+            let report: Report = validate(&request(
+                &[("s.json", schema)],
+                &["{}", r#"{"a": "x"}"#, r#"{"a": "x", "b": 1}"#],
+                forced(*dialect),
+            ));
+            (
+                *dialect,
+                [0, 1, 2].map(|index: usize| is_valid(&report, index)),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// The fragment names a definition with the draft's own delimiter; the error is placed on the
+/// definition's line.
+#[test]
+fn error_through_a_delimited_fragment_of_drafts_0_to_2_is_placed_in_the_schema() {
+    let expected: Vec<Vec<Option<u32>>> = vec![vec![Some(3)]; 3];
+    let actual: Vec<Vec<Option<u32>>> = [("00", '.'), ("01", '.'), ("02", '/')]
+        .iter()
+        .map(|(draft, delimiter): &(&str, char)| {
+            let schema: String = format!(
+                "{{\"$schema\": \"http://json-schema.org/draft-{draft}/schema#\",\n\
+                 \"definitions\": {{\"A\": {{\n\
+                 \"type\": \"string\"}}}},\n\
+                 \"properties\": {{\"a\": {{\"$ref\": \"#definitions{delimiter}A\"}}}}}}"
+            );
+            errors(
+                &validate(&request(
+                    &[("s.json", &schema)],
+                    &[r#"{"a": 1}"#],
+                    Settings::default(),
+                )),
+                0,
+            )
+            .into_iter()
+            .map(|error: Error| error.schema_at.map(|at: Position| at.line))
+            .collect()
         })
         .collect();
     assert_eq!(expected, actual);
@@ -625,8 +698,12 @@ fn draft4_id_is_an_id_only_in_draft4() {
 }
 
 #[test]
-fn dollar_id_is_an_id_in_every_draft_but_draft4() {
+fn dollar_id_is_an_id_only_from_draft_6_on() {
     let expected: Vec<ChosenBy> = vec![
+        ChosenBy::Guess,
+        ChosenBy::Guess,
+        ChosenBy::Guess,
+        ChosenBy::Guess,
         ChosenBy::Guess,
         ChosenBy::Unreferenced,
         ChosenBy::Unreferenced,

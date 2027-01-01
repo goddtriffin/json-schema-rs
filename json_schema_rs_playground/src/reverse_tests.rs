@@ -221,6 +221,10 @@ fn every_dialect_generates_and_says_whether_it_validates() {
         ("draft-07", true, true),
         ("draft-06", true, true),
         ("draft-04", true, true),
+        ("draft-03", true, true),
+        ("draft-02", true, true),
+        ("draft-01", true, true),
+        ("draft-00", true, true),
         ("openapi-3.1", true, false),
         ("openapi-3.0", true, false),
     ];
