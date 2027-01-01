@@ -11399,8 +11399,8 @@ fn rcgs_dialect(key: &str) -> String {
     key.to_ascii_lowercase().replace(' ', "-")
 }
 
-/// Each example's committed schema, in every dialect its file holds, is what the binary prints
-/// for the example's Rust file.
+/// Each example's committed schema or errors, in every dialect its file holds, is what the binary
+/// prints for the example's Rust file.
 #[test]
 fn cli_generate_json_schema_prints_each_website_examples_committed_schema() {
     let root: PathBuf = repo_root();
@@ -11415,15 +11415,28 @@ fn cli_generate_json_schema_prints_each_website_examples_committed_schema() {
         let dialects = committed["dialects"]
             .as_object()
             .expect("a dialects object");
-        assert_eq!(7, dialects.len(), "{example}");
+        assert_eq!(11, dialects.len(), "{example}");
         let source: String = format!("json_schema_rs_website/reverse/{example}.rs");
         for (key, generated) in dialects {
             let dialect: String = rcgs_dialect(key);
-            let schema: String =
-                serde_json::to_string_pretty(&generated["schema"]).expect("serializes") + "\n";
-            let expected: (i32, String, String) = (0, schema, String::new());
             let actual: (i32, String, String) =
                 cli_reverse(&root, &[&source, "--rcgs-dialect", &dialect], None);
+            // A dialect that cannot write the example (drafts 0 and 1 have no `uniqueItems`) holds
+            // its errors in place of the schema.
+            let expected: (i32, String, String) = match generated["errors"].as_array() {
+                Some(errors) => {
+                    let reported: bool = errors.iter().all(|error: &serde_json::Value| {
+                        actual.2.contains(error.as_str().expect("an error text"))
+                    });
+                    assert!(reported, "{example} {key}: {}", actual.2);
+                    (1, String::new(), actual.2.clone())
+                }
+                None => (
+                    0,
+                    serde_json::to_string_pretty(&generated["schema"]).expect("serializes") + "\n",
+                    String::new(),
+                ),
+            };
             assert_eq!(expected, actual, "{example} {key}");
         }
     }
