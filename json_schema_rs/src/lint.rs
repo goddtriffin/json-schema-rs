@@ -1089,8 +1089,10 @@ fn keyword_findings(
         }
         let draft: &str = draft_name(node.dialect.spec_version);
         // A keyword only drafts 0 to 3 define is another draft's for drafts 0 to 2, an extension
-        // for the later ones.
-        let old: bool = node.dialect.before_draft3();
+        // for the later ones, but for the two that say which members an object must have: a
+        // schema that still has one accepts objects its author means to refuse.
+        let old: bool =
+            node.dialect.before_draft3() || matches!(key.as_str(), "optional" | "requires");
         if Dialect::is_standard_keyword(key) || (old && Dialect::is_draft3_only_keyword(key)) {
             if ANNOTATIONS.contains(&key.as_str()) || surroundings.is_pointed_into(value) {
                 continue;
@@ -1233,6 +1235,23 @@ fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
         }
     }
     let defines = |name: &str| dialect.keyword(name).is_some();
+    match key {
+        "optional" if dialect.draft3_forms() => {
+            return Some("\"required\": true in the schema of each property that must be there");
+        }
+        "optional" => {
+            return Some(
+                "\"required\" beside \"properties\", which lists the properties that must be there",
+            );
+        }
+        "requires" if defines("dependentRequired") => {
+            return Some(
+                "\"dependentRequired\" (for a name) or \"dependentSchemas\" (for a schema) beside \"properties\"",
+            );
+        }
+        "requires" => return Some("\"dependencies\" beside \"properties\""),
+        _ => {}
+    }
     let instead: &'static str = match key {
         "$defs" => "\"definitions\"",
         "id" => "\"$id\"",
@@ -2529,6 +2548,49 @@ mod tests {
         .map(|path: &str| (path.to_string(), "other-draft-keyword"))
         .collect();
         let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// From draft 3 on, `optional` and `requires` are keywords of drafts 0 to 2, not typos.
+    #[test]
+    fn optional_and_requires_name_what_replaced_them() {
+        let messages = |draft: &str, optional: &str, requires: &str| -> Vec<String> {
+            [("optional", optional), ("requires", requires)]
+                .map(|(key, instead): (&str, &str)| {
+                    format!("\"{key}\" is not a draft {draft} keyword, so it is ignored (drafts 0, 1 and 2 define it); use {instead}")
+                })
+                .to_vec()
+        };
+        let listed: &str =
+            "\"required\" beside \"properties\", which lists the properties that must be there";
+        let dependencies: &str = "\"dependencies\" beside \"properties\"";
+        let dependent: &str = "\"dependentRequired\" (for a name) or \"dependentSchemas\" (for a schema) beside \"properties\"";
+        let expected: Vec<Vec<String>> = vec![
+            messages(
+                "3",
+                "\"required\": true in the schema of each property that must be there",
+                dependencies,
+            ),
+            messages("4", listed, dependencies),
+            messages("6", listed, dependencies),
+            messages("7", listed, dependencies),
+            messages("2019-09", listed, dependent),
+            messages("2020-12", listed, dependent),
+        ];
+        let draft3: &str = "http://json-schema.org/draft-03/schema#";
+        let actual: Vec<Vec<String>> = [draft3, DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020]
+            .iter()
+            .map(|uri: &&str| {
+                let schema = json!({
+                    "$schema": uri,
+                    "properties": {"a": {"type": "string", "optional": true, "requires": "b"}},
+                });
+                found_by_default(&schema)
+                    .into_iter()
+                    .map(|finding: LintFinding| finding.message)
+                    .collect()
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

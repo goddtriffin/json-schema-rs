@@ -267,9 +267,10 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
   either.
 - **Keywords of drafts 0 to 3 only** (`extends`, `optional`, ...) are another draft's keywords in drafts 0 to 2,
-  whose authors mix up those drafts, and extensions from draft 3 on, where `optional` or `requires` is more
-  likely a key of someone's own. Advice names what the draft at hand has: `extends` for `allOf`,
-  `"optional": true` for `required`.
+  whose authors mix up those drafts, and extensions from draft 3 on, except `optional` and `requires`: a schema
+  that still has one of these accepts objects its author means to refuse, and `requires` would otherwise read as
+  a typo of `required`, which means something else. Advice names what the draft at hand has: `extends` for
+  `allOf`, `"optional": true` for `required`, `dependentRequired` or `dependentSchemas` for `requires`.
 - **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as
   parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry and each inline
   schema under `paths` and `webhooks`, at its location in the document, in the draft of its `OpenAPI`
