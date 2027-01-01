@@ -4419,10 +4419,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
         let format: Option<Format> = dialect
             .defines_format(name)
-            .then(|| match name {
-                // The name drafts 0 to 2 have for it.
-                "ip-address" => Some(Format::Ipv4),
-                name => Format::from_name(name),
+            .then(|| {
+                if dialect.draft3_forms() {
+                    Format::from_early_name(name)
+                } else {
+                    Format::from_name(name)
+                }
             })
             .flatten();
         match format {

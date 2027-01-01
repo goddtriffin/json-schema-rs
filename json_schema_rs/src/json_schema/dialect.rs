@@ -227,7 +227,7 @@ impl FromIterator<VocabularyKind> for VocabularySet {
 #[non_exhaustive]
 pub struct Dialect {
     /// The draft whose keyword table applies. Drafts 0 to 3 have draft 4's flags and their own
-    /// keyword forms; draft 5 is draft 4 with editorial changes only.
+    /// keyword forms; draft 5 has draft 4's keywords.
     pub spec_version: SpecVersion,
     /// How `$ref` treats sibling keywords.
     pub ref_siblings: RefSiblings,
@@ -529,7 +529,8 @@ static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 impl Dialect {
     /// The default rules of `spec_version`, as its specification defines them.
     ///
-    /// Drafts 0 to 3 have draft 4's flags and their own keywords; draft 5 is draft 4.
+    /// Drafts 0 to 3 have draft 4's flags and their own keywords; draft 5 is draft 4 but for
+    /// `integer` and one more format.
     #[must_use]
     pub fn for_spec_version(spec_version: SpecVersion) -> Dialect {
         let (ref_siblings, integer_semantics, format_mode, exclusive_bounds) =
@@ -553,6 +554,13 @@ impl Dialect {
                     ExclusiveBounds::Numeric,
                 ),
             };
+        // Draft 5 (core §4.2, §4.3) drops draft 4's "without a fraction": a number is its value, and
+        // trailing zeros are insignificant.
+        let integer_semantics: IntegerSemantics = if spec_version == SpecVersion::Draft05 {
+            IntegerSemantics::Numeric
+        } else {
+            integer_semantics
+        };
         // Draft 7 lets an implementation assert the content keywords (validation 8.2), and its
         // optional suite expects it; 2019-09 and later must not decode by default. Drafts 0 to 2
         // (§5.21) name no encoding an implementation must know; drafts 3 to 6 have no content
@@ -697,16 +705,18 @@ impl Dialect {
             "time",
         ];
         const DRAFT2019: [&str; 2] = ["duration", "uuid"];
-        // Drafts 0 to 2 (draft 0 §5.19) write `ip-address` for `ipv4` and have no host name format.
-        // Their `time` is `hh:mm:ss` without an offset, which no check here knows, so it is one of
-        // the formats that are not checked.
-        const DRAFT0: [&str; 7] = [
+        // Drafts 0 to 3 (draft 0 §5.19, draft 3 §5.23) write `ip-address` for `ipv4`, and their
+        // `time` is `hh:mm:ss` without an offset. Of their other formats (`phone`, `style`...) the
+        // texts give no grammar to check.
+        const DRAFT0: [&str; 9] = [
+            "color",
             "date",
             "date-time",
             "email",
             "ip-address",
             "ipv6",
             "regex",
+            "time",
             "uri",
         ];
         let draft: Draft = Draft::of(self.spec_version);
@@ -714,6 +724,10 @@ impl Dialect {
             return DRAFT0.contains(&name);
         }
         DRAFT4.contains(&name)
+            // Draft 6 renamed it `uri-reference`.
+            || (self.spec_version == SpecVersion::Draft05 && name == "uriref")
+            // Draft 3 has the names above, one for host names, and draft 4's spellings of both.
+            || (draft == Draft::Draft3 && (name == "host-name" || DRAFT0.contains(&name)))
             || (draft >= Draft::Draft6 && DRAFT6.contains(&name))
             || (draft >= Draft::Draft7 && DRAFT7.contains(&name))
             || (draft >= Draft::Draft201909 && DRAFT2019.contains(&name))
@@ -965,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn draft05_uses_draft4_rules() {
+    fn draft05_has_draft4s_keywords() {
         let expected: (Vec<&'static str>, &'static str) =
             (names(Dialect::for_spec_version(SpecVersion::Draft04)), "id");
         let d: Dialect = Dialect::for_spec_version(SpecVersion::Draft05);

@@ -146,7 +146,13 @@ fn type_names_and_unions() {
 fn an_integer_is_written_without_a_fraction() {
     assert_rules(
         &DRAFTS,
-        &[(json!({"type": "integer"}), vec![(json!(1.0), false)])],
+        &[
+            (json!({"type": "integer"}), vec![(json!(1.0), false)]),
+            (
+                json!({"type": ["integer", "string"]}),
+                vec![(json!(1), true), (json!(1.0), false)],
+            ),
+        ],
     );
 }
 
@@ -604,6 +610,8 @@ fn counts_and_patterns() {
                 vec![
                     (json!("a"), true),
                     (json!("ab"), false),
+                    // A length is counted in characters, not in bytes.
+                    (json!("\u{1f600}"), true),
                     (json!([1, 2]), true),
                 ],
             ),
@@ -686,6 +694,9 @@ fn formats() {
     let mut rules: Vec<Rule> = vec![
         checked("date-time", "2010-01-02T03:04:05Z", "yesterday"),
         checked("date", "2010-01-02", "2010-13-02"),
+        // `hh:mm:ss`, not the RFC 3339 time that later drafts mean.
+        checked("time", "08:30:06", "08:30:06Z"),
+        checked("color", "#FF0000", "puce"),
         checked("regex", "a+", "("),
         checked("uri", "http://example.com/", "a b"),
         checked("email", "a@example.com", "a"),
@@ -693,10 +704,7 @@ fn formats() {
         checked("ipv6", "::1", ":::1"),
     ];
     for format in [
-        // `hh:mm:ss`, not the RFC 3339 time that later drafts mean.
-        "time",
         "utc-millisec",
-        "color",
         "style",
         "phone",
         "street-address",
@@ -707,6 +715,7 @@ fn formats() {
         "image/png",
         "http://example.com/format",
         // Formats of later drafts are not in the text.
+        "host-name",
         "ipv4",
         "uuid",
     ] {

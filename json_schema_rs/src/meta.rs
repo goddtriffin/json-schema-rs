@@ -268,7 +268,7 @@ fn draft_of(schema: &Value) -> SpecVersion {
 }
 
 /// Whether the metaschema of `version` is embedded: every draft's but draft 3's (draft 5, an
-/// editorial revision, has draft 4's).
+/// revision without one of its own, has draft 4's).
 pub(crate) fn has_metaschema(version: SpecVersion) -> bool {
     version != SpecVersion::Draft03
 }

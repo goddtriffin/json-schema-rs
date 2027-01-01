@@ -2,8 +2,8 @@
 //!
 //! The suite keeps every draft's cases together in `validation/tests/`; a case's `compatibility`
 //! says which drafts it applies to. Every suite test (including `optional/`, leaving out the
-//! unaccepted `proposals/`) is one reported test case per draft 4, 6, 7, 2019-09 and 2020-12 it
-//! applies to, named `<draft>/<file> :: <group> :: <test>`. Known failures are listed in
+//! unaccepted `proposals/`) is one reported test case per draft 3, 4, 5, 6, 7, 2019-09 and
+//! 2020-12 it applies to (draft 5, which the suite does not name, gets draft 4's: see [`DRAFT_5_LEAVES_OUT`]), named `<draft>/<file> :: <group> :: <test>`. Known failures are listed in
 //! `tests/suite_xfail.json` (draft → file → group → tests); a build with the `arbitrary-precision`
 //! feature, whose numbers are exact beyond 64 bits, reads
 //! `tests/suite_xfail_arbitrary_precision.json` instead. The run fails on:
@@ -48,13 +48,23 @@ use suite_compatibility::compatible;
 
 /// The drafts we run: the name in test names and the manifest, the release number the suite's
 /// `compatibility` uses for it, and its spec version.
-const DRAFTS: [(&str, u32, SpecVersion); 5] = [
+const DRAFTS: [(&str, u32, SpecVersion); 7] = [
+    ("draft3", 3, SpecVersion::Draft03),
     ("draft4", 4, SpecVersion::Draft04),
+    ("draft5", 4, SpecVersion::Draft05),
     ("draft6", 6, SpecVersion::Draft06),
     ("draft7", 7, SpecVersion::Draft07),
     ("draft2019-09", 2019, SpecVersion::Draft201909),
     ("draft2020-12", 2020, SpecVersion::Draft202012),
 ];
+
+/// The one file of draft 4's cases that draft 5 takes the other way: to draft 5 `1.0` is an integer.
+const DRAFT_5_LEAVES_OUT: &str = "optional/zero-terminated-floats.json";
+
+/// Whether `spec_version` runs the cases of `file`.
+fn applies(file: &str, spec_version: SpecVersion) -> bool {
+    spec_version != SpecVersion::Draft05 || file != DRAFT_5_LEAVES_OUT
+}
 
 /// The suite directory of draft proposals in no draft; left out.
 const PROPOSALS_DIR: &str = "proposals";
@@ -357,7 +367,7 @@ fn evaluate_suite(root: &Path) -> Result<Vec<Case>, String> {
         let draft_settings: JsonSchemaSettings = JsonSchemaSettings::builder()
             .default_spec_version(spec_version)
             .build();
-        for (file, groups) in &suite {
+        for (file, groups) in suite.iter().filter(|(file, _)| applies(file, spec_version)) {
             for group in groups {
                 if !compatible(group.compatibility.as_deref(), release)
                     .map_err(|e| format!("{file}: {}: {e}", group.description))?
