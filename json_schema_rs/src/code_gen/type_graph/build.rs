@@ -2742,6 +2742,18 @@ impl<'r> Builder<'_, 'r> {
         if !rest_keys.is_disjoint(&own_keys) {
             return Ok(None);
         }
+        // `R` is one type beside `null`, and not one a struct can read its other keys into (an
+        // array, a string, any value): that one branch joins `S`, which reads only objects.
+        if let Some(only) = self.only_unheld_branch(own)? {
+            let merged: Flat<'r> = Flat {
+                conjuncts: rest.conjuncts.into_iter().chain(only.conjuncts).collect(),
+                never: only.never,
+                ..rest
+            };
+            return self
+                .build_node(&merged, TypeSet::from(JsonType::Object), context)
+                .map(Some);
+        }
         let TypeNode::Object(mut object) =
             self.build_object(flat, &facts, context, annotations.clone())?
         else {
@@ -2766,6 +2778,44 @@ impl<'r> Builder<'_, 'r> {
         object.additional = None;
         object.rest = Some(held);
         Ok(Some(TypeNode::Object(object)))
+    }
+
+    /// The conjunction `flat`, which holds a union, with that union's only branch besides `null`
+    /// in place of the union (and so on while that branch is such a union too), when its type
+    /// reads no object keys: a struct cannot hold it as its `#[serde(flatten)]` field. `None`
+    /// when it can: a struct, a map, or an enum (a union of several other branches, or of `null`
+    /// alone).
+    fn only_unheld_branch(&self, flat: &Flat<'r>) -> CodeGenResult<Option<Flat<'r>>> {
+        let mut flat: Flat<'r> = flat.clone();
+        let mut seen: HashSet<Vec<(usize, u8)>> = HashSet::new();
+        while let Some((owner, kind, _)) = first_union(&flat, self.registry) {
+            // A union that leads back to itself has no branch to end at.
+            if !seen.insert(flat.keys()) {
+                return Ok(None);
+            }
+            let mut live: Vec<Conjunct<'r>> = Vec::new();
+            let mut nullable: bool = false;
+            for (_, branch) in self.union_branches(&flat.conjuncts[owner], kind) {
+                if self.is_null_only(&branch)? {
+                    nullable = true;
+                } else {
+                    live.push(branch);
+                }
+            }
+            if !nullable || live.len() != 1 {
+                return Ok(None);
+            }
+            let mut conjuncts: Vec<Conjunct<'r>> = flat.conjuncts;
+            conjuncts[owner].skip |= consumed_bit(kind);
+            conjuncts.append(&mut live);
+            flat = self.flatten(conjuncts)?;
+        }
+        let facts: Facts<'r> =
+            Facts::of(&flat, all_types(), self.registry, self.raw, &self.members);
+        let value: Option<JsonType> = facts.types.without(JsonType::Null).single();
+        let unheld: bool = !flat.never
+            && (facts.unconstrained || value.is_some_and(|value| value != JsonType::Object));
+        Ok(unheld.then_some(flat))
     }
 
     /// Whether a schema of the conjunction `seeds` start (`$ref` and `allOf` followed) has

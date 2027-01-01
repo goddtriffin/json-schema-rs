@@ -1739,6 +1739,8 @@ const SCENARIOS: &[&str] = &[
     "union_loop_discriminators",
     "allof_ref_union_outer_required",
     "allof_ref_union_nullable",
+    "allof_ref_union_no_object",
+    "allof_ref_union_no_object_plain",
     "oneof_union",
     "additional_properties_false",
     "additional_properties_schema",
@@ -2939,6 +2941,61 @@ fn main() {
 }
 "#;
     (lib_rs, vec![], main_rs)
+}
+
+/// The `main` of the `allof_ref_union_no_object` scenarios, after `read!`: each definition's type
+/// reads what the validator accepts, and nothing else.
+macro_rules! no_object_main {
+    ($read:literal) => {
+        concat!(
+            $read,
+            r##"const SCHEMA: &str = include_str!("schema.json");
+
+fn verdicts(
+    definition: &str,
+    read: fn(serde_json::Value) -> Option<serde_json::Value>,
+) -> [Vec<Option<serde_json::Value>>; 2] {
+    let mut schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+    schema["$ref"] = format!("#/$defs/{definition}").into();
+    let schema = json_schema_rs::Schema::try_from(schema.to_string().as_str()).unwrap();
+    let values: [serde_json::Value; 10] = [
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!(1),
+        serde_json::json!("text"),
+        serde_json::json!([]),
+        serde_json::json!(["text"]),
+        serde_json::json!({}),
+        serde_json::json!({"a": "s"}),
+        serde_json::json!({"a": 1}),
+        serde_json::json!({"a": "s", "extra": [1]}),
+    ];
+    let expected = values
+        .iter()
+        .map(|v| json_schema_rs::validate(&schema, v).is_ok().then(|| v.clone()))
+        .collect();
+    [expected, values.iter().cloned().map(read).collect()]
+}
+
+fn main() {
+    let all: [[Vec<Option<serde_json::Value>>; 2]; 8] = [
+        verdicts("Array", read!(Array)),
+        verdicts("Text", read!(Text)),
+        verdicts("Whole", read!(Whole)),
+        verdicts("Flag", read!(Flag)),
+        verdicts("Beside", read!(Beside)),
+        verdicts("Nested", read!(Nested)),
+        verdicts("Anything", read!(Anything)),
+        verdicts("Long", read!(Long)),
+    ];
+    // Only `Anything` and `Long` have valid values: the objects whose `a` is a string.
+    let valid: Vec<usize> = all.iter().map(|[e, _]| e.iter().flatten().count()).collect();
+    let (expected, actual): (Vec<_>, Vec<_>) = all.into_iter().map(|[e, a]| (e, a)).unzip();
+    assert_eq!((expected, vec![0, 0, 0, 0, 0, 0, 3, 3]), (actual, valid));
+}
+"##
+        )
+    };
 }
 
 /// Recursion, union, nullability, unknown-key and value-enum scenarios: each generates one
@@ -4860,13 +4917,46 @@ fn main() {
 }
 "#,
             ),
+            "allof_ref_union_no_object" => (
+                NO_OBJECT_SCHEMA,
+                CodeGenSettings::builder().build(),
+                no_object_main!(
+                    r#"macro_rules! read {
+    ($t:ident) => {
+        |v| compile_test::$t::try_from(v).ok().map(|t| serde_json::to_value(&t).unwrap())
+    };
+}
+"#
+                ),
+            ),
+            "allof_ref_union_no_object_plain" => (
+                NO_OBJECT_SCHEMA,
+                // Each definition keeps a type of its own.
+                CodeGenSettings::builder()
+                    .self_validating(false)
+                    .dedupe_mode(DedupeMode::Disabled)
+                    .build(),
+                no_object_main!(
+                    r#"macro_rules! read {
+    ($t:ident) => {
+        |v| serde_json::from_value::<compile_test::$t>(v).ok().map(|t| serde_json::to_value(&t).unwrap())
+    };
+}
+"#
+                ),
+            ),
             _ => panic!("unknown scenario: {scenario_name}"),
         };
     // These scenarios' `main` compares with the library validator on the same schema, read from
     // `src/schema.json`.
     let extra_files: Vec<(PathBuf, Vec<u8>)> = if matches!(
         scenario_name,
-        "self_validating" | "allof_shared_union" | "union_loop_mutual" | "union_loop_mutual_plain"
+        "self_validating"
+            | "allof_shared_union"
+            | "allof_ref_union_no_object"
+            | "allof_ref_union_no_object_plain"
+            | "union_loop_mutual"
+            | "union_loop_mutual_plain"
     ) {
         vec![(
             PathBuf::from("schema.json"),
@@ -4881,6 +4971,9 @@ fn main() {
         main_rs,
     )
 }
+
+/// Each definition is an object and a nullable union whose other branch is no object type.
+const NO_OBJECT_SCHEMA: &str = r##"{"type":"object","properties":{"array":{"$ref":"#/$defs/Array"},"text":{"$ref":"#/$defs/Text"},"whole":{"$ref":"#/$defs/Whole"},"flag":{"$ref":"#/$defs/Flag"},"beside":{"$ref":"#/$defs/Beside"},"nested":{"$ref":"#/$defs/Nested"},"anything":{"$ref":"#/$defs/Anything"},"long":{"$ref":"#/$defs/Long"}},"$defs":{"O":{"type":"object","properties":{"a":{"type":"string"}}},"ArrayOrNull":{"anyOf":[{"type":"array"},{"type":"null"}]},"TextOrNull":{"oneOf":[{"type":"null"},{"type":"string"}]},"WholeOrNull":{"anyOf":[{"type":"integer"},{"type":"null"}]},"FlagOrNull":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"NestedOrNull":{"anyOf":[{"$ref":"#/$defs/ArrayOrNull"},{"type":"null"}]},"AnythingOrNull":{"anyOf":[{},{"type":"null"}]},"LongOrNull":{"anyOf":[{"minLength":3},{"type":"null"}]},"Array":{"allOf":[{"$ref":"#/$defs/ArrayOrNull"},{"$ref":"#/$defs/O"}]},"Text":{"allOf":[{"$ref":"#/$defs/TextOrNull"},{"$ref":"#/$defs/O"}]},"Whole":{"allOf":[{"$ref":"#/$defs/WholeOrNull"},{"$ref":"#/$defs/O"}]},"Flag":{"allOf":[{"$ref":"#/$defs/FlagOrNull"},{"$ref":"#/$defs/O"}]},"Beside":{"$ref":"#/$defs/ArrayOrNull","type":"object","properties":{"a":{"type":"string"}}},"Nested":{"allOf":[{"$ref":"#/$defs/NestedOrNull"},{"$ref":"#/$defs/O"}]},"Anything":{"allOf":[{"$ref":"#/$defs/AnythingOrNull"},{"$ref":"#/$defs/O"}]},"Long":{"allOf":[{"$ref":"#/$defs/LongOrNull"},{"$ref":"#/$defs/O"}]}}}"##;
 
 /// The `main` of the `union_loop_shapes` scenarios, after `read`, `VALIDATES` and `DROPS`.
 macro_rules! union_loop_shapes_main {

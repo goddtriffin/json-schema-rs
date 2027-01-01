@@ -1595,9 +1595,12 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
   `patternProperties`, `propertyNames`, `min/maxProperties`, `dependent*`, `unevaluated*`, `not`,
   `if`/`then`/`else`, `enum`/`const`, dynamic refs), so each side reads only its own keys and validation is
   unchanged. Anything else merges. A nullable target is held without its `Option`, since the struct reads
-  only objects. The flattened type reads the keys S leaves (`flattened!` implements `AdditionalProperties`
-  for it, collecting them into a map). Rejected: a flattened field for every `$ref`, which changes the
-  shape of every merged struct for no size gain.
+  only objects. A nullable target whose one other branch is no object type of its own (an array, a string, a
+  number, any value) is not held, since no struct can read its other keys into such a type: that branch
+  merges with S, and as S reads only objects, an array or a string leaves an enum with no variants. The
+  flattened type reads the keys S leaves (`flattened!` implements `AdditionalProperties` for it, collecting
+  them into a map). Rejected: a flattened field for every `$ref`, which changes the shape of every merged
+  struct for no size gain.
 - **Cycles:** flattening keeps a visited set, so a circular `allOf` / `$ref` chain contributes each schema
   once; a loop with no keywords (`{"$ref": "#"}`) is any value.
 - **Unsatisfiable is not an error.** A conjunction no value satisfies (disjoint types, empty enum
