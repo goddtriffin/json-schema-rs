@@ -590,6 +590,19 @@ pub(crate) struct Requires {
     pub(crate) asks: Asked,
 }
 
+impl Requires {
+    /// How many levels of the depth limit it takes before what it asks is looked at: one for each
+    /// step on the way, as for the member's own value, and two for what a schema takes of the
+    /// stack before it is entered.
+    pub(crate) fn levels(&self) -> usize {
+        self.path.len()
+            + match self.asks {
+                Asked::Property(_) => 0,
+                Asked::Schema { .. } => 2,
+            }
+    }
+}
+
 /// A step from a member's schema to another that speaks for it in drafts 0 to 2.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum StandsFor {

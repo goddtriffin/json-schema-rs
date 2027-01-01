@@ -1202,6 +1202,74 @@ fn an_instance_at_the_depth_limit_gives_the_evaluators_answers() {
     }
 }
 
+/// The schema of a `requires` is entered deeper than the one that holds it: each `$ref` and
+/// `extends` on the way is a level, and so are two more. The plan must be refused where that
+/// reaches the limit, in a schema with or without a loop.
+#[test]
+fn nested_requires_at_the_depth_limit_give_the_evaluators_answers() {
+    /// Gives the schema of `a` with the `requires` in it, and what `definitions` holds of it.
+    type Way<'a> = &'a dyn Fn(usize, Value) -> (Value, Option<Value>);
+    let inline =
+        |_: usize, requires: Value| (json!({"optional": true, "requires": requires}), None);
+    let extended = |_: usize, requires: Value| {
+        let base: Value = json!({"extends": {"requires": requires}});
+        (json!({"optional": true, "extends": base}), None)
+    };
+    let referred = |level: usize, requires: Value| {
+        (
+            json!({"$ref": format!("#definitions/{level}")}),
+            Some(json!({"optional": true, "extends": {"requires": requires}})),
+        )
+    };
+    let ways: [Way<'_>; 3] = [&inline, &extended, &referred];
+    for (way, member) in ways.into_iter().enumerate() {
+        for recursive in [false, true] {
+            let mut definitions: Map<String, Value> = Map::new();
+            let mut schema: Value =
+                json!({"properties": {"b": {"type": "string", "optional": true}}});
+            for level in 0..3 {
+                let (a, definition): (Value, Option<Value>) = member(level, schema);
+                definitions.extend(definition.map(|definition| (level.to_string(), definition)));
+                schema = json!({"properties": {"a": a}});
+            }
+            if recursive {
+                schema["properties"]["next"] = json!({"optional": true, "extends": {"$ref": "#"}});
+            }
+            schema["$schema"] = json!("http://json-schema.org/draft-02/schema#");
+            schema["definitions"] = Value::Object(definitions);
+            let flat: Value = json!({"a": 1, "b": "x"});
+            let nested: Value = json!({"a": 1, "b": "x", "next": {"a": 1, "b": 2, "next": flat}});
+            let mut planned: usize = 0;
+            let mut limited: usize = 0;
+            for depth in 1..=80 {
+                let builder: CompiledSchemaBuilder = builder().max_depth(Some(depth));
+                let with: Option<CompiledSchema> = compile(&schema, &builder);
+                let without: Option<CompiledSchema> = compile(&schema, &builder);
+                assert_eq!(without.is_some(), with.is_some(), "limit {depth}: {schema}");
+                let (Some(mut with), Some(mut without)) = (with, without) else {
+                    continue;
+                };
+                planned += usize::from(with.plan.is_some());
+                without.plan = None;
+                for instance in [&flat, &nested] {
+                    let expected: Answers = answers(&mut without, instance);
+                    let actual: Answers = answers(&mut with, instance);
+                    assert_eq!(expected, actual, "limit {depth}: {schema}\non {instance}");
+                    limited += usize::from(expected.all.iter().any(|error| {
+                        matches!(error.kind(), ValidationErrorKind::DepthLimitExceeded { .. })
+                    }));
+                }
+            }
+            let expected: [bool; 2] = [true; 2];
+            let actual: [bool; 2] = [planned > 0, limited > 0];
+            assert_eq!(
+                expected, actual,
+                "way {way}, recursive {recursive}: {schema}"
+            );
+        }
+    }
+}
+
 /// The instances around the greatest number of values, and of nested ones, that ask the plan.
 #[test]
 fn an_instance_around_the_size_the_plan_takes_gives_the_evaluators_answers() {

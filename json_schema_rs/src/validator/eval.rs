@@ -4463,13 +4463,7 @@ impl CompiledSchema {
             };
             member.is_none_or(|member| {
                 let location: Location<'_> = at.location.in_place(via);
-                // Each step on the way is a level, as it is for the member's own value, and so is
-                // what a schema takes of the stack before it is entered.
-                let levels: usize = entry.path.len()
-                    + match entry.asks {
-                        Asked::Property(_) => 0,
-                        Asked::Schema { .. } => 2,
-                    };
+                let levels: usize = entry.levels();
                 if cx.depth + levels >= DEPTH_LIMIT {
                     self.depth_exceeded(&location, cx);
                     return false;

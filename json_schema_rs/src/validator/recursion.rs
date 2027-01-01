@@ -235,6 +235,8 @@ struct Edge {
     /// Edges of one node in one group never apply to the same value twice: the names of a
     /// `properties` list, `items` and `additionalProperties`, `then` and `else`.
     group: u32,
+    /// How many levels deeper than the node the target is entered: more than one for a `requires`.
+    levels: u16,
     /// Whether it applies to a member or an item, not in place.
     child: bool,
 }
@@ -257,14 +259,15 @@ fn push_edges(
     edges: &mut Vec<Edge>,
 ) {
     let mut group: u32 = CHILDREN;
-    let mut push = |target: usize, group: u32, child: bool| {
-        edges.push(Edge {
-            target,
-            group,
-            child,
-        });
-    };
     for keyword in &node.keywords {
+        let mut push = |target: usize, group: u32, child: bool| {
+            edges.push(Edge {
+                target,
+                group,
+                levels: 1,
+                child,
+            });
+        };
         group += 1;
         match keyword {
             Keyword::Ref { target, .. } => push(target.index(), group, false),
@@ -315,7 +318,13 @@ fn push_edges(
                 for entry in requires {
                     if let Asked::Schema { node: target, .. } = &entry.asks {
                         group += 1;
-                        push(target.index(), group, false);
+                        edges.push(Edge {
+                            target: target.index(),
+                            group,
+                            // More than any limit allows when it does not fit.
+                            levels: u16::try_from(entry.levels() + 1).unwrap_or(u16::MAX),
+                            child: false,
+                        });
                     }
                 }
             }
@@ -433,6 +442,7 @@ impl Graph {
             edges.extend(targets.iter().map(|target| Edge {
                 target: *target,
                 group: 0,
+                levels: 1,
                 child: false,
             }));
         }
@@ -520,9 +530,9 @@ impl Graph {
 pub(super) struct Shape {
     /// The nodes that lead back to themselves.
     pub(super) cyclic: Vec<bool>,
-    /// The most nodes on a path that enters no cyclic node through a member or an item: what one
-    /// level of the instance adds to the depth at most, and the whole depth without a cyclic node.
-    /// A name that `propertyNames` applies to adds one more.
+    /// The most levels a path that enters no cyclic node through a member or an item takes: what
+    /// one level of the instance adds to the depth at most, and the whole depth without a cyclic
+    /// node. A name that `propertyNames` applies to adds one more.
     pub(super) segment: usize,
 }
 
@@ -547,7 +557,8 @@ fn shape(graph: &Graph, component: Option<&[usize]>) -> Option<Shape> {
         // Every edge goes to a later node.
         for node in 0..count {
             for edge in graph.of(node) {
-                longest[edge.target] = longest[edge.target].max(longest[node] + 1);
+                longest[edge.target] =
+                    longest[edge.target].max(longest[node] + usize::from(edge.levels));
             }
         }
         return Some(Shape {
@@ -576,7 +587,8 @@ fn shape(graph: &Graph, component: Option<&[usize]>) -> Option<Shape> {
     while let Some(node) = ready.pop() {
         done += 1;
         for edge in graph.of(node).iter().filter(kept) {
-            longest[edge.target] = longest[edge.target].max(longest[node] + 1);
+            longest[edge.target] =
+                longest[edge.target].max(longest[node] + usize::from(edge.levels));
             incoming[edge.target] -= 1;
             if incoming[edge.target] == 0 {
                 ready.push(edge.target);
@@ -857,6 +869,34 @@ mod tests {
     /// An `anyOf` whose first branch adds `cheap`, which fails, to the recursive member.
     fn first_branch_fails(cheap: &Value) -> Value {
         json!({"anyOf": [with_child(cheap), with_child(&json!({}))]})
+    }
+
+    /// The plan keeps no depth, so what the shape counts must be what the evaluator takes.
+    #[test]
+    fn a_segment_is_the_least_depth_limit_that_suffices_for_a_requires() {
+        let asked: Value = json!({"properties": {"b": {"type": "string", "optional": true}}});
+        let members: [Value; 4] = [
+            json!({"requires": asked}),
+            json!({"extends": {"requires": asked}}),
+            json!({"$ref": "#definitions/base"}),
+            json!({"extends": {"$ref": "#definitions/base"}}),
+        ];
+        let expected: [(usize, usize); 4] = [(5, 5), (6, 6), (6, 6), (7, 7)];
+        let actual: [(usize, usize); 4] = members.map(|member| {
+            let mut compiled: CompiledSchema = compile(&json!({
+                "$schema": "http://json-schema.org/draft-02/schema#",
+                "properties": {"a": member},
+                "definitions": {"base": {"requires": asked}}
+            }));
+            compiled.plan = None;
+            let segment: usize = super::analyse(&mut compiled).expect("no loop").segment;
+            let least: Option<usize> = (1..20).find(|limit| {
+                compiled.max_depth = *limit;
+                compiled.is_valid(&json!({"a": 1, "b": "x"}))
+            });
+            (segment, least.expect("a limit that suffices"))
+        });
+        assert_eq!(expected, actual, "(segment, least limit)");
     }
 
     #[test]

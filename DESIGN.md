@@ -668,7 +668,8 @@ counts one more from §5.13 on):
     such keyword, but a `$ref` to a later draft may lead through `not`, `if` or `oneOf`. Such a loop
     gives `UndecidableRequires`, which names the member, as the whole result.
   - On the way to what it asks, a `requires` counts a level of the depth guard for each `$ref` and `extends` and two
-    for a schema, near what these take of the stack. So a long chain of members that require each other gives the
+    for a schema, near what these take of the stack. [The plan](#the-plan) counts the same levels when it rules
+    the limit out. So a long chain of members that require each other gives the
     depth error and never overflows a 2 MiB thread stack.
   - Rejected: an error for every such loop, which refuses objects the drafts allow;
     the [verdicts remembered](#remembered-verdicts) for schemas with unions, whose entries outlive the assumption.
