@@ -1756,8 +1756,8 @@ enum Contact {
             fixed: r#"{"debug": true}"#,
         };
     DEPENDENT_SCHEMAS: "JSRS04044", "dependent-schemas", Error, Active,
-        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`.",
-        fix: "Remove the property whose dependent schema is `false`.",
+        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`, or whose `requires` schema (drafts 0 to 2) it does not match for reasons given at another location.",
+        fix: "Remove the property, or fix what its `requires` asks for.",
         example: Example::Instance {
             schema: r#"{"dependentSchemas": {"legacy": false}}"#,
             failing: r#"{"legacy": 1}"#,

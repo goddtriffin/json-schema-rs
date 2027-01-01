@@ -388,6 +388,7 @@ const KINDS: &[(&str, &[&str])] = &[
     ("TooFewProperties", &["min_properties", "actual_count"]),
     ("TooManyProperties", &["max_properties", "actual_count"]),
     ("MissingDependentProperty", &["property", "required_by"]),
+    ("UnmetRequires", &["property"]),
     ("InvalidPropertyName", &["property"]),
     ("TooFewContains", &["min_contains", "match_count"]),
     ("TooManyContains", &["max_contains", "match_count"]),
@@ -494,6 +495,7 @@ fn kind_name(kind: &ValidationErrorKind) -> &'static str {
         ValidationErrorKind::TooFewProperties { .. } => "TooFewProperties",
         ValidationErrorKind::TooManyProperties { .. } => "TooManyProperties",
         ValidationErrorKind::MissingDependentProperty { .. } => "MissingDependentProperty",
+        ValidationErrorKind::UnmetRequires { .. } => "UnmetRequires",
         ValidationErrorKind::InvalidPropertyName { .. } => "InvalidPropertyName",
         ValidationErrorKind::TooFewContains { .. } => "TooFewContains",
         ValidationErrorKind::TooManyContains { .. } => "TooManyContains",
@@ -546,6 +548,7 @@ fn write_field(
             K::MissingRequired { property }
             | K::DisallowedAdditionalProperty { property }
             | K::MissingDependentProperty { property, .. }
+            | K::UnmetRequires { property }
             | K::InvalidPropertyName { property }
             | K::DisallowedUnevaluatedProperty { property }
             | K::UndecidableRequires { property },
@@ -804,6 +807,9 @@ mod tests {
                 property: "c".to_string(),
                 required_by: "d".to_string(),
             },
+            K::UnmetRequires {
+                property: "h".to_string(),
+            },
             K::InvalidPropertyName {
                 property: "e".to_string(),
             },
@@ -943,6 +949,7 @@ mod tests {
             "2|1",
             "1|2",
             "c|d",
+            "h",
             "e",
             "2|1",
             "1|2",

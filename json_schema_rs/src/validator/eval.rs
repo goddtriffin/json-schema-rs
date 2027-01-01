@@ -41,7 +41,7 @@ use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
@@ -179,8 +179,9 @@ struct RequiresChecks {
     found: HashMap<RequiresKey, RequiresCheck, BuildHasherDefault<AddressHasher>>,
     /// Those that hold, in the order that was found.
     held: Vec<RequiresKey>,
-    /// Those evaluated in full, for their errors or their trace.
-    shown: HashSet<RequiresKey, BuildHasherDefault<AddressHasher>>,
+    /// Those evaluated in full, for their errors or their trace, each with the error list it went
+    /// to (see [`Context::error_list`]).
+    shown: HashMap<RequiresKey, u32, BuildHasherDefault<AddressHasher>>,
 }
 
 /// The schema of a `requires` on one object.
@@ -485,6 +486,11 @@ struct Context {
     verdicts: Option<Box<Verdicts>>,
     /// What is known of the schemas of `requires`, once one is checked.
     requires: Option<Box<RequiresChecks>>,
+    /// The list that `errors` is now: 0 for the result's own, and a number of its own for the
+    /// causes of each `anyOf` / `oneOf` that fails.
+    error_list: u32,
+    /// How many lists of causes there are.
+    cause_lists: u32,
 }
 
 impl Context {
@@ -4203,8 +4209,9 @@ impl CompiledSchema {
 
     /// Checks the schema `node` of a `requires` of `member`, entered at `at`, in a mode that says
     /// more than the verdict: in full the first time on an object, for its errors or its trace, and
-    /// for its verdict alone from then on. So what is said of an object grows with the number
-    /// of schemas, not with the ways that lead to them.
+    /// for its verdict alone from then on, with one error where a failure would else go without a
+    /// reason. So what is said of an object grows with the number of schemas, not with the ways
+    /// that lead to them.
     #[inline(never)]
     fn requires_shown<M: Mode, I: Instance>(
         &self,
@@ -4222,10 +4229,26 @@ impl CompiledSchema {
             return valid;
         }
         let key: RequiresKey = self.requires_key(node, at.instance, cx);
-        if !cx.requires().shown.insert(key) {
-            return valid;
+        let list: u32 = cx.error_list;
+        let Some(&shown) = cx.requires().shown.get(&key) else {
+            cx.requires().shown.insert(key, list);
+            return self.eval::<M, _>(node, at.instance, at.location, cx, None);
+        };
+        // The list that has the errors needs no other. The trace has one for each location.
+        if !valid && (M::TRACE || shown != list) {
+            self.report::<M>(
+                cx,
+                at.location,
+                None,
+                || 0,
+                |_| {
+                    Details::from(ValidationErrorKind::UnmetRequires {
+                        property: member.to_string(),
+                    })
+                },
+            );
         }
-        self.eval::<M, _>(node, at.instance, at.location, cx, None)
+        valid
     }
 
     /// Whether the object matches the schema `node` of a `requires` of `member`, entered at `at`.
@@ -4799,10 +4822,13 @@ impl CompiledSchema {
             return;
         }
         let outer: Vec<ValidationError> = std::mem::take(&mut cx.errors);
+        cx.cause_lists = cx.cause_lists.wrapping_add(1);
+        let outer_list: u32 = std::mem::replace(&mut cx.error_list, cx.cause_lists);
         for (i, node) in nodes.iter().enumerate() {
             let branch: Location<'_> = at.location.in_place(Via::Index(keyword, index_u32(i)));
             self.eval::<Collect, _>(*node, at.instance, &branch, cx, None);
         }
+        cx.error_list = outer_list;
         let causes: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
         let error: ValidationError = self.error_at(
             at.location,

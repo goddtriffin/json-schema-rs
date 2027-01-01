@@ -652,6 +652,8 @@ counts one more from §5.13 on):
     number of schemas times the number of objects. Showing it at every place grows with the number of ways instead:
     gigabytes for a few members that require each other, nested three deep. The cost: a title or a default in it is
     listed at one location, not at each.
+    A failure met again is one `UnmetRequires`, unless its errors are in the same list already: the causes of an
+    `anyOf` or `oneOf` are a list of their own, and would else be empty.
     Both look for the verdict first, so nothing is shown that an assumption could still overturn.
   - The reading has an answer only while nothing in the loop fails because something holds. Drafts 0 to 2 have no
     such keyword, but a `$ref` to a later draft may lead through `not`, `if` or `oneOf`. Such a loop

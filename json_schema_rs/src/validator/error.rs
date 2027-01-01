@@ -706,6 +706,13 @@ pub enum ValidationErrorKind {
         /// The present property that requires it.
         required_by: String,
     },
+    /// The object does not match the schema that the `requires` (drafts 0 to 2) of a member asks
+    /// for, whose errors are reported at another location: each schema is reported in full once
+    /// for an object, the first time a `requires` asks for it.
+    UnmetRequires {
+        /// The member.
+        property: String,
+    },
     /// A member name failed the `propertyNames` schema.
     InvalidPropertyName {
         /// The member name.
@@ -982,6 +989,11 @@ impl fmt::Display for ValidationErrorKind {
                 shown_key(property),
                 shown_key(required_by)
             ),
+            ValidationErrorKind::UnmetRequires { property } => write!(
+                f,
+                "object does not match what property \"{}\" requires; the errors are given where it was first checked",
+                shown_key(property)
+            ),
             ValidationErrorKind::InvalidPropertyName { property, .. } => {
                 write!(
                     f,
@@ -1156,6 +1168,7 @@ impl ValidationErrorKind {
             ValidationErrorKind::MissingDependentProperty { .. } => {
                 crate::diagnostics::DEPENDENT_REQUIRED
             }
+            ValidationErrorKind::UnmetRequires { .. } => crate::diagnostics::DEPENDENT_SCHEMAS,
             ValidationErrorKind::InvalidPropertyName { .. } => crate::diagnostics::PROPERTY_NAMES,
             ValidationErrorKind::TooFewContains { .. } if is_last("minContains") => {
                 crate::diagnostics::MIN_CONTAINS

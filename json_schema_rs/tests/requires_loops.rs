@@ -3,6 +3,7 @@
 
 use json_schema_rs::{
     CompiledSchema, JsonSchemaSettings, Output, OutputFormat, Registry, Schema, ValidationError,
+    ValidationErrorKind,
 };
 use serde_json::{Map, Value, json};
 use std::num::NonZeroUsize;
@@ -356,6 +357,79 @@ fn members_that_all_require_each_other_are_checked_once_each() {
     let expected: [Vec<bool>; 2] = [vec![true, false], vec![true, false]];
     let actual: [Vec<bool>; 2] =
         [document.clone(), closed(document)].map(|document: Value| accepts(&document, &instances));
+    assert_eq!(expected, actual);
+}
+
+/// The keyword location and message of each error and, below each union, of its causes.
+fn with_causes(errors: &[ValidationError], depth: usize) -> Vec<String> {
+    errors
+        .iter()
+        .flat_map(|error: &ValidationError| {
+            let line: String =
+                format!("{}{} {error}", "  ".repeat(depth), error.keyword_location());
+            let causes: Vec<String> = match error.kind() {
+                ValidationErrorKind::NoSubschemaMatched { causes, .. } if causes.is_empty() => {
+                    vec!["no cause".to_string()]
+                }
+                ValidationErrorKind::NoSubschemaMatched { causes, .. } => {
+                    with_causes(causes, depth + 1)
+                }
+                _ => Vec::new(),
+            };
+            std::iter::once(line).chain(causes)
+        })
+        .collect()
+}
+
+/// The causes of a union are a list of their own, so a failure whose errors another list has gives
+/// its reason there too, in one error.
+#[test]
+fn a_failure_reported_elsewhere_is_one_error_among_the_causes_of_a_union() {
+    let member: Value = json!({"a": {"$ref": "#definitions/a"}});
+    let document: Value = json!({
+        "definitions": {"a": {"requires": {
+            "properties": {"a": {"$ref": "#definitions/a"}, "b": {"type": "string"}},
+        }}},
+        "properties": member,
+        "type": [{"properties": member}],
+    });
+    let found: Vec<ValidationError> = compiled(document, false)
+        .validate(&json!({"a": 1, "b": 1}))
+        .expect_err("b is no string");
+    let expected: Vec<&str> = vec![
+        "/properties/a/$ref/requires/properties/b/type /b: expected string, got number",
+        "/anyOf root: instance does not match any of the 1 subschema(s)",
+        "  /anyOf/0/properties/a/$ref/requires root: object does not match what property \"a\" \
+         requires; the errors are given where it was first checked",
+    ];
+    let actual: Vec<String> = with_causes(&found, 0);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_union_that_fails_through_a_loop_always_has_a_cause() {
+    let draft_1: Value = json!({
+        "$schema": "http://json-schema.org/draft-01/schema#",
+        "definitions": {
+            "d2": {
+                "extends": [{"$ref": "#definitions.d3"}],
+                "properties": {"d": {"type": "string"}},
+            },
+            "d3": {
+                "extends": {"properties": {"d": {"requires": {"$ref": "#definitions.d3"}}}},
+                "type": [{"properties": {
+                    "c": {"requires": {"$ref": "#definitions.d2"}},
+                    "d": {"requires": {"$ref": "#definitions.d2"}},
+                }}],
+            },
+        },
+        "properties": {"d": {"requires": {"$ref": "#definitions.d2"}}},
+    });
+    let found: Vec<ValidationError> = compiled(draft_1, false)
+        .validate(&json!({"c": 1, "d": 1}))
+        .expect_err("d is no string");
+    let expected: bool = false;
+    let actual: bool = with_causes(&found, 0).contains(&"no cause".to_string());
     assert_eq!(expected, actual);
 }
 
