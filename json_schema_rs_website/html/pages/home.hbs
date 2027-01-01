@@ -3,8 +3,8 @@
 <main class="page-text page-home">
   <h1>JSON Schema for Rust</h1>
   <p class="lead">
-    A spec-compliant JSON Schema validator for drafts 4, 6, 7, 2019-09 and 2020-12, codegen of Rust types that
-    validate themselves, and schemas from your Rust types.
+    <strong>Every draft ever released. 100% spec compliant.</strong><br>
+    Draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. Validate, generate Rust types, or generate schemas in any of them.
   </p>
   <p class="cta">
     <a class="button button--primary" href="#install">Install</a>
@@ -57,6 +57,7 @@
     <p>
       {{#if app.compliance.all_pass}}Passes every one of the {{app.compliance.tests}} required tests{{else}}Results on the {{app.compliance.tests}} required tests{{/if}}
       of the official <a href="https://github.com/json-schema-org/JSON-Schema-Test-Suite" rel="noopener">JSON Schema Test Suite</a>.
+      Draft 5, which has none of its own there, passes draft 4's. Draft 0, 1 and 2 came before the suite: our own tests cover their texts rule by rule.
     </p>
     <table class="data compliance">
       <thead><tr><th scope="col">Draft</th><th scope="col" class="num">Tests</th><th scope="col" class="num">Passed</th></tr></thead>
