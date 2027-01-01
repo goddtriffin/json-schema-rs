@@ -7,6 +7,7 @@
 //! dialect instead of branching on [`SpecVersion`].
 
 use super::spec_version::SpecVersion;
+use crate::json_pointer::{JsonPointer, delimited_segments, fragment_to_pointer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
@@ -627,6 +628,19 @@ impl Dialect {
             Draft::Draft2 => Some('/'),
             _ => None,
         }
+    }
+
+    /// The JSON Pointer a `$ref` with `fragment` (what follows its `#`) names in a document of this
+    /// draft, which decides how a fragment is written whatever the draft of the `$ref` itself:
+    /// see [`Dialect::fragment_delimiter`]. `None` when it holds none: an anchor, or an escape
+    /// that does not decode.
+    #[must_use]
+    pub(crate) fn fragment_pointer(self, fragment: &str) -> Option<JsonPointer> {
+        if let Some(delimiter) = self.fragment_delimiter() {
+            let names: Vec<String> = delimited_segments(fragment, delimiter)?;
+            return Some(JsonPointer::from_segments(names.iter().map(String::as_str)));
+        }
+        JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
     }
 
     /// Whether this is draft 0 or 1, which do not ask the values of `type`, `disallow` and
