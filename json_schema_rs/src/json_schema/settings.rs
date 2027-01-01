@@ -228,7 +228,9 @@ pub struct JsonSchemaSettings {
     /// Whether draft 3 applies the draft 4 keywords it does not define: `allOf`, `anyOf`,
     /// `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf` and `definitions`. When
     /// `false` (the default) draft 3 ignores them, as every draft ignores a keyword it does not
-    /// define; a `$ref` into `#/definitions/...` resolves either way. The other drafts are not
+    /// define; a `$ref` into `#/definitions/...` resolves either way. It also accepts two later
+    /// forms, which are errors without it: `required` as an array of names (draft 4) and
+    /// `exclusiveMinimum` / `exclusiveMaximum` as numbers (draft 6). The other drafts are not
     /// affected. Documents a `$ref` loads inherit it.
     pub lenient_draft3_keywords: bool,
 }
@@ -407,8 +409,8 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
-    /// Apply the draft 4 keywords draft 3 does not define (see
-    /// [`JsonSchemaSettings::lenient_draft3_keywords`]).
+    /// In draft 3, apply the draft 4 keywords it does not define and accept an array `required` and
+    /// numeric exclusive bounds (see [`JsonSchemaSettings::lenient_draft3_keywords`]).
     #[must_use]
     pub fn lenient_draft3_keywords(mut self, value: bool) -> Self {
         self.lenient_draft3_keywords = Some(value);

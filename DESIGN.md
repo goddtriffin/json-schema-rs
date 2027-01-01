@@ -497,10 +497,12 @@ stack, pre-order):
   `InvalidKeywordValue` at load, one for each wrong value, and what it accepts loads:
   - `type` and `disallow` are a name or an array of distinct names and schemas. One bare schema object is
     an error whose message says to put it in an array; so is a repeated entry, and a boolean schema.
+  - A schema is an object, so a document that is a boolean is refused when it is read.
   - `enum` has at least one value, and no two equal ones. Equal is JSON equality, as for `uniqueItems`: `1`
     and `1.0` are one value.
   - `required` is a boolean. `exclusiveMinimum` and `exclusiveMaximum` are booleans and need `minimum` and
-    `maximum` beside them.
+    `maximum` beside them. An explicit `exclusive_bounds` setting wins, as in every draft: with `Numeric`
+    they are numbers, and a boolean is refused.
   - `"type": []` is allowed and rejects every value, since none is of a listed type. `"disallow": []` is
     allowed and forbids nothing.
   - Not checked at load: a `pattern` that is no regular expression and a `$ref` that finds nothing, which
@@ -509,8 +511,10 @@ stack, pre-order):
   One check (`keyword_value::ValueShape`) serves the parser, the registry and codegen, so a model read
   straight through serde is refused where a parsed one is. `tests/draft3_metaschema.rs` holds the loader to
   the metaschema. What draft 3 does not define is not checked where it stands, `definitions` included; the
-  compiler refuses a wrong value there when a `$ref` reaches it, and codegen compiles a registry with such
-  a `$ref` so that it refuses the same. Drafts 0 to 2 follow draft 4's rules.
+  compiler refuses a wrong value there, or a boolean for a schema, when a `$ref` reaches it. Dereferencing
+  compiles first and refuses the same: inlining rewrites or drops a wrong value, which would leave a valid
+  schema. Codegen gives each of the root's `definitions` a type, so it checks them all, with or without a
+  `$ref`. Drafts 0 to 2 follow draft 4's rules.
 - **What we write is held to the same rule.** Rewriting a form can make two entries of a `type` or
   `disallow` equal (`["string", {"type": "string"}]`), as can pruning, canonicalising, dereferencing and
   writing draft 3 from a Rust type. A later one then gets `extends` entries that say nothing (`{}`), so the
@@ -519,12 +523,13 @@ stack, pre-order):
 - **The fields hold what a form means, the mark says how it is written.** The validator and codegen read
   `all_of`, `any_of` and `multiple_of` and need no draft-3 case. An object whose fields came from draft 3's
   forms is marked (`JsonSchema::draft3_forms`), and serialising it writes `extends`, `type`,
-  `divisibleBy`, a boolean `required` on each property and boolean exclusive bounds again, so a parsed
-  schema written out means the same when it is read. A draft 4 keyword the document wrote is an unknown one
-  and stays in `extensions` as written; that is how it is told from ours, also in a model read through
-  serde and in a schema already rewritten. Rejected: rewriting into draft 4's keywords and renaming the
-  user's (the written schema would then have names nobody wrote), and rewriting in place without a mark (a
-  model could not say which `allOf` counts).
+  `divisibleBy`, a boolean `required` on each property and boolean exclusive bounds again (numbers when
+  the setting made them numeric: `JsonSchema::draft3_numeric_bounds`), so a parsed schema written out
+  means the same when it is read. A draft 4 keyword the document wrote is an unknown one and stays in
+  `extensions` as written; that is how it is told from ours, also in a model read through serde and in a
+  schema already rewritten. Rejected: rewriting into draft 4's keywords and renaming the user's (the
+  written schema would then have names nobody wrote), and rewriting in place without a mark (a model could
+  not say which `allOf` counts).
 - **The setting `lenient_draft3_keywords` (opt-in)** makes draft 3 a superset: draft 4's keywords apply as
   well, and `definitions` is a keyword. The forms then become draft 4's keywords themselves (`anyOf`,
   `allOf`, `not`, `multipleOf`), and one whose keyword is there already joins `allOf` as a schema of its

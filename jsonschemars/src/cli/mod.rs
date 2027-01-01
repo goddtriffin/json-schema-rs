@@ -94,7 +94,7 @@ fn jss_args() -> [Arg; 18] {
             .long("jss-lenient-draft3-keywords")
             .action(clap::ArgAction::SetTrue)
             .help(
-                "JSON Schema Settings: in draft 3, apply the draft 4 keywords it does not define: allOf, anyOf, oneOf, not, minProperties, maxProperties, multipleOf and definitions (default: ignored, as in the specification)",
+                "JSON Schema Settings: in draft 3, apply the draft 4 keywords it does not define: allOf, anyOf, oneOf, not, minProperties, maxProperties, multipleOf and definitions (default: ignored, as in the specification); also accept required as an array of names and exclusiveMinimum / exclusiveMaximum as numbers (default: an error)",
             ),
         Arg::new("jss-forced-spec-version")
             .long("jss-forced-spec-version")
