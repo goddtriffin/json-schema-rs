@@ -4278,7 +4278,6 @@ impl<'a> Registry<'a> {
     }
 
     /// Whether a resource is read in draft 3.
-    #[cfg(feature = "codegen")]
     pub(crate) fn holds_draft3(&self) -> bool {
         self.resources
             .iter()

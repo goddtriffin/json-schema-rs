@@ -215,14 +215,19 @@ mod tests {
     #[test]
     fn dereference_errors_show_the_location_escaped() {
         let location: String = "s.json#/properties/\u{1b}K".to_owned();
-        let expected: [bool; 2] = [true; 2];
-        let actual: [bool; 2] = [
+        let expected: [bool; 3] = [true; 3];
+        let actual: [bool; 3] = [
             DereferenceError::MixedDialects {
                 location: location.clone(),
             },
             DereferenceError::UnknownRef {
-                location,
+                location: location.clone(),
                 reference: "r".to_owned(),
+            },
+            DereferenceError::InvalidKeywordValue {
+                location,
+                keyword: "type".to_owned(),
+                expected: "a name",
             },
         ]
         .map(|error: DereferenceError| {

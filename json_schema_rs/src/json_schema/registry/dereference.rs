@@ -7,6 +7,7 @@ use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
 use crate::json_schema::settings::JsonSchemaSettings;
 use crate::shown::escaped;
+use crate::validator::{CompileError, CompiledSchema};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt;
@@ -27,6 +28,16 @@ pub enum DereferenceError {
         reference: String,
         /// The location of the schema holding the reference, as an absolute URI.
         location: String,
+    },
+    /// A wrong keyword value a `$ref` leads to, under a keyword draft 3 does not define
+    /// (`definitions`), as [`CompileError::InvalidKeywordValue`] reports it.
+    InvalidKeywordValue {
+        /// JSON Pointer to the schema object holding the keyword, within its document.
+        location: String,
+        /// The keyword.
+        keyword: String,
+        /// The shape the keyword needs.
+        expected: &'static str,
     },
     /// A document that cannot be serialized to JSON.
     Serialize(serde_json::Error),
@@ -49,6 +60,16 @@ impl fmt::Display for DereferenceError {
                 "{}: reference \"{reference}\" is not resolved",
                 escaped(location)
             ),
+            DereferenceError::InvalidKeywordValue {
+                location,
+                keyword,
+                expected,
+            } => CompileError::InvalidKeywordValue {
+                location: location.clone(),
+                keyword: keyword.clone(),
+                expected,
+            }
+            .fmt(f),
             DereferenceError::Serialize(error) => write!(f, "{error}"),
         }
     }
@@ -165,12 +186,19 @@ impl Registry<'_> {
     /// # Errors
     ///
     /// Returns [`DereferenceError`] when a reference cannot be resolved, when a reached schema is
-    /// of another dialect than the root, or when a document cannot be serialized to JSON.
+    /// of another dialect than the root, when a `$ref` leads to a wrong keyword value that draft 3
+    /// leaves unchecked where it is, or when a document cannot be serialized to JSON.
     #[expect(
         clippy::too_many_lines,
         reason = "one walk: splitting it would thread its whole state through helpers"
     )]
     pub fn dereference(&self) -> Result<Value, DereferenceError> {
+        // Inlining rewrites or drops draft 3's forms, so a wrong value would leave a valid schema.
+        if self.holds_draft3()
+            && let Some(error) = self.wrong_value_behind_refs()
+        {
+            return Err(error);
+        }
         let mut documents: Vec<Option<Value>> = vec![None; self.documents.len()];
         let mut output: Value = self.document_value(&mut documents, 0)?.clone();
         let root_scope: Scope = self.root_scope();
@@ -443,6 +471,26 @@ impl Registry<'_> {
         dialect.draft3_forms()
     }
 
+    /// The first wrong keyword value the validator finds, compiling the root and all its `$ref`s
+    /// lead to.
+    fn wrong_value_behind_refs(&self) -> Option<DereferenceError> {
+        CompiledSchema::new(self)
+            .err()?
+            .into_iter()
+            .find_map(|error| match error {
+                CompileError::InvalidKeywordValue {
+                    location,
+                    keyword,
+                    expected,
+                } => Some(DereferenceError::InvalidKeywordValue {
+                    location,
+                    keyword,
+                    expected,
+                }),
+                _ => None,
+            })
+    }
+
     /// Whether the resource `scope` declares a `$dynamicAnchor`, or is a `$recursiveAnchor:
     /// true` resource: whether a dynamic reference could reach it through the dynamic scope.
     fn declares_dynamic_anchor(&self, scope: Scope) -> bool {
@@ -657,6 +705,9 @@ impl crate::diagnostics::HasDiagnostic for DereferenceError {
         match self {
             DereferenceError::MixedDialects { .. } => crate::diagnostics::MIXED_DIALECTS,
             DereferenceError::UnknownRef { .. } => crate::diagnostics::UNRESOLVABLE_REF,
+            DereferenceError::InvalidKeywordValue { .. } => {
+                crate::diagnostics::INVALID_KEYWORD_VALUE
+            }
             DereferenceError::Serialize(_) => crate::diagnostics::SCHEMA_SERIALIZE_FAILED,
         }
     }
@@ -664,10 +715,9 @@ impl crate::diagnostics::HasDiagnostic for DereferenceError {
 
 #[cfg(test)]
 mod tests {
-    use super::DereferenceError;
+    use super::{CompiledSchema, DereferenceError};
     use crate::json_schema::json_schema::Schema;
     use crate::json_schema::registry::Registry;
-    use crate::validator::CompiledSchema;
     use serde_json::{Value, json};
 
     const ROOT_URI: &str = "https://example.com/schemas/root.json";
