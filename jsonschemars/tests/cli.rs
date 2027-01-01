@@ -12266,6 +12266,19 @@ fn cli_validate_lenient_draft3_keywords_flag_applies_a_draft_4_keyword() {
 }
 
 #[test]
+fn cli_validate_exclusive_bounds_flag_wins_over_draft_3() {
+    let schema: &str =
+        r#"{"$schema":"http://json-schema.org/draft-03/schema#","exclusiveMinimum":5}"#;
+    let expected: [i32; 2] = [1, 0];
+    let actual: [i32; 2] = ["5", "6"].map(|payload: &str| {
+        run_cli_validate(schema, payload, &["--jss-exclusive-bounds", "numeric"])
+            .1
+            .0
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_lint_lenient_draft3_keywords_flag_accepts_a_draft_4_keyword() {
     let dir = tempfile::tempdir().expect("temp dir");
     fs::write(dir.path().join("schema.json"), DRAFT_3_ALL_OF).expect("write schema");

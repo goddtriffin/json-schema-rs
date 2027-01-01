@@ -816,6 +816,8 @@ struct SchemaNode<'a> {
     /// The schema resource it belongs to: the one it or its nearest ancestor opens, else the
     /// document.
     resource: Rc<Resource<'a>>,
+    /// Whether it is an entry of the `properties` of a schema read with draft 3's forms.
+    is_draft3_property: bool,
 }
 
 impl SchemaNode<'_> {
@@ -824,7 +826,32 @@ impl SchemaNode<'_> {
         self.dialect.ref_siblings == RefSiblings::Ignored
             && self.map.get("$ref").is_some_and(Value::is_string)
     }
+
+    /// Whether the value of `key` is draft 3's boolean `required`.
+    fn is_draft3_required(&self, key: &str) -> bool {
+        key == "required"
+            && self.dialect.draft3_forms()
+            && self.map.get(key).is_some_and(Value::is_boolean)
+    }
+
+    /// Whether the value of `key` is draft 3's boolean `required` of a property, which the schema
+    /// that holds `properties` reads, whatever this one's `type` and beside a `$ref` too. Nothing
+    /// reads it elsewhere, `patternProperties` included.
+    fn is_read_by_parent(&self, key: &str) -> bool {
+        self.is_draft3_property && self.is_draft3_required(key)
+    }
 }
+
+/// A value [`schema_nodes`] has still to visit: its location, the value, then its parent's dialect,
+/// whether that is known, its parent's resource, and [`SchemaNode::is_draft3_property`].
+type Pending<'a> = (
+    JsonPointer,
+    &'a Value,
+    Dialect,
+    bool,
+    Rc<Resource<'a>>,
+    bool,
+);
 
 /// Every schema object in the schema at `at` (`start`, read in `dialect`), the schema first,
 /// then depth first in key order. Only the positions the draft gives subschemas are walked. An
@@ -842,9 +869,10 @@ fn schema_nodes<'a>(
     let ignores_nullable_ref: bool =
         openapi == OpenApiKeywords::Oas30 && settings.openapi_nullable_ref == NullableRef::Ignored;
     let mut nodes: Vec<SchemaNode<'a>> = Vec::new();
-    let mut stack: Vec<(JsonPointer, &'a Value, Dialect, bool, Rc<Resource<'a>>)> =
-        vec![(at, start, dialect, known, Rc::clone(resource))];
-    while let Some((at, value, parent, parent_known, parent_resource)) = stack.pop() {
+    let mut stack: Vec<Pending<'a>> = vec![(at, start, dialect, known, Rc::clone(resource), false)];
+    while let Some((at, value, parent, parent_known, parent_resource, is_draft3_property)) =
+        stack.pop()
+    {
         let Value::Object(map) = value else {
             continue;
         };
@@ -872,7 +900,11 @@ fn schema_nodes<'a>(
             subschemas(map, &at, dialect)
                 .into_iter()
                 .rev()
-                .map(|(_, at, child)| (at, child, dialect, known, Rc::clone(&resource))),
+                .map(|(key, at, child)| {
+                    let is_draft3_property: bool = key == "properties" && dialect.draft3_forms();
+                    let resource: Rc<Resource<'a>> = Rc::clone(&resource);
+                    (at, child, dialect, known, resource, is_draft3_property)
+                }),
         );
         nodes.push(SchemaNode {
             at,
@@ -883,6 +915,7 @@ fn schema_nodes<'a>(
             openapi,
             ignores_nullable_ref,
             resource,
+            is_draft3_property,
         });
     }
     nodes
@@ -1119,6 +1152,7 @@ fn ignored_ref_siblings<'a>(
         if loses_nothing
             || key == "$ref"
             || (node.dialect.keyword(key).is_none() && !is_nullable)
+            || node.is_read_by_parent(key)
             || NON_ASSERTING.contains(&key.as_str())
             || ANNOTATIONS.contains(&key.as_str())
             || surroundings.is_pointed_into(value)
@@ -1130,6 +1164,8 @@ fn ignored_ref_siblings<'a>(
             location: node.at.push(key),
             message: if is_nullable {
                 IGNORED_NULLABLE_MESSAGE.to_string()
+            } else if node.is_draft3_required(key) {
+                UNREAD_DRAFT3_REQUIRED_MESSAGE.to_string()
             } else {
                 format!(
                     "\"{key}\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"{}\"",
@@ -1139,6 +1175,11 @@ fn ignored_ref_siblings<'a>(
         });
     }
 }
+
+/// The message for draft 3's boolean `required` where no schema reads it
+/// ([`SchemaNode::is_read_by_parent`]).
+const UNREAD_DRAFT3_REQUIRED_MESSAGE: &str =
+    "a boolean \"required\" is read only in an entry of \"properties\", so it never applies here";
 
 /// The message for a `nullable` beside a `$ref`. Both ways it gives allow `null` whatever the
 /// `$ref` names. `nullable` on that schema would not: it needs a `type` beside it, and leaves
@@ -1600,16 +1641,20 @@ fn inapplicable_keywords(node: &SchemaNode<'_>, types: &[&str], findings: &mut V
         };
         let allowed: bool =
             types.contains(&target) || (target == "number" && types.contains(&"integer"));
-        if allowed || node.dialect.keyword(key).is_none() {
+        if allowed || node.dialect.keyword(key).is_none() || node.is_read_by_parent(key) {
             continue;
         }
         findings.push(LintFinding {
             rule: LintRule::InapplicableKeyword,
             location: node.at.push(key),
-            message: format!(
-                "\"{key}\" applies only to {target}s, but \"type\": {} excludes them, so it never applies",
-                node.map["type"]
-            ),
+            message: if node.is_draft3_required(key) {
+                UNREAD_DRAFT3_REQUIRED_MESSAGE.to_string()
+            } else {
+                format!(
+                    "\"{key}\" applies only to {target}s, but \"type\": {} excludes them, so it never applies",
+                    node.map["type"]
+                )
+            },
         });
     }
 }
@@ -2409,6 +2454,93 @@ mod tests {
         .map(|path: &str| (path.to_string(), "other-draft-keyword"))
         .collect();
         let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// The parent reads a property's boolean `required`: it says nothing of the property's type,
+    /// and a `$ref` beside it does not hide it.
+    #[test]
+    fn a_boolean_required_of_a_draft_3_property_has_no_finding() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "definitions": {"a": {"type": "string"}},
+            "properties": {
+                "a": {"type": "string", "required": true},
+                "b": {"$ref": "#/definitions/a", "required": true}
+            }
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// Only a property's boolean `required` is read: elsewhere it says nothing.
+    #[test]
+    fn a_boolean_required_outside_draft_3_properties_is_reported() {
+        let required = json!({"type": "string", "required": true});
+        let cases: [(serde_json::Value, &str, &str); 7] = [
+            (required.clone(), "/required", "inapplicable-keyword"),
+            (
+                json!({"type": "array", "items": required}),
+                "/items/required",
+                "inapplicable-keyword",
+            ),
+            (
+                json!({"additionalProperties": required}),
+                "/additionalProperties/required",
+                "inapplicable-keyword",
+            ),
+            (
+                json!({"patternProperties": {"^a": required}}),
+                "/patternProperties/^a/required",
+                "inapplicable-keyword",
+            ),
+            (
+                json!({"extends": required}),
+                "/extends/required",
+                "inapplicable-keyword",
+            ),
+            // A property that is named `properties`.
+            (
+                json!({"properties": {"properties": {"additionalProperties": required}}}),
+                "/properties/properties/additionalProperties/required",
+                "inapplicable-keyword",
+            ),
+            (
+                json!({"$ref": "#/definitions/a", "required": true, "definitions": {"a": {}}}),
+                "/required",
+                "ignored-ref-sibling",
+            ),
+        ];
+        let expected: Vec<Vec<(String, &str, String)>> = cases
+            .iter()
+            .map(|(_, location, rule)| {
+                vec![(
+                    (*location).to_string(),
+                    *rule,
+                    "a boolean \"required\" is read only in an entry of \"properties\", so it never applies here".to_string(),
+                )]
+            })
+            .collect();
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .forced_spec_version(SpecVersion::Draft03)
+            .build();
+        let actual: Vec<Vec<(String, &str, String)>> = cases
+            .iter()
+            .map(|(schema, _, _)| {
+                lint(schema, &settings, &[])
+                    .expect("a JSON Schema")
+                    .into_iter()
+                    .map(|f: LintFinding| {
+                        (
+                            f.location.as_str().to_string(),
+                            f.rule.diagnostic().name,
+                            f.message,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

@@ -28,14 +28,15 @@ use super::variant_names::lint_clean_variant_names;
 use crate::error_list::ErrorList;
 use crate::json_schema::registry::EmbeddedIds;
 use crate::json_schema::{
-    IntegerSemantics, JsonSchemaSettings, Registry, Schema, read_unparsed_model,
+    IntegerSemantics, JsonSchemaSettings, Registry, RegistryError, RegistryErrors, Schema,
+    read_unparsed_model,
 };
 use crate::number;
 use crate::sanitizers::{
     RenameRule, enum_variant_name_from_value, is_rust_keyword, sanitize_field_name,
     sanitize_struct_name, to_pascal_case, unique_idents,
 };
-use crate::validator::Mutations;
+use crate::validator::{CompileError, CompiledSchema, Mutations};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -89,6 +90,14 @@ impl CodeGenBackend for RustBackend {
                     })
             })
             .collect::<CodeGenResult<Vec<Registry<'_>>>>()?;
+        for (index, registry) in registries.iter().enumerate() {
+            if let Some(errors) = wrong_values_in_definitions(registry) {
+                return Err(CodeGenError::Batch {
+                    index,
+                    source: Box::new(CodeGenError::Registry(errors)),
+                });
+            }
+        }
         // A custom metaschema based on draft 3 is known only to the registry, which then read the
         // root itself.
         let schemas: Vec<&Schema> = registries
@@ -130,6 +139,36 @@ impl CodeGenBackend for RustBackend {
             root_types,
         })
     }
+}
+
+/// The wrong keyword values in the `definitions` entries of `registry`'s root and behind its
+/// `$ref`s: draft 3 does not define `definitions`, so reading the document leaves them unchecked.
+/// `None` when there are none, or when no resource is read in draft 3: the other drafts define
+/// the keywords that hold schemas to refer to.
+fn wrong_values_in_definitions(registry: &Registry<'_>) -> Option<RegistryErrors> {
+    if !registry.holds_draft3() {
+        return None;
+    }
+    // An entry a `$ref` leads to by its own `id` is compiled for each, with the same errors.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let errors: Vec<RegistryError> = CompiledSchema::definition_errors(registry)?
+        .into_iter()
+        .filter_map(|error| match error {
+            CompileError::InvalidKeywordValue {
+                location,
+                keyword,
+                expected,
+            } if seen.insert((location.clone(), keyword.clone())) => {
+                Some(RegistryError::InvalidKeywordValue {
+                    location,
+                    keyword,
+                    expected,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    RegistryErrors::from_vec(errors)
 }
 
 /// The type graph of `schemas` (one registry each) after every pass, the embedded documents of
@@ -4485,7 +4524,7 @@ mod tests {
                     .to_string(),
             ],
             vec![
-                "invalid \"divisibleBy\" value -1 at /extends/0: expected a number strictly greater than 0"
+                "invalid \"divisibleBy\" value -1 at /extends: expected a number strictly greater than 0"
                     .to_string(),
             ],
             Vec::new(),
@@ -15597,6 +15636,30 @@ pub struct Root {{
             .join("\n")
     }
 
+    /// `body` with each `required` array as draft 3 writes it: `true` in the property.
+    fn in_draft3(body: &str) -> String {
+        let mut schema: serde_json::Value =
+            serde_json::from_str(&format!("{{{body}}}")).expect("a schema");
+        let mut stack: Vec<&mut serde_json::Value> = vec![&mut schema];
+        while let Some(value) = stack.pop() {
+            if value["required"].is_array()
+                && let Some(required) = value.as_object_mut().and_then(|map| map.remove("required"))
+            {
+                for name in required.as_array().expect("names") {
+                    value["properties"][name.as_str().expect("a name")]["required"] =
+                        serde_json::Value::Bool(true);
+                }
+            }
+            match value {
+                serde_json::Value::Object(map) => stack.extend(map.values_mut()),
+                serde_json::Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        let text: String = schema.to_string();
+        text[1..text.len() - 1].to_string()
+    }
+
     /// Drafts 4 and earlier have no `const` (it arrived in draft 6), and the validator ignores
     /// it there, so codegen generates exactly the types and validator entries it generates
     /// without the keyword, with self-validation on or off (only the embedded schema text,
@@ -15614,12 +15677,20 @@ pub struct Root {{
             [default_settings(), CodeGenSettings::builder().build()];
         for settings in &settings {
             for uri in uris {
-                for (with, without) in CONST_BODIES {
+                for bodies in CONST_BODIES {
+                    let written = |body: &str| -> String {
+                        if uri.contains("draft-03") {
+                            in_draft3(body)
+                        } else {
+                            body.to_string()
+                        }
+                    };
+                    let (with, without): (String, String) = (written(bodies.0), written(bodies.1));
                     expected.push(without_embedded_documents(&generated_under(
-                        uri, without, settings,
+                        uri, &without, settings,
                     )));
                     actual.push(without_embedded_documents(&generated_under(
-                        uri, with, settings,
+                        uri, &with, settings,
                     )));
                 }
             }

@@ -873,7 +873,7 @@ fn dereferencing_keeps_the_required_properties_of_an_unread_target() {
     let expected: Value = in_draft(
         DRAFT3,
         json!({"foo": {"properties": {"b": {"required": true}}},
-            "properties": {"a": {"properties": {"b": {}}, "required": ["b"]}}}),
+            "properties": {"a": {"properties": {"b": {"required": true}}}}}),
     );
     let [_, actual, _]: [Value; 3] = rewritten(&document, &default());
     assert_eq!(expected, actual);

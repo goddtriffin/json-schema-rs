@@ -2,7 +2,7 @@
 //! (DESIGN.md, *Draft 3*). A schema object read in draft 3 ([`Dialect::draft3_forms`]) has:
 //!
 //! - `"required": true` on a property schema (draft-03 §5.7): the property's name joins the
-//!   `required` array of the object that holds `properties`; `"required": false`, or a
+//!   `required` list of the object that holds `properties`; `"required": false`, or a
 //!   boolean anywhere else, is dropped;
 //! - `"any"` in `type` (§5.1): `type` is dropped, since any value matches; a `type` array that
 //!   holds schemas becomes an `anyOf` of one branch per entry (`{"type": name}` or the schema);
@@ -11,7 +11,9 @@
 //! - a string `dependencies` value (§5.8): the one-name array it stands for;
 //! - `extends` (§5.26): its schema, or each of its schemas, joins `allOf`;
 //! - `disallow` (§5.25): `not` of what the same value would allow as `type`;
-//! - `divisibleBy` (§5.24): `multipleOf`.
+//! - `divisibleBy` (§5.24): `multipleOf`;
+//! - a negative `maxLength` (§5.18, whose metaschema sets no minimum): no string is that short, so
+//!   `maxLength: 0` with a `minLength` of at least 1.
 //!
 //! That is with [`JsonSchemaSettings::lenient_draft3_keywords`], where `allOf`, `anyOf`, `not` and
 //! `multipleOf` are keywords of the document too: when the keyword a form becomes is already in the
@@ -19,23 +21,27 @@
 //! default, those are unknown keywords a document may hold, so the four forms that become one keep
 //! their names and take one shape each: `type`, `extends` and `disallow` an array of schemas.
 //! [`adopt`] then moves the first two and `divisibleBy` into the model's fields, marked with
-//! [`JsonSchema::draft3_forms`].
+//! [`JsonSchema::draft3_forms`], and reads the booleans `required`, `exclusiveMinimum` and
+//! `exclusiveMaximum` there. Schemas the model holds raw keep their booleans.
 //!
-//! A value that does not have its keyword's draft-3 shape is left as written, for the keyword
-//! value check to report.
+//! The parser has checked the document as written by then. A value that does not have its keyword's
+//! draft-3 shape is left as written: it is only there where nothing checks it, and the validator
+//! refuses it if a `$ref` reaches it.
 
-use super::dialect::{Dialect, SubschemaPosition};
-use super::json_schema::{JsonSchema, Schema, embedded_dialect, opens_embedded_resource};
+use super::dialect::{Dialect, ExclusiveBounds, SubschemaPosition};
+use super::json_schema::{
+    JsonSchema, Schema, embedded_dialect, normalize_raw_bounds, opens_embedded_resource,
+};
 use super::model_traits::{held_value, to_value_unchecked};
 use super::settings::JsonSchemaSettings;
 use super::spec_version::SpecVersion;
 use super::type_set::JsonType;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer};
-use crate::number;
+use crate::number::{self, JsonEqKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 /// Where the subschemas in the value of `key` sit, for a walk that finds the draft-3 objects of a
@@ -96,9 +102,153 @@ pub(crate) fn has_draft3_object(
 /// schema's boolean `required` is lifted into its parent before the property is reached, and
 /// the schemas moved into `anyOf`, `allOf` or `not` are visited at their new place. Iterative.
 pub(crate) fn normalize(root: &mut Value, dialect: Dialect, settings: &JsonSchemaSettings) {
+    // The document's own repeats stay, for whatever reads the array to refuse.
+    let wrong: HashSet<String> = type_lists(root, dialect, settings)
+        .into_iter()
+        .filter(|list| list.repeats)
+        .map(|list| list.at.as_str().to_string())
+        .collect();
     rewrite_objects(root, dialect, settings, |map, dialect| {
         rewrite(map, dialect, settings);
     });
+    for list in type_lists(root, dialect, settings).iter().rev() {
+        if !wrong.contains(list.at.as_str())
+            && let Some(Value::Array(items)) = root.pointer_mut(list.at.as_str())
+        {
+            make_distinct(items);
+        }
+    }
+}
+
+/// Makes the schemas of each `type` and `disallow` array distinct again, in every schema object
+/// of `root` read in strict draft 3, whose metaschema refuses a repeated one: rewriting can give
+/// two that were written differently the same text (`"string"` and `{"type": "string"}`). None is
+/// removed, since a `$ref` may name it by its place: a repeated one gets a schema to extend that
+/// asserts nothing. Iterative.
+pub(crate) fn keep_distinct(root: &mut Value, dialect: Dialect, settings: &JsonSchemaSettings) {
+    for list in type_lists(root, dialect, settings).iter().rev() {
+        if let Some(Value::Array(items)) = root.pointer_mut(list.at.as_str()) {
+            make_distinct(items);
+        }
+    }
+}
+
+/// A `type` or `disallow` array of two entries or more.
+struct TypeList {
+    /// Where it is once [`normalize`] has put the one schema of an `extends` in an array.
+    at: JsonPointer,
+    /// Whether it has two equal entries.
+    repeats: bool,
+}
+
+/// The [`TypeList`]s of the schema objects of `root` read in strict draft 3, each after the ones
+/// it is inside. Iterative.
+fn type_lists(root: &Value, dialect: Dialect, settings: &JsonSchemaSettings) -> Vec<TypeList> {
+    let mut lists: Vec<TypeList> = Vec::new();
+    let mut stack: Vec<(&Value, Dialect, JsonPointer)> = vec![(root, dialect, JsonPointer::root())];
+    while let Some((node, parent, at)) = stack.pop() {
+        let Value::Object(map) = node else {
+            continue;
+        };
+        let dialect: Dialect = if at.is_empty() {
+            parent
+        } else {
+            embedded_dialect(map, parent, settings).unwrap_or(parent)
+        };
+        for (key, child) in map {
+            let Some(position) = subschemas_under(key, dialect) else {
+                continue;
+            };
+            let below: JsonPointer = at.push(key);
+            match (position, child) {
+                (
+                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                    Value::Array(items),
+                ) => {
+                    if dialect.strict_draft3()
+                        && matches!(key.as_str(), "type" | "disallow")
+                        && items.len() > 1
+                    {
+                        lists.push(TypeList {
+                            at: below.clone(),
+                            repeats: number::first_duplicate(items).is_some(),
+                        });
+                    }
+                    let items = items.iter().enumerate();
+                    stack.extend(
+                        items.map(|(index, item)| (item, dialect, below.push(&index.to_string()))),
+                    );
+                }
+                (SubschemaPosition::Map, Value::Object(entries)) => {
+                    let entries = entries.iter();
+                    stack.extend(entries.map(|(name, entry)| (entry, dialect, below.push(name))));
+                }
+                (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                    let below: JsonPointer = if dialect.strict_draft3() && key == "extends" {
+                        below.push("0")
+                    } else {
+                        below
+                    };
+                    stack.push((child, dialect, below));
+                }
+                (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+            }
+        }
+    }
+    lists
+}
+
+/// [`keep_distinct`] for the entries of one array.
+pub(crate) fn make_distinct(items: &mut [Value]) {
+    // What a round adds may be what another entry has: the next round goes on with that one. No
+    // round changes the first of equal entries, so there are at most as many as entries.
+    while number::first_duplicate(items).is_some() {
+        let mut seen: HashMap<JsonEqKey<'_, Value>, usize> = HashMap::with_capacity(items.len());
+        let repeats: Vec<usize> = items
+            .iter()
+            .map(|item| {
+                let count: &mut usize = seen.entry(JsonEqKey(item)).or_insert(0);
+                *count += 1;
+                *count - 1
+            })
+            .collect();
+        let mut changed: bool = false;
+        for (item, repeat) in items.iter_mut().zip(repeats) {
+            if repeat > 0
+                && let Value::Object(schema) = item
+            {
+                changed |= add_nothing(schema, repeat);
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// Adds schemas that assert nothing to the `extends` of `schema`, others for each `number` (from
+/// 1), and few for a large one: they are its digits in base 2 with the digits 1 (`{}`) and 2
+/// (`{"extends": []}`). Returns whether it could: not when `extends` holds no schemas.
+fn add_nothing(schema: &mut Map<String, Value>, mut number: usize) -> bool {
+    let extends: &mut Value = schema
+        .entry("extends")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if extends.is_object() {
+        *extends = Value::Array(vec![extends.take()]);
+    }
+    let Value::Array(extends) = extends else {
+        return false;
+    };
+    while number > 0 {
+        let one: bool = number % 2 == 1;
+        extends.push(if one {
+            json!({})
+        } else {
+            json!({"extends": []})
+        });
+        number = if one { number / 2 } else { number / 2 - 1 };
+    }
+    true
 }
 
 /// Writes each name of a `type` list that also holds schemas as the schema it stands for
@@ -173,11 +323,15 @@ pub(crate) fn is_form(key: &str, value: &Value, dialect: Dialect) -> bool {
         }
     }
     match key {
-        "type" => matches!(
-            classify(value, Unknown::MatchesAll),
-            Types::Any | Types::Union(_)
-        ),
-        "required" => value.is_boolean(),
+        "type" => {
+            repeats_names(value)
+                || matches!(
+                    classify(value, Unknown::MatchesAll),
+                    Types::Any | Types::Union(_)
+                )
+        }
+        "required" => value.is_boolean() && !dialect.strict_draft3(),
+        "maxLength" => is_negative_count(value, dialect),
         "dependencies" => value
             .as_object()
             .is_some_and(|dependencies| dependencies.values().any(Value::is_string)),
@@ -191,9 +345,45 @@ pub(crate) fn is_form(key: &str, value: &Value, dialect: Dialect) -> bool {
     }
 }
 
+/// Whether `value` is an array of type names, one of them twice.
+fn repeats_names(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items.iter().all(Value::is_string) && number::first_duplicate(items).is_some()
+    })
+}
+
+/// Whether `value` is a negative integer, which draft 3 allows as `maxLength`.
+fn is_negative_count(value: &Value, dialect: Dialect) -> bool {
+    value
+        .as_number()
+        .is_some_and(|n| number::is_negative_integer(n, dialect.integer_semantics))
+}
+
 /// Rewrites the draft-3 forms of one schema object.
 fn rewrite(map: &mut Map<String, Value>, dialect: Dialect, settings: &JsonSchemaSettings) {
-    lift_required(map, dialect, settings);
+    if !dialect.strict_draft3() {
+        lift_required(map, dialect, settings);
+    }
+    if map
+        .get("maxLength")
+        .is_some_and(|value| is_negative_count(value, dialect))
+    {
+        let least: Option<Value> = match map.get("minLength") {
+            None => Some(json!(1)),
+            Some(Value::Number(n)) if number::non_negative_integer(n) == Some(0) => Some(json!(1)),
+            Some(_) => None,
+        };
+        map.insert("maxLength".to_string(), json!(0));
+        if let Some(least) = least {
+            map.insert("minLength".to_string(), least);
+        }
+    }
+    // The model's set of type names would hold a repeated one once, and so hide it.
+    if let Some(Value::Array(names)) = map.get_mut("type").filter(|types| repeats_names(types)) {
+        for name in names {
+            *name = json!({ "type": name.take() });
+        }
+    }
     if let Some(Value::Object(dependencies)) = map.get_mut("dependencies") {
         for value in dependencies.values_mut() {
             if let Value::String(name) = value {
@@ -227,7 +417,7 @@ pub(crate) fn rewritten_places(
     for key in ["type", "extends", "disallow"] {
         let form: Value = match map.get(key) {
             None => continue,
-            Some(Value::Object(_)) => stand_in(vec![key.to_string()]),
+            Some(Value::Object(_)) if key == "extends" => stand_in(vec![key.to_string()]),
             Some(Value::Array(items)) => items
                 .iter()
                 .enumerate()
@@ -315,7 +505,7 @@ fn rewrite_in_place(map: &mut Map<String, Value>) {
             Types::Names => vec![json!({ "type": disallow.take() })],
             Types::Any | Types::Union(_) => match disallow.take() {
                 Value::Array(items) => items.into_iter().map(disallowed_schema).collect(),
-                schema => vec![schema],
+                single => vec![disallowed_schema(single)],
             },
             Types::Nothing => {
                 map.remove("disallow");
@@ -342,9 +532,12 @@ fn disallowed_schema(item: Value) -> Value {
 /// Moves the draft-3 forms that [`normalize`] left in the [`extensions`](JsonSchema::extensions)
 /// of each typed schema object read in strict draft 3 into the fields that hold what they mean
 /// (`extends` into `all_of`, a `type` of schemas into `any_of`, `divisibleBy` into
-/// `multiple_of`) and marks the object ([`JsonSchema::draft3_forms`]). The draft 4 keywords the
-/// document wrote move the other way first: draft 3 does not define them, so they are kept with
-/// the unknown ones. An object marked already is left as it is. Iterative.
+/// `multiple_of`, the boolean `required` of the property schemas into `required`, a boolean
+/// `exclusiveMinimum` or `exclusiveMaximum` with its bound into the exclusive bound) and marks the
+/// object ([`JsonSchema::draft3_forms`]). The draft 4 keywords the document wrote move the other
+/// way first: draft 3 does not define them, so they are kept with the unknown ones, and so are
+/// draft 4's array `required` and the later drafts' numeric exclusive bounds, which draft 3
+/// refuses. An object marked already is left as it is. Iterative.
 pub(crate) fn adopt(root: &mut Schema, dialect: Dialect, settings: &JsonSchemaSettings) {
     let Schema::Object(root) = root else {
         return;
@@ -357,7 +550,7 @@ pub(crate) fn adopt(root: &mut Schema, dialect: Dialect, settings: &JsonSchemaSe
             typed_dialect(schema, parent, settings).unwrap_or(parent)
         };
         if dialect.strict_draft3() && !schema.draft3_forms {
-            adopt_object(schema);
+            adopt_object(schema, dialect, settings);
         }
         let (children, _) = schema.subschemas_mut();
         stack.extend(children.into_iter().map(|child| (child, dialect, false)));
@@ -383,17 +576,25 @@ fn typed_dialect(
     })
 }
 
-/// [`adopt`] for one schema object.
-fn adopt_object(schema: &mut JsonSchema) {
+/// [`adopt`] for one schema object, read in `dialect`.
+fn adopt_object(schema: &mut JsonSchema, dialect: Dialect, settings: &JsonSchemaSettings) {
     let JsonSchema {
+        properties,
+        required,
+        minimum,
+        maximum,
+        exclusive_minimum,
+        exclusive_maximum,
         all_of,
         any_of,
         one_of,
         multiple_of,
         extensions,
         draft3_forms,
+        draft3_numeric_bounds,
         ..
     } = schema;
+    let numeric_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::Numeric;
     let mut put_aside = |key: &str, value: Option<Value>| {
         if let Some(value) = value {
             extensions.insert(key.to_string(), value);
@@ -403,30 +604,84 @@ fn adopt_object(schema: &mut JsonSchema) {
     put_aside("anyOf", taken(any_of));
     put_aside("oneOf", taken(one_of));
     put_aside("multipleOf", taken(multiple_of));
+    put_aside("required", taken(required));
+    if !numeric_bounds {
+        put_aside("exclusiveMinimum", taken(exclusive_minimum));
+        put_aside("exclusiveMaximum", taken(exclusive_maximum));
+    }
+    // The object that holds this one as a property has read its boolean by now.
+    if matches!(extensions.get("required"), Some(Value::Bool(_))) {
+        extensions.remove("required");
+    }
+    let mut names: Vec<String> = Vec::new();
+    for (name, property) in properties {
+        let Some(property) = property.as_object_mut() else {
+            continue;
+        };
+        // A property that is an embedded resource of another draft keeps its own rules.
+        let own: Dialect = typed_dialect(property, dialect, settings).unwrap_or(dialect);
+        if own.draft3_forms()
+            && let Some(&Value::Bool(is_required)) = property.extensions.get("required")
+        {
+            property.extensions.remove("required");
+            if is_required {
+                names.push(name.clone());
+            }
+        }
+    }
+    *required = (!names.is_empty()).then_some(names);
+    for (modifier, bound, exclusive_bound) in [
+        ("exclusiveMinimum", minimum, &mut *exclusive_minimum),
+        ("exclusiveMaximum", maximum, &mut *exclusive_maximum),
+    ] {
+        if !numeric_bounds
+            && bound.is_some()
+            && let Some(&Value::Bool(exclusive)) = extensions.get(modifier)
+        {
+            extensions.remove(modifier);
+            if exclusive {
+                *exclusive_bound = bound.take();
+            }
+        }
+    }
     *all_of = moved(extensions, "extends", are_schemas);
     *any_of = moved(extensions, "type", is_union);
     *multiple_of = moved(extensions, "divisibleBy", is_divisor);
+    let exclusive_bounds: bool = exclusive_minimum.is_some() || exclusive_maximum.is_some();
     *draft3_forms = all_of.is_some()
         || any_of.is_some()
         || multiple_of.is_some()
-        || extensions.get("disallow").is_some_and(are_schemas);
+        || required.is_some()
+        || (!numeric_bounds && exclusive_bounds)
+        || extensions.get("disallow").is_some_and(are_distinct_schemas);
+    *draft3_numeric_bounds = numeric_bounds && exclusive_bounds;
 }
 
-/// Whether [`adopt`] would change `schema`, one read in strict draft 3: it holds a draft 4 keyword
-/// in a typed field, or a draft-3 form that has one.
-pub(crate) fn is_unadopted(schema: &JsonSchema) -> bool {
+/// Whether [`adopt`] would change `schema`, one read in `dialect`, strict draft 3: it holds a
+/// draft 4 keyword in a typed field, or a draft-3 form that has one.
+pub(crate) fn is_unadopted(schema: &JsonSchema, dialect: Dialect) -> bool {
+    let fits = |key: &str, fits: fn(&Value) -> bool| schema.extensions.get(key).is_some_and(fits);
+    // The object that holds this one as a property takes it, whatever this one's own state is.
+    if fits("required", Value::is_boolean) {
+        return true;
+    }
     if schema.draft3_forms {
         return false;
     }
-    let fits = |key: &str, fits: fn(&Value) -> bool| schema.extensions.get(key).is_some_and(fits);
     schema.all_of.is_some()
         || schema.any_of.is_some()
         || schema.one_of.is_some()
         || schema.multiple_of.is_some()
+        || schema.required.is_some()
+        || (dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
+            && (schema.exclusive_minimum.is_some()
+                || schema.exclusive_maximum.is_some()
+                || (schema.minimum.is_some() && fits("exclusiveMinimum", Value::is_boolean))
+                || (schema.maximum.is_some() && fits("exclusiveMaximum", Value::is_boolean))))
         || fits("extends", are_schemas)
         || fits("type", is_union)
         || fits("divisibleBy", is_divisor)
-        || fits("disallow", are_schemas)
+        || fits("disallow", are_distinct_schemas)
 }
 
 /// Whether `value` is an array of schema objects.
@@ -436,9 +691,18 @@ pub(crate) fn are_schemas(value: &Value) -> bool {
         .is_some_and(|items| items.iter().all(Value::is_object))
 }
 
+/// Whether `value` is a `disallow` of schemas as [`normalize`] writes one: distinct ones, maybe
+/// none.
+pub(crate) fn are_distinct_schemas(value: &Value) -> bool {
+    are_schemas(value)
+        && value
+            .as_array()
+            .is_some_and(|items| number::first_duplicate(items).is_none())
+}
+
 /// Whether `value` is a `type` of schemas as [`normalize`] writes one.
 pub(crate) fn is_union(value: &Value) -> bool {
-    are_schemas(value) && value.as_array().is_some_and(|items| !items.is_empty())
+    are_distinct_schemas(value) && value.as_array().is_some_and(|items| !items.is_empty())
 }
 
 /// Whether `value` is a number `divisibleBy` may hold.
@@ -563,6 +827,7 @@ pub(crate) fn read_as_draft4(
         }
         map.retain(|key, _| !UNDEFINED.contains(&key.as_str()));
         spell_as_draft4(map);
+        normalize_raw_bounds(map);
         for (key, child) in map.iter_mut() {
             // A form that is still there has a value draft 3 does not allow: it stays as written.
             if matches!(key.as_str(), "disallow" | "extends" | "type") {
@@ -806,7 +1071,8 @@ enum Types {
     Union(Vec<Value>),
     /// No value: only unknown names, read as matching nothing.
     Nothing,
-    /// Not a draft-3 `type` value (a number, an empty array, ...).
+    /// No draft-3 `type` value (a number, a schema outside an array, a repeated entry), or an
+    /// empty array, which has nothing to rewrite.
     Invalid,
 }
 
@@ -824,6 +1090,9 @@ fn classify(value: &Value, unknown: Unknown) -> Types {
         Value::Array(items) => items,
         single => std::slice::from_ref(single),
     };
+    if value.is_object() || number::first_duplicate(items).is_some() {
+        return Types::Invalid;
+    }
     let mut any: bool = false;
     let mut schemas: bool = false;
     let mut unknown_seen: bool = false;
@@ -930,10 +1199,10 @@ mod tests {
             "disallow/1 -> not/anyOf/1",
             "extends/0 -> allOf/0",
             "extends/1 -> allOf/1",
-            "type -> anyOf/0",
+            "type/0 -> anyOf/0",
         ];
         let actual: Vec<String> = places(
-            &json!({"extends": [{}, {}], "type": {}, "disallow": ["string", {}]}),
+            &json!({"extends": [{}, {}], "type": [{}], "disallow": ["string", {}]}),
             true,
         );
         assert_eq!(expected, actual);
@@ -943,7 +1212,7 @@ mod tests {
     #[test]
     fn lenient_places_follow_the_draft4_keywords_already_there() {
         let expected: Vec<&str> = vec![
-            "disallow -> allOf/3/not/anyOf/0",
+            "disallow/0 -> allOf/3/not/anyOf/0",
             "extends -> allOf/2",
             "type/0 -> allOf/1/anyOf/0",
         ];
@@ -951,7 +1220,7 @@ mod tests {
             &json!({
                 "extends": {},
                 "type": [{}],
-                "disallow": {},
+                "disallow": [{}],
                 "allOf": [{}],
                 "anyOf": [{}],
                 "not": {}
@@ -975,7 +1244,7 @@ mod tests {
         let mut actual: Value = json!({
             "type": ["null", {"type": ["string", {}]}],
             "extends": {"type": ["string", "null"]},
-            "items": {"type": {}},
+            "items": {"type": [{}]},
             "disallow": ["string", {}],
             "properties": {"a": {"type": ["any", {}]}}
         });
@@ -987,7 +1256,7 @@ mod tests {
         let expected: Value = json!({
             "type": [{"type": "null"}, {"type": [{"type": "string"}, {}]}],
             "extends": {"type": ["string", "null"]},
-            "items": {"type": {}},
+            "items": {"type": [{}]},
             "disallow": ["string", {}],
             "properties": {"a": {"type": ["any", {}]}}
         });

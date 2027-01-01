@@ -783,7 +783,7 @@ const CONVERSION_IGNORED: [&str; 8] = [
 fn conversion_key(schema: &JsonSchema) -> Value {
     // Unchecked: a conversion schema was parsed, and an input schema went through its
     // registry, so both nest within the limit.
-    let mut value: Value = crate::json_schema::to_value_unchecked(schema).unwrap_or(Value::Null);
+    let mut value: Value = crate::json_schema::to_value_as_modelled(schema).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut value {
         for key in CONVERSION_IGNORED {
             map.remove(key);

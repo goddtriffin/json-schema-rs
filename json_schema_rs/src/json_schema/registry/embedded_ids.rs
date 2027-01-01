@@ -124,8 +124,9 @@ struct Content {
 /// The URI that each reference and `$id` in `schema` gives against `base`, by how it is written:
 /// a relative one means another schema under another base. One that is only a fragment stays in the
 /// schema and is left out. One below a nested `$id` resolves against that instead of `base`, but
-/// nested `$id`s that give equal URIs here give what is below them equal bases. Strings under these keys in data (`const`, `enum`) are read too: that can
-/// only make equal copies with two bases differ, never hide a difference.
+/// nested `$id`s that give equal URIs here give what is below them equal bases. Strings under these
+/// keys in data (`const`, `enum`) are read too: that can only make equal copies with two bases
+/// differ, never hide a difference.
 fn targets(schema: &Value, base: &Uri) -> BTreeMap<String, Uri> {
     let mut targets: BTreeMap<String, Uri> = BTreeMap::new();
     let mut stack: Vec<&Value> = vec![schema];

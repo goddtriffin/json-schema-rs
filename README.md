@@ -583,14 +583,14 @@ playgrounds):
 | Setting | CLI | Reads |
 |---|---|---|
 | `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<`, `>`, `[` or `]` (`#/$defs/Line Item`) as if percent-encoded; `bundle` and `canonicalize` write it encoded |
-| `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}` |
-| `lenient_draft3_keywords` | `--jss-lenient-draft3-keywords` | in draft 3, the draft 4 keywords it does not define (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`, `definitions`) as draft 4 does |
+| `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}`; draft 3 always refuses one |
+| `lenient_draft3_keywords` | `--jss-lenient-draft3-keywords` | in draft 3, the draft 4 keywords it does not define (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`, `definitions`) as draft 4 does, an array `required`, and numeric `exclusiveMinimum` / `exclusiveMaximum` |
 
 Without the first two such a schema is an error that names the setting. Without the third the keywords are
-ignored, as every draft ignores a keyword it does not define; `lint` reports them, and a `$ref` into
-`#/definitions/...` resolves either way. A `$ref` spelled another non-standard way
-(`#definitions/x`, `a.json#/`, `#/a//b`) is always an error, with "did you mean …?" and the standard
-spelling.
+ignored, as every draft ignores a keyword it does not define (`lint` reports them, and a `$ref` into
+`#/definitions/...` resolves either way); the array and the numbers are errors that name the setting. A
+`$ref` spelled another non-standard way (`#definitions/x`, `a.json#/`, `#/a//b`) is always an error, with
+"did you mean …?" and the standard spelling.
 
 JSON data that repeats a key in one object (`{"age": "x", "age": 5}`) is validated with the last value, as
 JSON readers keep it. To refuse it instead, use `validate --reject-duplicate-keys`, the toggle in the validator

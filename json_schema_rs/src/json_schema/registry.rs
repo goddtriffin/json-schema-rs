@@ -50,7 +50,8 @@ use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, Vocabu
 use super::draft3::{has_draft3_object, rewritten_places, subschemas_under, write_type_branches};
 use super::error::{JsonSchemaParseError, JsonSchemaParseResult};
 use super::json_schema::{
-    JsonSchema, Schema, SchemaRef, opens_embedded_resource, read_unparsed_model,
+    JsonSchema, Schema, SchemaRef, boolean_draft3_document, opens_embedded_resource,
+    read_unparsed_model,
 };
 use super::keyword_value::checked_shape;
 use super::openapi::OpenApiSource;
@@ -1845,11 +1846,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             return;
         }
         let document: &Document<'a> = &self.registry.documents[before.documents];
-        let Some(schema) = document.root.schema_ref().as_object() else {
-            return;
-        };
         // The document's own resource, in the dialect discovery gave it.
         let dialect: Dialect = self.registry.resources[before.resources].dialect;
+        let Some(schema) = document.root.schema_ref().as_object() else {
+            self.errors
+                .push(unread_error(&uri, &boolean_draft3_document()));
+            return;
+        };
         match read_unparsed_model(schema, Some(dialect)) {
             Ok(None) => {}
             Ok(Some(schema)) => {
@@ -3480,6 +3483,7 @@ fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
         // Checked as they are walked.
         extensions: _,
         draft3_forms: _,
+        draft3_numeric_bounds: _,
         dialect_settings: _,
         openapi: _,
     } = schema;
@@ -4271,6 +4275,13 @@ impl<'a> Registry<'a> {
             .ok_or_else(|| UnknownRef {
                 ref_str: ref_str.to_string(),
             })
+    }
+
+    /// Whether a resource is read in draft 3.
+    pub(crate) fn holds_draft3(&self) -> bool {
+        self.resources
+            .iter()
+            .any(|resource| resource.dialect.draft3_forms())
     }
 
     /// The target of every `$ref` the registry resolved (one per resource and reference string,
@@ -11868,7 +11879,7 @@ mod tests {
     #[test]
     fn written_locations_of_a_draft3_form_with_many_schemas() {
         let mut entries: Vec<Value> = vec![json!("null")];
-        entries.extend((1..12).map(|_| json!({"extends": {}})));
+        entries.extend((1..12).map(|i| json!({"extends": {"minimum": i}})));
         let x: Value = json!({"A": {"type": entries}});
         let expected: Vec<Option<String>> = (0..12)
             .map(|i| {

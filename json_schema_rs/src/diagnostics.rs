@@ -457,7 +457,7 @@ registry! {
         };
     INVALID_KEYWORD_VALUE: "JSRS01003", "invalid-keyword-value", Error, Active,
         "A keyword's value is not of the type or shape its draft allows.",
-        fix: "Give the keyword a value of the type its draft defines (a number for `minLength`, an array of strings for `required`).",
+        fix: "Give the keyword a value of the type its draft defines (a number for `minLength`, an array of strings for `required`). In draft 3, put `\"required\": true` in the property's own schema and a boolean `exclusiveMinimum` beside `minimum`, or accept the later drafts' forms with `--jss-lenient-draft3-keywords` (`JsonSchemaSettings::lenient_draft3_keywords`).",
         example: Example::Schema {
             failing: r#"{"minLength": "3"}"#,
             fixed: r#"{"minLength": 3}"#,
@@ -696,8 +696,8 @@ registry! {
 }"##,
         };
     BOOLEAN_SUBSCHEMA: "JSRS01026", "boolean-subschema", Error, Active,
-        "A draft 4 (or earlier) schema holds a boolean subschema, which came in draft 6.",
-        fix: "Write `true` as `{}` and `false` as `{\"not\": {}}` (in draft 3, which has no `not`, `{\"disallow\": \"any\"}`), or turn on lenient booleans (`--jss-lenient-booleans`, `JsonSchemaSettings::lenient_booleans`, the macro's `lenient_booleans = true`) to read them that way.",
+        "A draft 4 schema holds a boolean subschema, which came in draft 6.",
+        fix: "Write `true` as `{}` and `false` as `{\"not\": {}}`, or turn on lenient booleans (`--jss-lenient-booleans`, `JsonSchemaSettings::lenient_booleans`, the macro's `lenient_booleans = true`) to read them that way.",
         example: Example::Schema {
             failing: r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"name": true}}"#,
             fixed: r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"name": {}}}"#,

@@ -218,8 +218,9 @@ pub struct JsonSchemaSettings {
     /// `false` (the default) such a value fails with
     /// [`JsonSchemaParseError::BooleanSubschema`], which names this setting. Drafts 6 and
     /// later take boolean schemas anyway, and `additionalProperties` and `additionalItems` take
-    /// booleans in draft 4. Draft 3's own `extends` and `disallow` never take one. Documents a
-    /// `$ref` loads inherit it. With
+    /// booleans in draft 4. Draft 3 is not affected: a boolean schema in its `type`, `properties`
+    /// or any other keyword that takes only objects is always an error
+    /// ([`JsonSchemaParseError::InvalidKeywordValue`]). Documents a `$ref` loads inherit it. With
     /// [`MetaschemaCheck::Validate`] a document is checked as written, so the boolean still fails:
     /// the draft 4 metaschema takes only objects there.
     pub lenient_booleans: bool,
@@ -227,7 +228,9 @@ pub struct JsonSchemaSettings {
     /// Whether draft 3 applies the draft 4 keywords it does not define: `allOf`, `anyOf`,
     /// `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf` and `definitions`. When
     /// `false` (the default) draft 3 ignores them, as every draft ignores a keyword it does not
-    /// define; a `$ref` into `#/definitions/...` resolves either way. The other drafts are not
+    /// define; a `$ref` into `#/definitions/...` resolves either way. It also accepts two later
+    /// forms, which are errors without it: `required` as an array of names (draft 4) and
+    /// `exclusiveMinimum` / `exclusiveMaximum` as numbers (draft 6). The other drafts are not
     /// affected. Documents a `$ref` loads inherit it.
     pub lenient_draft3_keywords: bool,
 }
@@ -406,8 +409,8 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
-    /// Apply the draft 4 keywords draft 3 does not define (see
-    /// [`JsonSchemaSettings::lenient_draft3_keywords`]).
+    /// In draft 3, apply the draft 4 keywords it does not define and accept an array `required` and
+    /// numeric exclusive bounds (see [`JsonSchemaSettings::lenient_draft3_keywords`]).
     #[must_use]
     pub fn lenient_draft3_keywords(mut self, value: bool) -> Self {
         self.lenient_draft3_keywords = Some(value);
