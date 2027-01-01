@@ -1780,6 +1780,222 @@
         "type": "object"
       }
     },
+    "draft-05": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "definitions": {
+          "Action": {
+            "description": "Adjacently tagged: the tag and the content are two keys.",
+            "oneOf": [
+              {
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "None"
+                    ],
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "OpenUrl"
+                    ],
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "Move"
+                    ],
+                    "type": "string"
+                  },
+                  "value": {
+                    "properties": {
+                      "x": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "multipleOf": 1,
+                        "type": "number"
+                      },
+                      "y": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "multipleOf": 1,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Color": {
+            "description": "A unit-only enum is a string enum.",
+            "enum": [
+              "red",
+              "green",
+              "blue"
+            ],
+            "type": "string"
+          },
+          "Command": {
+            "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+            "oneOf": [
+              {
+                "enum": [
+                  "undo"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "repeat": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "multipleOf": 1,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "repeat"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "scale": {
+                    "properties": {
+                      "factor": {
+                        "maximum": 1.7976931348623157e+308,
+                        "minimum": -1.7976931348623157e+308,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "factor"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scale"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Shape": {
+            "description": "Internally tagged: the tag sits beside the variant's fields.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "circle"
+                    ],
+                    "type": "string"
+                  },
+                  "radius": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "radius"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "height": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  },
+                  "kind": {
+                    "enum": [
+                      "rectangle"
+                    ],
+                    "type": "string"
+                  },
+                  "width": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "width",
+                  "height"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/definitions/Color"
+          },
+          "on_click": {
+            "$ref": "#/definitions/Action"
+          },
+          "on_key": {
+            "$ref": "#/definitions/Command"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/definitions/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click",
+          "on_key"
+        ],
+        "type": "object"
+      }
+    },
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",

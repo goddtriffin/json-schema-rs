@@ -338,6 +338,55 @@
         "type": "object"
       }
     },
+    "draft-05": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "multipleOf": 1,
+              "type": "number"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",

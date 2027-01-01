@@ -329,6 +329,44 @@
         "type": "object"
       }
     },
+    "draft-05": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "description": "A partial update to a user: what each field may hold, and whether it is required.",
+        "properties": {
+          "id": {
+            "description": "Required, never null.",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional: absent means \"leave it\".",
+            "type": "string"
+          },
+          "nickname": {
+            "description": "Optional, and null clears it.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "page_size": {
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
+            "maximum": 255,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",

@@ -31,6 +31,8 @@ pub enum ReverseDialect {
     Draft07,
     #[serde(rename = "draft-06")]
     Draft06,
+    #[serde(rename = "draft-05")]
+    Draft05,
     #[serde(rename = "draft-04")]
     Draft04,
     #[serde(rename = "draft-03")]
@@ -49,11 +51,12 @@ pub enum ReverseDialect {
 
 impl ReverseDialect {
     /// Every dialect, in selector order; the first is the library's default.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Draft202012,
         Self::Draft201909,
         Self::Draft07,
         Self::Draft06,
+        Self::Draft05,
         Self::Draft04,
         Self::Draft03,
         Self::Draft02,
@@ -71,6 +74,7 @@ impl ReverseDialect {
             Self::Draft201909 => TargetDialect::Draft201909,
             Self::Draft07 => TargetDialect::Draft07,
             Self::Draft06 => TargetDialect::Draft06,
+            Self::Draft05 => TargetDialect::Draft05,
             Self::Draft04 => TargetDialect::Draft04,
             Self::Draft03 => TargetDialect::Draft03,
             Self::Draft02 => TargetDialect::Draft02,
@@ -89,6 +93,7 @@ impl ReverseDialect {
             Self::Draft201909 => "2019-09",
             Self::Draft07 => "draft-07",
             Self::Draft06 => "draft-06",
+            Self::Draft05 => "draft-05",
             Self::Draft04 => "draft-04",
             Self::Draft03 => "draft-03",
             Self::Draft02 => "draft-02",
@@ -96,6 +101,25 @@ impl ReverseDialect {
             Self::Draft00 => "draft-00",
             Self::OpenApi31 => "openapi-3.1",
             Self::OpenApi30 => "openapi-3.0",
+        }
+    }
+
+    /// The selector's label; a draft's is the validator's ([`crate::Dialect::label`]).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Draft202012 => "2020-12",
+            Self::Draft201909 => "2019-09",
+            Self::Draft07 => "Draft 7",
+            Self::Draft06 => "Draft 6",
+            Self::Draft05 => "Draft 5",
+            Self::Draft04 => "Draft 4",
+            Self::Draft03 => "Draft 3",
+            Self::Draft02 => "Draft 2",
+            Self::Draft01 => "Draft 1",
+            Self::Draft00 => "Draft 0",
+            Self::OpenApi31 => "OpenAPI 3.1",
+            Self::OpenApi30 => "OpenAPI 3.0",
         }
     }
 
