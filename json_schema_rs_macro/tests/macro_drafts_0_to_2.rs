@@ -33,3 +33,43 @@ fn a_type_of_draft_1_accepts_what_its_schema_does() {
     .map(|instance: Value| schema_0::Root::try_from(instance).is_ok());
     assert_eq!(expected, actual);
 }
+
+mod requires_loop {
+    use json_schema_rs_macro::json_schema_to_rust;
+
+    json_schema_to_rust!(
+        r##"{
+  "$schema": "http://json-schema.org/draft-02/schema#",
+  "type": "object",
+  "properties": {
+    "lat": { "$ref": "#definitions/lat" },
+    "lon": { "$ref": "#definitions/lon" }
+  },
+  "definitions": {
+    "lat": {
+      "type": "number",
+      "optional": true,
+      "requires": { "properties": { "lon": { "$ref": "#definitions/lon" } } }
+    },
+    "lon": {
+      "type": "number",
+      "optional": true,
+      "requires": { "properties": { "lat": { "$ref": "#definitions/lat" } } }
+    }
+  }
+}"##
+    );
+}
+
+#[test]
+fn members_of_a_type_may_require_each_other() {
+    let expected: [bool; 4] = [true, false, true, true];
+    let actual: [bool; 4] = [
+        json!({"lat": 1, "lon": 2}),
+        json!({"lat": 1, "lon": "x"}),
+        json!({"lat": 1}),
+        json!({}),
+    ]
+    .map(|instance: Value| requires_loop::schema_0::Root::try_from(instance).is_ok());
+    assert_eq!(expected, actual);
+}

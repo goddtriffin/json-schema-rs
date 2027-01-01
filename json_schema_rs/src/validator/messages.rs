@@ -393,6 +393,7 @@ const KINDS: &[(&str, &[&str])] = &[
     ("TooManyContains", &["max_contains", "match_count"]),
     ("DisallowedUnevaluatedProperty", &["property"]),
     ("RefCycle", &["ref_str"]),
+    ("UndecidableRequires", &["property"]),
     ("DepthLimitExceeded", &["limit"]),
     (
         "PatternMemoryLimitExceeded",
@@ -500,6 +501,7 @@ fn kind_name(kind: &ValidationErrorKind) -> &'static str {
             "DisallowedUnevaluatedProperty"
         }
         ValidationErrorKind::RefCycle { .. } => "RefCycle",
+        ValidationErrorKind::UndecidableRequires { .. } => "UndecidableRequires",
         ValidationErrorKind::DepthLimitExceeded { .. } => "DepthLimitExceeded",
         ValidationErrorKind::PatternMemoryLimitExceeded { .. } => "PatternMemoryLimitExceeded",
         ValidationErrorKind::ErrorLimitReached { .. } => "ErrorLimitReached",
@@ -545,7 +547,8 @@ fn write_field(
             | K::DisallowedAdditionalProperty { property }
             | K::MissingDependentProperty { property, .. }
             | K::InvalidPropertyName { property }
-            | K::DisallowedUnevaluatedProperty { property },
+            | K::DisallowedUnevaluatedProperty { property }
+            | K::UndecidableRequires { property },
             "property",
         ) => return Some(f.write_str(&shown_key(property))),
         (K::NotInEnum { invalid_value, .. }, "invalid_value") => invalid_value,
@@ -818,6 +821,9 @@ mod tests {
             K::RefCycle {
                 ref_str: "#".to_string(),
             },
+            K::UndecidableRequires {
+                property: "g".to_string(),
+            },
             K::DepthLimitExceeded { limit: 64 },
             K::PatternMemoryLimitExceeded {
                 pattern: Arc::from("(a*)*"),
@@ -942,6 +948,7 @@ mod tests {
             "1|2",
             "f",
             "#",
+            "g",
             "64",
             "(a*)*|100|50",
             "10",

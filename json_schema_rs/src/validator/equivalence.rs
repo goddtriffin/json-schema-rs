@@ -297,7 +297,7 @@ fn node_shape(schema: &CompiledSchema, index: usize, out: &mut String, edges: &m
                         Asked::Property(name) => {
                             let _ = write!(out, "{name:?}, ");
                         }
-                        Asked::Schema(node) => edges.push(*node),
+                        Asked::Schema { node, .. } => edges.push(*node),
                     }
                 }
                 out.push(')');

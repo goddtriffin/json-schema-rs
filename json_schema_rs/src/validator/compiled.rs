@@ -603,7 +603,19 @@ pub(crate) enum Asked {
     /// A property the object must have.
     Property(Box<str>),
     /// A schema the object must match.
-    Schema(NodeId),
+    Schema { node: NodeId, looping: Looping },
+}
+
+/// Whether the schema of a `requires` leads back to itself on the same object through a
+/// `requires`, and what that means (see [`recursion::mark_requires_loops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Looping {
+    /// It does not.
+    No,
+    /// It does, and holds while it is being checked.
+    Holds,
+    /// It does, through a keyword that can fail because it holds.
+    Undecided,
 }
 
 /// How a property or item applicator sees an object's members: the names `properties` lists
@@ -2877,6 +2889,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_array_leaves(nodes);
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
+        recursion::mark_requires_loops(&mut compiled);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }
@@ -4321,7 +4334,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
                         holder = self.child_location(entry, Step::Index(*index as usize));
                     }
                 }
-                Asked::Schema(self.required_schema(schema, *scope, holder))
+                Asked::Schema {
+                    node: self.required_schema(schema, *scope, holder),
+                    looping: Looping::No,
+                }
             }
             _ => return None,
         };

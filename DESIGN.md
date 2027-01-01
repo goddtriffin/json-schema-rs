@@ -634,6 +634,29 @@ counts one more from §5.13 on):
   `properties`, or `additionalProperties` for a member the object has. Items are no members. It is compiled
   once per schema, and where nothing asks it too, so a wrong value in it is refused before an output writes
   it.
+- **A `requires` already being checked on the same object holds.** Two members that require each other
+  (`lat` and `lon`, each `requires` a schema whose `properties` holds the other) lead back to the same question.
+  The drafts say nothing of it, and only this answer lets such an object be valid at all. An object is then
+  valid exactly when the schemas that lead to each other can all hold together (the greatest fixed point), which
+  is also what reading the conditions one by one, without a loop, gives. `requires: {"$ref": "#"}` is the
+  smallest case. A loop of references alone keeps its `RefCycle` error ([in-place
+  loops](#recursion-and-in-place-loops)): no member asked for it.
+  - The compiler marks the `requires` that lie in such a loop (`recursion::mark_requires_loops`), so the others, and
+    schemas without one, pay nothing.
+  - While a `requires` is checked, what is known of the loop's schemas on that object is kept beside it on the stack
+    (`RequiresChecks`), so each is checked once however many ways lead to it. A failure stands, since it was found
+    with everything under way assumed to hold. That one holds may rest on such an assumption, so it is
+    forgotten when a `requires` it was found under fails, and none is kept past the keyword.
+  - The reading has an answer only while nothing in the loop fails because something holds. Drafts 0 to 2 have no
+    such keyword, but a `$ref` to a later draft may lead through `not`, `if`, `oneOf` or `unevaluated*`. Such a loop
+    gives `UndecidableRequires`, which names the member, as the whole result.
+  - An `unevaluated*` outside the loop reads the members the loop evaluated, so there a schema that holds
+    is evaluated again each time it is met.
+  - On the way to what it asks, a `requires` counts a level of the depth guard for each `$ref` and `extends` and two
+    for a schema, near what these take of the stack. So a long chain of members that require each other gives the
+    depth error and never overflows a 2 MiB thread stack.
+  - Rejected: an error for every such loop, which refuses objects the drafts allow; the remembered verdicts, whose
+    entries outlive the assumption.
 - **A `$ref` fragment is the draft's own.** The hyper-schema's default is dot-delimited in drafts 0 and 1
   (`#definitions.a`, draft-01 §6.2.1) and slash-delimited in draft 2 (`#definitions/a`, §6.2.2): property
   names from the root, percent-decoded, with `#` for the root. The draft of the document pointed into decides,
@@ -3401,6 +3424,7 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
   path fails that branch with `RefCycle`. Each reference followed in place adds a step to the location's
   linked list, so the guard reads the steps since the location was entered and keeps no state of its own.
   `{"anyOf":[{"type":"string"},{"$ref":"#"}]}` gives a normal error for `{"x":1}` and still accepts `"hi"`.
+  A loop that goes through a `requires` of drafts 0 to 2 [ends there](#drafts-0-to-2) instead.
 - **A re-entry under a larger dynamic scope is not a loop**: once the scope gained a resource that declares
   a dynamic anchor, a `$dynamicRef` / `$recursiveRef` inside may resolve elsewhere. That set only grows
   along a path and is finite, so every loop still ends.

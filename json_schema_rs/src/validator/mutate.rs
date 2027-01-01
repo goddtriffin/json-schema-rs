@@ -474,7 +474,7 @@ impl CompiledSchema {
                         for entry in requires {
                             match &entry.asks {
                                 Asked::Property(name) => declared.required.push(name),
-                                Asked::Schema(node) => stack.push(*node),
+                                Asked::Schema { node, .. } => stack.push(*node),
                             }
                         }
                     }
