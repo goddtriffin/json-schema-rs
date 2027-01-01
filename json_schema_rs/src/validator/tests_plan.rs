@@ -57,6 +57,7 @@ const DRAFTS: [&str; 10] = [
 /// Positions in [`DRAFTS`].
 const DRAFT2: usize = 2;
 const DRAFT3: usize = 3;
+const DRAFT4: usize = 4;
 const DRAFT5: usize = 5;
 const DRAFT7: usize = 7;
 
@@ -1552,7 +1553,8 @@ fn a_member_that_requires_another_by_name_is_checked_with_a_plan() {
 }
 
 /// A check that waits for its own outcome is neither passed nor failed, so it is an error in every
-/// way there is to ask, beside members that have a plan too.
+/// way there is to ask. Such a loop stays at one object, so its schema has no plan, and the
+/// evaluator alone must give the error.
 #[test]
 fn a_requires_without_an_answer_is_reported_in_every_way() {
     let root: &str = "http://example.test/root";
@@ -1565,30 +1567,97 @@ fn a_requires_without_an_answer_is_reported_in_every_way() {
             "b": {"optional": true, "type": "object", "properties": {"c": {"type": "string"}}}
         },
         "definitions": {"other": {
-            "$schema": DRAFTS[4], "id": other, "not": {"$ref": root}
+            "$schema": DRAFTS[DRAFT4], "id": other, "not": {"$ref": root}
         }}
     });
-    let mut with: CompiledSchema = compile(&schema, &builder()).expect("compiles");
-    let mut without: CompiledSchema = compile(&schema, &builder()).expect("compiles");
-    without.plan = None;
+    let mut compiled: CompiledSchema = compile(&schema, &builder()).expect("compiles");
+    assert!(compiled.plan.is_none(), "{schema}");
     for (instance, valid) in [
         (json!({"a": 1}), false),
         (json!({"a": 1, "b": {"c": "x"}}), false),
         (json!({"b": {"c": "x"}}), true),
     ] {
-        let expected: (bool, bool, Answers) = (valid, !valid, answers(&mut without, &instance));
-        let all: Vec<ValidationError> = with.validate(&instance).err().unwrap_or_default();
-        let undecidable: bool = all.iter().any(|error| {
-            matches!(
-                error.kind(),
-                ValidationErrorKind::UndecidableRequires { .. }
-            )
-        });
-        let actual: (bool, bool, Answers) = (
-            with.is_valid(&instance),
-            undecidable,
-            answers(&mut with, &instance),
+        let given: Answers = answers(&mut compiled, &instance);
+        let undecidable = |errors: &[ValidationError]| {
+            errors.iter().any(|error| {
+                matches!(
+                    error.kind(),
+                    ValidationErrorKind::UndecidableRequires { .. }
+                )
+            })
+        };
+        let expected: ([bool; 2], [bool; 5]) = ([valid; 2], [!valid; 5]);
+        let actual: ([bool; 2], [bool; 5]) = (
+            [given.valid, given.valid_at],
+            [
+                &given.all,
+                &given.at,
+                &given.first,
+                &given.limited,
+                &given.iterated,
+            ]
+            .map(|errors| undecidable(errors)),
         );
         assert_eq!(expected, actual, "{instance}");
     }
+}
+
+/// The evaluator decides what leads to a `requires` with a schema, and the plan the members beside
+/// it.
+#[test]
+fn a_requires_without_a_loop_is_checked_beside_members_with_a_plan() {
+    let holder: &str = "http://example.test/holder";
+    let union: &str = "http://example.test/union";
+    let planned: Value = json!({
+        "type": "object", "properties": {"d": {"type": "string", "optional": true}}
+    });
+    let schema: Value = json!({
+        "properties": {
+            "ref": {"$ref": holder},
+            "not": {"not": {"$ref": holder}},
+            "union": {"$ref": union},
+            "planned": planned
+        },
+        "definitions": {
+            "holder": {
+                "$schema": DRAFTS[DRAFT2],
+                "id": holder,
+                "properties": {
+                    "a": {"optional": true, "requires": {"properties": {"b": {"type": "string"}}}},
+                    "b": {"optional": true},
+                    "c": {"optional": true, "extends": planned}
+                }
+            },
+            "union": {
+                "$schema": DRAFTS[DRAFT2], "id": union, "type": ["string", {"$ref": holder}]
+            }
+        }
+    });
+    let met: Value = json!({"a": 1, "b": "x", "c": {"d": "x"}});
+    let cases: [(Value, bool); 14] = [
+        (json!({"ref": met}), true),
+        (json!({"ref": {"a": 1}}), false),
+        (json!({"ref": {"a": 1, "b": 1}}), false),
+        (json!({"ref": {"a": 1, "b": "x", "c": {"d": 1}}}), false),
+        (json!({"not": met}), false),
+        (json!({"not": {"a": 1}}), true),
+        (json!({"not": {"c": {"d": 1}}}), true),
+        (json!({"union": met}), true),
+        (json!({"union": "x"}), true),
+        (json!({"union": {"a": 1}}), false),
+        // An object's keywords say nothing of other values.
+        (json!({"union": 1}), true),
+        (json!({"planned": {"d": 1}}), false),
+        (
+            json!({"ref": met, "not": {"a": 1}, "union": met, "planned": {"d": "x"}}),
+            true,
+        ),
+        (
+            json!({"ref": met, "not": met, "union": {"a": 1}, "planned": {"d": 1}}),
+            false,
+        ),
+    ];
+    let (instances, expected): (Vec<Value>, Vec<bool>) = cases.into_iter().unzip();
+    let actual: Vec<bool> = planned_verdicts(DRAFT4, &schema, &instances);
+    assert_eq!(expected, actual);
 }
