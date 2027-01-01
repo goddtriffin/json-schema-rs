@@ -2,7 +2,9 @@
 //! ([proof](https://github.com/goddtriffin/json-schema-rs#compliance)).
 //!
 //! Draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. Validate, generate Rust types, or generate
-//! schemas in any of them.
+//! schemas in any of them. It passes every required official test of drafts 3, 4, 6, 7, 2019-09
+//! and 2020-12; drafts 0, 1, 2 and 5 have no official tests, so drafts 0 to 2 pass our own and
+//! draft 5 passes draft 4's.
 //!
 //! Try it in the browser: [jsonschemars.com](https://www.jsonschemars.com).
 //!

@@ -3,7 +3,8 @@
 //! The suite keeps every draft's cases together in `validation/tests/`; a case's `compatibility`
 //! says which drafts it applies to. Every suite test (including `optional/`, leaving out the
 //! unaccepted `proposals/`) is one reported test case per draft 3, 4, 5, 6, 7, 2019-09 and
-//! 2020-12 it applies to (draft 5, which the suite does not name, gets draft 4's: see [`DRAFT_5_LEAVES_OUT`]), named `<draft>/<file> :: <group> :: <test>`. Known failures are listed in
+//! 2020-12 it applies to, named `<draft>/<file> :: <group> :: <test>`. Draft 5, which the suite
+//! does not name, gets draft 4's (see [`DRAFT_5_LEAVES_OUT`]). Known failures are listed in
 //! `tests/suite_xfail.json` (draft → file → group → tests); a build with the `arbitrary-precision`
 //! feature, whose numbers are exact beyond 64 bits, reads
 //! `tests/suite_xfail_arbitrary_precision.json` instead. The run fails on:

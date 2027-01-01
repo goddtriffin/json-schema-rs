@@ -16,7 +16,7 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 |---|---|
 | Validator | Validates JSON against a schema of any draft, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
 | Codegen | Generates Rust types from a schema of any draft: a library call, the `jsonschemars generate` CLI, or the `json_schema_to_rust!` macro. Generated types are **self-validating**: they check the whole schema, not just its shape. |
-| Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, in any draft or OpenAPI 3.0 and 3.1. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
+| Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, in any draft or OpenAPI 3.0 and 3.1. Draft 5 output is labelled draft 4, as draft 5 has no metaschema; sets need draft 2 or later. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
 | Lint | `jsonschemars lint` and `json_schema_rs::lint::lint` report likely mistakes a schema's validation silently accepts: misspelt or other-draft keywords, a `required` property `additionalProperties: false` forbids, keywords ignored beside a `$ref`, a `format` that does not fit its `type`, unused definitions and more. |
 | CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference`, `canonicalize` and `lint`. |
 
@@ -618,7 +618,7 @@ Every draft ever released, and what proves each:
 | 2 | our own, rule by rule | all pass | – | – |
 | 3 | 603 official | 100.00% | – | – |
 | 4 | 666 official | 100.00% | 100.00% | 100.00% |
-| 5 | 911 official, draft 4's | 100.00% | – | – |
+| 5 | draft 4's | all pass | – | – |
 | 6 | 869 official | 100.00% | 100.00% | 100.00% |
 | 7 | 955 official | 100.00% | 100.00% | 100.00% |
 | 2019-09 | 1292 official | 100.00% | 100.00% | 100.00% |
@@ -629,14 +629,15 @@ Every draft ever released, and what proves each:
 - **Drafts 3, 4, 6, 7, 2019-09 and 2020-12**: the official
   [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite), run through
   [Bowtie](https://bowtie.report).
-- **Draft 5**: has no official tests. It has draft 4's keywords, so `make test` runs draft 4's tests on it.
+- **Draft 5**: has no official tests. It has draft 4's keywords, so `make test` runs draft 4's tests on it. All
+  pass, except the optional one that says `1.0` is not an integer: in draft 5 it is.
 - **Drafts 0, 1 and 2**: have no official tests. [Our own](json_schema_rs/tests/drafts0_to_2_rules.rs) go
   through the spec texts rule by rule. Where a text and its official metaschema disagree (a schema inside
   `disallow`), we follow the metaschema.
 - **–**: Bowtie does not run that library on the draft.
 
-Source: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md), made by
-`make differential`. Our figures come from a build with the
+Source of the percentages: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md),
+made by `make differential`. Our figures come from a build with the
 [`arbitrary-precision`](#cargo-features) feature. Through Bowtie, the default build fails 10 more
 optional tests, the `optional/bignum.json` integers beyond 64 bits: `serde_json` reads such a number
 as the nearest `f64`, so it loses precision. The default build's full list of expected failures is

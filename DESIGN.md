@@ -73,8 +73,11 @@ setting. Each draft's keyword table is the single answer to "does this draft def
   ([validation §7.3.7](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-validation-00#section-7.3.7)),
   and `1.0` is an integer: it drops draft 4's "without a fraction or exponent part", and its numbers are values
   whose trailing zeros are insignificant
-  ([core §4.2, §4.3](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-00#section-4.2)). It has no
-  metaschema of its own, so draft 4's decides what loads.
+  ([core §4.2, §4.3](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-00#section-4.2)). Its
+  "integer JSON numbers SHOULD NOT be encoded with a fractional part"
+  ([core §5.3](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-00#section-5.3)) is advice to
+  writers, and presupposes that an integer can be written so. It has no metaschema of its own, so draft 4's
+  decides what loads, with draft 5's integers (`"minLength": 2.0` loads).
 - Draft 7 asserts the content keywords because its validation spec allows it and its optional suite
   expects it; 2019-09 and later must not decode by default
   ([Content](#content)).
@@ -1248,7 +1251,7 @@ anchor.
 A URI no resource has is looked up, in order, in:
 
 1. the parsed documents given to the builder, by retrieval URI and root `$id`;
-2. the embedded standard metaschemas (drafts 4–2020-12 with their vocabulary metaschemas);
+2. the embedded standard metaschemas (every draft but draft 3, with their vocabulary metaschemas);
 3. the raw documents given to the builder, by URI;
 4. the `$id`s embedded in the given documents, parsed or raw;
 5. the `Retrieve`r.
@@ -2574,13 +2577,17 @@ Spec: [2020-12 validation §7](https://json-schema.org/draft/2020-12/draft-bhutt
 `JsonSchemaSettings::format_mode` overrides either way. In annotation mode the validator runs no format
 check. Non-strings are ignored.
 
-**A format is checked only in the drafts that define it** (drafts 0 to 3: `color`, `date`, `date-time`,
-`email`, `ip-address`, `ipv6`, `regex`, `time`, `uri`, and in draft 3 `host-name`; draft 4: `date-time`, `email`, `hostname`,
+**A format is checked only in the drafts that define it** (drafts 0 to 3: `date`, `date-time`, `email`,
+`ip-address`, `ipv6`, `regex`, `time`, `uri`, and in draft 3 `color` and `host-name`; draft 4: `date-time`, `email`, `hostname`,
 `ipv4`, `ipv6`, `uri`; draft 6 adds `json-pointer`, `uri-reference`, `uri-template`; draft 7 adds
 `date`, `time`, `idn-email`, `idn-hostname`, `iri`, `iri-reference`, `regex`, `relative-json-pointer`;
-2019-09 adds `duration`, `uuid`; draft 5 has draft 4's and `uriref`, which draft 6 renamed `uri-reference`). Elsewhere it is an unknown format. Two exceptions, for drafts 0 to 3:
-draft 3 also checks draft 4's `hostname` and `ipv4`, and `phone`, `style`, `utc-millisec` and the address
-formats are not checked, since the texts give no grammar for them.
+2019-09 adds `duration`, `uuid`; draft 5 has draft 4's and `uriref`, which draft 6 renamed `uri-reference`).
+Elsewhere it is an unknown format.
+
+**Known, not checked** (drafts 0 to 3): `phone`, `style`, `utc-millisec`, and in drafts 0 to 2 the address
+formats, media types and `color`. The texts give no grammar for them: drafts 0 to 2 say only "a CSS color",
+of no CSS version, where draft 3 names CSS 2.1. Any string passes, and `UnknownFormats::Reject` accepts the
+name.
 
 **Unknown formats.** Ignored by default (drafts 4 to 2019-09: unknown formats SHOULD be ignored, and many
 schemas use custom names as documentation), except under the 2020-12 `format-assertion` vocabulary, which MUST
@@ -2598,9 +2605,10 @@ every draft and replace a built-in of the same name (see [Validator](#validator)
 Hand-written, allocation-free. Spec choices the code cannot show:
 
 - `date-time`, `time`: RFC 3339; a leap second is valid only at `23:59:60` UTC. `duration`: RFC 3339
-  appendix A. The `time` of drafts 0 to 3 is `hh:mm:ss`, with no offset.
+  appendix A. The `time` of drafts 0 to 3 is `hh:mm:ss`. It names no zone, and a leap
+  second falls at a different local minute in each, so second 60 is valid in any minute.
 - `ip-address` is `ipv4` and `host-name` is `hostname`, and an error names them so.
-- `color`: a CSS 2.1 color: a keyword (system colors included), `#rgb`, `#rrggbb` or `rgb()`.
+- `color` (draft 3): a CSS 2.1 color: a keyword (system colors included), `#rgb`, `#rrggbb` or `rgb()`.
 - `email` / `idn-email`: RFC 5321 / 6531, quoted local parts and address literals included.
 - `uri`, `uri-reference`, `iri`, `iri-reference`: `fluent-uri`. `uri-template`: RFC 6570 level 4, with
   literals as corrected by Verified Errata 6937 (so `'` is a literal); non-ASCII literals are RFC 3987
