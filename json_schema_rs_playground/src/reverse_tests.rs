@@ -292,6 +292,26 @@ fn while_there_are_problems_the_last_schema_stays_dimmed_and_nothing_is_copied()
 }
 
 #[test]
+fn types_that_replace_others_never_show_the_schema_of_the_others() {
+    let broken: String = PERSON.replace("pub city: String", "pub city: Nope");
+    let mut playground: Playground = reverse_boot(PERSON);
+    playground.apply(Action::EditSource {
+        text: broken.clone(),
+    });
+    let edited: Value = playground.report_view()["html"].clone();
+    playground.apply(Action::SetSource { text: broken });
+    let replaced: Value = playground.report_view()["html"].clone();
+    let expected: [bool; 2] = [true, false];
+    let actual: [bool; 2] = [edited, replaced].map(|rendered: Value| {
+        rendered
+            .as_str()
+            .unwrap_or_default()
+            .contains("Out of date")
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn choosing_a_root_then_picking_an_example_takes_the_examples_own_root() {
     let mut playground: Playground = reverse_boot(PERSON);
     playground.apply(Action::ChooseRoot {
