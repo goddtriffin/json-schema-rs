@@ -2,8 +2,8 @@
 //! parsed or read straight through serde, and for codegen as for the validator.
 
 use json_schema_rs::{
-    CodeGenSettings, CompiledSchema, FormatMode, JsonSchemaSettings, Registry, Schema,
-    generate_rust,
+    CodeGenSettings, CompiledSchema, ExclusiveBounds, FormatMode, JsonSchemaSettings, Registry,
+    Schema, SpecVersion, generate_rust,
 };
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -326,11 +326,24 @@ fn a_nested_schema_is_held_to_the_metaschema_at_every_place() {
     assert_eq!(expected, actual);
 }
 
-/// Documents for which the answers differ on purpose, each with what the metaschema says and
-/// whether the schema parses, compiles and generates code.
+/// Documents for which the answers differ on purpose, or that need settings to be read in draft 3,
+/// each with what the metaschema says and whether the schema parses, compiles and generates code.
 #[test]
 fn the_loader_differs_from_the_metaschema_only_where_it_reads_another_way() {
-    let expected: Vec<(Value, [bool; 4])> = vec![
+    let default: JsonSchemaSettings = JsonSchemaSettings::default();
+    let forced: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .forced_spec_version(SpecVersion::Draft03)
+        .build();
+    let by_default: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .default_spec_version(SpecVersion::Draft03)
+        .build();
+    let numeric: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .exclusive_bounds(ExclusiveBounds::Numeric)
+        .build();
+    let boolean: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .exclusive_bounds(ExclusiveBounds::BooleanModifier)
+        .build();
+    let rows: Vec<(&JsonSchemaSettings, Value, [bool; 4])> = vec![
         // An embedded resource of another draft follows that draft's rules.
         (
             json!({"properties": {"a": {
@@ -342,16 +355,33 @@ fn the_loader_differs_from_the_metaschema_only_where_it_reads_another_way() {
         // A pattern must be a regular expression, which the metaschema says with `format`; it is
         // read when the schema is compiled.
         (json!({"pattern": "("}), [true, true, false, false]),
-        // Draft 3 does not define `definitions`: its schemas are read where a `$ref` reaches them,
-        // and by codegen, which gives each a type.
+        // Draft 3 does not define `definitions`: its schemas are checked where a `$ref` reaches
+        // them, and by codegen, which gives each a type with or without one.
         (
             json!({"definitions": {"a": {"enum": [1, 1]}}}),
+            [true, true, true, false],
+        ),
+        (
+            json!({"definitions": {"a": {"type": {"type": "string"}}}}),
+            [true, true, true, false],
+        ),
+        (
+            json!({"definitions": {"a": {"type": ["string", "string"]}}}),
             [true, true, true, false],
         ),
         (
             json!({"$ref": "#/definitions/a", "definitions": {"a": {"enum": [1, 1]}}}),
             [true, true, false, false],
         ),
+        // A boolean is no schema of draft 3, so a `$ref` cannot lead to one; without a `$ref`,
+        // nothing reads it, and it gets no type.
+        (
+            json!({"$ref": "#/definitions/a", "definitions": {"a": true}}),
+            [true, true, false, false],
+        ),
+        (json!({"definitions": {"a": true}}), [true; 4]),
+        // Without a setting, a boolean document is not read in draft 3.
+        (json!(false), [false, true, true, true]),
         // A count is below 2^64 in every draft. The metaschema takes one that is still an integer
         // when read: `serde_json` reads it as a float unless it keeps every digit.
         (
@@ -360,17 +390,43 @@ fn the_loader_differs_from_the_metaschema_only_where_it_reads_another_way() {
         ),
     ]
     .into_iter()
-    .map(|(document, answers): (Value, [bool; 4])| (in_draft3(document), answers))
+    .map(|(document, answers): (Value, [bool; 4])| (&default, document, answers))
+    .chain([
+        (&forced, json!(false), [false; 4]),
+        (&forced, json!(true), [false; 4]),
+        (&by_default, json!(false), [false; 4]),
+        // The setting for exclusive bounds wins over the draft.
+        (
+            &numeric,
+            json!({"exclusiveMinimum": 1}),
+            [false, true, true, true],
+        ),
+        (
+            &numeric,
+            json!({"minimum": 1, "exclusiveMinimum": true}),
+            [true, false, false, false],
+        ),
+        (&boolean, json!({"exclusiveMinimum": 1}), [false; 4]),
+        (
+            &boolean,
+            json!({"minimum": 1, "exclusiveMinimum": true}),
+            [true; 4],
+        ),
+    ])
     .collect();
-    let metaschema: Metaschema = Metaschema::new();
-    let actual: Vec<(Value, [bool; 4])> = expected
+    let expected: Vec<(Value, [bool; 4])> = rows
         .iter()
-        .map(|(document, _)| {
+        .map(|(_, document, answers)| (in_draft3(document.clone()), *answers))
+        .collect();
+    let metaschema: Metaschema = Metaschema::new();
+    let actual: Vec<(Value, [bool; 4])> = rows
+        .iter()
+        .zip(&expected)
+        .map(|((settings, _, _), (document, _))| {
             let accepted: bool = !metaschema
                 .accepted(std::slice::from_ref(document))
                 .is_empty();
-            let schema: Option<Schema> =
-                Schema::new_from_serde_value(document, &JsonSchemaSettings::default()).ok();
+            let schema: Option<Schema> = Schema::new_from_serde_value(document, settings).ok();
             let compiles: bool = schema.as_ref().is_some_and(|schema: &Schema| {
                 Registry::new(schema).is_ok_and(|registry| CompiledSchema::new(&registry).is_ok())
             });
