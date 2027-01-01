@@ -4149,9 +4149,10 @@ impl<'a> Registry<'a> {
     /// The canonical URI of the schema at `pointer` (JSON Pointer segments from its document's
     /// root) in the resource `scope` (after [`Registry::enter`] on that schema): the resource's
     /// URI with the pointer from the resource's root as its fragment
-    /// (`https://example.com/polygon#/$defs/point`; in drafts 0 to 2 the names a `$ref` joins,
-    /// `#properties.point`), a strict URI (non-ASCII characters
-    /// percent-encoded in the base and the fragment). `None` when the resource's URI is the
+    /// (`https://example.com/polygon#/$defs/point`), a strict URI (non-ASCII characters
+    /// percent-encoded in the base and the fragment). It is a JSON Pointer in every draft, also
+    /// where a `$ref` joins names with another delimiter (drafts 0 to 2): an error's location
+    /// continues it with the path to the keyword. `None` when the resource's URI is the
     /// placeholder [`DEFAULT_BASE_URI`] (the schema declares no absolute URI) or the schema does
     /// not sit under the resource's root.
     ///
@@ -4174,16 +4175,29 @@ impl<'a> Registry<'a> {
             None
         };
         match openapi {
-            Some(source) => self.location_uri(scope, &source.restore(pointer)),
-            None => self.location_uri(scope, pointer),
+            Some(source) => self.uri_with_fragment(scope, &source.restore(pointer), None),
+            None => self.uri_with_fragment(scope, pointer, None),
         }
     }
 
     /// [`Registry::canonical_uri`], also under the placeholder [`DEFAULT_BASE_URI`]
-    /// (`json-schema:///#/$defs/a`): an absolute URI that [`RegistryBuilder::entry`] and
+    /// (`json-schema:///#/$defs/a`) and, in drafts 0 to 2, with the names a `$ref` joins as its
+    /// fragment (`#properties.point`): an absolute URI that [`RegistryBuilder::entry`] and
     /// [`Registry::resolve`] in [`Registry::root_scope`] take back to the schema. `None` only when
     /// the schema does not sit under the resource's root.
     pub(crate) fn location_uri(&self, scope: Scope, pointer: &[String]) -> Option<String> {
+        let delimiter: Option<char> = self.resources[scope.0].dialect.fragment_delimiter();
+        self.uri_with_fragment(scope, pointer, delimiter)
+    }
+
+    /// The URI of the resource `scope` with the way from its root to `pointer` as the fragment:
+    /// names joined by `delimiter`, or a JSON Pointer without one.
+    fn uri_with_fragment(
+        &self,
+        scope: Scope,
+        pointer: &[String],
+        delimiter: Option<char>,
+    ) -> Option<String> {
         let resource: &Resource = &self.resources[scope.0];
         let base: &str = resource.strict_uri();
         let base: &str = base.split_once('#').map_or(base, |(base, _)| base);
@@ -4192,7 +4206,7 @@ impl<'a> Registry<'a> {
         uri.push_str(base);
         uri.push('#');
         let segments = rest.iter().map(String::as_str);
-        match resource.dialect.fragment_delimiter() {
+        match delimiter {
             Some(delimiter) => push_delimited_fragment(segments, delimiter, &mut uri),
             None => push_uri_fragment(segments, &mut uri),
         }

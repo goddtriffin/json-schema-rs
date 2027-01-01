@@ -335,7 +335,7 @@ fn a_requires_nothing_asks_is_checked() {
     ]
     .map(|schema: Value| {
         let schema: Schema = parsed(&in_draft(0, schema));
-        let registry: Registry = Registry::new(&schema).expect("the registry builds");
+        let registry: Registry<'_> = Registry::new(&schema).expect("the registry builds");
         CompiledSchema::new(&registry).is_err() && registry.dereference().is_err()
     })
     .to_vec();
@@ -347,7 +347,7 @@ fn a_requires_nothing_asks_is_checked() {
 fn outputs_make_no_bound_of_a_later_drafts_keyword() {
     let expected: Value = in_draft(1, json!({"exclusiveMinimum": 0}));
     let schema: Schema = parsed(&expected);
-    let registry: Registry = Registry::new(&schema).expect("the registry builds");
+    let registry: Registry<'_> = Registry::new(&schema).expect("the registry builds");
     let actual: Value = registry.bundle().expect("the document bundles");
     assert_eq!(expected, actual);
 }
@@ -911,6 +911,65 @@ fn a_json_pointer_is_not_a_fragment_of_these_drafts() {
                 .map(str::to_string)
         })
         .to_vec();
+    assert_eq!(expected, actual);
+}
+
+/// An error's absolute location is a JSON Pointer, whatever joins the names of a `$ref`.
+#[test]
+fn the_absolute_location_of_an_error_is_a_json_pointer() {
+    let expected: Vec<Option<String>> =
+        vec![Some("https://example.com/s#/definitions/a/type".to_string()); DELIMITERS.len()];
+    let actual: Vec<Option<String>> = DELIMITERS
+        .iter()
+        .map(|(draft, delimiter): &(u8, char)| {
+            let schema: Schema = parsed(&in_draft(
+                *draft,
+                json!({
+                    "id": "https://example.com/s",
+                    "extends": {"$ref": format!("#definitions{delimiter}a")},
+                    "definitions": {"a": {"type": "string"}},
+                }),
+            ));
+            let registry: Registry<'_> = Registry::new(&schema).expect("registers");
+            let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compiles");
+            compiled
+                .validate(&json!(1))
+                .expect_err("not a string")
+                .first()
+                .and_then(|error| error.absolute_keyword_location().map(str::to_string))
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// `definitions` no `$ref` reaches are unknown to the draft, so the validator does not read them;
+/// codegen, which writes a type for each, does.
+#[cfg(feature = "codegen")]
+#[test]
+fn only_codegen_checks_an_unreached_definition() {
+    let expected: Vec<(bool, bool)> = vec![(true, false); DRAFTS.len()];
+    let actual: Vec<(bool, bool)> = DRAFTS
+        .iter()
+        .map(|draft: &u8| {
+            let schema: Schema = parsed(&in_draft(
+                *draft,
+                json!({
+                    "type": "object",
+                    "properties": {"p": {"type": "string"}},
+                    "definitions": {"unused": {"minItems": -1}},
+                }),
+            ));
+            let registry: Registry<'_> = Registry::new(&schema).expect("registers");
+            (
+                CompiledSchema::new(&registry).is_ok(),
+                json_schema_rs::generate_rust(
+                    &[schema.clone()][..],
+                    &json_schema_rs::CodeGenSettings::default(),
+                )
+                .is_ok(),
+            )
+        })
+        .collect();
     assert_eq!(expected, actual);
 }
 
