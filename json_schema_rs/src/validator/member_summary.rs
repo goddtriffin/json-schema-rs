@@ -6,17 +6,17 @@ use super::compiled::{IntMap, Source};
 use crate::json_schema::{Dialect, Registry, Scope};
 #[cfg(feature = "codegen")]
 use crate::json_schema::{JsonSchema, SchemaRef, draft3};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::cell::RefCell;
 
 /// What a member schema says of its object, itself or through the schemas that speak for it: a
 /// `$ref` stands for the schema it names, and a schema inherits from those it `extends`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct MemberSummary {
+pub(crate) struct MemberSummary {
     /// The value of the nearest `optional` on each way, a false one over a true one.
-    pub(super) optional: Option<bool>,
+    pub(crate) optional: Option<bool>,
     /// Whether any of the schemas has a `requires`: all of them hold.
-    pub(super) requires: bool,
+    pub(crate) requires: bool,
 }
 
 impl MemberSummary {
@@ -128,6 +128,16 @@ impl MemberSummaries {
         }
         known.extend(met.iter().map(|met| (met.key, met.summary)));
         known.get(&start).copied().unwrap_or_default()
+    }
+
+    /// [`MemberSummaries::of`] for a schema as written.
+    pub(crate) fn of_raw(
+        &self,
+        registry: &Registry<'_>,
+        member: &Map<String, Value>,
+        scope: Scope,
+    ) -> MemberSummary {
+        self.of(registry, Source::Raw(member), scope)
     }
 
     /// Whether an object read in `parent` must have the property with the schema `property`, met

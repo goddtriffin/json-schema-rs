@@ -660,6 +660,14 @@ impl Others {
                 || extends_any(property.extensions.get("extends")),
         }
     }
+
+    /// [`Others::of`] for a property schema as written.
+    pub(crate) fn of_raw(property: &Map<String, Value>) -> Others {
+        Others {
+            named: property.get("$ref").is_some_and(Value::is_string),
+            extended: extends_any(property.get("extends")),
+        }
+    }
 }
 
 /// Whether `extends` holds a schema.

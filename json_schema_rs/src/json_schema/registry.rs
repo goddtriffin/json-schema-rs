@@ -726,7 +726,19 @@ impl RegistryError {
         }
     }
 
-    /// The location of the `$ref` this error is about, when it is about one.
+    /// The location of the schema whose `$ref` this error is about, when it is about one.
+    pub(crate) fn ref_location(&self) -> Option<&str> {
+        match self {
+            RegistryError::UnresolvableRef { location, .. }
+            | RegistryError::DifferingCopies { location, .. }
+            | RegistryError::RefTargetNotSchema { location, .. }
+            | RegistryError::RefNeedsEncoding { location, .. } => Some(location),
+            RegistryError::NonStandardRef { error, .. } => error.ref_location(),
+            _ => None,
+        }
+    }
+
+    /// [`RegistryError::ref_location`], to change it.
     fn ref_location_mut(&mut self) -> Option<&mut String> {
         match self {
             RegistryError::UnresolvableRef { location, .. }
@@ -4109,6 +4121,17 @@ impl<'a> Registry<'a> {
     #[must_use]
     pub fn base_uri(&self, scope: Scope) -> &str {
         self.resources[scope.0].strict_uri()
+    }
+
+    /// Where the resource `scope` is in starts in the root document, as a JSON Pointer; `None` when
+    /// it is in another document.
+    pub(crate) fn root_resource_pointer(&self, scope: Scope) -> Option<String> {
+        let resource: &Resource = &self.resources[scope.0];
+        (resource.document == 0).then(|| {
+            JsonPointer::from_segments(resource.pointer.iter().map(String::as_str))
+                .as_str()
+                .to_string()
+        })
     }
 
     /// The canonical URI of the schema at `pointer` (JSON Pointer segments from its document's

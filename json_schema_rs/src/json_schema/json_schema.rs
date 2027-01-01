@@ -3617,7 +3617,7 @@ fn normalize_typed_bounds(schema: &mut JsonSchema) {
 /// Draft 4's boolean bounds of a raw schema object rewritten into the numeric shape (see
 /// [`check_model`]). A bound that is not a number leaves its modifier as written, so the check
 /// names the bound.
-pub(super) fn normalize_raw_bounds(map: &mut serde_json::Map<String, Value>) {
+pub(crate) fn normalize_raw_bounds(map: &mut serde_json::Map<String, Value>) {
     for (modifier, bound) in [
         ("exclusiveMinimum", "minimum"),
         ("exclusiveMaximum", "maximum"),

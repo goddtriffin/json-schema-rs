@@ -558,7 +558,17 @@ impl Pass<'_> {
         }
         let old: String = format!("{}/additionalItems", item.old);
         let new: String = format!("{}/additionalProperties", item.new);
-        if additional_items.as_ref() == object.get("additionalProperties") {
+        // A `$ref` to the one beside it is what reading a tuple of these drafts gives.
+        let properties: String = format!("{}/additionalProperties", item.old);
+        let refers_to_properties: bool = additional_items
+            .as_ref()
+            .and_then(|items| items.get("$ref")?.as_str()?.strip_prefix('#'))
+            .and_then(fragment_to_pointer)
+            .is_some_and(|pointer| {
+                properties.strip_prefix(self.resources[item.resource].old.as_str())
+                    == Some(&*pointer)
+            });
+        if refers_to_properties || additional_items.as_ref() == object.get("additionalProperties") {
             self.moved.insert(old, new);
             return false;
         }

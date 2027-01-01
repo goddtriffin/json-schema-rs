@@ -28,7 +28,6 @@ pub use dialect::{
     VocabularySet,
 };
 pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError};
-pub(crate) use json_schema::embedded_spec_version;
 #[cfg(feature = "codegen")]
 pub(crate) use json_schema::read_unparsed_model;
 pub use json_schema::{
@@ -36,6 +35,7 @@ pub use json_schema::{
     skip_bom_bytes,
 };
 pub(crate) use json_schema::{boolean_bounds, opens_embedded_resource};
+pub(crate) use json_schema::{embedded_spec_version, normalize_raw_bounds};
 #[cfg(feature = "codegen")]
 pub(crate) use keyword_value::evaluated;
 pub(crate) use keyword_value::{ValueShape, checked_shape, takes_boolean_schemas, vocabulary_read};
