@@ -718,6 +718,15 @@ async fn home_lead_names_every_draft() {
     assert_eq!(expected, actual);
 }
 
+/// A phone breaks the line before the claim, never inside it.
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_lead_keeps_the_compliance_claim_on_one_line() {
+    let body: String = text(get("/").await).await;
+    let expected: &str = "Every draft ever released. 100%&nbsp;spec&nbsp;compliant.";
+    let actual: String = element_text(&body, "<strong>", "</strong>");
+    assert_eq!(expected, actual);
+}
+
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn home_compliance_comes_from_the_differential_results() {
     let body: String = text(get("/").await).await;
