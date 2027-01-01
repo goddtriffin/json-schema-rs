@@ -141,7 +141,195 @@
         "type": "object"
       }
     },
+    "draft-00": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-00/hyper-schema#",
+        "description": "A partial update to a user: what each field may hold, and whether it is required.",
+        "properties": {
+          "id": {
+            "description": "Required, never null.",
+            "maxDecimal": 0,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional: absent means \"leave it\".",
+            "optional": true,
+            "type": "string"
+          },
+          "nickname": {
+            "description": "Optional, and null clears it.",
+            "optional": true,
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "page_size": {
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
+            "maxDecimal": 0,
+            "maximum": 255,
+            "minimum": 0,
+            "optional": true,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-01": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-01/hyper-schema#",
+        "description": "A partial update to a user: what each field may hold, and whether it is required.",
+        "properties": {
+          "id": {
+            "description": "Required, never null.",
+            "maxDecimal": 0,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional: absent means \"leave it\".",
+            "optional": true,
+            "type": "string"
+          },
+          "nickname": {
+            "description": "Optional, and null clears it.",
+            "optional": true,
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "page_size": {
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
+            "maxDecimal": 0,
+            "maximum": 255,
+            "minimum": 0,
+            "optional": true,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-02": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-02/hyper-schema#",
+        "description": "A partial update to a user: what each field may hold, and whether it is required.",
+        "properties": {
+          "id": {
+            "description": "Required, never null.",
+            "divisibleBy": 1,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional: absent means \"leave it\".",
+            "optional": true,
+            "type": "string"
+          },
+          "nickname": {
+            "description": "Optional, and null clears it.",
+            "optional": true,
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "page_size": {
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
+            "divisibleBy": 1,
+            "maximum": 255,
+            "minimum": 0,
+            "optional": true,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-03": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-03/schema#",
+        "description": "A partial update to a user: what each field may hold, and whether it is required.",
+        "properties": {
+          "id": {
+            "description": "Required, never null.",
+            "divisibleBy": 1,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "required": true,
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional: absent means \"leave it\".",
+            "type": "string"
+          },
+          "nickname": {
+            "description": "Optional, and null clears it.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "page_size": {
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
+            "divisibleBy": 1,
+            "maximum": 255,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
     "draft-04": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "description": "A partial update to a user: what each field may hold, and whether it is required.",
+        "properties": {
+          "id": {
+            "description": "Required, never null.",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional: absent means \"leave it\".",
+            "type": "string"
+          },
+          "nickname": {
+            "description": "Optional, and null clears it.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "page_size": {
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
+            "maximum": 255,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-05": {
       "schema": {
         "$schema": "http://json-schema.org/draft-04/schema#",
         "description": "A partial update to a user: what each field may hold, and whether it is required.",

@@ -38,7 +38,7 @@ const PROTOCOL_VERSION: u64 = 1;
 
 /// Dialects this harness declares to Bowtie, as Bowtie's dialect URIs, paired with our
 /// [`SpecVersion`].
-const DIALECTS: [(&str, SpecVersion); 5] = [
+const DIALECTS: [(&str, SpecVersion); 6] = [
     (
         "https://json-schema.org/draft/2020-12/schema",
         SpecVersion::Draft202012,
@@ -58,6 +58,10 @@ const DIALECTS: [(&str, SpecVersion); 5] = [
     (
         "http://json-schema.org/draft-04/schema#",
         SpecVersion::Draft04,
+    ),
+    (
+        "http://json-schema.org/draft-03/schema#",
+        SpecVersion::Draft03,
     ),
 ];
 
@@ -455,10 +459,10 @@ mod tests {
     }
 
     #[test]
-    fn dialect_rejects_undeclared_draft_03() {
+    fn dialect_rejects_a_draft_bowtie_does_not_run() {
         let expected: Option<SpecVersion> = None;
         let actual: Option<SpecVersion> =
-            dialect_spec_version("http://json-schema.org/draft-03/schema#");
+            dialect_spec_version("http://json-schema.org/draft-02/schema#");
         assert_eq!(expected, actual);
     }
 
@@ -491,7 +495,7 @@ mod tests {
     #[test]
     fn dialect_command_responds_not_ok_for_undeclared_dialect() {
         let command: Command = Command::from_value(
-            &json!({"cmd": "dialect", "dialect": "http://json-schema.org/draft-03/schema#"}),
+            &json!({"cmd": "dialect", "dialect": "http://json-schema.org/draft-02/schema#"}),
         )
         .expect("dialect command should deserialize");
         let expected: Option<Value> = Some(json!({"ok": false}));

@@ -3,12 +3,25 @@
 //! *Keyword values*).
 
 use super::dialect::{
-    Dialect, ExclusiveBounds, Keyword, SubschemaPosition, VocabularyKind, VocabularySet,
+    Dialect, ExclusiveBounds, IntegerSemantics, Keyword, SubschemaPosition, VocabularyKind,
+    VocabularySet,
 };
 use super::type_set::TypeSet;
 use crate::number;
 use serde::Deserialize;
 use serde_json::Value;
+
+/// What strict draft 3 says `required` must be.
+const DRAFT3_REQUIRED: &str = "a boolean: put \"required\": true in the property's own schema (an \
+    array of names is draft 4's form, which `lenient_draft3_keywords` accepts)";
+
+/// What strict draft 3 says `exclusiveMinimum` must be.
+const DRAFT3_EXCLUSIVE_MINIMUM: &str = "a boolean beside \"minimum\" (a number is draft 6's form, \
+    which `lenient_draft3_keywords` accepts)";
+
+/// What strict draft 3 says `exclusiveMaximum` must be.
+const DRAFT3_EXCLUSIVE_MAXIMUM: &str = "a boolean beside \"maximum\" (a number is draft 6's form, \
+    which `lenient_draft3_keywords` accepts)";
 
 /// The JSON a keyword's value must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,28 +32,40 @@ pub(crate) enum ValueShape {
     String,
     /// A boolean.
     Boolean,
+    /// A boolean in strict draft 3 where a later draft has another form; this is what an error
+    /// says it must be, which names that form.
+    Draft3Boolean(&'static str),
     /// A number.
     Number,
     /// A number strictly greater than 0 (`multipleOf`).
     PositiveNumber,
     /// A non-negative integer by value (`minLength`, `maxItems`, ...).
     Count,
+    /// `maxLength` in drafts 0 to 3: any integer, since their metaschemas set no minimum.
+    Integer,
     /// Draft 4's `exclusiveMinimum` / `exclusiveMaximum`: a boolean. A number is accepted too
     /// and kept as the bound it states (DESIGN.md, *minimum / exclusive bounds*).
     BooleanBound,
     /// A type name or an array of type names (`type`).
     Types,
-    /// Draft 3's `type` and `disallow`: a type name (`"any"` too) or a schema, or an array of
-    /// them.
-    TypesOrSchemas,
+    /// `type` in drafts 0 to 3 and draft 3's `disallow`: a type name (`"any"` too), or an array
+    /// of type names and schemas, which may be empty and must be `distinct` from draft 2.
+    TypesOrSchemas { distinct: bool },
+    /// `disallow` in drafts 0 to 2: a type name or an array of type names, `distinct` in draft 2.
+    Names { distinct: bool },
     /// An array (`enum`, `examples`).
     Array,
+    /// `enum` in drafts 0 to 3: an array of at least one value, `distinct` from draft 2.
+    Values { distinct: bool },
     /// An array of strings (`required`).
     Strings,
-    /// Draft 3's `required`: a boolean (its own form) or an array of strings (draft 4's).
+    /// `required` where draft 4's keywords are read in draft 3 too: a boolean (draft 3's form) or
+    /// an array of strings (draft 4's).
     BooleanOrStrings,
     /// A schema: an object or a boolean.
     Schema,
+    /// `requires` in drafts 0 to 2: a property name or a schema.
+    NameOrSchema,
     /// An array of schemas (`allOf`, `prefixItems`).
     Schemas,
     /// A schema or an array of schemas (`items` before 2020-12).
@@ -53,6 +78,8 @@ pub(crate) enum ValueShape {
     StringsMap,
     /// An object whose values are schemas or arrays of strings (`dependencies`).
     Dependencies,
+    /// Draft 3's `dependencies`: also a string, for an array of that one name.
+    DependenciesOrNames,
 }
 
 impl ValueShape {
@@ -70,16 +97,37 @@ impl ValueShape {
         match (self, value) {
             (ValueShape::Any, _)
             | (ValueShape::String, Value::String(_))
-            | (ValueShape::Boolean | ValueShape::BooleanBound, Value::Bool(_))
+            | (
+                ValueShape::Boolean | ValueShape::Draft3Boolean(_) | ValueShape::BooleanBound,
+                Value::Bool(_),
+            )
             | (ValueShape::Number | ValueShape::BooleanBound, Value::Number(_))
             | (ValueShape::Array, Value::Array(_)) => true,
             (ValueShape::PositiveNumber, Value::Number(n)) => number::is_positive(n),
             (ValueShape::Count, Value::Number(n)) => number::non_negative_integer(n).is_some(),
+            (ValueShape::Integer, Value::Number(n)) => {
+                number::non_negative_integer(n).is_some()
+                    || number::is_negative_integer(n, IntegerSemantics::Numeric)
+            }
             (ValueShape::Types, v) => TypeSet::deserialize(v).is_ok(),
             (ValueShape::Strings, v) => strings(v),
             (ValueShape::BooleanOrStrings, v) => v.is_boolean() || strings(v),
-            (ValueShape::TypesOrSchemas, Value::Array(items)) => items.iter().all(type_or_schema),
-            (ValueShape::TypesOrSchemas, v) => type_or_schema(v),
+            (ValueShape::TypesOrSchemas { distinct }, Value::Array(items)) => {
+                // Drafts 0 to 3 allow names they do not define (§5.1).
+                items
+                    .iter()
+                    .all(|item| item.is_string() || item.is_object())
+                    && (!distinct || number::first_duplicate(items).is_none())
+            }
+            (ValueShape::Names { distinct }, Value::Array(items)) => {
+                items.iter().all(Value::is_string)
+                    && (!distinct || number::first_duplicate(items).is_none())
+            }
+            (ValueShape::TypesOrSchemas { .. } | ValueShape::Names { .. }, v) => v.is_string(),
+            (ValueShape::Values { distinct }, Value::Array(items)) => {
+                !items.is_empty() && (!distinct || number::first_duplicate(items).is_none())
+            }
+            (ValueShape::NameOrSchema, v) => v.is_string() || schema(v),
             (ValueShape::Schemas | ValueShape::SchemaOrSchemas, Value::Array(items)) => {
                 items.iter().all(schema)
             }
@@ -90,6 +138,9 @@ impl ValueShape {
             (ValueShape::Dependencies, Value::Object(map)) => {
                 map.values().all(|v| schema(v) || strings(v))
             }
+            (ValueShape::DependenciesOrNames, Value::Object(map)) => map
+                .values()
+                .all(|v| schema(v) || strings(v) || v.is_string()),
             _ => false,
         }
     }
@@ -106,13 +157,29 @@ impl ValueShape {
             (ValueShape::Any, _) => "any JSON value",
             (ValueShape::String, _) => "a string",
             (ValueShape::Boolean | ValueShape::BooleanBound, _) => "a boolean",
+            (ValueShape::Draft3Boolean(expected), _) => expected,
             (ValueShape::Number, _) => "a number",
             (ValueShape::PositiveNumber, _) => "a number strictly greater than 0",
             (ValueShape::Count, _) => "a non-negative integer",
-            (ValueShape::Types, _) => "a type name or an array of type names",
-            (ValueShape::TypesOrSchemas, _) => {
-                "a type name or a schema (an object), or an array of them"
+            (ValueShape::Types | ValueShape::Names { distinct: false }, _) => {
+                "a type name or an array of type names"
             }
+            (ValueShape::Integer, _) => "an integer",
+            (ValueShape::TypesOrSchemas { distinct: true }, _) => {
+                "a type name, or an array of distinct type names and schemas (put a schema in an \
+                 array)"
+            }
+            (ValueShape::TypesOrSchemas { distinct: false }, _) => {
+                "a type name, or an array of type names and schemas (put a schema in an array)"
+            }
+            (ValueShape::Names { distinct: true }, _) => {
+                "a type name or an array of distinct type names"
+            }
+            (ValueShape::Values { distinct: true }, _) => {
+                "an array of distinct values, at least one"
+            }
+            (ValueShape::Values { distinct: false }, _) => "an array of at least one value",
+            (ValueShape::NameOrSchema, _) => "a property name or a schema (an object)",
             (ValueShape::BooleanOrStrings, _) => "a boolean or an array of strings",
             (ValueShape::Array, _) => "an array",
             (ValueShape::Strings, _) => "an array of strings",
@@ -136,14 +203,11 @@ impl ValueShape {
             (ValueShape::Dependencies, false) => {
                 "an object whose values are schemas (objects) or arrays of strings"
             }
+            (ValueShape::DependenciesOrNames, _) => {
+                "an object whose values are schemas (objects), strings or arrays of strings"
+            }
         }
     }
-}
-
-/// Whether `value` is one entry of draft 3's `type` or `disallow`: a type name (draft 3 allows
-/// names it does not define, §5.1) or a schema (an object).
-fn type_or_schema(value: &Value) -> bool {
-    value.is_string() || value.is_object()
 }
 
 /// Whether a schema in the value of `keyword` (one of `dialect`'s) may be a boolean: from
@@ -179,7 +243,11 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
     let validation = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::Validation)));
     let meta_data = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::MetaData)));
     let content = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::Content)));
+    let distinct: bool = !dialect.before_draft2();
     match keyword.name {
+        // The metaschemas of drafts 0 to 2 set no type for these: a value that is no string
+        // names nothing.
+        "$schema" | "id" | "$ref" if dialect.before_draft3() => core(S::Any),
         "$schema" | "$id" | "id" | "$ref" | "$anchor" | "$dynamicAnchor" | "$dynamicRef"
         | "$recursiveRef" | "$comment" => core(S::String),
         "$recursiveAnchor" => core(S::Boolean),
@@ -192,6 +260,9 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
             Some(SubschemaPosition::SingleOrArray) => S::SchemaOrSchemas,
             _ => S::Schema,
         }),
+        "dependencies" if dialect.draft3_forms() => {
+            Some((S::DependenciesOrNames, Owner::Metaschema))
+        }
         "dependencies" => Some((S::Dependencies, Owner::Metaschema)),
         "additionalProperties"
         | "additionalItems"
@@ -204,21 +275,35 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
         "unevaluatedItems" | "unevaluatedProperties" => {
             Some((S::Schema, Owner::Vocabulary(V::Unevaluated)))
         }
-        "type" | "disallow" if dialect.draft3_forms() => validation(S::TypesOrSchemas),
+        "disallow" if dialect.before_draft3() => validation(S::Names { distinct }),
+        "type" | "disallow" if dialect.draft3_forms() => validation(S::TypesOrSchemas { distinct }),
         "type" => validation(S::Types),
         "extends" => applicator(S::SchemaOrSchemas),
+        "enum" if dialect.draft3_forms() => validation(S::Values { distinct }),
         "enum" => validation(S::Array),
         "const" => validation(S::Any),
         "multipleOf" | "divisibleBy" => validation(S::PositiveNumber),
         "minimum" | "maximum" => validation(S::Number),
         "exclusiveMinimum" | "exclusiveMaximum" => validation(match dialect.exclusive_bounds {
+            ExclusiveBounds::BooleanModifier if dialect.strict_draft3() => {
+                S::Draft3Boolean(if keyword.name == "exclusiveMinimum" {
+                    DRAFT3_EXCLUSIVE_MINIMUM
+                } else {
+                    DRAFT3_EXCLUSIVE_MAXIMUM
+                })
+            }
             ExclusiveBounds::BooleanModifier => S::BooleanBound,
             ExclusiveBounds::Numeric => S::Number,
         }),
+        "maxLength" if dialect.draft3_forms() => validation(S::Integer),
         "minLength" | "maxLength" | "minItems" | "maxItems" | "minContains" | "maxContains"
-        | "minProperties" | "maxProperties" => validation(S::Count),
+        | "minProperties" | "maxProperties" | "maxDecimal" => validation(S::Count),
         "pattern" => validation(S::String),
-        "uniqueItems" => validation(S::Boolean),
+        "uniqueItems" | "minimumCanEqual" | "maximumCanEqual" | "optional" => {
+            validation(S::Boolean)
+        }
+        "requires" => applicator(S::NameOrSchema),
+        "required" if dialect.strict_draft3() => validation(S::Draft3Boolean(DRAFT3_REQUIRED)),
         "required" if dialect.draft3_forms() => validation(S::BooleanOrStrings),
         "required" => validation(S::Strings),
         "dependentRequired" => validation(S::StringsMap),

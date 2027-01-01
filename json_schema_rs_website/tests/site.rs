@@ -690,6 +690,43 @@ async fn home_shows_a_diagnostic_as_the_cli_prints_it_and_counts_them_all() {
     assert_eq!(expected, actual);
 }
 
+/// The ten drafts, as every full statement of the claim lists them.
+const EVERY_DRAFT: &str = "0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12";
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_and_playground_descriptions_name_every_draft() {
+    let paths: [&str; 4] = ["/", VALIDATE_PATH, CODEGEN_PATH, REVERSE_PATH];
+    let expected: Vec<(&str, bool)> = paths.map(|path: &str| (path, true)).to_vec();
+    let mut actual: Vec<(&str, bool)> = Vec::new();
+    for path in paths {
+        let body: String = text(get(path).await).await;
+        let described: bool = body
+            .split("<meta name=\"description\" content=\"")
+            .nth(1)
+            .and_then(|rest: &str| rest.split('"').next())
+            .is_some_and(|description: &str| description.contains(EVERY_DRAFT));
+        actual.push((path, described));
+    }
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_lead_names_every_draft() {
+    let body: String = text(get("/").await).await;
+    let expected: bool = true;
+    let actual: bool = element_text(&body, "<p class=\"lead\">", "</p>").contains(EVERY_DRAFT);
+    assert_eq!(expected, actual);
+}
+
+/// A phone breaks the line before the claim, never inside it.
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_lead_keeps_the_compliance_claim_on_one_line() {
+    let body: String = text(get("/").await).await;
+    let expected: &str = "Every draft ever released. 100%&nbsp;spec&nbsp;compliant.";
+    let actual: String = element_text(&body, "<strong>", "</strong>");
+    assert_eq!(expected, actual);
+}
+
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn home_compliance_comes_from_the_differential_results() {
     let body: String = text(get("/").await).await;

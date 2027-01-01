@@ -1,0 +1,8 @@
+{
+  "title": "Invoice",
+  "type": "object",
+  "properties": {
+    "payer": { "$ref": "https://example.com/party" }
+  },
+  "required": ["payer"]
+}

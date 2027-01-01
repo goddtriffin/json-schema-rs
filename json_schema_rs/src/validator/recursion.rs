@@ -18,7 +18,9 @@
 //! - Two values never share an address in a way that matters: an instance is borrowed throughout,
 //!   and values of a type without a size, which may share one, have nothing to differ by.
 
-use super::compiled::{CompiledSchema, IntHasher, Keyword, MOST_LEAF_LEVELS, Node, NodeId};
+use super::compiled::{
+    Asked, CompiledSchema, IntHasher, Keyword, Looping, MOST_LEAF_LEVELS, Node, NodeId,
+};
 use super::eval::DEPTH_LIMIT;
 use crate::json_schema::Scope;
 use std::collections::HashMap;
@@ -309,6 +311,14 @@ fn push_edges(
                     push(target.index(), group, false);
                 }
             }
+            Keyword::Requires(requires) => {
+                for entry in requires {
+                    if let Asked::Schema { node: target, .. } = &entry.asks {
+                        group += 1;
+                        push(target.index(), group, false);
+                    }
+                }
+            }
             Keyword::AllOf(nodes) => {
                 for target in nodes {
                     group += 1;
@@ -343,6 +353,7 @@ fn push_edges(
             | Keyword::ExclusiveMinimum(_)
             | Keyword::ExclusiveMaximum(_)
             | Keyword::MultipleOf(_)
+            | Keyword::Renamed(_)
             | Keyword::MinLength(_)
             | Keyword::MaxLength(_)
             | Keyword::Pattern(_)
@@ -424,6 +435,18 @@ impl Graph {
                 group: 0,
                 child: false,
             }));
+        }
+        starts.push(edges.len());
+        Graph { edges, starts }
+    }
+
+    /// The graph of the edges that stay at the same value.
+    fn in_place(&self) -> Graph {
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut starts: Vec<usize> = Vec::with_capacity(self.starts.len());
+        for node in 0..self.starts.len() - 1 {
+            starts.push(edges.len());
+            edges.extend(self.of(node).iter().filter(|edge| !edge.child));
         }
         starts.push(edges.len());
         Graph { edges, starts }
@@ -632,6 +655,65 @@ pub(super) fn leading_to(targets: &Targets, mut found: Vec<bool>) -> Vec<bool> {
         }
     }
     found
+}
+
+/// Marks each `requires` whose schema is in a loop through a `requires` on the same object (see
+/// [`Looping`]) and returns whether any `requires` asks a schema.
+///
+/// The reading is that a `requires` being checked holds, so what a loop says is the most that is
+/// consistent with itself. That is well defined as long as nothing on the way turns the assumption
+/// round: `not`, the condition of an `if`, and `oneOf`. Only a schema that mixes drafts can have one
+/// of those in such a loop. `unevaluated*` does not: the more holds, the more is evaluated.
+pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) -> bool {
+    let asks = |keyword: &Keyword| {
+        matches!(keyword, Keyword::Requires(requires)
+            if requires.iter().any(|entry| matches!(entry.asks, Asked::Schema { .. })))
+    };
+    if !schema
+        .nodes
+        .iter()
+        .any(|node: &Node| node.keywords.iter().any(asks))
+    {
+        return false;
+    }
+    let component: Vec<usize> = Graph::new(schema).in_place().components();
+    let mut loops: Vec<bool> = vec![false; component.len()];
+    let mut undecided: Vec<bool> = vec![false; component.len()];
+    for (index, node) in schema.nodes.iter().enumerate() {
+        let here: usize = component[index];
+        let inside = |target: &NodeId| component[target.index()] == here;
+        loops[here] |= node.keywords.iter().any(|keyword: &Keyword| {
+            matches!(keyword, Keyword::Requires(requires)
+            if requires.iter().any(|entry| {
+                matches!(&entry.asks, Asked::Schema { node, .. } if inside(node))
+            }))
+        });
+        undecided[here] |= node.keywords.iter().any(|keyword: &Keyword| match keyword {
+            Keyword::Not(target) => inside(target),
+            Keyword::IfThenElse { condition, .. } => inside(condition),
+            Keyword::OneOf(union) => union.nodes.iter().any(inside),
+            _ => false,
+        });
+    }
+    for node in &mut schema.nodes {
+        for keyword in &mut node.keywords {
+            let Keyword::Requires(requires) = keyword else {
+                continue;
+            };
+            for entry in requires {
+                if let Asked::Schema { node, looping } = &mut entry.asks
+                    && loops[component[node.index()]]
+                {
+                    *looping = if undecided[component[node.index()]] {
+                        Looping::Undecided
+                    } else {
+                        Looping::Holds
+                    };
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and returns whether

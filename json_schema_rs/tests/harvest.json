@@ -260,6 +260,24 @@
     "zig/travisstaloch-json-schema-gen/examples/8.json": "not a schema: an instance, a test-case list or a value of another kind"
   },
   "xfail": {
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/constructors/requiredArrayPropertyConstructors.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"type\",\"id\",\"has_tickets\"] at root: expected a boolean"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/includeConstructorPropertiesAnnotation/testObject.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"x\",\"y\"] at root: expected a boolean"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/javaName/javaNameWithRequiredProperties.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"requiredPropertyWithJavaName\",\"requiredPropertyWithoutJavaName\"] at root: expected a boolean"
+      ]
+    },
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/all.json": {
       "reason": "https://github.com/goddtriffin/json-schema-rs/issues/779",
       "errors": [
@@ -283,6 +301,30 @@
       "errors": [
         "ref/a.json/#/additionalProperties\") does not resolve: could not retrieve \"",
         "ref/nestedSelfRefsReadAsString.json/#/definitions/Thing/properties/namespace\") does not resolve: could not retrieve \""
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/regression/extends/SimpleMessage.schema.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"msg\"] at root: expected a boolean"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/required/requiredArray.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"requiredProperty\",\"\"] at root: expected a boolean"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/required/requiredNestedInArray.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"requiredProperty\"] at /properties/nested/items: expected a boolean"
+      ]
+    },
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/required/requiredNestedInObject.json": {
+      "reason": "invalid schema: an array `required`, which came in draft 4, in a source read as draft 3",
+      "errors": [
+        "invalid \"required\" value [\"requiredProperty\"] at /properties/nested: expected a boolean"
       ]
     },
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/ArrayContainsTest/MinContainsExceedsMaxContains.json": {
@@ -375,12 +417,6 @@
       "reason": "https://github.com/goddtriffin/json-schema-rs/issues/778",
       "errors": [
         "external_reference/ref2.json#/\") points at a value that is not a schema; did you mean \"ref2.json\"?"
-      ]
-    },
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_root_ids_late/nested_id/AFacet.json": {
-      "reason": "https://github.com/goddtriffin/json-schema-rs/issues/845 (ours: another document is found by its root $id, not by an $id inside it)",
-      "errors": [
-        "could not retrieve \"https://example.com/nested-id/2-0-2/BaseFacet.json\""
       ]
     },
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_uri_references_path_mapping/owner.json": {
@@ -478,6 +514,7 @@
   "settings": {
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/collapse_root_models_parse_warning.json": {"lenient_booleans": true},
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointers.json": {"lenient_refs": true},
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/held_root_ids_late/nested_id/AFacet.json": {"inputs": ["ZBase.json"]},
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/non_identifier_directory_reference/a.json": {"lenient_refs": true},
     "rust/Marwes-schemafy/tests/vega/vega.json": {"lenient_refs": true},
     "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/sub/x.json": {"lenient_refs": true},

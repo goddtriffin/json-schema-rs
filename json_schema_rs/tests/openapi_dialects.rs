@@ -56,10 +56,16 @@ fn a_wrong_keyword_value_in_a_component_is_refused_where_it_is_written() {
     let mut expected: Vec<(&str, Vec<String>)> = Vec::new();
     let mut actual: Vec<(&str, Vec<String>)> = Vec::new();
     for dialect in DIALECTS {
+        // Draft 3's metaschema sets no minimum.
+        let length: &str = if dialect.contains("draft-03") {
+            "an integer"
+        } else {
+            "a non-negative integer"
+        };
         expected.push((
             dialect,
             vec![
-                r#"invalid "maxLength" value "x" at /components/schemas/a~1b~0c d%25é/properties/p: expected a non-negative integer"#.to_string(),
+                format!(r#"invalid "maxLength" value "x" at /components/schemas/a~1b~0c d%25é/properties/p: expected {length}"#),
                 r#"invalid "minLength" value -1 at /components/schemas/Pet: expected a non-negative integer"#.to_string(),
                 r#"invalid "pattern" value 5 at /components/schemas/Pet/patternProperties/^x: expected a string"#.to_string(),
             ],

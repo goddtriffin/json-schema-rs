@@ -20,9 +20,10 @@
 //! evaluated again in the collect mode, only to attach their errors as the failure's causes.
 
 use super::compiled::{
-    CompiledCustomKeyword, CompiledSchema, ConstValue, Contains, CustomKeywordId, DynamicRef,
-    EnumId, EnumList, Keyword, KnownProperties, Kw, Node, NodeAnnotation, NodeAnnotations, NodeId,
-    Pattern, Pick, PrefixItems, RegexId, Required, Union, UserFormat, UserFormatId,
+    Asked, CompiledCustomKeyword, CompiledSchema, ConstValue, Contains, CustomKeywordId,
+    DynamicRef, EnumId, EnumList, Keyword, KnownProperties, Kw, Looping, Node, NodeAnnotation,
+    NodeAnnotations, NodeId, Pattern, Pick, PrefixItems, RegexId, Renamed, Required, Requires,
+    RequiringMember, StandsFor, Union, UserFormat, UserFormatId,
 };
 use super::content::{Content, ContentFailure};
 use super::ecma_regex;
@@ -33,15 +34,16 @@ use super::instance::{
 use super::name_index::{Property, PropertyTable};
 use super::packed::{self, Details, PackedKind, Packer, SchemaPath};
 use super::plan::{Failure, Members, Plan};
-use super::recursion::{self, REMEMBER_AFTER, Verdicts};
+use super::recursion::{self, AddressHasher, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{Scope, TypeSet};
-use crate::number::{self, JsonEqKey};
+use crate::number;
 use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -186,6 +188,64 @@ impl<'a> Location<'a> {
             cursor = location.parent;
         }
         JsonPointer::from_segments(segments.iter().rev().map(|s| &**s))
+    }
+}
+
+/// What is known of the schemas of `requires`, each on one object.
+///
+/// Each is checked once for its verdict: one being checked holds, and a verdict is kept, so members
+/// that all require each other take time by their number and not by the ways round. A failure
+/// stands, since it was found with everything on the way assumed to hold. That one holds may rest on
+/// one of the same object that is still being checked, so when that fails it is forgotten.
+#[derive(Debug, Default)]
+struct RequiresChecks {
+    found: HashMap<RequiresKey, RequiresCheck, BuildHasherDefault<AddressHasher>>,
+    /// Those that hold, in the order that was found.
+    held: Vec<RequiresKey>,
+    /// Those evaluated in full, for their errors or their trace, each with the error list it went
+    /// to (see [`Context::error_list`]).
+    shown: HashMap<RequiresKey, u32, BuildHasherDefault<AddressHasher>>,
+}
+
+/// The schema of a `requires` on one object.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RequiresKey {
+    /// The object's address, which is its own as the object has a member.
+    object: usize,
+    node: NodeId,
+    /// What the schema's verdict depends on of the dynamic scope (see
+    /// [`CompiledSchema::anchor_scope`]).
+    scope: Vec<Scope>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RequiresCheck {
+    /// Under way.
+    Checking,
+    Holds,
+    Fails,
+}
+
+impl RequiresChecks {
+    /// Keeps the verdict of `key`, `None` when a crash guard cut it short. `held` is how many were
+    /// held when its check began.
+    fn finish(&mut self, key: RequiresKey, valid: Option<bool>, held: usize) {
+        if valid == Some(true) {
+            self.found.insert(key.clone(), RequiresCheck::Holds);
+            self.held.push(key);
+            return;
+        }
+        for other in self.held.drain(held..) {
+            // What is known of an object inside this one rests on nothing under way here.
+            if other.object == key.object {
+                self.found.remove(&other);
+            }
+        }
+        if valid.is_some() {
+            self.found.insert(key, RequiresCheck::Fails);
+        } else {
+            self.found.remove(&key);
+        }
     }
 }
 
@@ -466,6 +526,13 @@ pub(super) struct Context {
     pub(super) reordered: bool,
     /// The failed members of the objects that [`Plan::members`] is walking, the innermost last.
     pub(super) failures: Vec<Failure>,
+    /// What is known of the schemas of `requires`, once one is checked.
+    requires: Option<Box<RequiresChecks>>,
+    /// The list that `errors` is now: 0 for the result's own, and a number of its own for the
+    /// causes of each `anyOf` / `oneOf` that fails.
+    error_list: u32,
+    /// How many lists of causes there are.
+    cause_lists: u32,
 }
 
 impl Context {
@@ -473,6 +540,11 @@ impl Context {
     #[inline]
     pub(super) fn remembers(&self) -> bool {
         self.work.get() >= self.remember_from
+    }
+
+    /// What is known of the schemas of `requires`.
+    fn requires(&mut self) -> &mut RequiresChecks {
+        self.requires.get_or_insert_default()
     }
 
     /// The trace mode's record.
@@ -927,25 +999,6 @@ fn names_at<I: Instance>(object: &I::Object, at: impl Fn(usize) -> bool) -> Valu
     )
 }
 
-/// Arrays up to this length are checked pairwise for `uniqueItems`; longer ones through a hash
-/// set (the pairwise scan does no hashing or allocation, which wins on short arrays; jsonschema-rs
-/// switches at the same size).
-const UNIQUE_ITEMS_PAIRWISE_MAX: usize = 15;
-
-/// The first element of `items` equal (by [`number::json_equal`]) to an earlier one.
-pub(super) fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
-    if items.len() <= UNIQUE_ITEMS_PAIRWISE_MAX {
-        return items.iter().enumerate().find_map(|(j, later)| {
-            items[..j]
-                .iter()
-                .any(|earlier| number::json_equal(earlier, later))
-                .then_some(later)
-        });
-    }
-    let mut seen: HashSet<JsonEqKey<'_, I>> = HashSet::with_capacity(items.len());
-    items.iter().find(|item| !seen.insert(JsonEqKey(item)))
-}
-
 /// Walking an object and a name list together (or looking each member up in the list) pays off
 /// while neither has more than this many entries per entry of the other; past it, looking up the
 /// smaller side's entries in the larger one is cheaper.
@@ -1131,6 +1184,8 @@ impl CompiledSchema {
     /// result [`CompiledSchema::validate_unlimited`] gives, and the trace of its subschemas and
     /// annotations. Past the error limit it evaluates again: an invalid instance for its errors,
     /// and a valid one, whose errors were all of failed branches, for its annotations alone.
+    /// With a `requires` that asks a schema it does so at once: the schema is traced the first time
+    /// it is met on an object, which has to be where the trace is kept.
     ///
     /// # Errors
     ///
@@ -1142,7 +1197,14 @@ impl CompiledSchema {
         &self,
         instance: &I,
     ) -> Result<(ValidationResult, TraceRecord), Vec<ValidationError>> {
-        let (mut valid, mut cx): (bool, Context) = self.traced(instance, false, false);
+        if self.requires_schemas {
+            let result: ValidationResult = self.validate_unlimited(instance);
+            if result.is_err() {
+                return Ok((result, TraceRecord::default()));
+            }
+        }
+        let (mut valid, mut cx): (bool, Context) =
+            self.traced(instance, false, self.requires_schemas);
         if cx.guard.is_none() && cx.trace().full {
             if !valid {
                 return Ok((self.validate_unlimited(instance), TraceRecord::default()));
@@ -2787,6 +2849,7 @@ impl CompiledSchema {
             Keyword::ExclusiveMinimum(_) => names[0] = Some(KeywordName::Kw(Kw::ExclusiveMinimum)),
             Keyword::ExclusiveMaximum(_) => names[0] = Some(KeywordName::Kw(Kw::ExclusiveMaximum)),
             Keyword::MultipleOf(_) => names[0] = Some(KeywordName::Kw(Kw::MultipleOf)),
+            Keyword::Renamed(renamed) => names[0] = Some(KeywordName::Kw(renamed.name)),
             Keyword::MinLength(_) => names[0] = Some(KeywordName::Kw(Kw::MinLength)),
             Keyword::MaxLength(_) => names[0] = Some(KeywordName::Kw(Kw::MaxLength)),
             Keyword::Pattern(_) => names[0] = Some(KeywordName::Kw(Kw::Pattern)),
@@ -2853,6 +2916,7 @@ impl CompiledSchema {
                 InstanceRef::Number(n) => self.numeric::<M, _>(keyword, &n, at, cx),
                 _ => true,
             },
+            Keyword::Renamed(renamed) => self.renamed::<M, _>(renamed, at, cx),
             Keyword::MinLength(_)
             | Keyword::MaxLength(_)
             | Keyword::Pattern(_)
@@ -2949,6 +3013,7 @@ impl CompiledSchema {
                 ),
                 _ => true,
             },
+            Keyword::Requires(requires) => self.requires::<M, _>(requires, at, cx),
             Keyword::UnevaluatedProperties(node) => match instance.view() {
                 InstanceRef::Object(object) => {
                     self.unevaluated_properties::<M, _>(*node, object, at, cx, evaluated)
@@ -3144,7 +3209,8 @@ impl CompiledSchema {
     ) -> bool {
         // The references followed at this instance location are the `Ref` steps above it,
         // through in-place steps: the step that entered the location (a key, an index, the
-        // root) ends them.
+        // root) ends them, and so does a `requires`, which decides what a loop through it means
+        // (see `requires_holds`).
         // Re-entering under a dynamic scope with more anchor-declaring resources is not a
         // loop: a dynamic reference inside may resolve elsewhere. That count only grows
         // along a path and is bounded by the number of resources, so the guard still ends
@@ -3157,11 +3223,14 @@ impl CompiledSchema {
                 Step::Ref {
                     target, anchors, ..
                 } => (target, anchors),
+                Step::Root
+                | Step::Key(..)
+                | Step::Index(..)
+                | Step::InPlace(Via::Keyword(Kw::Requires)) => break,
                 Step::InPlace(_) => {
                     cursor = frame.parent;
                     continue;
                 }
-                Step::Root | Step::Key(..) | Step::Index(..) => break,
             };
             if seen == (target, anchors) {
                 looping = true;
@@ -3382,6 +3451,66 @@ impl CompiledSchema {
         }
     }
 
+    /// A bound of drafts 0 to 2, named in an error by the keyword the schema writes. Kept out of
+    /// line like [`user_format_check`](Self::user_format_check).
+    #[inline(never)]
+    fn renamed<M: Mode, I: Instance>(
+        &self,
+        renamed: &Renamed,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        let InstanceRef::Number(n) = at.instance.view() else {
+            return true;
+        };
+        let n: &Number = &n;
+        match &renamed.check {
+            Keyword::ExclusiveMinimum(limit) => {
+                number::cmp_num(n, limit) == Ordering::Greater
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        renamed.name,
+                        ValidationErrorKind::NotAboveExclusiveMinimum {
+                            exclusive_minimum: limit.clone(),
+                            actual: n.clone(),
+                        }
+                    )
+            }
+            Keyword::ExclusiveMaximum(limit) => {
+                number::cmp_num(n, limit) == Ordering::Less
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        renamed.name,
+                        ValidationErrorKind::NotBelowExclusiveMaximum {
+                            exclusive_maximum: limit.clone(),
+                            actual: n.clone(),
+                        }
+                    )
+            }
+            Keyword::MultipleOf(limit) => {
+                number::is_multiple_of(n, limit)
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        renamed.name,
+                        ValidationErrorKind::NotMultipleOf {
+                            multiple_of: limit.clone(),
+                            actual: n.clone(),
+                        }
+                    )
+            }
+            _ => true,
+        }
+    }
+
     fn string<M: Mode, I: Instance>(
         &self,
         keyword: &Keyword,
@@ -3523,7 +3652,7 @@ impl CompiledSchema {
                         }
                     )
             }
-            Keyword::UniqueItems => match first_duplicate(items) {
+            Keyword::UniqueItems => match number::first_duplicate(items) {
                 None => true,
                 Some(duplicate) => {
                     fail_packed!(
@@ -4305,6 +4434,212 @@ impl CompiledSchema {
         )
     }
 
+    /// The `requires` of drafts 0 to 2. It is a condition that a member puts on the object and does
+    /// not describe the object, so `unevaluated*` counts nothing its schema evaluates. Kept out of
+    /// line like [`user_format_check`](Self::user_format_check).
+    #[inline(never)]
+    fn requires<M: Mode, I: Instance>(
+        &self,
+        requires: &[Requires],
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        let InstanceRef::Object(object) = at.instance.view() else {
+            return true;
+        };
+        each!(M, requires, |entry| {
+            let (member, via): (Option<&str>, Via<'_>) = match &entry.member {
+                RequiringMember::Named(name) => (
+                    object.contains_key(name).then_some(&**name),
+                    Via::Name(Kw::Properties, name),
+                ),
+                RequiringMember::Additional(known) => (
+                    object
+                        .iter()
+                        .map(|(key, _)| key)
+                        .find(|key| self.is_known(known, key) == Ok(false)),
+                    Via::Keyword(Kw::AdditionalProperties),
+                ),
+            };
+            member.is_none_or(|member| {
+                let location: Location<'_> = at.location.in_place(via);
+                // Each step on the way is a level, as it is for the member's own value, and so is
+                // what a schema takes of the stack before it is entered.
+                let levels: usize = entry.path.len()
+                    + match entry.asks {
+                        Asked::Property(_) => 0,
+                        Asked::Schema { .. } => 2,
+                    };
+                if cx.depth + levels >= DEPTH_LIMIT {
+                    self.depth_exceeded(&location, cx);
+                    return false;
+                }
+                cx.depth += levels;
+                let valid: bool = self.required_by::<M, _>(
+                    (member, &entry.path, &entry.asks),
+                    object,
+                    At {
+                        location: &location,
+                        ..at
+                    },
+                    cx,
+                );
+                cx.depth -= levels;
+                valid
+            })
+        })
+    }
+
+    /// Checks what the `requires` in the schema of `member` asks for, `path` below the
+    /// location. Recursive, since each location borrows the one above it.
+    fn required_by<M: Mode, I: Instance>(
+        &self,
+        (member, path, asks): (&str, &[StandsFor], &Asked),
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        if let Some((step, rest)) = path.split_first() {
+            let location: Location<'_> = at.location.in_place(match step {
+                StandsFor::Ref => Via::Keyword(Kw::Ref),
+                StandsFor::Base(index) => Via::Index(Kw::AllOf, *index),
+            });
+            return self.required_by::<M, _>(
+                (member, rest, asks),
+                object,
+                At {
+                    location: &location,
+                    ..at
+                },
+                cx,
+            );
+        }
+        match asks {
+            Asked::Property(property) => {
+                object.contains_key(property)
+                    || fail!(
+                        M,
+                        self,
+                        cx,
+                        at.location,
+                        Kw::Requires,
+                        ValidationErrorKind::MissingDependentProperty {
+                            property: property.to_string(),
+                            required_by: member.to_string(),
+                        }
+                    )
+            }
+            Asked::Schema { node, looping } => {
+                let location: Location<'_> = at.location.in_place(Via::Keyword(Kw::Requires));
+                let at: At<'_, '_, I> = At {
+                    location: &location,
+                    ..at
+                };
+                if *looping == Looping::No && !M::TRACE {
+                    self.eval::<M, _>(*node, at.instance, at.location, cx, None)
+                } else if M::ALL {
+                    self.requires_shown::<M, _>((member, *node, *looping), at, cx)
+                } else {
+                    self.requires_holds((member, *node, *looping), at, cx)
+                }
+            }
+        }
+    }
+
+    /// Checks the schema `node` of a `requires` of `member`, entered at `at`, in a mode that says
+    /// more than the verdict: in full the first time on an object, for its errors or its trace, and
+    /// for its verdict alone from then on, with one error where a failure would else go without a
+    /// reason. So what is said of an object grows with the number of schemas, not with the ways
+    /// that lead to them.
+    #[inline(never)]
+    fn requires_shown<M: Mode, I: Instance>(
+        &self,
+        (member, node, looping): (&str, NodeId, Looping),
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        if cx.guard.is_some() || M::LIMITED && cx.stopped {
+            return false;
+        }
+        // The verdict first: once it is known, nothing is under way that it could still rest on.
+        let valid: bool = self.requires_holds((member, node, looping), at, cx);
+        let done: bool = if M::TRACE { cx.trace().full } else { valid };
+        if done || cx.guard.is_some() {
+            return valid;
+        }
+        let key: RequiresKey = self.requires_key(node, at.instance, cx);
+        let list: u32 = cx.error_list;
+        let Some(&shown) = cx.requires().shown.get(&key) else {
+            cx.requires().shown.insert(key, list);
+            return self.eval::<M, _>(node, at.instance, at.location, cx, None);
+        };
+        // The list that has the errors needs no other. The trace has one for each location.
+        if !valid && (M::TRACE || shown != list) {
+            self.report::<M>(
+                cx,
+                at.location,
+                None,
+                || 0,
+                |_| {
+                    Details::from(ValidationErrorKind::UnmetRequires {
+                        property: member.to_string(),
+                    })
+                },
+            );
+        }
+        valid
+    }
+
+    /// Whether the object matches the schema `node` of a `requires` of `member`, entered at `at`.
+    /// Met again while it is checked on the same object, it does (see [`RequiresChecks`]).
+    ///
+    /// A verdict is given again at any depth: what it saves takes none of the stack.
+    #[inline(never)]
+    fn requires_holds<I: Instance>(
+        &self,
+        (member, node, looping): (&str, NodeId, Looping),
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        if cx.guard.is_some() {
+            return false;
+        }
+        let key: RequiresKey = self.requires_key(node, at.instance, cx);
+        let checks: &mut RequiresChecks = cx.requires();
+        match checks.found.get(&key) {
+            None => {}
+            Some(RequiresCheck::Holds) => return true,
+            Some(RequiresCheck::Fails) => return false,
+            Some(RequiresCheck::Checking) if looping != Looping::Undecided => return true,
+            Some(RequiresCheck::Checking) => {
+                cx.guard = Some(self.error_at(
+                    at.location,
+                    None,
+                    ValidationErrorKind::UndecidableRequires {
+                        property: member.to_string(),
+                    },
+                ));
+                return false;
+            }
+        }
+        let held: usize = checks.held.len();
+        checks.found.insert(key.clone(), RequiresCheck::Checking);
+        let valid: bool = self.eval::<Verdict, _>(node, at.instance, at.location, cx, None);
+        let verdict: Option<bool> = cx.guard.is_none().then_some(valid);
+        cx.requires().finish(key, verdict, held);
+        valid
+    }
+
+    fn requires_key<I: Instance>(&self, node: NodeId, instance: &I, cx: &Context) -> RequiresKey {
+        let mut scope: Vec<Scope> = Vec::new();
+        self.anchor_scope(&cx.dynamic_scope, &mut scope);
+        RequiresKey {
+            object: std::ptr::from_ref(instance).addr(),
+            node,
+            scope,
+        }
+    }
+
     fn unevaluated_properties<M: Mode, I: Instance>(
         &self,
         node: NodeId,
@@ -4786,8 +5121,8 @@ impl CompiledSchema {
         passed
     }
 
-    /// Gives back the room taken by the causes of an `anyOf` / `oneOf` a branch of which passed:
-    /// `room` is what was left before its branches. The verbose trace keeps those errors.
+    /// Gives back the room taken by the causes of an `anyOf` / `oneOf` a branch of which passed,
+    /// `room` being what was left before them. The verbose trace keeps those errors.
     #[inline]
     fn drop_causes<M: Mode>(cx: &mut Context, room: usize) {
         if M::TRACE && !cx.trace().verbose {
@@ -4833,10 +5168,13 @@ impl CompiledSchema {
             return;
         }
         let outer: Vec<ValidationError> = std::mem::take(&mut cx.errors);
+        cx.cause_lists = cx.cause_lists.wrapping_add(1);
+        let outer_list: u32 = std::mem::replace(&mut cx.error_list, cx.cause_lists);
         for (i, node) in nodes.iter().enumerate() {
             let branch: Location<'_> = at.location.in_place(Via::Index(keyword, index_u32(i)));
             self.eval::<Collect, _>(*node, at.instance, &branch, cx, None);
         }
+        cx.error_list = outer_list;
         let causes: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
         let error: ValidationError = self.error_at(
             at.location,

@@ -11,7 +11,19 @@ import {
 } from "./request.ts";
 
 const CHOICES: Choices = {
-  dialects: ["auto", "2020-12", "2019-09", "draft-07", "draft-06", "draft-04"],
+  dialects: [
+    "auto",
+    "2020-12",
+    "2019-09",
+    "draft-07",
+    "draft-06",
+    "draft-05",
+    "draft-04",
+    "draft-03",
+    "draft-02",
+    "draft-01",
+    "draft-00",
+  ],
   formats: ["draft", "assert", "annotate"],
 };
 

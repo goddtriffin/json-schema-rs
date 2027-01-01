@@ -149,6 +149,41 @@ pub(crate) fn pointer_to_fragment(pointer: &str) -> Cow<'_, str> {
     Cow::Owned(fragment)
 }
 
+/// Appends `segments`, percent-encoded with each `delimiter` in them, joined by `delimiter`: the
+/// `$ref` fragments of drafts 0 to 2 (draft-02 §6.2.1, §6.2.2), which [`delimited_segments`]
+/// reads back.
+pub(crate) fn push_delimited_fragment<'s>(
+    segments: impl Iterator<Item = &'s str>,
+    delimiter: char,
+    out: &mut String,
+) {
+    for (index, segment) in segments.enumerate() {
+        if index > 0 {
+            out.push(delimiter);
+        }
+        for c in segment.chars() {
+            if c == delimiter {
+                push_percent_encoded(c, out);
+            } else {
+                push_fragment_char(c, out);
+            }
+        }
+    }
+}
+
+/// The property names a `$ref` fragment of drafts 0 to 2 is made of, joined by `delimiter` and
+/// each percent-encoded (see [`push_delimited_fragment`]); none for an empty one, the root.
+/// `None` when an escape is malformed or the bytes are not UTF-8.
+pub(crate) fn delimited_segments(fragment: &str, delimiter: char) -> Option<Vec<String>> {
+    if fragment.is_empty() {
+        return Some(Vec::new());
+    }
+    fragment
+        .split(delimiter)
+        .map(|segment| fragment_to_pointer(segment).map(Cow::into_owned))
+        .collect()
+}
+
 /// Reads a URI fragment as the JSON Pointer string it holds (RFC 6901 §6): percent-decoded,
 /// its `~0` / `~1` escapes kept. `None` when an escape is malformed or the bytes are not UTF-8.
 pub(crate) fn fragment_to_pointer(fragment: &str) -> Option<Cow<'_, str>> {

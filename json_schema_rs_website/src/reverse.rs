@@ -97,12 +97,17 @@ pub const EXAMPLES: [Example; 6] = [
 ];
 
 /// The target dialects, in selector order; the first is the library's default.
-pub const DIALECTS: [TargetDialect; 7] = [
+pub const DIALECTS: [TargetDialect; 12] = [
     TargetDialect::Draft202012,
     TargetDialect::Draft201909,
     TargetDialect::Draft07,
     TargetDialect::Draft06,
+    TargetDialect::Draft05,
     TargetDialect::Draft04,
+    TargetDialect::Draft03,
+    TargetDialect::Draft02,
+    TargetDialect::Draft01,
+    TargetDialect::Draft00,
     TargetDialect::OpenApi31,
     TargetDialect::OpenApi30,
 ];
@@ -162,7 +167,7 @@ struct ExampleView {
 #[derive(Debug, Clone, Serialize)]
 struct DialectView {
     value: &'static str,
-    label: String,
+    label: &'static str,
     selected: bool,
 }
 
@@ -203,7 +208,7 @@ impl ReversePage {
                 .iter()
                 .map(|dialect: &ReverseDialect| DialectView {
                     value: dialect.value(),
-                    label: dialect.target().to_string(),
+                    label: dialect.label(),
                     selected: *dialect == request.settings.dialect,
                 })
                 .collect(),

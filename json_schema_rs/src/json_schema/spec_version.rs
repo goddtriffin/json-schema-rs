@@ -49,13 +49,17 @@ impl SpecVersion {
     /// `https://json-schema.org/draft/2020-12/schema#` names 2020-12. Nothing else is
     /// normalised: another scheme, a trailing slash, surrounding whitespace or a second `#` is a
     /// different URI, so it names no standard meta-schema (`None`). The legacy draft-04 URI
-    /// `http://json-schema.org/schema#` names draft 4.
+    /// `http://json-schema.org/schema#` names draft 4. Drafts 0 to 2 are named by their schema and
+    /// by their hyper-schema, which extends it and alone defines `$ref`.
     #[must_use]
     pub fn from_schema_uri(uri: &str) -> Option<SpecVersion> {
         match uri.strip_suffix('#').unwrap_or(uri) {
-            "http://json-schema.org/draft-00/hyper-schema" => Some(SpecVersion::Draft00),
-            "http://json-schema.org/draft-01/hyper-schema" => Some(SpecVersion::Draft01),
-            "http://json-schema.org/draft-02/hyper-schema" => Some(SpecVersion::Draft02),
+            "http://json-schema.org/draft-00/schema"
+            | "http://json-schema.org/draft-00/hyper-schema" => Some(SpecVersion::Draft00),
+            "http://json-schema.org/draft-01/schema"
+            | "http://json-schema.org/draft-01/hyper-schema" => Some(SpecVersion::Draft01),
+            "http://json-schema.org/draft-02/schema"
+            | "http://json-schema.org/draft-02/hyper-schema" => Some(SpecVersion::Draft02),
             "http://json-schema.org/draft-03/schema" => Some(SpecVersion::Draft03),
             "http://json-schema.org/draft-04/schema" | "http://json-schema.org/schema" => {
                 Some(SpecVersion::Draft04)

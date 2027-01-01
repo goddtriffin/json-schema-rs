@@ -57,7 +57,10 @@ fn check_generation(
         .retriever(retriever.clone())
         .settings(settings.clone());
     let caching: CachingRetriever<'_> = input.caching_retriever();
-    let Ok(registry) = input.registry_builder(0, &[schema], &caching).build(schema) else {
+    let Ok(registry) = input
+        .registry_builder(0, &[schema], &input.embedded_ids(&[schema]), &caching)
+        .build(schema)
+    else {
         return;
     };
     let registries: [Registry<'_>; 1] = [registry];
@@ -287,6 +290,14 @@ fn embedded_types_validate_like_the_documents_read_on_the_benchmark_fixtures() {
     assert_eq!(expected, actual);
 }
 
+/// A `$ref` of `dialect` to the schema `names` lead to from the root.
+fn fragment(dialect: Dialect, names: &[&str]) -> String {
+    match dialect.fragment_delimiter() {
+        Some(delimiter) => format!("#{}", names.join(&delimiter.to_string())),
+        None => format!("#/{}", names.join("/")),
+    }
+}
+
 /// The metaschema of a dialect with only the core and validation vocabularies.
 const NO_APPLICATORS: &str = "https://example.com/meta/no-applicators";
 
@@ -310,7 +321,7 @@ fn schemas_holding(
     } else {
         "id"
     };
-    let reference = |name: &str| json!({"$ref": format!("#/{definitions}/{name}")});
+    let reference = |name: &str| json!({"$ref": fragment(dialect, &[definitions, name])});
     let contents: [(&str, Value); 3] = [
         ("a reference", reference("Only")),
         (
@@ -325,11 +336,13 @@ fn schemas_holding(
     ];
     let mut out: Vec<(String, Value)> = Vec::new();
     for (content_name, content) in contents {
-        let (value, path): (Value, &str) = match position {
-            SubschemaPosition::Single => (content, ""),
+        let (value, entry): (Value, Option<&str>) = match position {
+            SubschemaPosition::Single => (content, None),
             // Draft 3's one schema is read as an array of one.
-            SubschemaPosition::Array | SubschemaPosition::SingleOrArray => (json!([content]), "/0"),
-            SubschemaPosition::Map => (json!({"k": content}), "/k"),
+            SubschemaPosition::Array | SubschemaPosition::SingleOrArray => {
+                (json!([content]), Some("0"))
+            }
+            SubschemaPosition::Map => (json!({"k": content}), Some("k")),
         };
         for (beside_name, beside) in [("$ref", Some(reference("Named"))), ("nothing", None)] {
             for named in [false, true] {
@@ -337,20 +350,28 @@ fn schemas_holding(
                 q[keyword] = value.clone();
                 let mut properties: Value = json!({"q": q});
                 if named {
-                    let target: String = format!("#/properties/q/{keyword}{path}");
-                    properties["l"] = json!({"$ref": target});
+                    let mut names: Vec<&str> = vec!["properties", "q", keyword];
+                    names.extend(entry);
+                    properties["l"] = json!({"$ref": fragment(dialect, &names)});
+                }
+                let mut document: Value = json!({
+                    "$schema": schema,
+                    "type": "object",
+                    "properties": properties,
+                    definitions: {
+                        "Only": {"type": "object", "minProperties": 1},
+                        "Named": {"type": "object", "maxProperties": 1}
+                    }
+                });
+                // So that the instances, which have one property, tell the schemas apart.
+                if dialect.before_draft3() {
+                    for path in ["/properties/q", "/definitions/Only", "/definitions/Named"] {
+                        document.pointer_mut(path).expect("it is there")["optional"] = json!(true);
+                    }
                 }
                 out.push((
                     format!("{keyword} with {content_name} beside {beside_name}, named: {named}"),
-                    json!({
-                        "$schema": schema,
-                        "type": "object",
-                        "properties": properties,
-                        definitions: {
-                            "Only": {"type": "object", "minProperties": 1},
-                            "Named": {"type": "object", "maxProperties": 1}
-                        }
-                    }),
+                    document,
                 ));
             }
         }
@@ -394,6 +415,18 @@ fn keywords_validation_ignores_leave_the_embedded_documents_valid() {
     let mut report: Report = Report::default();
     let mut unchecked: Vec<String> = Vec::new();
     for (schema, spec_version) in [
+        (
+            "http://json-schema.org/draft-00/schema#",
+            SpecVersion::Draft00,
+        ),
+        (
+            "http://json-schema.org/draft-01/schema#",
+            SpecVersion::Draft01,
+        ),
+        (
+            "http://json-schema.org/draft-02/schema#",
+            SpecVersion::Draft02,
+        ),
         (
             "http://json-schema.org/draft-03/schema#",
             SpecVersion::Draft03,
@@ -481,20 +514,20 @@ fn draft3_forms() -> Vec<Value> {
         let wrapped: Vec<Value> = vec![
             json!({"extends": schema}),
             json!({"extends": [schema, {"title": "T", "divisibleBy": 3}]}),
-            json!({"type": schema}),
+            json!({"type": [schema]}),
             json!({"type": ["integer", schema]}),
             json!({"type": [schema, "null"]}),
             json!({"type": ["any", schema]}),
-            json!({"disallow": schema}),
+            json!({"disallow": [schema]}),
             json!({"disallow": ["string", schema]}),
             json!({"disallow": "string", "extends": {"extends": schema}}),
             json!({"items": schema}),
             json!({"items": [schema], "additionalItems": {"type": ["null", schema]}}),
             json!({"dependencies": {"a": schema, "b": "a"}}),
-            json!({"additionalProperties": {"disallow": schema}}),
+            json!({"additionalProperties": {"disallow": [schema]}}),
             json!({"patternProperties": {"^b": {"extends": schema}}}),
             json!({"extends": {"type": ["integer", {"extends": schema}]}, "disallow": [schema]}),
-            json!({"extends": schema, "type": [schema], "disallow": schema,
+            json!({"extends": schema, "type": [schema], "disallow": [schema],
                 "allOf": [schema], "anyOf": [schema, {}], "not": schema}),
         ];
         forms.extend(wrapped);
@@ -528,7 +561,7 @@ fn number_ids(form: &mut Value) {
 /// property, a `$ref` target below an unknown keyword, and one a second `$ref` enters.
 fn draft3_roots() -> Vec<(String, Value)> {
     let definitions: Value = json!({
-        "Named": {"type": ["object", "string"], "disallow": {"divisibleBy": 5}},
+        "Named": {"type": ["object", "string"], "disallow": [{"divisibleBy": 5}]},
         "Only": {"type": "object"},
         "In": {"type": "string"}
     });
@@ -638,6 +671,84 @@ fn draft3_forms_leave_the_embedded_documents_valid() {
     assert_eq!(expected, actual);
 }
 
+/// The forms of drafts 0 to 2, parsed and as a `$ref` finds them below an unknown keyword.
+#[test]
+fn forms_of_drafts_0_to_2_leave_the_embedded_documents_valid() {
+    let mut report: Report = Report::default();
+    let mut unchecked: Vec<String> = Vec::new();
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    for (draft, delimiter) in [(0, "."), (1, "."), (2, "/")] {
+        let to = |path: &[&str]| json!({"$ref": format!("#{}", path.join(delimiter))});
+        let inner: [Value; 6] = [
+            json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            json!({"properties": {"a": {"type": "string", "optional": true, "requires": "b"}}}),
+            json!({"properties": {"a": to(&["definitions", "Named"])}}),
+            json!({"properties": {"b": {"optional": true,
+                "requires": {"properties": {"a": to(&["definitions", "Only"])}}}}}),
+            json!({"additionalProperties": {"requires": {"properties": {"a": {"type": "string"}}}}}),
+            json!({"minimum": 6, "minimumCanEqual": false}),
+        ];
+        let forms: Vec<Value> = inner
+            .iter()
+            .flat_map(|schema: &Value| {
+                [
+                    schema.clone(),
+                    json!({"extends": schema}),
+                    json!({"extends": [schema, {"title": "T", "disallow": "null"}]}),
+                    json!({"type": ["integer", schema]}),
+                    json!({"type": ["any", schema]}),
+                    json!({"items": schema}),
+                    json!({"properties": {"b": {"optional": true, "requires": schema}}}),
+                ]
+            })
+            .collect();
+        for form in forms {
+            for (place, q, unknown) in [
+                ("a property", form.clone(), json!({})),
+                (
+                    "a target",
+                    to(&["x-shared", "Foo"]),
+                    json!({"Foo": form.clone()}),
+                ),
+                (
+                    "a target in a target",
+                    json!({"extends": to(&["x-shared", "Outer", "items"])}),
+                    json!({"Outer": {"items": form.clone()}}),
+                ),
+            ] {
+                let name: String = format!("draft {draft}: {form} in {place}");
+                let value: Value = json!({
+                    "$schema": format!("http://json-schema.org/draft-0{draft}/schema#"),
+                    "type": "object",
+                    "properties": {"q": q},
+                    "x-shared": unknown,
+                    "definitions": {
+                        "Named": {"type": ["object", "string"], "optional": true},
+                        "Only": {"type": "object"}
+                    }
+                });
+                let parsed: Schema =
+                    Schema::new_from_serde_value(&value, &settings).expect("schema parses");
+                let checked: usize = report.checked;
+                check_generation(
+                    &name,
+                    &parsed,
+                    &BTreeMap::new(),
+                    &settings,
+                    &draft3_instances(),
+                    &mut report,
+                );
+                if report.checked == checked {
+                    unchecked.push(name);
+                }
+            }
+        }
+    }
+    let expected: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let actual: (Vec<String>, Vec<String>) = (report.mismatches, unchecked);
+    assert_eq!(expected, actual);
+}
+
 /// A type's schema in a resource only the `$ref`s to it lead to, one of them pruned with the root.
 #[test]
 fn resource_below_an_unknown_keyword_stays_reachable_in_the_embedded_document() {
@@ -671,7 +782,19 @@ fn resource_below_an_unknown_keyword_stays_reachable_in_the_embedded_document() 
 /// keeps as written.
 #[test]
 fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
-    let drafts: [(&str, SpecVersion); 6] = [
+    let drafts: [(&str, SpecVersion); 9] = [
+        (
+            "http://json-schema.org/draft-00/schema#",
+            SpecVersion::Draft00,
+        ),
+        (
+            "http://json-schema.org/draft-01/schema#",
+            SpecVersion::Draft01,
+        ),
+        (
+            "http://json-schema.org/draft-02/schema#",
+            SpecVersion::Draft02,
+        ),
         (
             "http://json-schema.org/draft-03/schema#",
             SpecVersion::Draft03,
@@ -710,7 +833,7 @@ fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
                 if dialect.keyword(keyword.name).is_some() {
                     continue;
                 }
-                let only: Value = json!({"$ref": "#/definitions/Only"});
+                let only: Value = json!({"$ref": fragment(dialect, &["definitions", "Only"])});
                 let mut foo: Value = json!({"type": "object", "maxProperties": 1});
                 foo[keyword.name] = match position {
                     SubschemaPosition::Single => only,
@@ -720,7 +843,7 @@ fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
                 let value: Value = json!({
                     "$schema": schema,
                     "type": "object",
-                    "properties": {"q": {"$ref": "#/x-shared/Foo"}},
+                    "properties": {"q": {"$ref": fragment(dialect, &["x-shared", "Foo"])}},
                     "x-shared": {"Foo": foo},
                     "definitions": {"Only": {"type": "object", "minProperties": 1}}
                 });

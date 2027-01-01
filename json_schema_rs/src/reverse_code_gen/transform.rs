@@ -97,6 +97,9 @@ impl fmt::Debug for dyn GenTransform {
 static SUBSCHEMA_KEYWORDS: LazyLock<Vec<(&'static str, SubschemaPosition)>> = LazyLock::new(|| {
     let mut by_name: BTreeMap<&'static str, SubschemaPosition> = BTreeMap::new();
     for spec_version in [
+        SpecVersion::Draft00,
+        SpecVersion::Draft01,
+        SpecVersion::Draft02,
         SpecVersion::Draft03,
         SpecVersion::Draft04,
         SpecVersion::Draft06,
@@ -333,29 +336,6 @@ impl Transform for ReplaceConstValue {
     }
 }
 
-/// Every format some JSON Schema draft from 4 on defines.
-const DEFINED_FORMATS: [&str; 19] = [
-    "date",
-    "date-time",
-    "duration",
-    "email",
-    "hostname",
-    "idn-email",
-    "idn-hostname",
-    "ipv4",
-    "ipv6",
-    "iri",
-    "iri-reference",
-    "json-pointer",
-    "regex",
-    "relative-json-pointer",
-    "time",
-    "uri",
-    "uri-reference",
-    "uri-template",
-    "uuid",
-];
-
 /// Removes each string `format` not in `allowed_formats`, for tools that reject formats they do
 /// not know: `{"type": "integer", "format": "uint8"}` loses its `format` unless `uint8` is
 /// allowed. Every subschema.
@@ -376,19 +356,16 @@ pub struct RestrictFormats {
 }
 
 impl RestrictFormats {
-    /// Keeps exactly the formats the specification of `spec_version` defines (draft-07 has no
-    /// `duration` or `uuid`; 2019-09 and 2020-12 define all 19). Drafts before 4 and `OpenAPI`
-    /// 3.0 define other formats: list them in
-    /// [`allowed_formats`](RestrictFormats::allowed_formats) instead.
+    /// Keeps exactly the formats the specification of `spec_version` lists, under its own names:
+    /// draft 7 has no `duration` or `uuid`, draft 5 calls `uri-reference` `uriref`, and drafts 0
+    /// to 3 have `ip-address`. The media types drafts 0 to 2 also allow are not kept. `OpenAPI`
+    /// defines formats of its own: add them to
+    /// [`allowed_formats`](RestrictFormats::allowed_formats).
     #[must_use]
     pub fn defined_by(spec_version: SpecVersion) -> Self {
         let dialect: Dialect = Dialect::for_spec_version(spec_version);
         Self {
-            allowed_formats: DEFINED_FORMATS
-                .iter()
-                .filter(|name| dialect.defines_format(name))
-                .map(|name| (*name).to_string())
-                .collect(),
+            allowed_formats: dialect.formats().map(str::to_string).collect(),
         }
     }
 }
@@ -567,6 +544,7 @@ mod tests {
             "not": {"n": 1},
             "properties": {"p": {"p": {"deep": 1}}},
             "required": ["r"],
+            "requires": {"r": 1},
             "type": "object"
         });
         transform_subschemas(&mut |s: &mut Value| seen.push(s.clone()), &mut schema);
@@ -577,6 +555,7 @@ mod tests {
             json!({"i": 1}),
             json!({"n": 1}),
             json!({"p": {"deep": 1}}),
+            json!({"r": 1}),
         ];
         assert_eq!(expected, seen);
     }
@@ -779,16 +758,65 @@ mod tests {
     }
 
     #[test]
-    fn restrict_formats_defined_by_follows_the_draft() {
-        let expected: (usize, usize, bool, bool) = (17, 19, false, true);
-        let draft_07: RestrictFormats = RestrictFormats::defined_by(SpecVersion::Draft07);
-        let draft_2020: RestrictFormats = RestrictFormats::defined_by(SpecVersion::Draft202012);
-        let actual: (usize, usize, bool, bool) = (
-            draft_07.allowed_formats.len(),
-            draft_2020.allowed_formats.len(),
-            draft_07.allowed_formats.contains("uuid"),
-            draft_2020.allowed_formats.contains("uuid"),
-        );
+    fn restrict_formats_defined_by_keeps_the_formats_each_draft_lists() {
+        let names: [&str; 8] = [
+            "color",
+            "host-name",
+            "ip-address",
+            "ipv4",
+            "phone",
+            "uri-reference",
+            "uriref",
+            "uuid",
+        ];
+        let expected: Vec<(SpecVersion, usize, Vec<&str>)> = vec![
+            (
+                SpecVersion::Draft00,
+                17,
+                vec!["color", "ip-address", "phone"],
+            ),
+            (
+                SpecVersion::Draft01,
+                17,
+                vec!["color", "ip-address", "phone"],
+            ),
+            (
+                SpecVersion::Draft02,
+                17,
+                vec!["color", "ip-address", "phone"],
+            ),
+            (
+                SpecVersion::Draft03,
+                13,
+                vec!["color", "host-name", "ip-address", "phone"],
+            ),
+            (SpecVersion::Draft04, 6, vec!["ipv4"]),
+            (SpecVersion::Draft05, 7, vec!["ipv4", "uriref"]),
+            (SpecVersion::Draft06, 9, vec!["ipv4", "uri-reference"]),
+            (SpecVersion::Draft07, 17, vec!["ipv4", "uri-reference"]),
+            (
+                SpecVersion::Draft201909,
+                19,
+                vec!["ipv4", "uri-reference", "uuid"],
+            ),
+            (
+                SpecVersion::Draft202012,
+                19,
+                vec!["ipv4", "uri-reference", "uuid"],
+            ),
+        ];
+        let actual: Vec<(SpecVersion, usize, Vec<&str>)> = expected
+            .iter()
+            .map(|(version, _, _)| {
+                let allowed: BTreeSet<String> =
+                    RestrictFormats::defined_by(*version).allowed_formats;
+                let kept: Vec<&str> = names
+                    .into_iter()
+                    .filter(|name| allowed.contains(*name))
+                    .collect();
+                (*version, allowed.len(), kept)
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

@@ -220,10 +220,34 @@ fn every_dialect_generates_and_says_whether_it_validates() {
         ("2019-09", true, true),
         ("draft-07", true, true),
         ("draft-06", true, true),
+        ("draft-05", true, true),
         ("draft-04", true, true),
+        ("draft-03", true, true),
+        ("draft-02", true, true),
+        ("draft-01", true, true),
+        ("draft-00", true, true),
         ("openapi-3.1", true, false),
         ("openapi-3.0", true, false),
     ];
+    assert_eq!(expected, actual);
+}
+
+/// The two pickers name a draft the same way, and offer the same ones: all ten.
+#[test]
+fn the_drafts_are_named_as_the_validator_names_them() {
+    let expected: Vec<(&str, &str)> = crate::Dialect::ALL
+        .iter()
+        .filter(|dialect: &&crate::Dialect| dialect.spec_version().is_some())
+        .map(|dialect: &crate::Dialect| (dialect.value(), dialect.label()))
+        .chain([
+            ("openapi-3.1", "OpenAPI 3.1"),
+            ("openapi-3.0", "OpenAPI 3.0"),
+        ])
+        .collect();
+    let actual: Vec<(&str, &str)> = ReverseDialect::ALL
+        .iter()
+        .map(|dialect: &ReverseDialect| (dialect.value(), dialect.label()))
+        .collect();
     assert_eq!(expected, actual);
 }
 
@@ -285,6 +309,26 @@ fn while_there_are_problems_the_last_schema_stays_dimmed_and_nothing_is_copied()
         rendered.contains("&quot;Person&quot;") || rendered.contains("A person."),
     );
     assert_eq!(expected, actual, "{rendered}");
+}
+
+#[test]
+fn types_that_replace_others_never_show_the_schema_of_the_others() {
+    let broken: String = PERSON.replace("pub city: String", "pub city: Nope");
+    let mut playground: Playground = reverse_boot(PERSON);
+    playground.apply(Action::EditSource {
+        text: broken.clone(),
+    });
+    let edited: Value = playground.report_view()["html"].clone();
+    playground.apply(Action::SetSource { text: broken });
+    let replaced: Value = playground.report_view()["html"].clone();
+    let expected: [bool; 2] = [true, false];
+    let actual: [bool; 2] = [edited, replaced].map(|rendered: Value| {
+        rendered
+            .as_str()
+            .unwrap_or_default()
+            .contains("Out of date")
+    });
+    assert_eq!(expected, actual);
 }
 
 #[test]

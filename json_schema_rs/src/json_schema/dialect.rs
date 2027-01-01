@@ -7,6 +7,7 @@
 //! dialect instead of branching on [`SpecVersion`].
 
 use super::spec_version::SpecVersion;
+use crate::json_pointer::{JsonPointer, delimited_segments, fragment_to_pointer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
@@ -14,7 +15,7 @@ use std::sync::LazyLock;
 /// How `$ref` treats the other keywords in the same schema object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefSiblings {
-    /// Keywords next to `$ref` are ignored (drafts 4, 6 and 7).
+    /// Keywords next to `$ref` are ignored (drafts 0 to 7).
     Ignored,
     /// Keywords next to `$ref` are evaluated alongside it (2019-09 and 2020-12).
     Evaluated,
@@ -34,7 +35,7 @@ pub enum IntegerSemantics {
 pub enum FormatMode {
     /// `format` is an annotation and never fails validation (2019-09 and 2020-12 default).
     Annotation,
-    /// Every format this library implements is checked (drafts 4, 6 and 7 default).
+    /// Every format this library implements is checked (drafts 0 to 7 default).
     Assertion,
 }
 
@@ -225,9 +226,8 @@ impl FromIterator<VocabularyKind> for VocabularySet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Dialect {
-    /// The draft whose keyword table applies. Drafts before 3 use draft 4's rules (see
-    /// [`DialectWarning::UnsupportedDraft`]); draft 3 has draft 4's flags and its own keyword
-    /// forms; draft 5 is draft 4 with editorial changes only.
+    /// The draft whose keyword table applies. Drafts 0 to 3 have draft 4's flags and their own
+    /// keyword forms; draft 5 has draft 4's keywords.
     pub spec_version: SpecVersion,
     /// How `$ref` treats sibling keywords.
     pub ref_siblings: RefSiblings,
@@ -253,6 +253,9 @@ pub struct Dialect {
 /// The drafts that have their own keyword table, oldest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Draft {
+    /// Drafts 0 and 1, whose keywords are the same.
+    Draft0,
+    Draft2,
     Draft3,
     Draft4,
     Draft6,
@@ -264,12 +267,10 @@ enum Draft {
 impl Draft {
     fn of(spec_version: SpecVersion) -> Draft {
         match spec_version {
+            SpecVersion::Draft00 | SpecVersion::Draft01 => Draft::Draft0,
+            SpecVersion::Draft02 => Draft::Draft2,
             SpecVersion::Draft03 => Draft::Draft3,
-            SpecVersion::Draft00
-            | SpecVersion::Draft01
-            | SpecVersion::Draft02
-            | SpecVersion::Draft04
-            | SpecVersion::Draft05 => Draft::Draft4,
+            SpecVersion::Draft04 | SpecVersion::Draft05 => Draft::Draft4,
             SpecVersion::Draft06 => Draft::Draft6,
             SpecVersion::Draft07 => Draft::Draft7,
             SpecVersion::Draft201909 => Draft::Draft201909,
@@ -336,6 +337,32 @@ const DRAFT3_ADDED: &[Keyword] = &[
     sub("extends", SubschemaPosition::SingleOrArray),
     sub("type", SubschemaPosition::SingleOrArray),
 ];
+
+/// The draft 3 keywords draft 2 does not define.
+const DRAFT2_REMOVED: &[&str] = &[
+    "additionalItems",
+    "dependencies",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
+    "patternProperties",
+    "required",
+];
+/// Draft 2, from draft 3's table: `optional` (draft 3's `required`), `requires` (a property name
+/// or a schema, draft 3's `dependencies`), `minimumCanEqual` and `maximumCanEqual` (draft 3's
+/// `exclusiveMinimum` and `exclusiveMaximum`), `contentEncoding`, and a `disallow` of names only.
+const DRAFT2_ADDED: &[Keyword] = &[
+    kw("contentEncoding"),
+    kw("disallow"),
+    kw("maximumCanEqual"),
+    kw("minimumCanEqual"),
+    kw("optional"),
+    sub("requires", SubschemaPosition::Single),
+];
+
+/// Drafts 0 and 1, from draft 2's table: `maxDecimal` in place of `divisibleBy`, and no
+/// `uniqueItems`.
+const DRAFT0_REMOVED: &[&str] = &["divisibleBy", "uniqueItems"];
+const DRAFT0_ADDED: &[Keyword] = &[kw("maxDecimal")];
 
 /// Draft 6: `id` becomes `$id`; adds `const`, `contains`, `examples`, `propertyNames`.
 const DRAFT6_REMOVED: &[&str] = &["id"];
@@ -501,6 +528,20 @@ static DRAFT3_TABLE: LazyLock<Table> = LazyLock::new(|| {
         DRAFT3_ADDED,
     ))
 });
+static DRAFT2_TABLE: LazyLock<Table> = LazyLock::new(|| {
+    Table::new(derive_keywords(
+        &DRAFT3_TABLE.keywords,
+        DRAFT2_REMOVED,
+        DRAFT2_ADDED,
+    ))
+});
+static DRAFT0_TABLE: LazyLock<Table> = LazyLock::new(|| {
+    Table::new(derive_keywords(
+        &DRAFT2_TABLE.keywords,
+        DRAFT0_REMOVED,
+        DRAFT0_ADDED,
+    ))
+});
 /// Draft 3 with [`Dialect::lenient_draft3_keywords`]: draft 4's other keywords stay.
 static LENIENT_DRAFT3_TABLE: LazyLock<Table> =
     LazyLock::new(|| Table::new(derive_keywords(&DRAFT4_TABLE.keywords, &[], DRAFT3_ADDED)));
@@ -527,7 +568,7 @@ static DRAFT202012_TABLE: LazyLock<Table> = LazyLock::new(|| {
         DRAFT202012_ADDED,
     ))
 });
-/// The name of every keyword some draft defines, sorted: one lookup for
+/// The name of every keyword some draft from 4 on defines, sorted: one lookup for
 /// [`Dialect::is_standard_keyword`].
 static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let names: BTreeSet<&'static str> = [
@@ -546,13 +587,13 @@ static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 impl Dialect {
     /// The default rules of `spec_version`, as its specification defines them.
     ///
-    /// Drafts 00–02 have no table of their own and use draft 4's rules; draft 3 has draft 4's
-    /// flags and its own keywords; draft 5 is draft 4.
+    /// Drafts 0 to 3 have draft 4's flags and their own keywords; draft 5 is draft 4 but for
+    /// `integer` and one more format.
     #[must_use]
     pub fn for_spec_version(spec_version: SpecVersion) -> Dialect {
         let (ref_siblings, integer_semantics, format_mode, exclusive_bounds) =
             match Draft::of(spec_version) {
-                Draft::Draft3 | Draft::Draft4 => (
+                Draft::Draft0 | Draft::Draft2 | Draft::Draft3 | Draft::Draft4 => (
                     RefSiblings::Ignored,
                     IntegerSemantics::Lexical,
                     FormatMode::Assertion,
@@ -571,12 +612,22 @@ impl Dialect {
                     ExclusiveBounds::Numeric,
                 ),
             };
+        // Draft 5 (core §4.2, §4.3) drops draft 4's "without a fraction": a number is its value, and
+        // trailing zeros are insignificant.
+        let integer_semantics: IntegerSemantics = if spec_version == SpecVersion::Draft05 {
+            IntegerSemantics::Numeric
+        } else {
+            integer_semantics
+        };
         // Draft 7 lets an implementation assert the content keywords (validation 8.2), and its
-        // optional suite expects it; 2019-09 and later must not decode by default. Drafts 4 and
-        // 6 have no content keywords.
+        // optional suite expects it; 2019-09 and later must not decode by default. Drafts 0 to 2
+        // (§5.21) name no encoding an implementation must know; drafts 3 to 6 have no content
+        // keywords.
         let content_mode: ContentMode = match Draft::of(spec_version) {
             Draft::Draft7 => ContentMode::Assertion,
-            Draft::Draft3
+            Draft::Draft0
+            | Draft::Draft2
+            | Draft::Draft3
             | Draft::Draft4
             | Draft::Draft6
             | Draft::Draft201909
@@ -607,33 +658,73 @@ impl Dialect {
         Draft::of(self.spec_version) >= Draft::Draft6
     }
 
-    /// The keyword that sets a schema resource's URI: `"id"` in draft 4, `"$id"` from draft 6.
+    /// The keyword that sets a schema resource's URI: `"id"` up to draft 4, `"$id"` from draft 6.
     #[must_use]
     pub fn id_keyword(&self) -> &'static str {
         match Draft::of(self.spec_version) {
-            Draft::Draft3 | Draft::Draft4 => "id",
+            Draft::Draft0 | Draft::Draft2 | Draft::Draft3 | Draft::Draft4 => "id",
             Draft::Draft6 | Draft::Draft7 | Draft::Draft201909 | Draft::Draft202012 => "$id",
         }
     }
 
-    /// Whether draft 3's keyword forms are read: a boolean `required` on a property schema,
-    /// `"any"` and schemas in `type`, a string `dependencies` value, `extends`, `disallow` and
-    /// `divisibleBy`. Parsing rewrites them into the forms the model holds (DESIGN.md,
-    /// *Draft 3*).
+    /// Whether the keyword forms of drafts 0 to 3 are read: `"any"` and schemas in `type`,
+    /// `extends`, `disallow`, and, by the draft, a boolean `required` on a property schema, a
+    /// string `dependencies` value and `divisibleBy`, or the older keywords of
+    /// [`before_draft3`](Dialect::before_draft3). Parsing rewrites them into the forms the model
+    /// holds (DESIGN.md, *Draft 3* and *Drafts 0 to 2*).
     #[must_use]
     pub(crate) fn draft3_forms(self) -> bool {
-        Draft::of(self.spec_version) == Draft::Draft3
+        Draft::of(self.spec_version) <= Draft::Draft3
     }
 
-    /// Whether this is draft 3 with only its own keywords, the default: its forms keep their
-    /// names, and a draft 4 keyword it does not define is an unknown one.
+    /// Whether this is draft 0, 1 or 2, which write `optional`, `requires`, `minimumCanEqual`,
+    /// `maximumCanEqual` and `maxDecimal`, and a `$ref` fragment of property names.
+    #[must_use]
+    pub(crate) fn before_draft3(self) -> bool {
+        Draft::of(self.spec_version) <= Draft::Draft2
+    }
+
+    /// What separates the property names of a `$ref` fragment in drafts 0 to 2, which have no JSON
+    /// Pointer: `.` in drafts 0 and 1 (`#definitions.a`, draft-01 §6.2.1), `/` in draft 2
+    /// (`#definitions/a`, draft-02 §6.2.2).
+    #[must_use]
+    pub(crate) fn fragment_delimiter(self) -> Option<char> {
+        match Draft::of(self.spec_version) {
+            Draft::Draft0 => Some('.'),
+            Draft::Draft2 => Some('/'),
+            _ => None,
+        }
+    }
+
+    /// The JSON Pointer a `$ref` with `fragment` (what follows its `#`) names in a document of this
+    /// draft, which decides how a fragment is written whatever the draft of the `$ref` itself:
+    /// see [`Dialect::fragment_delimiter`]. `None` when it holds none: an anchor, or an escape
+    /// that does not decode.
+    #[must_use]
+    pub(crate) fn fragment_pointer(self, fragment: &str) -> Option<JsonPointer> {
+        if let Some(delimiter) = self.fragment_delimiter() {
+            let names: Vec<String> = delimited_segments(fragment, delimiter)?;
+            return Some(JsonPointer::from_segments(names.iter().map(String::as_str)));
+        }
+        JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
+    }
+
+    /// Whether this is draft 0 or 1, which do not ask the values of `type`, `disallow` and
+    /// `enum` to be distinct.
+    #[must_use]
+    pub(crate) fn before_draft2(self) -> bool {
+        Draft::of(self.spec_version) == Draft::Draft0
+    }
+
+    /// Whether this is a draft from 0 to 3 with only its own keywords, the default: its forms
+    /// keep their names, and a draft 4 keyword it does not define is an unknown one.
     #[must_use]
     pub(crate) fn strict_draft3(self) -> bool {
         self.draft3_forms() && !self.lenient_draft3_keywords
     }
 
-    /// The keyword whose array of subschemas all apply: `extends` in strict draft 3, `allOf`
-    /// elsewhere.
+    /// The keyword whose array of subschemas all apply: `extends` in drafts 0 to 2 and
+    /// strict draft 3, `allOf` elsewhere.
     #[must_use]
     pub(crate) fn all_of_keyword(self) -> &'static str {
         if self.strict_draft3() {
@@ -643,8 +734,8 @@ impl Dialect {
         }
     }
 
-    /// The keyword whose array of subschemas are alternatives: `type` in strict draft 3 (§5.1),
-    /// `anyOf` elsewhere.
+    /// The keyword whose array of subschemas are alternatives: `type` in drafts 0 to 2 and
+    /// strict draft 3 (§5.1), `anyOf` elsewhere.
     #[must_use]
     pub(crate) fn any_of_keyword(self) -> &'static str {
         if self.strict_draft3() {
@@ -654,14 +745,45 @@ impl Dialect {
         }
     }
 
-    /// Whether this dialect's specification defines the format `name`. A format a draft does
-    /// not define is an unknown format there (drafts 4 to 7: ignored), even when a later draft
-    /// defines it.
+    /// Whether this dialect's specification defines the format `name`, whether or not its text says
+    /// enough to check it (`phone` in drafts 0 to 3). A format a draft does not define is an
+    /// unknown format there (drafts 4 to 7: ignored), even when a later draft defines it. Drafts
+    /// 0 to 2 also define every media type without parameters (`image/png`) as a format.
     #[must_use]
     pub fn defines_format(&self, name: &str) -> bool {
-        const DRAFT4: [&str; 6] = ["date-time", "email", "hostname", "ipv4", "ipv6", "uri"];
-        const DRAFT6: [&str; 3] = ["json-pointer", "uri-reference", "uri-template"];
-        const DRAFT7: [&str; 8] = [
+        self.formats().any(|format| format == name) || (self.before_draft3() && is_media_type(name))
+    }
+
+    /// The names of the formats this dialect's specification lists.
+    pub(crate) fn formats(self) -> impl Iterator<Item = &'static str> {
+        // Draft 0 §5.19, draft 3 §5.23.
+        const DRAFTS_0_TO_3: &[&str] = &[
+            "color",
+            "date",
+            "date-time",
+            "email",
+            "ip-address",
+            "ipv6",
+            "phone",
+            "regex",
+            "style",
+            "time",
+            "uri",
+            "utc-millisec",
+        ];
+        const DRAFTS_0_TO_2: &[&str] = &[
+            "country",
+            "locality",
+            "postal-code",
+            "region",
+            "street-address",
+        ];
+        const DRAFT3: &[&str] = &["host-name"];
+        const DRAFT4: &[&str] = &["date-time", "email", "hostname", "ipv4", "ipv6", "uri"];
+        // Draft 6 renamed it `uri-reference`.
+        const DRAFT5: &[&str] = &["uriref"];
+        const DRAFT6: &[&str] = &["json-pointer", "uri-reference", "uri-template"];
+        const DRAFT7: &[&str] = &[
             "date",
             "idn-email",
             "idn-hostname",
@@ -671,12 +793,21 @@ impl Dialect {
             "relative-json-pointer",
             "time",
         ];
-        const DRAFT2019: [&str; 2] = ["duration", "uuid"];
-        let draft: Draft = Draft::of(self.spec_version);
-        DRAFT4.contains(&name)
-            || (draft >= Draft::Draft6 && DRAFT6.contains(&name))
-            || (draft >= Draft::Draft7 && DRAFT7.contains(&name))
-            || (draft >= Draft::Draft201909 && DRAFT2019.contains(&name))
+        const DRAFT2019: &[&str] = &["duration", "uuid"];
+        let lists: &'static [&'static [&'static str]] = match self.spec_version {
+            SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 => {
+                &[DRAFTS_0_TO_3, DRAFTS_0_TO_2]
+            }
+            SpecVersion::Draft03 => &[DRAFTS_0_TO_3, DRAFT3],
+            SpecVersion::Draft04 => &[DRAFT4],
+            SpecVersion::Draft05 => &[DRAFT4, DRAFT5],
+            SpecVersion::Draft06 => &[DRAFT4, DRAFT6],
+            SpecVersion::Draft07 => &[DRAFT4, DRAFT6, DRAFT7],
+            SpecVersion::Draft201909 | SpecVersion::Draft202012 => {
+                &[DRAFT4, DRAFT6, DRAFT7, DRAFT2019]
+            }
+        };
+        lists.iter().copied().flatten().copied()
     }
 
     /// Every keyword this dialect's metaschema defines, sorted by name.
@@ -687,6 +818,8 @@ impl Dialect {
 
     fn table(&self) -> &'static Table {
         match Draft::of(self.spec_version) {
+            Draft::Draft0 => &DRAFT0_TABLE,
+            Draft::Draft2 => &DRAFT2_TABLE,
             Draft::Draft3 if self.lenient_draft3_keywords => &LENIENT_DRAFT3_TABLE,
             Draft::Draft3 => &DRAFT3_TABLE,
             Draft::Draft4 => &DRAFT4_TABLE,
@@ -697,18 +830,28 @@ impl Dialect {
         }
     }
 
-    /// Whether some draft from 4 to 2020-12 defines the keyword `name` (draft 3's own `extends`,
-    /// `disallow` and `divisibleBy` are not counted).
+    /// Whether some draft from 4 to 2020-12 defines the keyword `name` (the ones only drafts
+    /// 0 to 3 define are not counted).
     #[must_use]
     pub(crate) fn is_standard_keyword(name: &str) -> bool {
         STANDARD_KEYWORDS.binary_search(&name).is_ok()
     }
 
-    /// Whether only draft 3 defines the keyword `name`: the ones
+    /// Whether only drafts from 0 to 3 define the keyword `name`: the ones
     /// [`is_standard_keyword`](Dialect::is_standard_keyword) does not count.
     #[must_use]
     pub(crate) fn is_draft3_only_keyword(name: &str) -> bool {
-        matches!(name, "disallow" | "divisibleBy" | "extends")
+        matches!(
+            name,
+            "disallow"
+                | "divisibleBy"
+                | "extends"
+                | "maxDecimal"
+                | "maximumCanEqual"
+                | "minimumCanEqual"
+                | "optional"
+                | "requires"
+        )
     }
 
     /// The keyword named `name`, when this dialect defines it.
@@ -721,7 +864,12 @@ impl Dialect {
     #[must_use]
     pub fn vocabularies(&self) -> &'static [Vocabulary] {
         match Draft::of(self.spec_version) {
-            Draft::Draft3 | Draft::Draft4 | Draft::Draft6 | Draft::Draft7 => &[],
+            Draft::Draft0
+            | Draft::Draft2
+            | Draft::Draft3
+            | Draft::Draft4
+            | Draft::Draft6
+            | Draft::Draft7 => &[],
             Draft::Draft201909 => DRAFT201909_VOCABULARIES,
             Draft::Draft202012 => DRAFT202012_VOCABULARIES,
         }
@@ -749,11 +897,6 @@ pub enum DialectWarning {
         /// The draft used instead.
         fallback: SpecVersion,
     },
-    /// The draft has no rule set of its own (drafts 00–02); draft 4's rules are used.
-    UnsupportedDraft {
-        /// The requested draft.
-        spec_version: SpecVersion,
-    },
 }
 
 impl fmt::Display for DialectWarning {
@@ -762,10 +905,6 @@ impl fmt::Display for DialectWarning {
             DialectWarning::UnknownSchemaUri { uri, fallback } => {
                 write!(f, "unknown $schema \"{uri}\"; using {fallback} rules")
             }
-            DialectWarning::UnsupportedDraft { spec_version } => write!(
-                f,
-                "{spec_version:?} has no rule set of its own; using JSON Schema Draft 4 rules"
-            ),
         }
     }
 }
@@ -785,9 +924,20 @@ impl crate::diagnostics::HasDiagnostic for DialectWarning {
             DialectWarning::UnknownSchemaUri { .. } => {
                 crate::diagnostics::UNKNOWN_SCHEMA_URI_FALLBACK
             }
-            DialectWarning::UnsupportedDraft { .. } => crate::diagnostics::UNSUPPORTED_DRAFT,
         }
     }
+}
+
+/// Whether `name` is a media type without parameters: two RFC 2045 §5.1 tokens around a `/`.
+fn is_media_type(name: &str) -> bool {
+    let token = |text: &str| -> bool {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b))
+    };
+    name.split_once('/')
+        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
 }
 
 #[cfg(test)]
@@ -797,6 +947,7 @@ mod tests {
         SubschemaPosition, Vocabulary,
     };
     use crate::json_schema::{JsonSchemaSettings, SpecVersion};
+    use std::collections::BTreeSet;
 
     #[test]
     fn content_mode_asserts_only_in_draft7() {
@@ -916,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn draft05_uses_draft4_rules() {
+    fn draft05_has_draft4s_keywords() {
         let expected: (Vec<&'static str>, &'static str) =
             (names(Dialect::for_spec_version(SpecVersion::Draft04)), "id");
         let d: Dialect = Dialect::for_spec_version(SpecVersion::Draft05);
@@ -925,20 +1076,69 @@ mod tests {
     }
 
     #[test]
-    fn draft02_uses_draft4_rules() {
-        let expected: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft04));
-        let actual: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft02));
+    fn drafts_0_to_2_have_their_own_keywords() {
+        let shared: [&'static str; 26] = [
+            "$ref",
+            "$schema",
+            "additionalProperties",
+            "contentEncoding",
+            "default",
+            "description",
+            "disallow",
+            "enum",
+            "extends",
+            "format",
+            "id",
+            "items",
+            "maxItems",
+            "maxLength",
+            "maximum",
+            "maximumCanEqual",
+            "minItems",
+            "minLength",
+            "minimum",
+            "minimumCanEqual",
+            "optional",
+            "pattern",
+            "properties",
+            "requires",
+            "title",
+            "type",
+        ];
+        let with = |own: &[&'static str]| -> Vec<&'static str> {
+            let mut names: Vec<&'static str> = [&shared, own].concat();
+            names.sort_unstable();
+            names
+        };
+        let expected: [Vec<&'static str>; 3] = [
+            with(&["maxDecimal"]),
+            with(&["maxDecimal"]),
+            with(&["divisibleBy", "uniqueItems"]),
+        ];
+        let actual: [Vec<&'static str>; 3] = [
+            SpecVersion::Draft00,
+            SpecVersion::Draft01,
+            SpecVersion::Draft02,
+        ]
+        .map(|draft| names(Dialect::for_spec_version(draft)));
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn draft3_only_keywords_are_draft_3s_that_are_not_standard() {
-        let draft3: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft03));
-        let expected: Vec<bool> = draft3
+    fn keywords_only_drafts_0_to_3_define_are_not_standard() {
+        let old: BTreeSet<&'static str> = [
+            SpecVersion::Draft00,
+            SpecVersion::Draft02,
+            SpecVersion::Draft03,
+        ]
+        .into_iter()
+        .flat_map(|draft| names(Dialect::for_spec_version(draft)))
+        .collect();
+        let expected: Vec<bool> = old
             .iter()
             .map(|name| !Dialect::is_standard_keyword(name))
             .collect();
-        let actual: Vec<bool> = draft3
+        let actual: Vec<bool> = old
             .iter()
             .map(|name| Dialect::is_draft3_only_keyword(name))
             .collect();

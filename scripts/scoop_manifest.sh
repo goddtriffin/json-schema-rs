@@ -18,7 +18,7 @@ arm64="$(sha256 aarch64-pc-windows-msvc)"
 cat <<EOF
 {
     "version": "${version}",
-    "description": "Validate JSON and YAML against a JSON Schema, and generate Rust types from a schema.",
+    "description": "JSON Schema CLI for every draft ever released, 100% spec compliant: draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. Validate JSON and YAML, generate Rust types or schemas, and bundle, dereference or canonicalize schemas.",
     "homepage": "https://www.jsonschemars.com",
     "license": "MIT",
     "architecture": {

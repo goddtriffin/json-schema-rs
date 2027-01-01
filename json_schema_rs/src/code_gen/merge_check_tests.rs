@@ -13,6 +13,7 @@ use super::input::{CachingRetriever, CodeGenInput};
 use super::rust_backend::prepare_graph;
 use super::settings::CodeGenSettings;
 use super::type_graph::{TypeGraph, TypeId, ValidationTarget};
+use crate::json_schema::registry::EmbeddedIds;
 use crate::json_schema::{FormatMode, JsonSchemaSettings, Registry, Schema, SpecVersion};
 use crate::validator::{
     CompiledEntries, CompiledSchema, NodeId, ValidationResult, validation_classes,
@@ -20,6 +21,7 @@ use crate::validator::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The repository root.
 pub(super) fn repository_root() -> PathBuf {
@@ -114,12 +116,13 @@ fn check_generation(
         .settings(settings.clone());
     let all: Vec<&Schema> = input.schemas().collect();
     let caching: CachingRetriever<'_> = input.caching_retriever();
+    let ids: Arc<EmbeddedIds<'_>> = input.embedded_ids(&all);
     let registries: Result<Vec<Registry<'_>>, ()> = all
         .iter()
         .enumerate()
         .map(|(index, schema)| {
             input
-                .registry_builder(index, &all, &caching)
+                .registry_builder(index, &all, &ids, &caching)
                 .build(*schema)
                 .map_err(|_| ())
         })
@@ -138,12 +141,10 @@ fn check_generation(
     // An input's targets as the library validator sees them: the input's registry, built with
     // their URIs as entries, compiled once for all of them.
     let library = |schema: usize, entries: &[Vec<String>]| -> Option<CompiledEntries> {
-        let builder = entries
-            .iter()
-            .flatten()
-            .fold(input.registry_builder(schema, &all, &caching), |b, uri| {
-                b.entry(uri.as_str())
-            });
+        let builder = entries.iter().flatten().fold(
+            input.registry_builder(schema, &all, &ids, &caching),
+            |b, uri| b.entry(uri.as_str()),
+        );
         let registry: Registry<'_> = builder.build(all[schema]).ok()?;
         let uris: Vec<Vec<&str>> = entries
             .iter()

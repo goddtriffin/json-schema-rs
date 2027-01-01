@@ -31,6 +31,7 @@ pub(crate) use float::{integer_lower_bound, integer_upper_bound};
 
 use crate::validator::{Instance, InstanceObject, InstanceRef, name_slot};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// Whether two JSON values are equal as JSON Schema defines it (`const`, `enum`, `uniqueItems`):
@@ -306,6 +307,33 @@ pub(crate) fn json_hash<I: Instance, H: Hasher>(value: &I, state: &mut H) {
     }
 }
 
+/// Arrays up to this length are checked pairwise for equal elements; longer ones through a hash
+/// set (the pairwise scan does no hashing or allocation, which wins on short arrays; jsonschema-rs
+/// switches at the same size).
+const UNIQUE_ITEMS_PAIRWISE_MAX: usize = 15;
+
+/// Whether `n` is an integer below zero.
+pub(crate) fn is_negative_integer(
+    n: &serde_json::Number,
+    semantics: crate::IntegerSemantics,
+) -> bool {
+    is_integer(n, semantics) && cmp_num(n, &serde_json::Number::from(0)).is_lt()
+}
+
+/// The first element of `items` equal (by [`json_equal`]) to an earlier one.
+pub(crate) fn first_duplicate<I: Instance>(items: &[I]) -> Option<&I> {
+    if items.len() <= UNIQUE_ITEMS_PAIRWISE_MAX {
+        return items.iter().enumerate().find_map(|(j, later)| {
+            items[..j]
+                .iter()
+                .any(|earlier| json_equal(earlier, later))
+                .then_some(later)
+        });
+    }
+    let mut seen: HashSet<JsonEqKey<'_, I>> = HashSet::with_capacity(items.len());
+    items.iter().find(|item| !seen.insert(JsonEqKey(item)))
+}
+
 /// A JSON value compared with [`json_equal`] and hashed with [`json_hash`], for hash sets keyed
 /// by mathematical JSON equality (`uniqueItems`).
 #[derive(Debug)]
@@ -382,6 +410,26 @@ pub(crate) fn least_common_multiple(numbers: &[&serde_json::Number]) -> Option<s
             .find(|n| cmp_num(n, &result) == Ordering::Equal)
             .map_or(result, |n| (*n).clone()),
     )
+}
+
+/// `10^-places`, which a number with at most `places` decimal places is a multiple of (the
+/// `maxDecimal` of drafts 0 and 1); `None` when a [`serde_json::Number`] cannot hold it, since no
+/// number then has more places either.
+pub(crate) fn power_of_tenth(places: u64) -> Option<serde_json::Number> {
+    if places == 0 {
+        return Some(serde_json::Number::from(1));
+    }
+    let n: serde_json::Number = format!("1e-{places}").parse().ok()?;
+    (decimal_places(&n) == Some(places)).then_some(n)
+}
+
+/// The `places` of an `n` that is exactly `10^-places` (`1`, `0.1`, `1e-7`), from the decimal it
+/// is written as; `None` for any other number.
+pub(crate) fn decimal_places(n: &serde_json::Number) -> Option<u64> {
+    match positive_decimal(n)? {
+        (1, exponent) => u64::try_from(exponent.checked_neg()?).ok(),
+        _ => None,
+    }
 }
 
 /// `n` as `mantissa · 10^exponent` with a mantissa not divisible by 10, from the decimal it is

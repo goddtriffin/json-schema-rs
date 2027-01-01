@@ -55,6 +55,36 @@
   "summary": {
     "drafts": [
       {
+        "draft": "draft3",
+        "ours": {
+          "tally": {
+            "total": 603,
+            "passed": 603,
+            "failed": 0,
+            "skipped": 0,
+            "errored": 0,
+            "unexpected": 0
+          },
+          "compliance": {
+            "numerator": 603,
+            "denominator": 603,
+            "percent": "100.00%"
+          },
+          "coverage": {
+            "numerator": 603,
+            "denominator": 603,
+            "percent": "100.00%"
+          },
+          "correctness": {
+            "numerator": 603,
+            "denominator": 603,
+            "percent": "100.00%"
+          },
+          "disagreements_with_majority": 0,
+          "wrong_vs_expected": 0
+        }
+      },
+      {
         "draft": "draft4",
         "ours": {
           "tally": {
@@ -298,32 +328,32 @@
       },
       "localhost/json-schema-rs": {
         "tally": {
-          "total": 5101,
-          "passed": 5101,
+          "total": 5704,
+          "passed": 5704,
           "failed": 0,
           "skipped": 0,
           "errored": 0,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 5101,
-          "denominator": 5101,
+          "numerator": 5704,
+          "denominator": 5704,
           "percent": "100.00%"
         }
       },
       "python-jsonschema": {
         "tally": {
-          "total": 5101,
-          "passed": 5089,
+          "total": 5704,
+          "passed": 5692,
           "failed": 3,
           "skipped": 0,
           "errored": 9,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 5089,
-          "denominator": 5101,
-          "percent": "99.76%"
+          "numerator": 5692,
+          "denominator": 5704,
+          "percent": "99.79%"
         }
       },
       "rust-boon": {
@@ -435,32 +465,32 @@
       },
       "localhost/json-schema-rs": {
         "tally": {
-          "total": 686,
-          "passed": 643,
-          "failed": 43,
+          "total": 784,
+          "passed": 734,
+          "failed": 50,
           "skipped": 0,
           "errored": 0,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 643,
-          "denominator": 686,
-          "percent": "93.73%"
+          "numerator": 734,
+          "denominator": 784,
+          "percent": "93.62%"
         }
       },
       "python-jsonschema": {
         "tally": {
-          "total": 686,
-          "passed": 500,
-          "failed": 147,
+          "total": 784,
+          "passed": 573,
+          "failed": 168,
           "skipped": 0,
-          "errored": 39,
+          "errored": 43,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 500,
-          "denominator": 686,
-          "percent": "72.89%"
+          "numerator": 573,
+          "denominator": 784,
+          "percent": "73.09%"
         }
       },
       "rust-boon": {
@@ -633,6 +663,355 @@
     }
   },
   "drafts": [
+    {
+      "draft": "draft3",
+      "dialect": "http://json-schema.org/draft-03/schema#",
+      "did_fail_fast": false,
+      "unmapped_cases": 0,
+      "required": {
+        "tests": 603,
+        "implementations": {
+          "localhost/json-schema-rs": {
+            "tally": {
+              "total": 603,
+              "passed": 603,
+              "failed": 0,
+              "skipped": 0,
+              "errored": 0,
+              "unexpected": 0
+            },
+            "compliance": {
+              "numerator": 603,
+              "denominator": 603,
+              "percent": "100.00%"
+            }
+          },
+          "python-jsonschema": {
+            "tally": {
+              "total": 603,
+              "passed": 603,
+              "failed": 0,
+              "skipped": 0,
+              "errored": 0,
+              "unexpected": 0
+            },
+            "compliance": {
+              "numerator": 603,
+              "denominator": 603,
+              "percent": "100.00%"
+            }
+          }
+        },
+        "ours": {
+          "tally": {
+            "total": 603,
+            "passed": 603,
+            "failed": 0,
+            "skipped": 0,
+            "errored": 0,
+            "unexpected": 0
+          },
+          "compliance": {
+            "numerator": 603,
+            "denominator": 603,
+            "percent": "100.00%"
+          },
+          "coverage": {
+            "numerator": 603,
+            "denominator": 603,
+            "percent": "100.00%"
+          },
+          "correctness": {
+            "numerator": 603,
+            "denominator": 603,
+            "percent": "100.00%"
+          },
+          "disagreements_with_majority": 0,
+          "wrong_vs_expected": 0
+        }
+      },
+      "optional": {
+        "tests": 98,
+        "implementations": {
+          "localhost/json-schema-rs": {
+            "tally": {
+              "total": 98,
+              "passed": 91,
+              "failed": 7,
+              "skipped": 0,
+              "errored": 0,
+              "unexpected": 0
+            },
+            "compliance": {
+              "numerator": 91,
+              "denominator": 98,
+              "percent": "92.86%"
+            }
+          },
+          "python-jsonschema": {
+            "tally": {
+              "total": 98,
+              "passed": 73,
+              "failed": 21,
+              "skipped": 0,
+              "errored": 4,
+              "unexpected": 0
+            },
+            "compliance": {
+              "numerator": 73,
+              "denominator": 98,
+              "percent": "74.49%"
+            }
+          }
+        },
+        "ours": {
+          "tally": {
+            "total": 98,
+            "passed": 91,
+            "failed": 7,
+            "skipped": 0,
+            "errored": 0,
+            "unexpected": 0
+          },
+          "compliance": {
+            "numerator": 91,
+            "denominator": 98,
+            "percent": "92.86%"
+          },
+          "coverage": {
+            "numerator": 98,
+            "denominator": 98,
+            "percent": "100.00%"
+          },
+          "correctness": {
+            "numerator": 91,
+            "denominator": 98,
+            "percent": "92.86%"
+          },
+          "disagreements_with_majority": 14,
+          "wrong_vs_expected": 7
+        }
+      },
+      "findings": {
+        "disagreements_with_majority": [
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "ECMA 262 \\d matches ascii digits only",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "NKO DIGIT ZERO does not match (unlike e.g. Python)",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              },
+              {
+                "test_description": "NKO DIGIT ZERO (as \\u escape) does not match",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "ECMA 262 \\D matches everything but ascii digits",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "NKO DIGIT ZERO matches (unlike e.g. Python)",
+                "expected": true,
+                "ours": true,
+                "majority": false,
+                "agreeing": 1,
+                "voters": 1
+              },
+              {
+                "test_description": "NKO DIGIT ZERO (as \\u escape) matches",
+                "expected": true,
+                "ours": true,
+                "majority": false,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "ECMA 262 \\w matches ascii letters only",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "latin-1 e-acute does not match (unlike e.g. Python)",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "ECMA 262 \\W matches everything but ascii letters",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "latin-1 e-acute matches (unlike e.g. Python)",
+                "expected": true,
+                "ours": true,
+                "majority": false,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "ECMA 262 \\s matches whitespace",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "zero-width whitespace matches",
+                "expected": true,
+                "ours": true,
+                "majority": false,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "ECMA 262 \\S matches everything but whitespace",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "zero-width whitespace does not match",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "\\w in patterns matches [A-Za-z0-9_], not unicode letters",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "literal unicode character in json string",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              },
+              {
+                "test_description": "unicode character in hex format in string",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "\\d in pattern matches [0-9], not unicode digits",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "non-ascii digits (BENGALI DIGIT FOUR, BENGALI DIGIT TWO)",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "\\w in patternProperties matches [A-Za-z0-9_], not unicode letters",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "literal unicode character in json string",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              },
+              {
+                "test_description": "unicode character in hex format in string",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          },
+          {
+            "group": "draft3",
+            "file": "optional/ecmascript-regex.json",
+            "optional": true,
+            "case_description": "\\d in patternProperties matches [0-9], not unicode digits",
+            "triage": "competitors_differ_from_expected",
+            "tests": [
+              {
+                "test_description": "non-ascii digits (BENGALI DIGIT FOUR, BENGALI DIGIT TWO)",
+                "expected": false,
+                "ours": false,
+                "majority": true,
+                "agreeing": 1,
+                "voters": 1
+              }
+            ]
+          }
+        ],
+        "wrong_without_consensus": [],
+        "wrong_with_majority": [
+          {
+            "group": "draft3",
+            "file": "optional/bignum.json",
+            "optional": true,
+            "tests": 7,
+            "majority": {
+              "1/1": 7
+            }
+          }
+        ],
+        "errored": []
+      }
+    },
     {
       "draft": "draft4",
       "dialect": "http://json-schema.org/draft-04/schema#",

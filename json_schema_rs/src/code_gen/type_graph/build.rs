@@ -32,8 +32,9 @@ use crate::json_schema::{
     Registry, Schema, SchemaRef, Scope, TypeSet,
 };
 use crate::number;
-use crate::validator::CompiledSchema;
 use crate::validator::content::{Content, ContentCodecs};
+use crate::validator::format::Format;
+use crate::validator::{CompiledSchema, MemberSummaries};
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
@@ -466,9 +467,11 @@ impl RawSubschemas {
                             .map(|(a, _)| Schema::Object(Box::new(a.clone())))
                             .collect(),
                     ),
-                    // In draft 3's own form where the holder is read in draft 3: it has no
-                    // `anyOf`.
-                    draft3_forms: registry.dialect(scope).strict_draft3(),
+                    // In the draft's own form where the holder is read in a draft before 4,
+                    // which has no `anyOf`.
+                    forms_of: Some(registry.dialect(scope))
+                        .filter(|dialect| dialect.strict_draft3())
+                        .map(|dialect| dialect.spec_version),
                     ..Default::default()
                 };
                 unnamed.push((std::ptr::from_ref(s) as usize, any_of));
@@ -744,6 +747,7 @@ pub(crate) fn build<'r>(
             queue: Vec::new(),
             chains: RefCell::new(HashMap::new()),
             chain_ends: RefCell::new(HashMap::new()),
+            members: MemberSummaries::default(),
             dynamic_anchors: OnceCell::new(),
             loops: RefCell::new(Loops::default()),
             shaping: RefCell::new(HashMap::new()),
@@ -783,7 +787,7 @@ const CONVERSION_IGNORED: [&str; 8] = [
 fn conversion_key(schema: &JsonSchema) -> Value {
     // Unchecked: a conversion schema was parsed, and an input schema went through its
     // registry, so both nest within the limit.
-    let mut value: Value = crate::json_schema::to_value_unchecked(schema).unwrap_or(Value::Null);
+    let mut value: Value = crate::json_schema::to_value_as_modelled(schema).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut value {
         for key in CONVERSION_IGNORED {
             map.remove(key);
@@ -900,6 +904,8 @@ struct Builder<'g, 'r> {
     chains: RefCell<HashMap<ConjunctKey, Option<Rc<Chain<'r>>>>>,
     /// The end of each `$ref` chain, flattened once.
     chain_ends: RefCell<HashMap<ConjunctKey, Rc<ChainEnd<'r>>>>,
+    /// What the member schemas of drafts 0 to 2 say of their object.
+    members: MemberSummaries,
     /// [`Registry::any_resource_may_redirect_dynamic_references`], asked once.
     dynamic_anchors: OnceCell<bool>,
     /// The loops of schemas at one value.
@@ -1092,7 +1098,7 @@ impl<'r> Builder<'_, 'r> {
             .first()
             .filter(|c| c.skips(skip::KEEPS_SCOPE))
         {
-            let uri: String = self.registry.location_uri(keeper.scope, &[])?;
+            let uri: String = self.registry.resource_uri(keeper.scope)?;
             let target: ValidationTarget = ValidationTarget {
                 schema: self.schema_index,
                 local: uri.starts_with("json-schema:"),
@@ -2194,7 +2200,7 @@ impl<'r> Builder<'_, 'r> {
                 .iter()
                 .any(|c| asserts_beyond_shape(&c.keywords(self.registry)))
         };
-        let facts = || Facts::of(flat, mask, self.registry, self.raw);
+        let facts = || Facts::of(flat, mask, self.registry, self.raw, &self.members);
         let constrained: bool = match node {
             TypeNode::Boolean => beyond_shape(),
             TypeNode::String { constraints, .. } => {
@@ -2261,7 +2267,8 @@ impl<'r> Builder<'_, 'r> {
             keywords.format().is_some_and(|name| {
                 StringFormat::of(name) == format && {
                     let dialect: Dialect = keywords.dialect();
-                    dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
+                    dialect.format_mode == FormatMode::Assertion
+                        && Format::in_dialect(name, dialect).is_some()
                 }
             })
         });
@@ -2291,7 +2298,7 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// Whether validating a string checks a `format` keyword of the conjunction: its dialect
-    /// asserts formats and defines the named one. A typed format is checked too: its type's
+    /// asserts formats and has a check for the named one. A typed format is checked too: its type's
     /// parser accepts strings the format does not (`uuid::Uuid` reads `{...}` and `urn:uuid:`
     /// forms, `chrono` an unpadded `1963-6-19`).
     fn checks_format(&self, flat: &Flat<'r>) -> bool {
@@ -2299,7 +2306,8 @@ impl<'r> Builder<'_, 'r> {
             let keywords: Keywords<'r> = c.keywords(self.registry);
             keywords.format().is_some_and(|name| {
                 let dialect: Dialect = keywords.dialect();
-                dialect.format_mode == FormatMode::Assertion && dialect.defines_format(name)
+                dialect.format_mode == FormatMode::Assertion
+                    && Format::in_dialect(name, dialect).is_some()
             })
         })
     }
@@ -2544,7 +2552,7 @@ impl<'r> Builder<'_, 'r> {
                 annotations,
             );
         }
-        let facts: Facts = Facts::of(flat, mask, self.registry, self.raw);
+        let facts: Facts = Facts::of(flat, mask, self.registry, self.raw, &self.members);
         if let Some(values) = facts.enum_values {
             let (nullable, values): (bool, Vec<Value>) = split_null(values);
             if nullable && !values.is_empty() {
@@ -2713,7 +2721,7 @@ impl<'r> Builder<'_, 'r> {
         if rest.conjuncts.is_empty() || first_union(&rest, self.registry).is_some() {
             return Ok(None);
         }
-        let facts: Facts<'r> = Facts::of(&rest, mask, self.registry, self.raw);
+        let facts: Facts<'r> = Facts::of(&rest, mask, self.registry, self.raw, &self.members);
         if facts.types != TypeSet::from(JsonType::Object)
             || facts.unconstrained
             || facts.enum_values.is_some()
@@ -2845,6 +2853,12 @@ impl<'r> Builder<'_, 'r> {
                 || keywords.const_value().is_some()
                 || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
                 || WHOLE_VALUE.iter().any(|k| keywords.raw(k).is_some())
+                || keywords.properties().values().any(|property| {
+                    property.as_object().is_some_and(|p| {
+                        self.members
+                            .asks_for_others(self.registry, keywords.dialect(), p, scope)
+                    })
+                })
             {
                 return Ok(None);
             }
@@ -3269,8 +3283,13 @@ impl<'r> Builder<'_, 'r> {
         let base_name: String = base_name(flat, context, self.settings.root_name.as_deref());
         let mut variants: Vec<Variant> = Vec::new();
         let mut combined_done: bool = false;
-        let labels: Vec<Option<String>> =
-            variant_labels(&base_name, &live, &string_values, self.registry);
+        let labels: Vec<Option<String>> = variant_labels(
+            &base_name,
+            &live,
+            &string_values,
+            self.registry,
+            &self.members,
+        );
         let parent: String = parent_name(flat, context, self.settings);
         for (((i, branch), strings), label) in live.into_iter().zip(string_values).zip(labels) {
             if string_branches >= 2 && strings.is_some() {
@@ -3482,7 +3501,8 @@ impl<'r> Builder<'_, 'r> {
                 out.push(None);
                 continue;
             }
-            let facts: Facts<'r> = Facts::of(&flat, all_types(), self.registry, self.raw);
+            let facts: Facts<'r> =
+                Facts::of(&flat, all_types(), self.registry, self.raw, &self.members);
             out.push(
                 facts
                     .enum_values
@@ -3567,7 +3587,8 @@ impl<'r> Builder<'_, 'r> {
         if first_union(&flat, self.registry).is_some() {
             return Ok(false);
         }
-        let facts: Facts<'r> = Facts::of(&flat, all_types(), self.registry, self.raw);
+        let facts: Facts<'r> =
+            Facts::of(&flat, all_types(), self.registry, self.raw, &self.members);
         if let Some(ref values) = facts.enum_values {
             return Ok(!values.is_empty() && values.iter().all(Value::is_null));
         }
@@ -3712,6 +3733,7 @@ fn variant_labels<'r>(
     live: &[(usize, Conjunct<'r>)],
     strings: &[Option<Vec<Value>>],
     registry: &Registry<'_>,
+    members: &MemberSummaries,
 ) -> Vec<Option<String>> {
     let letters = |text: &str| -> String {
         text.chars()
@@ -3720,9 +3742,19 @@ fn variant_labels<'r>(
             .collect()
     };
     let keywords: Vec<Keywords<'r>> = live.iter().map(|(_, c)| c.keywords(registry)).collect();
-    let required: Vec<&[String]> = keywords
+    let required: Vec<Vec<&String>> = live
         .iter()
-        .map(|s| s.required().unwrap_or_default())
+        .zip(&keywords)
+        .map(|((_, c), s)| {
+            let listed = s.required().unwrap_or_default().iter();
+            let left_to_others = s.properties().iter().filter_map(|(key, property)| {
+                property
+                    .as_object()
+                    .filter(|p| members.requires_property(registry, s.dialect(), p, c.scope))
+                    .map(|_| key)
+            });
+            listed.chain(left_to_others).collect()
+        })
         .collect();
     let single_type: Vec<Option<JsonType>> = keywords
         .iter()
@@ -3732,7 +3764,7 @@ fn variant_labels<'r>(
     // n branches takes linear time, not a scan of every other branch per branch.
     let mut requiring: HashMap<&str, (usize, usize)> = HashMap::new();
     for (at, keys) in required.iter().enumerate() {
-        for key in *keys {
+        for key in keys {
             let (count, last) = requiring.entry(key.as_str()).or_insert((0, usize::MAX));
             if *last != at {
                 *count += 1;
@@ -3748,7 +3780,7 @@ fn variant_labels<'r>(
     // only when no other branch names it at all.
     let mut naming: HashMap<&str, (usize, usize)> = HashMap::new();
     for (at, s) in keywords.iter().enumerate() {
-        for key in s.properties().keys().chain(required[at]) {
+        for key in s.properties().keys().chain(required[at].iter().copied()) {
             let (count, last) = naming.entry(key.as_str()).or_insert((0, usize::MAX));
             if *last != at {
                 *count += 1;
@@ -3789,7 +3821,7 @@ fn variant_labels<'r>(
                 key.chars().any(char::is_alphanumeric) && requiring[key.as_str()].0 == 1
             });
             if let Some(key) = own_required {
-                return Some(key.clone());
+                return Some((*key).clone());
             }
             if let Some(ty) = single_type[at].filter(|ty| typed[ty] == 1) {
                 return Some(ty.as_str().to_string());
@@ -3910,9 +3942,12 @@ fn asserts_beyond_shape(s: &Keywords<'_>) -> bool {
 }
 
 /// Keywords kept in `extensions` that never decide whether an instance is valid.
-const ANNOTATION_KEYWORDS: [&str; 6] = [
+/// `optional` (drafts 0 to 2) speaks of the object that holds the property, which the object's
+/// own `required` says.
+const ANNOTATION_KEYWORDS: [&str; 7] = [
     "$anchor",
     "id",
+    "optional",
     "$vocabulary",
     "readOnly",
     "writeOnly",
@@ -4185,6 +4220,7 @@ impl<'r> Facts<'r> {
         mask: TypeSet,
         registry: &Registry<'_>,
         raw: &'r RawSubschemas,
+        members: &MemberSummaries,
     ) -> Facts<'r> {
         let mut explicit: Option<TypeSet> = None;
         let mut enum_values: Option<Vec<Value>> = None;
@@ -4300,6 +4336,8 @@ impl<'r> Facts<'r> {
                             entry.description = non_empty(p.description.as_deref());
                         }
                         entry.deprecated = merge_deprecated(entry.deprecated, p.deprecated);
+                        entry.required |=
+                            members.requires_property(registry, s.dialect(), p, c.scope);
                         entry.conjuncts.push(Conjunct {
                             schema: p,
                             scope: registry.enter(c.scope, p),
@@ -4367,6 +4405,14 @@ impl<'r> Facts<'r> {
                 || s.additional_properties().is_some()
             {
                 inferred.insert(JsonType::Object);
+            }
+            // Before draft 3, `additionalProperties` is also the schema of the items after an
+            // `items` array.
+            if s.dialect().before_draft3()
+                && s.additional_properties().is_some()
+                && s.raw("items").is_some_and(Value::is_array)
+            {
+                inferred.insert(JsonType::Array);
             }
         }
         // `required` names a property declared only in another conjunct: mark it there too.

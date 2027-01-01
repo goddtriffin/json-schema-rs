@@ -32,7 +32,7 @@ use webserver_base::webserver::{
 pub const PROJECT: &str = "json-schema-rs";
 
 /// The default description.
-pub const DESCRIPTION: &str = "JSON Schema for Rust: a spec-compliant validator for drafts 4, 6, 7, 2019-09 and 2020-12, codegen of self-validating Rust types, and schemas from Rust types. Try it in your browser.";
+pub const DESCRIPTION: &str = "Every JSON Schema draft ever released, 100% spec compliant: draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. Validate JSON, generate Rust types, or generate schemas in any of them.";
 
 /// The production origin, the default for [`Settings::base_url`].
 pub const BASE_URL: &str = "https://jsonschemars.com";
@@ -295,38 +295,54 @@ fn redirects() -> Router<WebServerState> {
 pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
     let pages: Pages = Pages::new()
         .static_page(
-            PageTemplateData::new("home", "JSON Schema for Rust", "/")
-                .extend_scripts(["static/script/home.js"]),
+            PageTemplateData::new(
+                "home",
+                "JSON Schema for Rust: every draft ever released",
+                "/",
+            )
+            .extend_scripts(["static/script/home.js"]),
             HomePage::new(),
         )
         .static_page(
-            PageTemplateData::new("validate", "Validator playground", VALIDATE_PATH)
-                .with_description(
-                    "Validate JSON against a JSON Schema (drafts 4, 6, 7, 2019-09 and 2020-12) \
-                     in your browser, with json-schema-rs compiled to WebAssembly: validation \
-                     runs on your device, not on a server.",
-                )
-                .extend_scripts(["static/script/playground.js"]),
+            PageTemplateData::new(
+                "validate",
+                "Validator playground: every JSON Schema draft",
+                VALIDATE_PATH,
+            )
+            .with_description(
+                "Validate JSON in your browser against any JSON Schema draft ever released: \
+                     draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. It runs on your device, \
+                     not on a server.",
+            )
+            .extend_scripts(["static/script/playground.js"]),
             ValidatePage::new(&example()),
         )
         .static_page(
-            PageTemplateData::new("codegen", "Codegen playground", CODEGEN_PATH)
-                .with_description(
-                    "Generate Rust types from a JSON Schema in your browser, with json-schema-rs \
-                     compiled to WebAssembly: the code the library generates, with your \
-                     settings, generated on your device, not on a server.",
-                )
-                .extend_scripts(["static/script/codegen.js"]),
+            PageTemplateData::new(
+                "codegen",
+                "Codegen playground: every JSON Schema draft",
+                CODEGEN_PATH,
+            )
+            .with_description(
+                "Generate Rust types in your browser from any JSON Schema draft ever \
+                     released: draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. It runs on \
+                     your device, not on a server.",
+            )
+            .extend_scripts(["static/script/codegen.js"]),
             CodegenPage::new(&codegen::example()),
         )
         .static_page(
-            PageTemplateData::new("reverse", "Reverse codegen playground", REVERSE_PATH)
-                .with_description(
-                    "Generate a JSON Schema from Rust types in your browser: the schema \
-                     #[derive(ToJsonSchema)] writes, in drafts 4, 6, 7, 2019-09 and 2020-12 and \
-                     OpenAPI 3.0 and 3.1, generated on your device as you type.",
-                )
-                .extend_scripts(["static/script/reverse.js"]),
+            PageTemplateData::new(
+                "reverse",
+                "Reverse codegen playground: every JSON Schema draft",
+                REVERSE_PATH,
+            )
+            .with_description(
+                "Generate a JSON Schema from Rust types in your browser, in any draft ever \
+                     released: draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12, or OpenAPI \
+                     3.0 and 3.1.",
+            )
+            .extend_scripts(["static/script/reverse.js"]),
             reverse::ReversePage::new(),
         )
         .static_page(PageTemplateData::new("privacy", "Privacy", "/privacy"), ())

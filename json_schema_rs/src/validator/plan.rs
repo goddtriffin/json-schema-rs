@@ -17,7 +17,8 @@
 //!
 //! The evaluator alone decides, without a plan:
 //! - a node from which a dynamic reference can be reached, as its target depends on the way there,
-//!   or a pattern that may exceed the memory limit, whose error names its location;
+//!   or a pattern that may exceed the memory limit, whose error names its location, or a
+//!   `requires` with a schema, whose verdict rests on what is under way for the same object;
 //! - a node with `unevaluatedProperties` or `unevaluatedItems`, which need annotations. Its
 //!   members and items have their plans ([`Op::Node`]);
 //! - any value that may reach the depth limit, whose error names its location too (see
@@ -25,11 +26,11 @@
 //! - a schema with a loop that stays at one value, and an instance whose names may repeat.
 
 use super::compiled::{
-    CompiledSchema, Discriminator, EnumId, FormatCheck, Keyword, Kw, Node, NodeId, Pick,
-    PropertiesId, RegexId, Union,
+    Asked, CompiledSchema, Discriminator, EnumId, FormatCheck, Keyword, Kw, Node, NodeId, Pick,
+    PropertiesId, RegexId, Requires, Union,
 };
 use super::error::ValidationError;
-use super::eval::{At, Collect, Context, Location, SHORT, Verdict, Via, first_duplicate, size};
+use super::eval::{At, Collect, Context, Location, SHORT, Verdict, Via, size};
 #[cfg(test)]
 use super::eval::{LOOKS, NODES};
 use super::format::Format;
@@ -623,6 +624,11 @@ fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
         .map(|node| {
             node.keywords.iter().any(|keyword| match keyword {
                 Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. } => true,
+                // Its schemas rest on what is under way for the same object and can stop
+                // undecided, and each step to one is a level of the depth.
+                Keyword::Requires(requires) => requires.iter().any(|entry: &Requires| {
+                    !entry.path.is_empty() || matches!(entry.asks, Asked::Schema { .. })
+                }),
                 Keyword::Pattern(pattern) => over_limit(pattern),
                 Keyword::PatternProperties(list) => list.iter().any(|(id, _)| over_limit(id)),
                 Keyword::NoAdditionalProperties(known)
@@ -1102,6 +1108,7 @@ impl Builder<'_> {
             Keyword::ExclusiveMinimum(_)
             | Keyword::ExclusiveMaximum(_)
             | Keyword::MultipleOf(_) => (draft.numbers, draft.exact) = (true, false),
+            Keyword::Renamed(_) => draft.add(OWN, NUMBER, by_evaluator),
             Keyword::MinLength(n) => match length(*n) {
                 Some(n) => draft.text.min = n,
                 None => draft.add(OWN, STRING, by_evaluator),
@@ -1174,7 +1181,9 @@ impl Builder<'_> {
             Keyword::PropertyNames(node) => {
                 (draft.objects, draft.name) = (true, Some((*node, by_evaluator)));
             }
-            Keyword::DependentRequired { .. } | Keyword::DependentSchemas { .. } => {
+            Keyword::DependentRequired { .. }
+            | Keyword::DependentSchemas { .. }
+            | Keyword::Requires(_) => {
                 draft.objects = true;
                 draft.more[1].push(by_evaluator);
             }
@@ -1962,7 +1971,7 @@ impl Plan {
                 .items
                 .as_ref()
                 .is_none_or(|check| items.iter().all(|item| self.check(schema, check, item, cx)))
-            && (!array.unique || first_duplicate(items).is_none())
+            && (!array.unique || number::first_duplicate(items).is_none())
             && self
                 .list(array.more)
                 .iter()

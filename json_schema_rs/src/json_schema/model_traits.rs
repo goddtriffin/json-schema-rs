@@ -14,12 +14,17 @@ use super::depth::{
     SCHEMA_NESTING_LIMIT, check_model_nesting, clone_value, detach_containers, drop_iteratively,
     is_container, values_eq,
 };
+use super::draft3;
 use super::json_schema::{JsonSchema, Schema, SchemaRef};
+use super::spec_version::SpecVersion;
+use super::type_set::TypeSet;
+use crate::number;
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 thread_local! {
@@ -176,7 +181,8 @@ fn detach(schema: &mut JsonSchema, sink: &mut impl FnMut(Detached)) {
         one_of,
         extensions,
         dialect_settings: _,
-        draft3_forms: _,
+        forms_of: _,
+        draft3_numeric_bounds: _,
         openapi: _,
     } = schema;
     let is_object = |schema: &Schema| matches!(schema, Schema::Object(_));
@@ -288,7 +294,8 @@ fn clone_with(
         any_of,
         one_of,
         extensions,
-        draft3_forms,
+        forms_of,
+        draft3_numeric_bounds,
         dialect_settings,
         openapi,
     } = schema;
@@ -337,7 +344,8 @@ fn clone_with(
             .iter()
             .map(|(key, data)| (key.clone(), value(data)))
             .collect(),
-        draft3_forms: *draft3_forms,
+        forms_of: *forms_of,
+        draft3_numeric_bounds: *draft3_numeric_bounds,
         dialect_settings: *dialect_settings,
         openapi: openapi.clone(),
     }
@@ -491,7 +499,8 @@ fn fields_eq<'a>(
         any_of,
         one_of,
         extensions,
-        draft3_forms,
+        forms_of,
+        draft3_numeric_bounds,
         dialect_settings,
         openapi,
     } = a;
@@ -516,7 +525,8 @@ fn fields_eq<'a>(
         && *pattern == b.pattern
         && *format == b.format
         && *deprecated == b.deprecated
-        && *draft3_forms == b.draft3_forms
+        && *forms_of == b.forms_of
+        && *draft3_numeric_bounds == b.draft3_numeric_bounds
         && *dialect_settings == b.dialect_settings
         && *openapi == b.openapi
         && options_eq(enum_values.as_ref(), b.enum_values.as_ref(), |a, b| {
@@ -704,7 +714,8 @@ impl fmt::Debug for JsonSchema {
             any_of,
             one_of,
             extensions,
-            draft3_forms,
+            forms_of,
+            draft3_numeric_bounds,
             dialect_settings,
             openapi,
         } = self;
@@ -743,7 +754,8 @@ impl fmt::Debug for JsonSchema {
             .field("any_of", any_of)
             .field("one_of", one_of)
             .field("extensions", &DebugExtensions(extensions))
-            .field("draft3_forms", draft3_forms)
+            .field("forms_of", forms_of)
+            .field("draft3_numeric_bounds", draft3_numeric_bounds)
             .field("dialect_settings", dialect_settings)
             .field("openapi", openapi)
             .finish()
@@ -776,6 +788,14 @@ pub(crate) fn to_value_as_held(schema: &JsonSchema) -> Result<Value, serde_json:
     serde_json::to_value(schema)
 }
 
+/// `schema` as a JSON value to compare schemas of any draft by: [`to_value_unchecked`], except that
+/// `required` is a list of names and an exclusive bound a number in drafts 0 to 3 too.
+#[cfg(feature = "codegen")]
+pub(crate) fn to_value_as_modelled(schema: &JsonSchema) -> Result<Value, serde_json::Error> {
+    let _serializing: Option<Serializing> = Serializing::enter(Writing::Modelled);
+    serde_json::to_value(schema)
+}
+
 /// `value`, a part of a model already bounded, as [`to_value_as_held`] writes one.
 ///
 /// # Errors
@@ -786,45 +806,157 @@ pub(crate) fn held_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, serd
     serde_json::to_value(value)
 }
 
-/// The names a schema object writes its `all_of`, `any_of` and `multiple_of` under.
-struct FormNames {
-    every: &'static str,
-    any: &'static str,
-    divisor: &'static str,
-}
-
-impl FormNames {
-    /// Draft 3's own for one marked with [`JsonSchema::draft3_forms`].
-    const fn of(draft3_forms: bool) -> FormNames {
-        if draft3_forms {
-            FormNames {
-                every: "extends",
-                any: "type",
-                divisor: "divisibleBy",
-            }
-        } else {
-            FormNames {
-                every: "allOf",
-                any: "anyOf",
-                divisor: "multipleOf",
-            }
-        }
-    }
-}
-
-/// A schema object of one draft-3 `type` that holds schemas.
+/// A schema object of one `type` of drafts 0 to 3 that holds schemas.
 #[derive(Serialize)]
 struct TypeUnion<'a> {
     #[serde(rename = "type")]
-    any_of: &'a [Schema],
+    any_of: TypeSchemas<'a>,
 }
 
-/// An entry of draft 3's `extends`.
+/// The schemas of a `type` of drafts 0 to 3, which from draft 2 on must be distinct as written:
+/// two the model tells apart may be written alike (`"type": "string"` and `"type": ["string"]`),
+/// and a model built in code may repeat one.
+struct TypeSchemas<'a> {
+    schemas: &'a [Schema],
+    distinct: bool,
+}
+
+impl Serialize for TypeSchemas<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let TypeSchemas { schemas, distinct } = self;
+        if schemas.len() < 2 || !distinct {
+            return schemas.serialize(serializer);
+        }
+        let mut values: Vec<Value> = schemas
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .map_err(S::Error::custom)?;
+        draft3::make_distinct(&mut values);
+        values.serialize(serializer)
+    }
+}
+
+/// An entry of the `extends` of drafts 0 to 3.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Extended<'a> {
     Schema(&'a Schema),
     Union(TypeUnion<'a>),
+    /// Requires properties the schema that extends it does not define.
+    Requires {
+        properties: BTreeMap<&'a str, RequiredOnly>,
+    },
+}
+
+/// A property schema that only says the property must be there: `{"required": true}` in draft 3,
+/// `{}` in drafts 0 to 2.
+#[derive(Serialize)]
+struct RequiredOnly {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<bool>,
+}
+
+/// The `properties` of a schema in the own form of a draft from 0 to 3 (`version`), which say
+/// themselves whether they are `required` (draft-03 §5.7, draft-00 §5.4).
+struct OwnProperties<'a> {
+    properties: &'a BTreeMap<String, Schema>,
+    required: &'a [String],
+    version: SpecVersion,
+}
+
+impl Serialize for OwnProperties<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let required: BTreeSet<&str> = self.required.iter().map(String::as_str).collect();
+        serializer.collect_map(self.properties.iter().map(|(name, schema)| {
+            let property: OwnProperty<'_> = OwnProperty {
+                schema,
+                required: required.contains(name.as_str()),
+                version: self.version,
+            };
+            (name, property)
+        }))
+    }
+}
+
+/// One of the [`OwnProperties`].
+struct OwnProperty<'a> {
+    schema: &'a Schema,
+    required: bool,
+    version: SpecVersion,
+}
+
+impl Serialize for OwnProperty<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Schema::Object(schema) = self.schema else {
+            return self.schema.serialize(serializer);
+        };
+        let draft3: bool = self.version == SpecVersion::Draft03;
+        let stated: Option<bool> = draft3::states_required(schema, self.version);
+        // In draft 3, the `required` of a property joins the list.
+        let joins: bool = draft3 && schema.extensions.contains_key("required");
+        // A `$ref` that is not listed is as required as what it names says.
+        if stated.unwrap_or(false) == self.required || (joins && !self.required) {
+            return schema.serialize(serializer);
+        }
+        let presence: Presence = match (draft3, self.required) {
+            (true, required) => Presence::Required(required),
+            (false, required) => Presence::Optional(!required),
+        };
+        // Its own keyword would mean something else in a resource with a `$schema`, and nothing
+        // beside a `$ref` in drafts 0 to 2; in draft 3 its name may be taken.
+        if schema.schema.is_none() && stated.is_some() && !joins {
+            return schema.write(serializer, presence);
+        }
+        let mut map: S::SerializeMap = serializer.serialize_map(None)?;
+        match presence {
+            // One it extends may say that it is optional.
+            Presence::Optional(optional) => map.serialize_entry("optional", &optional)?,
+            presence => presence.write(&mut map)?,
+        }
+        map.serialize_entry("extends", &[schema])?;
+        map.end()
+    }
+}
+
+/// What a property schema of drafts 0 to 3 is written to say of the property's presence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    /// What its [`extensions`](JsonSchema::extensions) hold.
+    AsHeld,
+    /// Draft 3's `required`.
+    Required(bool),
+    /// The `optional` of drafts 0 to 2, in place of any it holds.
+    Optional(bool),
+}
+
+impl Presence {
+    /// Writes the keyword into `map` unless it says what its absence does.
+    fn write<M: SerializeMap>(self, map: &mut M) -> Result<(), M::Error> {
+        match self {
+            Presence::Required(true) => map.serialize_entry("required", &true),
+            Presence::Optional(true) => map.serialize_entry("optional", &true),
+            Presence::AsHeld | Presence::Required(false) | Presence::Optional(false) => Ok(()),
+        }
+    }
+}
+
+/// A numeric bound in the own form of drafts 0 to 3: the bound, and whether it is exclusive. Of an inclusive
+/// and an exclusive one, the tighter (`tighter`, how the exclusive one compares when it is).
+fn draft3_bound<'a>(
+    inclusive: Option<&'a Number>,
+    exclusive: Option<&'a Number>,
+    tighter: Ordering,
+) -> (Option<&'a Number>, Option<bool>) {
+    match (inclusive, exclusive) {
+        (Some(inclusive), Some(exclusive))
+            if ![tighter, Ordering::Equal].contains(&number::cmp_num(exclusive, inclusive)) =>
+        {
+            (Some(inclusive), None)
+        }
+        (_, Some(exclusive)) => (Some(exclusive), Some(true)),
+        (inclusive, None) => (inclusive, None),
+    }
 }
 
 /// Writes `key: value` into `map` when `value` is present.
@@ -839,27 +971,41 @@ fn entry<M: SerializeMap, T: Serialize + ?Sized>(
     }
 }
 
-/// Writes `all_of` and `any_of` under their `names`. Draft 3 writes a union of schemas as `type`:
-/// when that holds type names already (`beside_type`), the union is one more schema to extend.
-fn combined<M: SerializeMap>(
+/// Writes `all_of` and `any_of` as the `extends` and `type` of drafts 0 to 3. When `type` holds
+/// type names already (`beside_type`), the union is one more schema to extend; so is one that
+/// requires the properties `missing`, which have no schema here to say so.
+fn own_combined<M: SerializeMap>(
     map: &mut M,
-    names: &FormNames,
     all_of: Option<&Vec<Schema>>,
-    any_of: Option<&Vec<Schema>>,
+    any_of: Option<TypeSchemas<'_>>,
     beside_type: bool,
+    missing: BTreeMap<&str, RequiredOnly>,
 ) -> Result<(), M::Error> {
-    if let Some(any_of) = any_of.filter(|_| beside_type) {
+    let any_of: Option<TypeUnion<'_>> = any_of.map(|any_of| TypeUnion { any_of });
+    let (union, any_of): (Option<TypeUnion<'_>>, Option<TypeUnion<'_>>) = if beside_type {
+        (any_of, None)
+    } else {
+        (None, any_of)
+    };
+    let added: Vec<Extended<'_>> = union
+        .map(Extended::Union)
+        .into_iter()
+        .chain((!missing.is_empty()).then_some(Extended::Requires {
+            properties: missing,
+        }))
+        .collect();
+    if added.is_empty() {
+        entry(map, "extends", all_of)?;
+    } else {
         let extends: Vec<Extended<'_>> = all_of
             .into_iter()
             .flatten()
             .map(Extended::Schema)
-            .chain([Extended::Union(TypeUnion { any_of })])
+            .chain(added)
             .collect();
-        entry(map, names.every, Some(&extends))
-    } else {
-        entry(map, names.every, all_of)?;
-        entry(map, names.any, any_of)
+        entry(map, "extends", Some(&extends))?;
     }
+    entry(map, "type", any_of.as_ref().map(|union| &union.any_of))
 }
 
 /// How a schema is being serialized.
@@ -871,6 +1017,9 @@ enum Writing {
     Schema,
     /// With them ([`to_value_as_held`]).
     AsHeld,
+    /// As [`Writing::Schema`], with the model's own `required` and exclusive bounds in place of
+    /// those of drafts 0 to 3 ([`to_value_as_modelled`]).
+    Modelled,
 }
 
 /// Marks this thread as serializing a schema whose depth is checked; leaving it (by return or
@@ -900,8 +1049,16 @@ impl Drop for Serializing {
 /// deeper than [`SCHEMA_NESTING_LIMIT`] (which no parser of this library would read back):
 /// the outermost schema checks the whole tree first, so the recursion below it is bounded.
 impl Serialize for JsonSchema {
-    #[expect(clippy::too_many_lines, reason = "one line per field")]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.write(serializer, Presence::AsHeld)
+    }
+}
+
+impl JsonSchema {
+    /// [`Serialize`], as a property schema that says `presence` in a schema written in the own
+    /// form of a draft from 0 to 3.
+    #[expect(clippy::too_many_lines, reason = "one line per field")]
+    fn write<S: Serializer>(&self, serializer: S, presence: Presence) -> Result<S::Ok, S::Error> {
         let _serializing: Option<Serializing> = match Serializing::enter(Writing::Schema) {
             Some(serializing) => {
                 check_model_nesting(SchemaRef::Object(self)).map_err(S::Error::custom)?;
@@ -944,12 +1101,17 @@ impl Serialize for JsonSchema {
             any_of,
             one_of,
             extensions,
-            draft3_forms,
+            forms_of,
+            draft3_numeric_bounds,
             dialect_settings: _,
             openapi: _,
         } = self;
-        let as_held: bool = SERIALIZING.with(|writing| writing.get() == Writing::AsHeld);
-        let names: FormNames = FormNames::of(*draft3_forms);
+        let writing: Writing = SERIALIZING.with(Cell::get);
+        let as_held: bool = writing == Writing::AsHeld;
+        let own_values: Option<SpecVersion> = forms_of.filter(|_| writing != Writing::Modelled);
+        let boolean_bounds: bool = own_values.is_some() && !*draft3_numeric_bounds;
+        // Drafts 0 to 2 write `optional`, `minimumCanEqual` and `maximumCanEqual`.
+        let before_draft3: bool = forms_of.is_some_and(|version| version != SpecVersion::Draft03);
         let mut map: S::SerializeMap = serializer.serialize_map(None)?;
         let defs: Option<&BTreeMap<String, Schema>> =
             defs.as_ref().filter(|m| as_held || !m.is_empty());
@@ -958,22 +1120,64 @@ impl Serialize for JsonSchema {
         let properties: Option<&BTreeMap<String, Schema>> =
             Some(properties).filter(|m| !m.is_empty());
         let required: Option<&Vec<String>> = required.as_ref().filter(|r| as_held || !r.is_empty());
+        let (listed, stated): (Option<&Vec<String>>, &[String]) = if own_values.is_some() {
+            (None, required.map_or(&[], Vec::as_slice))
+        } else {
+            (required, &[])
+        };
+        let missing: BTreeMap<&str, RequiredOnly> = stated
+            .iter()
+            .filter(|name| properties.is_none_or(|properties| !properties.contains_key(*name)))
+            .map(|name| {
+                let required: Option<bool> = (!before_draft3).then_some(true);
+                (name.as_str(), RequiredOnly { required })
+            })
+            .collect();
+        let (minimum, above): (Option<&Number>, Option<bool>) = if boolean_bounds {
+            draft3_bound(
+                minimum.as_ref(),
+                exclusive_minimum.as_ref(),
+                Ordering::Greater,
+            )
+        } else {
+            (minimum.as_ref(), None)
+        };
+        let (maximum, below): (Option<&Number>, Option<bool>) = if boolean_bounds {
+            draft3_bound(maximum.as_ref(), exclusive_maximum.as_ref(), Ordering::Less)
+        } else {
+            (maximum.as_ref(), None)
+        };
         let all_of: Option<&Vec<Schema>> = all_of.as_ref().filter(|l| as_held || !l.is_empty());
         let any_of: Option<&Vec<Schema>> = any_of.as_ref().filter(|l| as_held || !l.is_empty());
         let one_of: Option<&Vec<Schema>> = one_of.as_ref().filter(|l| as_held || !l.is_empty());
         entry(&mut map, "$schema", schema.as_ref())?;
         entry(&mut map, "$id", id.as_ref())?;
         entry(&mut map, "$ref", ref_.as_ref())?;
-        entry(&mut map, "type", type_.as_ref())?;
+        // A repeated name is refused in draft 3 and says nothing in the others.
+        match type_.filter(|_| as_held).and_then(TypeSet::repeated_names) {
+            Some(names) => map.serialize_entry("type", &names)?,
+            None => entry(&mut map, "type", type_.as_ref())?,
+        }
         entry(&mut map, "$defs", defs)?;
         entry(&mut map, "definitions", definitions)?;
-        entry(&mut map, "properties", properties)?;
+        if let Some(version) = own_values {
+            let properties: Option<OwnProperties<'_>> =
+                properties.map(|properties| OwnProperties {
+                    properties,
+                    required: stated,
+                    version,
+                });
+            entry(&mut map, "properties", properties.as_ref())?;
+        } else {
+            entry(&mut map, "properties", properties)?;
+        }
         entry(
             &mut map,
             "additionalProperties",
             additional_properties.as_ref(),
         )?;
-        entry(&mut map, "required", required)?;
+        entry(&mut map, "required", listed)?;
+        presence.write(&mut map)?;
         entry(&mut map, "title", title.as_ref())?;
         entry(&mut map, "description", description.as_ref())?;
         entry(&mut map, "$comment", comment.as_ref())?;
@@ -983,11 +1187,41 @@ impl Serialize for JsonSchema {
         entry(&mut map, "uniqueItems", unique_items.as_ref())?;
         entry(&mut map, "minItems", min_items.as_ref())?;
         entry(&mut map, "maxItems", max_items.as_ref())?;
-        entry(&mut map, "minimum", minimum.as_ref())?;
-        entry(&mut map, "maximum", maximum.as_ref())?;
-        entry(&mut map, "exclusiveMinimum", exclusive_minimum.as_ref())?;
-        entry(&mut map, "exclusiveMaximum", exclusive_maximum.as_ref())?;
-        entry(&mut map, names.divisor, multiple_of.as_ref())?;
+        entry(&mut map, "minimum", minimum)?;
+        entry(&mut map, "maximum", maximum)?;
+        if boolean_bounds && before_draft3 {
+            entry(
+                &mut map,
+                "minimumCanEqual",
+                above.map(|above| !above).as_ref(),
+            )?;
+            entry(
+                &mut map,
+                "maximumCanEqual",
+                below.map(|below| !below).as_ref(),
+            )?;
+        } else if boolean_bounds {
+            entry(&mut map, "exclusiveMinimum", above.as_ref())?;
+            entry(&mut map, "exclusiveMaximum", below.as_ref())?;
+        } else {
+            entry(&mut map, "exclusiveMinimum", exclusive_minimum.as_ref())?;
+            entry(&mut map, "exclusiveMaximum", exclusive_maximum.as_ref())?;
+        }
+        // Drafts 0 and 1 have only multiples of a power of ten, by its decimal places.
+        let places: Option<u64> = multiple_of
+            .as_ref()
+            .filter(|_| matches!(forms_of, Some(SpecVersion::Draft00 | SpecVersion::Draft01)))
+            .and_then(number::decimal_places);
+        if places.is_some() {
+            entry(&mut map, "maxDecimal", places.as_ref())?;
+        } else {
+            let divisor: &str = if forms_of.is_some() {
+                "divisibleBy"
+            } else {
+                "multipleOf"
+            };
+            entry(&mut map, divisor, multiple_of.as_ref())?;
+        }
         entry(&mut map, "minLength", min_length.as_ref())?;
         entry(&mut map, "maxLength", max_length.as_ref())?;
         entry(&mut map, "pattern", pattern.as_ref())?;
@@ -995,15 +1229,21 @@ impl Serialize for JsonSchema {
         entry(&mut map, "default", default_value.as_ref())?;
         entry(&mut map, "deprecated", deprecated.as_ref())?;
         entry(&mut map, "examples", examples.as_ref())?;
-        combined(
-            &mut map,
-            &names,
-            all_of,
-            any_of,
-            *draft3_forms && type_.is_some(),
-        )?;
+        if let Some(version) = forms_of {
+            let any_of: Option<TypeSchemas<'_>> = any_of.map(|schemas| TypeSchemas {
+                schemas,
+                distinct: !matches!(version, SpecVersion::Draft00 | SpecVersion::Draft01),
+            });
+            own_combined(&mut map, all_of, any_of, type_.is_some(), missing)?;
+        } else {
+            entry(&mut map, "allOf", all_of)?;
+            entry(&mut map, "anyOf", any_of)?;
+        }
         entry(&mut map, "oneOf", one_of)?;
         for (key, value) in extensions {
+            if key == "optional" && matches!(presence, Presence::Optional(_)) {
+                continue;
+            }
             map.serialize_entry(key, value)?;
         }
         map.end()

@@ -88,24 +88,24 @@ fn jss_args() -> [Arg; 18] {
             .long("jss-lenient-booleans")
             .action(clap::ArgAction::SetTrue)
             .help(
-                "JSON Schema Settings: in drafts before 6, read a boolean where a schema goes as a schema: true as {} and false as {\"not\": {}} (default: an error)",
+                "JSON Schema Settings: in draft 4, read a boolean where a schema goes as a schema: true as {} and false as {\"not\": {}} (default: an error)",
             ),
         Arg::new("jss-lenient-draft3-keywords")
             .long("jss-lenient-draft3-keywords")
             .action(clap::ArgAction::SetTrue)
             .help(
-                "JSON Schema Settings: in draft 3, apply the draft 4 keywords it does not define: allOf, anyOf, oneOf, not, minProperties, maxProperties, multipleOf and definitions (default: ignored, as in the specification)",
+                "JSON Schema Settings: in draft 3, apply the draft 4 keywords it does not define: allOf, anyOf, oneOf, not, minProperties, maxProperties, multipleOf and definitions (default: ignored, as in the specification); also accept required as an array of names and exclusiveMinimum / exclusiveMaximum as numbers (default: an error)",
             ),
         Arg::new("jss-forced-spec-version")
             .long("jss-forced-spec-version")
             .value_name("VERSION")
             .value_parser(SPEC_VERSIONS.map(|(name, _)| name))
-            .help("JSON Schema Settings: process the whole document (embedded resources included) with this draft's rules, ignoring every $schema (default: follow $schema)"),
+            .help("JSON Schema Settings: process the whole document (embedded resources included) with this draft's rules, ignoring every $schema; every draft ever released is supported (default: follow $schema)"),
         Arg::new("jss-default-spec-version")
             .long("jss-default-spec-version")
             .value_name("VERSION")
             .value_parser(SPEC_VERSIONS.map(|(name, _)| name))
-            .help("JSON Schema Settings: the draft for a document without $schema (or with an unloadable one) (default: 2020-12)"),
+            .help("JSON Schema Settings: the draft for a document without $schema (or with an unloadable one); every draft ever released is supported (default: 2020-12)"),
         Arg::new("jss-format-mode")
             .long("jss-format-mode")
             .value_name("MODE")
@@ -736,7 +736,7 @@ pub fn run() {
     // command's startup does not pay for the others' arguments.
     let cmd = Command::new("jsonschemars")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("JSON Schema tooling: generate Rust types, validate JSON, bundle, dereference and lint schemas")
+        .about("JSON Schema tooling for every draft ever released (draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12): validate JSON, generate Rust types or schemas, bundle, dereference and lint schemas")
         .subcommand(
             Command::new("generate")
                 .about("Generate Rust types from JSON Schema files or directories (`generate rust`), or a JSON Schema from the #[derive(ToJsonSchema)] types of a Rust file (`generate json-schema`)")

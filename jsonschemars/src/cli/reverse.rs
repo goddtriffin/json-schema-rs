@@ -57,7 +57,7 @@ pub(crate) fn reverse_args() -> [Arg; 11] {
             .long("rcgs-dialect")
             .value_name("DIALECT")
             .value_parser(DIALECTS.map(|(name, _)| name))
-            .help("Reverse Codegen Settings: the dialect to write (default: 2020-12)"),
+            .help("Reverse Codegen Settings: the dialect to write: any JSON Schema draft ever released, or OpenAPI; draft-05 names draft-04 in $schema, as draft 5 published no metaschema (default: 2020-12)"),
         Arg::new("rcgs-definitions-path")
             .long("rcgs-definitions-path")
             .value_name("POINTER")

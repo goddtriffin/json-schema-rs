@@ -94,8 +94,18 @@ pub enum Dialect {
     /// Each document's `$schema`; 2020-12 without one.
     #[default]
     Auto,
+    #[serde(rename = "draft-00")]
+    Draft00,
+    #[serde(rename = "draft-01")]
+    Draft01,
+    #[serde(rename = "draft-02")]
+    Draft02,
+    #[serde(rename = "draft-03")]
+    Draft03,
     #[serde(rename = "draft-04")]
     Draft04,
+    #[serde(rename = "draft-05")]
+    Draft05,
     #[serde(rename = "draft-06")]
     Draft06,
     #[serde(rename = "draft-07")]
@@ -108,20 +118,30 @@ pub enum Dialect {
 
 impl Dialect {
     /// Every choice, in the order the selector lists them.
-    pub const ALL: [Dialect; 6] = [
+    pub const ALL: [Dialect; 11] = [
         Dialect::Auto,
         Dialect::Draft202012,
         Dialect::Draft201909,
         Dialect::Draft07,
         Dialect::Draft06,
+        Dialect::Draft05,
         Dialect::Draft04,
+        Dialect::Draft03,
+        Dialect::Draft02,
+        Dialect::Draft01,
+        Dialect::Draft00,
     ];
 
     #[must_use]
     pub const fn spec_version(self) -> Option<SpecVersion> {
         match self {
             Dialect::Auto => None,
+            Dialect::Draft00 => Some(SpecVersion::Draft00),
+            Dialect::Draft01 => Some(SpecVersion::Draft01),
+            Dialect::Draft02 => Some(SpecVersion::Draft02),
+            Dialect::Draft03 => Some(SpecVersion::Draft03),
             Dialect::Draft04 => Some(SpecVersion::Draft04),
+            Dialect::Draft05 => Some(SpecVersion::Draft05),
             Dialect::Draft06 => Some(SpecVersion::Draft06),
             Dialect::Draft07 => Some(SpecVersion::Draft07),
             Dialect::Draft201909 => Some(SpecVersion::Draft201909),
@@ -134,7 +154,12 @@ impl Dialect {
     pub const fn value(self) -> &'static str {
         match self {
             Dialect::Auto => "auto",
+            Dialect::Draft00 => "draft-00",
+            Dialect::Draft01 => "draft-01",
+            Dialect::Draft02 => "draft-02",
+            Dialect::Draft03 => "draft-03",
             Dialect::Draft04 => "draft-04",
+            Dialect::Draft05 => "draft-05",
             Dialect::Draft06 => "draft-06",
             Dialect::Draft07 => "draft-07",
             Dialect::Draft201909 => "2019-09",
@@ -147,7 +172,12 @@ impl Dialect {
     pub const fn label(self) -> &'static str {
         match self {
             Dialect::Auto => "Auto ($schema)",
+            Dialect::Draft00 => "Draft 0",
+            Dialect::Draft01 => "Draft 1",
+            Dialect::Draft02 => "Draft 2",
+            Dialect::Draft03 => "Draft 3",
             Dialect::Draft04 => "Draft 4",
+            Dialect::Draft05 => "Draft 5",
             Dialect::Draft06 => "Draft 6",
             Dialect::Draft07 => "Draft 7",
             Dialect::Draft201909 => "2019-09",
@@ -160,7 +190,7 @@ impl Dialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Formats {
-    /// What the draft says: asserted in drafts 4 to 7, an annotation in 2019-09 and 2020-12.
+    /// What the draft says: asserted in drafts 0 to 7, an annotation in 2019-09 and 2020-12.
     #[default]
     Draft,
     Assert,
@@ -183,7 +213,7 @@ pub struct Settings {
     /// [`JsonSchemaSettings::lenient_refs`]: percent-encode the characters a `$ref` may not hold.
     #[serde(default)]
     pub lenient_refs: bool,
-    /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas before draft 6.
+    /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas in draft 4.
     #[serde(default)]
     pub lenient_booleans: bool,
     /// [`JsonSchemaSettings::lenient_draft3_keywords`]: apply draft 4's keywords in draft 3.

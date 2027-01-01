@@ -26,12 +26,12 @@ pub enum MetaschemaCheck {
     /// metaschema forbids it (`"required": ["a", "a"]`, `"enum": []`).
     #[default]
     Skip,
-    /// Validate the document against the metaschema of the draft it is parsed in (drafts 4 to
-    /// 2020-12) before building the model, and refuse it with one
+    /// Validate the document against the metaschema of the draft it is parsed in (every
+    /// draft but 3) before building the model, and refuse it with one
     /// [`JsonSchemaParseError::Metaschema`] per failure. An embedded schema resource whose own
     /// `$schema` names another draft is validated against that draft's metaschema instead. A
-    /// document whose `$schema` this library does not recognise, or that is parsed under drafts
-    /// 0 to 3, is not checked, except for the embedded resources of drafts 4 to 2020-12 it holds.
+    /// document whose `$schema` this library does not recognise, or that is parsed under draft
+    /// 3, is not checked, except for the embedded resources of other drafts it holds.
     Validate,
 }
 
@@ -116,13 +116,13 @@ pub struct JsonSchemaSettings {
     /// the specification requires.
     pub default_spec_version: Option<SpecVersion>,
 
-    /// Whether `format` is checked. `None` follows the draft: drafts 4, 6 and 7 check it,
+    /// Whether `format` is checked. `None` follows the draft: drafts 0 to 7 check it,
     /// 2019-09 and 2020-12 treat it as an annotation.
     pub format_mode: Option<FormatMode>,
 
     /// Whether `contentEncoding` and `contentMediaType` are checked. `None` follows the draft:
-    /// draft 7 checks them, 2019-09 and 2020-12 treat them as annotations (drafts 4 and 6 have
-    /// no content keywords). Asserting them under 2019-09 or 2020-12 goes beyond those drafts'
+    /// draft 7 checks them, 2019-09 and 2020-12 treat them as annotations (drafts 3 to 6 have
+    /// no content keywords, and drafts 0 to 2 a `contentEncoding` that is never checked). Asserting them under 2019-09 or 2020-12 goes beyond those drafts'
     /// default, which must not decode content; their failures are then ordinary validation
     /// errors.
     pub content_mode: Option<ContentMode>,
@@ -133,16 +133,17 @@ pub struct JsonSchemaSettings {
     /// schema fail to compile wherever such a format would be asserted.
     pub unknown_formats: Option<UnknownFormats>,
 
-    /// Which numbers `"type": "integer"` accepts. `None` follows the draft: draft 4 is lexical
+    /// Which numbers `"type": "integer"` accepts. `None` follows the draft: drafts 0 to 4 are lexical
     /// (`1.0` is not an integer), draft 6 and later numeric (`1.0` is an integer).
     pub integer_semantics: Option<IntegerSemantics>,
 
-    /// How `exclusiveMinimum` / `exclusiveMaximum` are read. `None` follows the draft: draft 4's
-    /// boolean modifier of `minimum` / `maximum`, or draft 6+'s numeric bound.
+    /// How `exclusiveMinimum` / `exclusiveMaximum` are read. `None` follows the draft: draft 3
+    /// and 4's boolean modifier of `minimum` / `maximum`, or draft 6+'s numeric bound. Drafts 0 to 2
+    /// have neither keyword, so there it does nothing.
     pub exclusive_bounds: Option<ExclusiveBounds>,
 
     /// How `$ref` treats the other keywords in its schema object. `None` follows the draft:
-    /// drafts 4, 6 and 7 ignore them, 2019-09 and 2020-12 evaluate them alongside `$ref`.
+    /// drafts 0 to 7 ignore them, 2019-09 and 2020-12 evaluate them alongside `$ref`.
     pub ref_siblings: Option<RefSiblings>,
 
     /// What to do when `$schema` is not a recognised metaschema URI.
@@ -218,8 +219,9 @@ pub struct JsonSchemaSettings {
     /// `false` (the default) such a value fails with
     /// [`JsonSchemaParseError::BooleanSubschema`], which names this setting. Drafts 6 and
     /// later take boolean schemas anyway, and `additionalProperties` and `additionalItems` take
-    /// booleans in draft 4. Draft 3's own `extends` and `disallow` never take one. Documents a
-    /// `$ref` loads inherit it. With
+    /// booleans in draft 4. Draft 3 is not affected: a boolean schema in its `type`, `properties`
+    /// or any other keyword that takes only objects is always an error
+    /// ([`JsonSchemaParseError::InvalidKeywordValue`]). Documents a `$ref` loads inherit it. With
     /// [`MetaschemaCheck::Validate`] a document is checked as written, so the boolean still fails:
     /// the draft 4 metaschema takes only objects there.
     pub lenient_booleans: bool,
@@ -227,7 +229,9 @@ pub struct JsonSchemaSettings {
     /// Whether draft 3 applies the draft 4 keywords it does not define: `allOf`, `anyOf`,
     /// `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf` and `definitions`. When
     /// `false` (the default) draft 3 ignores them, as every draft ignores a keyword it does not
-    /// define; a `$ref` into `#/definitions/...` resolves either way. The other drafts are not
+    /// define; a `$ref` into `#/definitions/...` resolves either way. It also accepts two later
+    /// forms, which are errors without it: `required` as an array of names (draft 4) and
+    /// `exclusiveMinimum` / `exclusiveMaximum` as numbers (draft 6). The other drafts are not
     /// affected. Documents a `$ref` loads inherit it.
     pub lenient_draft3_keywords: bool,
 }
@@ -406,8 +410,8 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
-    /// Apply the draft 4 keywords draft 3 does not define (see
-    /// [`JsonSchemaSettings::lenient_draft3_keywords`]).
+    /// In draft 3, apply the draft 4 keywords it does not define and accept an array `required` and
+    /// numeric exclusive bounds (see [`JsonSchemaSettings::lenient_draft3_keywords`]).
     #[must_use]
     pub fn lenient_draft3_keywords(mut self, value: bool) -> Self {
         self.lenient_draft3_keywords = Some(value);
@@ -490,13 +494,17 @@ impl DialectSettings {
         if let Some(integer_semantics) = self.integer_semantics {
             dialect.integer_semantics = integer_semantics;
         }
-        if let Some(exclusive_bounds) = self.exclusive_bounds {
+        // Drafts 0 to 2 have neither keyword the setting is about.
+        if let Some(exclusive_bounds) = self.exclusive_bounds
+            && !dialect.before_draft3()
+        {
             dialect.exclusive_bounds = exclusive_bounds;
         }
         if let Some(ref_siblings) = self.ref_siblings {
             dialect.ref_siblings = ref_siblings;
         }
-        dialect.lenient_draft3_keywords = self.lenient_draft3_keywords && dialect.draft3_forms();
+        dialect.lenient_draft3_keywords =
+            self.lenient_draft3_keywords && dialect.draft3_forms() && !dialect.before_draft3();
         dialect
     }
 }
@@ -604,12 +612,6 @@ pub(crate) fn resolve_dialect_for_uri(
             },
         },
     };
-    if matches!(
-        spec_version,
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02
-    ) {
-        warnings.push(DialectWarning::UnsupportedDraft { spec_version });
-    }
     let dialect: Dialect = settings
         .dialect_settings()
         .apply_overrides(Dialect::for_spec_version(spec_version));
@@ -943,13 +945,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dialect_pre_draft3_warns_and_uses_draft4_rules() {
-        let schema: JsonSchema = schema_with_uri("http://json-schema.org/draft-02/hyper-schema#");
+    fn resolve_dialect_draft2_has_rules_of_its_own() {
+        let schema: JsonSchema = schema_with_uri("http://json-schema.org/draft-02/schema#");
         let expected: ResolvedDialect = ResolvedDialect {
             dialect: Dialect::for_spec_version(SpecVersion::Draft02),
-            warnings: vec![DialectWarning::UnsupportedDraft {
-                spec_version: SpecVersion::Draft02,
-            }],
+            warnings: vec![],
         };
         let actual: ResolvedDialect =
             resolve_dialect(&schema, &JsonSchemaSettings::default()).expect("resolve");

@@ -1824,6 +1824,7 @@ const SCENARIOS: &[&str] = &[
     "ignored_keywords",
     "vocabularies_not_evaluated",
     "schemas_below_an_unknown_keyword",
+    "rules_of_drafts_0_to_2",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -2374,6 +2375,204 @@ fn schemas_below_an_unknown_keyword(settings: &CodeGenSettings) -> ScenarioFiles
         ),
     ]);
     (lib_rs, files, BELOW_UNKNOWN_KEYWORD_MAIN)
+}
+
+/// The rules of drafts 0 to 2 a generated type follows: a name, a document (a `$ref` with a `.`
+/// between its names and `maxDecimal`, as drafts 0 and 1 have them), and instances with whether it
+/// accepts them.
+type RuleOfDrafts0To2 = (&'static str, &'static str, &'static [(&'static str, bool)]);
+
+const RULES_OF_DRAFTS_0_TO_2: &[RuleOfDrafts0To2] = &[
+    (
+        "own_optional",
+        r#"{"properties":{"a":{"type":"string"},"b":{"type":"string","optional":true},"c":{"type":"string","optional":false}}}"#,
+        &[
+            (r#"{"a":"x","c":"x"}"#, true),
+            (r#"{"a":"x"}"#, false),
+            (r#"{"b":"x","c":"x"}"#, false),
+        ],
+    ),
+    (
+        "behind_a_ref",
+        r##"{"properties":{"a":{"$ref":"#definitions.needed"},"b":{"$ref":"#definitions.chain"},"c":{"$ref":"#definitions.needed","optional":true}},"definitions":{"needed":{"type":"string"},"spare":{"type":"string","optional":true},"chain":{"$ref":"#definitions.spare"}}}"##,
+        &[
+            (r#"{"a":"x","c":"x"}"#, true),
+            (r#"{"a":"x","b":"x","c":"x"}"#, true),
+            (r#"{"c":"x"}"#, false),
+            (r#"{"a":"x"}"#, false),
+            (r#"{"a":"x","b":1,"c":"x"}"#, false),
+        ],
+    ),
+    (
+        "inherited_optional",
+        r##"{"properties":{"a":{"extends":{"$ref":"#definitions.spare"}},"b":{"type":"string","extends":{"type":"string"}},"c":{"extends":[{"$ref":"#definitions.spare"},{"type":"string","optional":false}]},"d":{"optional":true,"extends":{"optional":false}}},"definitions":{"spare":{"type":"string","optional":true}}}"##,
+        &[
+            (r#"{"b":"x","c":"x"}"#, true),
+            (r#"{"a":"x","b":"x","c":"x","d":1}"#, true),
+            (r#"{"a":"x","c":"x"}"#, false),
+            (r#"{"a":"x","b":"x"}"#, false),
+        ],
+    ),
+    (
+        "requires",
+        r##"{"properties":{"a":{"type":"integer","optional":true,"requires":"b"},"b":{"type":"integer","optional":true},"c":{"$ref":"#definitions.asks"},"d":{"optional":true,"extends":{"$ref":"#definitions.asks"}}},"definitions":{"asks":{"optional":true,"requires":{"properties":{"e":{"type":"string"}}}}}}"##,
+        &[
+            ("{}", true),
+            (r#"{"a":1,"b":1}"#, true),
+            (r#"{"a":1}"#, false),
+            (r#"{"c":1,"e":"x"}"#, true),
+            (r#"{"c":1}"#, false),
+            (r#"{"c":1,"e":1}"#, false),
+            (r#"{"d":1,"e":"x"}"#, true),
+            (r#"{"d":1}"#, false),
+        ],
+    ),
+    (
+        "requires_of_other_members",
+        r#"{"properties":{"a":{"optional":true}},"additionalProperties":{"type":"integer","requires":"a"}}"#,
+        &[
+            (r#"{"a":1}"#, true),
+            (r#"{"a":1,"z":1}"#, true),
+            (r#"{"z":1}"#, false),
+            (r#"{"a":1,"z":"x"}"#, false),
+        ],
+    ),
+    (
+        "requires_in_a_union",
+        r##"{"type":"object","properties":{"k":{"type":"string","optional":true}},"extends":{"$ref":"#definitions.either"},"definitions":{"either":{"type":[{"type":"object","properties":{"a":{"$ref":"#definitions.asks"}}},{"type":"object","properties":{"b":{"type":"integer"}}}]},"asks":{"type":"integer","requires":"k"}}}"##,
+        &[
+            (r#"{"a":1,"k":"x"}"#, true),
+            (r#"{"a":1}"#, false),
+            (r#"{"b":1}"#, true),
+            ("{}", false),
+        ],
+    ),
+    (
+        "bounds",
+        r#"{"properties":{"a":{"type":"integer","minimum":1,"minimumCanEqual":false,"maximum":3,"maximumCanEqual":false},"b":{"type":"number","minimum":1,"minimumCanEqual":true,"maximum":3,"maximumCanEqual":false}}}"#,
+        &[
+            (r#"{"a":2,"b":1}"#, true),
+            (r#"{"a":1,"b":1}"#, false),
+            (r#"{"a":3,"b":1}"#, false),
+            (r#"{"a":2,"b":3}"#, false),
+            (r#"{"a":2,"b":2.5}"#, true),
+        ],
+    ),
+    (
+        "max_decimal",
+        r#"{"properties":{"a":{"type":"number","maxDecimal":2}}}"#,
+        &[
+            (r#"{"a":1.25}"#, true),
+            (r#"{"a":3}"#, true),
+            (r#"{"a":1.125}"#, false),
+        ],
+    ),
+    (
+        "tuple_extras",
+        r#"{"properties":{"a":{"type":"array","items":[{"type":"string"}],"additionalProperties":{"type":"integer"}},"b":{"items":[{"type":"string"}],"additionalProperties":false}}}"#,
+        &[
+            (r#"{"a":["x",1],"b":["x"]}"#, true),
+            (r#"{"a":["x","x"],"b":["x"]}"#, false),
+            (r#"{"a":["x"],"b":["x",1]}"#, false),
+            (r#"{"a":[1],"b":["x"]}"#, false),
+            (r#"{"a":["x"],"b":{}}"#, true),
+            (r#"{"a":["x"],"b":{"z":1}}"#, false),
+        ],
+    ),
+    (
+        "negative_max_length",
+        r#"{"properties":{"a":{"type":"string","maxLength":-1,"optional":true}}}"#,
+        &[
+            ("{}", true),
+            (r#"{"a":""}"#, false),
+            (r#"{"a":"x"}"#, false),
+        ],
+    ),
+    (
+        "disallow",
+        r#"{"properties":{"a":{"disallow":["string","null"]}}}"#,
+        &[
+            (r#"{"a":1}"#, true),
+            (r#"{"a":"x"}"#, false),
+            (r#"{"a":null}"#, false),
+        ],
+    ),
+];
+
+/// The `checks.rs` of [`rules_of_drafts_0_to_2`], before its checks.
+const RULES_OF_DRAFTS_0_TO_2_CHECKS: &str = r"use json_schema_rs::{Schema, validate};
+use serde_json::{Value, json};
+
+/// A module, an instance, whether it is valid, and what the validator and the generated type say.
+type Wrong = (&'static str, Value, bool, [bool; 2]);
+
+/// Adds to `wrong` each instance the validator or the generated type `read` gets wrong.
+fn check<T, E>(
+    wrong: &mut Vec<Wrong>,
+    module: &'static str,
+    schema: &str,
+    instances: Vec<(Value, bool)>,
+    read: impl Fn(Value) -> Result<T, E>,
+) {
+    let schema: Schema = Schema::try_from(schema).unwrap();
+    for (instance, valid) in instances {
+        let verdicts: [bool; 2] = [
+            validate(&schema, &instance).is_ok(),
+            read(instance.clone()).is_ok(),
+        ];
+        if verdicts != [valid; 2] {
+            wrong.push((module, instance, valid, verdicts));
+        }
+    }
+}
+
+pub fn run() {
+    let mut wrong: Vec<Wrong> = Vec::new();
+";
+
+/// A type for each rule in each of drafts 0 to 2, which accepts what the validator does.
+fn rules_of_drafts_0_to_2(settings: &CodeGenSettings) -> ScenarioFiles {
+    let mut modules: Vec<(String, String)> = Vec::new();
+    let mut checks: String = RULES_OF_DRAFTS_0_TO_2_CHECKS.to_string();
+    for draft in 0..3 {
+        for (rule, document, instances) in RULES_OF_DRAFTS_0_TO_2 {
+            let module: String = format!("{rule}_in_draft_{draft}");
+            let document: String = if draft == 2 {
+                document
+                    .replace("#definitions.", "#definitions/")
+                    .replace(r#""maxDecimal":2"#, r#""divisibleBy":0.25"#)
+            } else {
+                (*document).to_string()
+            };
+            let schema: String = document.replacen(
+                '{',
+                &format!(r#"{{"$schema":"http://json-schema.org/draft-0{draft}/schema#","#),
+                1,
+            );
+            let verdicts: String = instances
+                .iter()
+                .map(|(instance, valid)| format!("(json!({instance}), {valid})"))
+                .collect::<Vec<String>>()
+                .join(", ");
+            let _ = writeln!(
+                checks,
+                r###"    check(&mut wrong, "{module}", r##"{schema}"##, vec![{verdicts}], {GENERATED_PACKAGE_PREFIX}rules_of_drafts_0_to_2::{module}::Root::try_from);"###
+            );
+            modules.push((module, schema));
+        }
+    }
+    checks.push_str("    assert_eq!(Vec::<Wrong>::new(), wrong);\n}\n");
+    let modules: Vec<(&str, &str, &CodeGenSettings)> = modules
+        .iter()
+        .map(|(module, schema)| (module.as_str(), schema.as_str(), settings))
+        .collect();
+    let (lib_rs, mut files): GeneratedModules = one_module_per_schema(&modules);
+    files.push((PathBuf::from("checks.rs"), checks.into_bytes()));
+    (
+        lib_rs,
+        files,
+        "mod checks;\n\nfn main() {\n    checks::run();\n}\n",
+    )
 }
 
 /// The `main.rs` of [`denied_keys_beside_typed_keys`].
@@ -6817,9 +7016,10 @@ fn main() {
             (lib_rs.into_bytes(), extra, main_rs)
         }
         "cross_file_refs" => {
-            // Five documents at `file:` URIs that refer to each other by relative `$ref`: a
-            // sibling file's root, a fragment inside a sibling file, and two files referring
-            // to each other. Every input is reachable by its URI, so no retriever is needed.
+            // Documents at `file:` URIs that refer to each other: by relative `$ref` to a sibling
+            // file's root, to a fragment inside a sibling file, and two files to each other; and
+            // by an `$id` embedded in another file, whose schema names one embedded in a third,
+            // which has the same copy of the first. No retriever is needed.
             let documents: Vec<(&str, &str)> = vec![
                 (
                     "order",
@@ -6840,6 +7040,18 @@ fn main() {
                 (
                     "parent",
                     r#"{"title":"Parent","type":"object","properties":{"label":{"type":"string"},"tree":{"$ref":"tree.json"}},"required":["label"]}"#,
+                ),
+                (
+                    "shipment",
+                    r#"{"title":"Shipment","type":"object","properties":{"to":{"$ref":"https://example.com/address.json"}},"required":["to"]}"#,
+                ),
+                (
+                    "geography",
+                    r##"{"title":"Geography","type":"object","properties":{"home":{"$ref":"#/$defs/Address"}},"$defs":{"Address":{"$id":"https://example.com/address.json","title":"Address","type":"object","properties":{"zip":{"type":"string","minLength":5},"country":{"$ref":"country.json"}},"required":["zip"]}}}"##,
+                ),
+                (
+                    "atlas",
+                    r##"{"title":"Atlas","type":"object","properties":{"capital":{"$ref":"#/$defs/Address"}},"$defs":{"Address":{"$id":"https://example.com/address.json","title":"Address","type":"object","properties":{"zip":{"type":"string","minLength":5},"country":{"$ref":"country.json"}},"required":["zip"]},"Country":{"$id":"https://example.com/country.json","title":"Country","type":"string","minLength":2}}}"##,
                 ),
             ];
             let schemas: Vec<(&str, Schema)> = documents
@@ -6866,7 +7078,7 @@ fn main() {
             for ((name, _), bytes) in schemas.iter().zip(output.per_schema) {
                 extra.push((PathBuf::from(format!("{name}.rs")), bytes));
             }
-            let main_rs = r#"fn main() {
+            let main_rs = r##"fn main() {
     let order_json: serde_json::Value = serde_json::json!({
         "customer": {"name": "Ada"},
         "item": {"sku": "A-1"}
@@ -6886,6 +7098,27 @@ fn main() {
         .and_then(|parent: &compile_test::parent::Parent| parent.tree.as_ref())
         .and_then(|tree| tree.parent.as_ref())
         .map(|parent| parent.label.clone());
+    let shipment_json: serde_json::Value =
+        serde_json::json!({"to": {"zip": "10001", "country": "US"}});
+    let shipment: compile_test::shipment::Shipment =
+        serde_json::from_value(shipment_json.clone()).unwrap();
+    // The embedded schemas validate wherever they are reached from.
+    let refused: [bool; 3] = [
+        serde_json::from_str::<compile_test::shipment::Shipment>(
+            r#"{"to":{"zip":"10001","country":"U"}}"#,
+        )
+        .is_err(),
+        serde_json::from_str::<compile_test::geography::Geography>(r#"{"home":{"zip":"1"}}"#)
+            .is_err(),
+        serde_json::from_str::<compile_test::atlas::Atlas>(
+            r#"{"capital":{"zip":"10001","country":"U"}}"#,
+        )
+        .is_err(),
+    ];
+    assert_eq!(
+        (shipment_json, [true; 3]),
+        (serde_json::to_value(&shipment).unwrap(), refused),
+    );
     let expected: (String, String, Option<String>, serde_json::Value, serde_json::Value) = (
         "Ada".to_string(),
         "A-1".to_string(),
@@ -6902,7 +7135,7 @@ fn main() {
     );
     assert_eq!(expected, actual);
 }
-"#;
+"##;
             (lib_rs.into_bytes(), extra, main_rs)
         }
         #[cfg(feature = "uuid")]
@@ -6939,6 +7172,7 @@ fn main() {
         "types_inferred_without_type" => types_inferred_without_type(default_code_gen),
         "unreferenced_definitions" => unreferenced_definitions(default_code_gen),
         "schemas_below_an_unknown_keyword" => schemas_below_an_unknown_keyword(default_code_gen),
+        "rules_of_drafts_0_to_2" => rules_of_drafts_0_to_2(default_code_gen),
         _ => type_graph_scenario(scenario_name, default_code_gen),
     };
 
@@ -7199,16 +7433,15 @@ fn the_readme_openapi_example_runs_as_written() {
 const DRAFT3_FORMS: &str = r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object",
  "properties":{"a":{"type":"any","required":true},"b":{"type":"string"}},"dependencies":{"a":"b"}}"#;
 
-/// Draft 3's forms read as the draft-4 forms they mean: `required` lifted into the parent's
-/// array, `"any"` dropped, a lone dependency name made an array.
+/// A parsed draft-3 schema is written in draft 3's own forms: `required` as the property's
+/// boolean, `"any"` left out, a lone dependency name as an array.
 #[test]
-fn draft3_forms_parse_as_their_draft4_meaning() {
+fn draft3_forms_are_written_as_draft3_allows() {
     let schema: Schema = Schema::try_from(DRAFT3_FORMS).expect("parse schema");
     let expected: serde_json::Value = serde_json::json!({
         "$schema": "http://json-schema.org/draft-03/schema#",
         "dependencies": {"a": ["b"]},
-        "properties": {"a": {}, "b": {"type": "string"}},
-        "required": ["a"],
+        "properties": {"a": {"required": true}, "b": {"type": "string"}},
         "type": "object",
     });
     let actual: serde_json::Value = serde_json::to_value(&schema).expect("serialize");
@@ -7230,6 +7463,133 @@ fn draft3_forms_validate_by_draft3_rules() {
     .iter()
     .map(|instance| validate(&schema, instance).is_ok())
     .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Codegen in drafts 0 to 2: a field is an `Option` exactly where the validator lets the member be
+/// absent, by its own `optional` or by that of the schema it references or extends.
+#[test]
+fn members_of_drafts_0_to_2_are_options_where_they_are_optional() {
+    let expected: [String; 3] = [0, 1, 2].map(|_| {
+        r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extending: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optional: Option<String>,
+    pub plain: String,
+    pub reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_to_optional: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#
+        .to_string()
+    });
+    let actual: [String; 3] = [(0, '.'), (1, '.'), (2, '/')].map(|(draft, delimiter)| {
+        let document: serde_json::Value = serde_json::json!({
+            "$schema": format!("http://json-schema.org/draft-0{draft}/schema#"),
+            "properties": {
+                "extending": {"extends": {"$ref": format!("#definitions{delimiter}spare")}},
+                "optional": {"type": "string", "optional": true},
+                "plain": {"type": "string"},
+                "reference": {"$ref": format!("#definitions{delimiter}needed"), "optional": true},
+                "reference_to_optional": {"$ref": format!("#definitions{delimiter}spare")}
+            },
+            "definitions": {
+                "needed": {"type": "string"},
+                "spare": {"type": "string", "optional": true}
+            }
+        });
+        let schema: Schema = Schema::try_from(&document).expect("parse schema");
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .build();
+        let output = generate_rust(&[schema], &settings).expect("generate");
+        String::from_utf8(output.per_schema[0].clone()).expect("utf8")
+    });
+    assert_eq!(expected, actual);
+}
+
+/// The type generated for `member`, the one member of an object in `draft`.
+fn member_type_in_draft(draft: u8, member: &serde_json::Value) -> String {
+    let document: serde_json::Value = serde_json::json!({
+        "$schema": format!("http://json-schema.org/draft-0{draft}/schema#"),
+        "properties": {"a": member}
+    });
+    let schema: Schema = Schema::try_from(&document).expect("parse schema");
+    let settings: CodeGenSettings = CodeGenSettings::builder().self_validating(false).build();
+    let output = generate_rust(&[schema], &settings).expect("generate");
+    String::from_utf8(output.per_schema[0].clone()).expect("utf8")
+}
+
+/// Codegen in drafts 0 to 2: a keyword the draft does not define says nothing of the type.
+#[test]
+fn keywords_drafts_0_to_2_lack_do_not_change_the_type() {
+    let later: [serde_json::Value; 18] = [
+        serde_json::json!({"additionalItems": false}),
+        serde_json::json!({"allOf": [{"type": "string"}]}),
+        serde_json::json!({"anyOf": [{"type": "string"}]}),
+        serde_json::json!({"const": "x"}),
+        serde_json::json!({"contains": {"type": "string"}}),
+        serde_json::json!({"dependencies": {"b": "c"}}),
+        serde_json::json!({"exclusiveMaximum": true, "maximum": 3}),
+        serde_json::json!({"exclusiveMinimum": true, "minimum": 1}),
+        serde_json::json!({"if": {}, "then": {"type": "string"}}),
+        serde_json::json!({"maxProperties": 1}),
+        serde_json::json!({"minProperties": 1}),
+        serde_json::json!({"multipleOf": 2}),
+        serde_json::json!({"not": {"type": "string"}}),
+        serde_json::json!({"oneOf": [{"type": "string"}]}),
+        serde_json::json!({"patternProperties": {"^x": {"type": "string"}}}),
+        serde_json::json!({"prefixItems": [{"type": "string"}]}),
+        serde_json::json!({"propertyNames": {"type": "string"}}),
+        serde_json::json!({"required": ["b"]}),
+    ];
+    let first_two: [serde_json::Value; 2] = [
+        serde_json::json!({"divisibleBy": 2}),
+        serde_json::json!({"uniqueItems": true}),
+    ];
+    let lacked: Vec<(u8, &serde_json::Value)> = (0..3)
+        .flat_map(|draft: u8| later.iter().map(move |member| (draft, member)))
+        .chain((0..2).flat_map(|draft: u8| first_two.iter().map(move |member| (draft, member))))
+        .collect();
+    let defined: [&str; 2] = ["maximum", "minimum"];
+    let expected: Vec<(u8, &serde_json::Value, String)> = lacked
+        .iter()
+        .map(|(draft, member)| {
+            let mut without: serde_json::Value = (*member).clone();
+            without
+                .as_object_mut()
+                .expect("an object")
+                .retain(|key, _| defined.contains(&key.as_str()));
+            (*draft, *member, member_type_in_draft(*draft, &without))
+        })
+        .collect();
+    let actual: Vec<(u8, &serde_json::Value, String)> = lacked
+        .iter()
+        .map(|(draft, member)| (*draft, *member, member_type_in_draft(*draft, member)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Codegen: draft 2 is the first with `uniqueItems`, which speaks of arrays.
+#[test]
+fn unique_items_makes_an_array_from_draft_2_on() {
+    let expected: [bool; 3] = [false, false, true];
+    let actual: [bool; 3] = [0, 1, 2].map(|draft: u8| {
+        member_type_in_draft(draft, &serde_json::json!({"uniqueItems": true}))
+            .contains("Vec<serde_json::Value>")
+    });
     assert_eq!(expected, actual);
 }
 

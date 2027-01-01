@@ -72,9 +72,10 @@ use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use super::{escape_pointer_token, same_document_pointer};
 use crate::json_pointer::{
-    decode_token, fragment_to_pointer, pointer_to_fragment, push_fragment_char,
-    push_percent_encoded,
+    decode_token, fragment_to_pointer, pointer_to_fragment, push_delimited_fragment,
 };
+use crate::json_schema::{Dialect, JsonSchemaSettings, SpecVersion, draft3};
+use crate::number;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -170,6 +171,16 @@ pub(super) fn rewrite(
         };
         if let Some(Value::Object(object)) = holder {
             pass.rewrite_ref(object, &site);
+        }
+    }
+    if dialect == TargetDialect::Draft03 {
+        // Its `type` refuses two equal schemas, which `anyOf` may hold.
+        for schema in std::iter::once(body).chain(definitions.values_mut()) {
+            draft3::keep_distinct(
+                schema,
+                Dialect::for_spec_version(SpecVersion::Draft03),
+                &JsonSchemaSettings::default(),
+            );
         }
     }
 }
@@ -460,6 +471,19 @@ impl Pass<'_> {
                 _ => {}
             }
         }
+        if self.dialect == TargetDialect::Draft03 {
+            // Its metaschema refuses an exclusive bound without its bound, which says nothing.
+            for (exclusive, bound) in [
+                ("exclusiveMinimum", "minimum"),
+                ("exclusiveMaximum", "maximum"),
+            ] {
+                if !object.contains_key(bound)
+                    && object.get(exclusive).is_some_and(Value::is_boolean)
+                {
+                    object.remove(exclusive);
+                }
+            }
+        }
         let mut additional_old: &str = "/additionalProperties";
         let mut dependents: HashMap<String, Requires> = HashMap::new();
         let required: HashSet<String> = if before_03 {
@@ -534,7 +558,17 @@ impl Pass<'_> {
         }
         let old: String = format!("{}/additionalItems", item.old);
         let new: String = format!("{}/additionalProperties", item.new);
-        if additional_items.as_ref() == object.get("additionalProperties") {
+        // A `$ref` to the one beside it is what reading a tuple of these drafts gives.
+        let properties: String = format!("{}/additionalProperties", item.old);
+        let refers_to_properties: bool = additional_items
+            .as_ref()
+            .and_then(|items| items.get("$ref")?.as_str()?.strip_prefix('#'))
+            .and_then(fragment_to_pointer)
+            .is_some_and(|pointer| {
+                properties.strip_prefix(self.resources[item.resource].old.as_str())
+                    == Some(&*pointer)
+            });
+        if refers_to_properties || additional_items.as_ref() == object.get("additionalProperties") {
             self.moved.insert(old, new);
             return false;
         }
@@ -997,50 +1031,20 @@ fn moved_to(moved: &HashMap<String, String>, old: &str) -> String {
 /// root is the empty fragment. `None` for a pointer through an empty name, which these
 /// fragments cannot spell.
 fn delimited_fragment(pointer: &str, delimiter: char) -> Option<String> {
+    let names: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|token: &str| decode_token(token).ok().filter(|name| !name.is_empty()))
+        .collect::<Option<Vec<String>>>()?;
     let mut fragment: String = String::with_capacity(pointer.len());
-    for (index, token) in pointer.split('/').skip(1).enumerate() {
-        let name: String = decode_token(token).ok()?;
-        if name.is_empty() {
-            return None;
-        }
-        if index > 0 {
-            fragment.push(delimiter);
-        }
-        for c in name.chars() {
-            if c == delimiter {
-                push_percent_encoded(c, &mut fragment);
-            } else {
-                push_fragment_char(c, &mut fragment);
-            }
-        }
-    }
+    push_delimited_fragment(names.iter().map(String::as_str), delimiter, &mut fragment);
     Some(fragment)
 }
 
-/// The number of decimal places `n` of a `multipleOf` of exactly `10^-n` (`1`, `0.1`, `1e-7`),
-/// which draft-00 and -01 write as `maxDecimal: n`; `None` for any other divisor. Read from the
-/// number's decimal text by value, so `0.1` is one place (not the binary fraction nearest it) and
-/// `10e-1` is `1`.
+/// The `maxDecimal` with which draft-00 and -01 write a `multipleOf` of `divisor`
+/// ([`number::decimal_places`]); `None` for any divisor but 1, 0.1, 0.01 and so on.
 fn decimal_places(divisor: &Value) -> Option<u64> {
-    let Value::Number(number) = divisor else {
-        return None;
-    };
-    let text: String = number.to_string();
-    let (mantissa, exponent): (&str, i64) = match text.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse().ok()?),
-        None => (text.as_str(), 0),
-    };
-    let (whole, fraction): (&str, &str) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    // The value is `digits * 10^scale`; it is `10^-n` when its significant digits are `1`.
-    let digits: String = format!("{whole}{fraction}");
-    let digits: &str = digits.trim_start_matches('0');
-    let significant: &str = digits.trim_end_matches('0');
-    if significant != "1" {
-        return None;
-    }
-    let trailing: i64 = i64::try_from(digits.len() - significant.len()).ok()?;
-    let scale: i64 = exponent - i64::try_from(fraction.len()).ok()? + trailing;
-    u64::try_from(-scale).ok()
+    number::decimal_places(divisor.as_number()?)
 }
 
 /// Whether `schema` (absent, `true` or `{}`) allows every value.
@@ -1314,10 +1318,11 @@ fn same_instance(a: &Value, b: &Value) -> bool {
 #[path = "../../tests/draft_03/mod.rs"]
 mod draft_03_reader;
 
-/// The drafts 00 to 02 reader the tests check each rewritten document with.
+/// The official metaschemas the tests check each rewritten document against.
 #[cfg(test)]
 #[path = "../../tests/draft_00_02/mod.rs"]
-mod draft_00_02_reader;
+#[expect(dead_code, reason = "these tests read only `schema_text`")]
+mod draft_00_02_metaschemas;
 
 #[cfg(test)]
 #[path = "draft_00_02_tests.rs"]
@@ -1382,6 +1387,30 @@ mod tests {
         );
         let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"anyOf": [{"type": "string"}, {"type": "null"}]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn equal_any_of_branches_become_distinct_schemas() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"type": [{"type": "string"}, {"type": "string", "extends": [{}]}]}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
+            rewritten(json!({"anyOf": [{"type": "string"}, {"type": "string"}]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_exclusive_bound_without_its_bound_is_dropped() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"maximum": 3, "exclusiveMaximum": true}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
+            rewritten(json!({"exclusiveMinimum": true, "maximum": 3, "exclusiveMaximum": true}));
         assert_eq!(expected, actual);
     }
 

@@ -26,20 +26,23 @@ use super::type_graph::{
 };
 use super::variant_names::lint_clean_variant_names;
 use crate::error_list::ErrorList;
+use crate::json_schema::registry::EmbeddedIds;
 use crate::json_schema::{
-    IntegerSemantics, JsonSchemaSettings, Registry, Schema, read_unparsed_model,
+    IntegerSemantics, JsonSchemaSettings, Registry, RegistryError, RegistryErrors, Schema,
+    read_unparsed_model,
 };
 use crate::number;
 use crate::sanitizers::{
     RenameRule, enum_variant_name_from_value, is_rust_keyword, sanitize_field_name,
     sanitize_struct_name, to_pascal_case, unique_idents,
 };
-use crate::validator::Mutations;
+use crate::validator::{CompileError, CompiledSchema, Mutations};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::hash::Hash;
 use std::io::Write;
+use std::sync::Arc;
 
 /// Backend that emits Rust structs (serde-compatible).
 #[derive(Debug, Clone, Default)]
@@ -73,12 +76,13 @@ impl CodeGenBackend for RustBackend {
             .map(|(given, read)| read.as_ref().unwrap_or(given))
             .collect();
         let retriever: CachingRetriever<'_> = input.caching_retriever();
+        let embedded_ids: Arc<EmbeddedIds<'_>> = input.embedded_ids(&schemas);
         let registries: Vec<Registry<'_>> = schemas
             .iter()
             .enumerate()
             .map(|(index, schema)| {
                 input
-                    .registry_builder(index, &schemas, &retriever)
+                    .registry_builder(index, &schemas, &embedded_ids, &retriever)
                     .build(*schema)
                     .map_err(|e| CodeGenError::Batch {
                         index,
@@ -86,6 +90,14 @@ impl CodeGenBackend for RustBackend {
                     })
             })
             .collect::<CodeGenResult<Vec<Registry<'_>>>>()?;
+        for (index, registry) in registries.iter().enumerate() {
+            if let Some(errors) = wrong_values_in_definitions(registry) {
+                return Err(CodeGenError::Batch {
+                    index,
+                    source: Box::new(CodeGenError::Registry(errors)),
+                });
+            }
+        }
         // A custom metaschema based on draft 3 is known only to the registry, which then read the
         // root itself.
         let schemas: Vec<&Schema> = registries
@@ -127,6 +139,36 @@ impl CodeGenBackend for RustBackend {
             root_types,
         })
     }
+}
+
+/// The wrong keyword values in the `definitions` entries of `registry`'s root and behind its
+/// `$ref`s: draft 3 does not define `definitions`, so reading the document leaves them unchecked.
+/// `None` when there are none, or when no resource is read in draft 3: the other drafts define
+/// the keywords that hold schemas to refer to.
+fn wrong_values_in_definitions(registry: &Registry<'_>) -> Option<RegistryErrors> {
+    if !registry.holds_draft3() {
+        return None;
+    }
+    // An entry a `$ref` leads to by its own `id` is compiled for each, with the same errors.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let errors: Vec<RegistryError> = CompiledSchema::definition_errors(registry)?
+        .into_iter()
+        .filter_map(|error| match error {
+            CompileError::InvalidKeywordValue {
+                location,
+                keyword,
+                expected,
+            } if seen.insert((location.clone(), keyword.clone())) => {
+                Some(RegistryError::InvalidKeywordValue {
+                    location,
+                    keyword,
+                    expected,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    RegistryErrors::from_vec(errors)
 }
 
 /// The type graph of `schemas` (one registry each) after every pass, the embedded documents of
@@ -4482,7 +4524,7 @@ mod tests {
                     .to_string(),
             ],
             vec![
-                "invalid \"divisibleBy\" value -1 at /extends/0: expected a number strictly greater than 0"
+                "invalid \"divisibleBy\" value -1 at /extends: expected a number strictly greater than 0"
                     .to_string(),
             ],
             Vec::new(),
@@ -4754,6 +4796,301 @@ pub use super::shared::Child;
                 .to_string(),
             ],
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// A document whose `$defs` holds a schema with this id and type.
+    fn holding_id(id: &str, schema_type: &str) -> serde_json::Value {
+        serde_json::json!({"type": "object", "$defs": {
+            "Zip": {"$id": id, "title": "Zip", "type": schema_type}
+        }})
+    }
+
+    #[test]
+    fn cross_document_ref_by_an_id_embedded_in_another_input_is_generated() {
+        let schemas: Vec<Schema> = schemas_of(&[
+            serde_json::json!({
+                "title": "Order",
+                "type": "object",
+                "properties": {"to": {"$ref": "https://example.com/address"}}
+            }),
+            serde_json::json!({
+                "title": "Shapes",
+                "type": "object",
+                "properties": {"home": {"$ref": "#/$defs/Address"}},
+                "$defs": {"Address": {
+                    "$id": "https://example.com/address",
+                    "title": "Address",
+                    "type": "object",
+                    "properties": {"zip": {"type": "string"}}
+                }}
+            }),
+        ]);
+        let input: CodeGenInput<'_> = CodeGenInput::new()
+            .schema_at("file:///s/order.json", &schemas[0])
+            .schema_at("file:///s/shapes.json", &schemas[1]);
+        let actual: (Option<String>, Vec<String>) =
+            buffers(generate_rust(input, &default_settings()).unwrap());
+        let expected: (Option<String>, Vec<String>) = (
+            Some(
+                r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(title = "Address")]
+#[json_schema(id = "https://example.com/address")]
+pub struct Address {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#
+                .to_string(),
+            ),
+            vec![
+                r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+pub use super::shared::Address;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(title = "Order")]
+pub struct Order {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<Address>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#
+                .to_string(),
+                r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+pub use super::shared::Address;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+#[json_schema(title = "Shapes")]
+pub struct Shapes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<Address>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#
+                .to_string(),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Input sets at `https://example.com/s0.json`, `s1.json`, ... that hold equal JSON for `s2.json`
+    /// under two base URIs, with the `$ref`s to it in both orders: a relative `$ref` in it names two
+    /// schemas, an absolute or a local one the same.
+    fn sets_with_two_bases() -> Vec<Vec<serde_json::Value>> {
+        let mut sets: Vec<Vec<serde_json::Value>> = Vec::new();
+        for reference in ["other.json", "https://example.com/s3.json", "#/$defs/s"] {
+            for [first, second] in [["s1.json", "s2.json"], ["s2.json", "s1.json"]] {
+                let body = |id: &str| -> serde_json::Value {
+                    serde_json::json!({
+                        "$id": id,
+                        "type": "object",
+                        "properties": {"x": {"$ref": reference}},
+                        "$defs": {"s": {"type": "string"}}
+                    })
+                };
+                sets.push(vec![
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"$ref": first}, "b": {"$ref": second}}
+                    }),
+                    serde_json::json!({"type": "object", "$defs": {"i": body("s2.json")}}),
+                    body("https://example.com/canon/item"),
+                    serde_json::json!({"$id": "https://example.com/other.json", "type": "string"}),
+                    serde_json::json!({
+                        "$id": "https://example.com/canon/other.json",
+                        "type": "integer"
+                    }),
+                ]);
+            }
+        }
+        sets
+    }
+
+    /// Each input set as codegen reads it and as the validator's registry reads it, with each
+    /// input as the root and the others given: the same documents resolve or give the same errors.
+    #[test]
+    fn codegen_and_the_registry_agree_on_ids_embedded_in_other_inputs() {
+        let zip: &str = "https://example.com/zip";
+        let user: serde_json::Value =
+            serde_json::json!({"type": "object", "properties": {"zip": {"$ref": zip}}});
+        // The inputs are at `s0.json`, `s1.json`, ...
+        let users = |refs: &[&str]| -> serde_json::Value {
+            let properties: serde_json::Map<String, serde_json::Value> = refs
+                .iter()
+                .enumerate()
+                .map(|(index, uri)| (format!("p{index}"), serde_json::json!({"$ref": uri})))
+                .collect();
+            serde_json::json!({"type": "object", "properties": properties})
+        };
+        let with_id = |id: &str, schema_type: &str| -> serde_json::Value {
+            serde_json::json!({"$id": id, "title": "Zip", "type": schema_type})
+        };
+        let canon: &str = "https://example.com/canon/zip";
+        // Embedded in one input and the root `$id` of another, then embedded in one input and the
+        // URI of another, whose `$id` replaces it: each differing and equal, in both orders.
+        let mut sets: Vec<Vec<serde_json::Value>> = Vec::new();
+        for second in ["integer", "string"] {
+            for refs in [["s1.json", zip], [zip, "s1.json"]] {
+                let embedded: serde_json::Value = holding_id(zip, "string");
+                sets.push(vec![users(&refs), embedded, with_id(zip, second)]);
+            }
+        }
+        for second in ["integer", "string"] {
+            for refs in [["s1.json", canon, "s2.json"], ["s2.json", canon, "s1.json"]] {
+                let embedded: serde_json::Value = holding_id("s2.json", "string");
+                sets.push(vec![users(&refs), embedded, with_id(canon, second)]);
+            }
+        }
+        sets.extend(sets_with_two_bases());
+        sets.extend([
+            vec![user.clone(), holding_id(zip, "string")],
+            vec![
+                user.clone(),
+                holding_id(zip, "string"),
+                holding_id(zip, "string"),
+            ],
+            vec![
+                user.clone(),
+                holding_id(zip, "string"),
+                holding_id(zip, "integer"),
+            ],
+            vec![holding_id(zip, "string"), holding_id(zip, "integer")],
+            vec![user.clone(), holding_id("zip", "string")],
+            vec![user, holding_id("https://example.com/other", "string")],
+        ]);
+        let uri_of = |index: usize| -> String { format!("https://example.com/s{index}.json") };
+        let expected: Vec<Result<(), Vec<RegistryError>>> = sets
+            .iter()
+            .map(|set| {
+                let schemas: Vec<Schema> = schemas_of(set);
+                for (root, schema) in schemas.iter().enumerate() {
+                    let mut builder = crate::Registry::builder().base_uri(uri_of(root));
+                    for (other, document) in schemas.iter().enumerate() {
+                        if other != root {
+                            builder = builder.parsed_document(uri_of(other), document);
+                        }
+                    }
+                    builder
+                        .build(schema)
+                        .map_err(crate::RegistryErrors::into_vec)?;
+                }
+                Ok(())
+            })
+            .collect();
+        let actual: Vec<Result<(), Vec<RegistryError>>> = sets
+            .iter()
+            .map(|set| {
+                let schemas: Vec<Schema> = schemas_of(set);
+                let mut input: CodeGenInput<'_> = CodeGenInput::new();
+                for (index, schema) in schemas.iter().enumerate() {
+                    input = input.schema_at(uri_of(index), schema);
+                }
+                match generate_rust(input, &default_settings()) {
+                    Ok(_) => Ok(()),
+                    Err(CodeGenError::Batch { source, .. }) => match *source {
+                        CodeGenError::Registry(errors) => Err(errors.into_vec()),
+                        other => panic!("expected registry errors, got: {other:?}"),
+                    },
+                    Err(other) => panic!("expected registry errors, got: {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            (
+                expected,
+                vec![
+                    false, false, true, true, false, false, true, true, false, false, true, true,
+                    true, true, true, true, false, true, true, false
+                ]
+            ),
+            (
+                actual.clone(),
+                actual.iter().map(Result::is_ok).collect::<Vec<bool>>()
+            )
+        );
+    }
+
+    /// The copies are in two inputs, or in an input and a retrieved document; `r2` needs the id.
+    #[test]
+    fn copies_of_an_id_that_a_retrieved_document_needs_are_compared_in_either_order_of_the_refs() {
+        let zip: &str = "https://example.com/zip";
+        let [r1, r2]: [&str; 2] = ["https://example.com/r1", "https://example.com/r2"];
+        let generated = |others: &[serde_json::Value], first: &serde_json::Value| -> [bool; 2] {
+            [[r1, r2], [r2, r1]].map(|refs| {
+                let mut values: Vec<serde_json::Value> = vec![serde_json::json!({
+                    "type": "object",
+                    "properties": {"a": {"$ref": refs[0]}, "b": {"$ref": refs[1]}}
+                })];
+                values.extend_from_slice(others);
+                let schemas: Vec<Schema> = schemas_of(&values);
+                let retriever: std::collections::HashMap<String, serde_json::Value> =
+                    std::collections::HashMap::from([
+                        (r1.to_string(), first.clone()),
+                        (r2.to_string(), serde_json::json!({"$ref": zip})),
+                    ]);
+                let mut input: CodeGenInput<'_> = CodeGenInput::new().retriever(&retriever);
+                for (index, schema) in schemas.iter().enumerate() {
+                    input = input.schema_at(format!("https://example.com/s{index}.json"), schema);
+                }
+                match generate_rust(input, &default_settings()) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        assert!(error.to_string().contains("not the same"), "{error}");
+                        false
+                    }
+                }
+            })
+        };
+        let expected: [[bool; 2]; 4] = [[false; 2], [false; 2], [true; 2], [true; 2]];
+        let to_input: serde_json::Value =
+            serde_json::json!({"$ref": "https://example.com/s1.json"});
+        let one: serde_json::Value = holding_id(zip, "string");
+        let other: serde_json::Value = holding_id(zip, "integer");
+        let actual: [[bool; 2]; 4] = [
+            generated(&[one.clone(), other.clone()], &to_input),
+            generated(std::slice::from_ref(&one), &other),
+            generated(&[one.clone(), one.clone()], &to_input),
+            generated(std::slice::from_ref(&one), &one),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn cross_document_id_embedded_in_an_input_is_not_retrieved() {
+        let schemas: Vec<Schema> = schemas_of(&[
+            serde_json::json!({"$ref": "https://example.com/zip"}),
+            holding_id("https://example.com/zip", "string"),
+        ]);
+        let retriever: CountingRetriever = CountingRetriever {
+            calls: std::cell::Cell::new(0),
+        };
+        let input: CodeGenInput<'_> = CodeGenInput::from(&schemas).retriever(&retriever);
+        generate_rust(input, &default_settings()).unwrap();
+        let expected: usize = 0;
+        let actual: usize = retriever.calls.get();
         assert_eq!(expected, actual);
     }
 
@@ -15299,6 +15636,30 @@ pub struct Root {{
             .join("\n")
     }
 
+    /// `body` with each `required` array as draft 3 writes it: `true` in the property.
+    fn in_draft3(body: &str) -> String {
+        let mut schema: serde_json::Value =
+            serde_json::from_str(&format!("{{{body}}}")).expect("a schema");
+        let mut stack: Vec<&mut serde_json::Value> = vec![&mut schema];
+        while let Some(value) = stack.pop() {
+            if value["required"].is_array()
+                && let Some(required) = value.as_object_mut().and_then(|map| map.remove("required"))
+            {
+                for name in required.as_array().expect("names") {
+                    value["properties"][name.as_str().expect("a name")]["required"] =
+                        serde_json::Value::Bool(true);
+                }
+            }
+            match value {
+                serde_json::Value::Object(map) => stack.extend(map.values_mut()),
+                serde_json::Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        let text: String = schema.to_string();
+        text[1..text.len() - 1].to_string()
+    }
+
     /// Drafts 4 and earlier have no `const` (it arrived in draft 6), and the validator ignores
     /// it there, so codegen generates exactly the types and validator entries it generates
     /// without the keyword, with self-validation on or off (only the embedded schema text,
@@ -15316,16 +15677,61 @@ pub struct Root {{
             [default_settings(), CodeGenSettings::builder().build()];
         for settings in &settings {
             for uri in uris {
-                for (with, without) in CONST_BODIES {
+                for bodies in CONST_BODIES {
+                    let written = |body: &str| -> String {
+                        if uri.contains("draft-03") {
+                            in_draft3(body)
+                        } else {
+                            body.to_string()
+                        }
+                    };
+                    let (with, without): (String, String) = (written(bodies.0), written(bodies.1));
                     expected.push(without_embedded_documents(&generated_under(
-                        uri, without, settings,
+                        uri, &without, settings,
                     )));
                     actual.push(without_embedded_documents(&generated_under(
-                        uri, with, settings,
+                        uri, &with, settings,
                     )));
                 }
             }
         }
+        assert_eq!(expected, actual);
+    }
+
+    /// What checks nothing of the value leaves a string property a `String`: `optional`, which
+    /// speaks of the object, and a format the draft lists without a grammar.
+    #[test]
+    fn string_property_with_nothing_to_check_in_drafts_0_to_3_is_a_string() {
+        let cases: [(&str, &str); 7] = [
+            ("draft-00", r#""optional":true"#),
+            ("draft-01", r#""optional":true"#),
+            ("draft-02", r#""optional":true"#),
+            ("draft-00", r#""optional":true,"format":"color""#),
+            ("draft-02", r#""optional":true,"format":"image/png""#),
+            ("draft-03", r#""format":"phone""#),
+            ("draft-03", r#""format":"hostname""#),
+        ];
+        let expected: Vec<Vec<&str>> = vec![vec!["    pub nick: Option<String>,"]; cases.len()];
+        let generated: Vec<String> = cases
+            .iter()
+            .map(|(draft, member)| {
+                generated_under(
+                    &format!("http://json-schema.org/{draft}/schema#"),
+                    &format!(
+                        r#""type":"object","properties":{{"nick":{{"type":"string",{member}}}}}"#
+                    ),
+                    &CodeGenSettings::builder().build(),
+                )
+            })
+            .collect();
+        let actual: Vec<Vec<&str>> = generated
+            .iter()
+            .map(|code: &String| {
+                code.lines()
+                    .filter(|line| line.contains("nick:") || line.contains("struct Nick"))
+                    .collect()
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
@@ -15824,6 +16230,39 @@ use std::collections::BTreeMap;
 pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `FormatTypes::FollowDialect` types only the formats the draft checks: draft 3 defines
+    /// `ipv6`, but not `ipv4` (its name there is `ip-address`), which stays a `String`.
+    #[test]
+    fn format_types_follow_dialect_types_only_the_formats_draft_3_checks() {
+        let json: &str = r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object","properties":{"v4":{"type":"string","format":"ipv4"},"v6":{"type":"string","format":"ipv6"}}}"#;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .format_types(FormatTypes::FollowDialect)
+            .build();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::{Deserialize, ToJsonSchema};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v4: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v6: Option<std::net::Ipv6Addr>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }

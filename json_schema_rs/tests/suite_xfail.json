@@ -51,6 +51,32 @@
       ]
     }
   },
+  "draft3": {
+    "optional/bignum.json": {
+      "enum comparison with high precision": [
+        "a slightly larger decimal is invalid",
+        "a slightly smaller decimal is invalid"
+      ],
+      "float comparison with high precision (boolean)": [
+        "below the exclusive maximum is valid"
+      ],
+      "float comparison with high precision on negative numbers (boolean)": [
+        "above the exclusive minimum is valid"
+      ],
+      "integer": [
+        "a bignum is an integer",
+        "a negative bignum is an integer"
+      ],
+      "minimum integer comparison": [
+        "just below the minimum is invalid"
+      ],
+      "uniqueItems comparison with high precision": [
+        "arrays containing distinct decimals are unique",
+        "distinct high-precision decimals are unique",
+        "objects containing distinct decimals are unique"
+      ]
+    }
+  },
   "draft4": {
     "optional/bignum.json": {
       "enum comparison with high precision": [
@@ -66,6 +92,28 @@
       "integer": [
         "a bignum is an integer",
         "a negative bignum is an integer"
+      ],
+      "minimum integer comparison": [
+        "just below the minimum is invalid"
+      ],
+      "uniqueItems comparison with high precision": [
+        "arrays containing distinct decimals are unique",
+        "distinct high-precision decimals are unique",
+        "objects containing distinct decimals are unique"
+      ]
+    }
+  },
+  "draft5": {
+    "optional/bignum.json": {
+      "enum comparison with high precision": [
+        "a slightly larger decimal is invalid",
+        "a slightly smaller decimal is invalid"
+      ],
+      "float comparison with high precision (boolean)": [
+        "below the exclusive maximum is valid"
+      ],
+      "float comparison with high precision on negative numbers (boolean)": [
+        "above the exclusive minimum is valid"
       ],
       "minimum integer comparison": [
         "just below the minimum is invalid"
