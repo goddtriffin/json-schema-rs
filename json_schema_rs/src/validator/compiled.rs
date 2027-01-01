@@ -1195,6 +1195,8 @@ pub struct CompiledSchema {
     /// Whether any node has an `anyOf` / `oneOf`: without one there is no union choice to
     /// record.
     pub(crate) has_unions: bool,
+    /// Whether any `requires` asks a schema.
+    pub(crate) requires_schemas: bool,
     /// Whether any node [`remembers`](Node::remembers) its verdicts.
     pub(crate) remembers: bool,
     /// How deep evaluation may nest (see [`CompiledSchemaBuilder::max_depth`]).
@@ -2873,6 +2875,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             user_formats: self.user_formats.into_boxed_slice(),
             custom_keywords: self.custom_keywords.into_boxed_slice(),
             has_unions: !unions.is_empty(),
+            requires_schemas: false,
             remembers: false,
             max_depth: self.max_depth,
             max_errors: self.max_errors,
@@ -2889,7 +2892,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_array_leaves(nodes);
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
-        recursion::mark_requires_loops(&mut compiled);
+        compiled.requires_schemas = recursion::mark_requires_loops(&mut compiled);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }

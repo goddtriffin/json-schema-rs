@@ -359,6 +359,38 @@ fn members_that_all_require_each_other_are_checked_once_each() {
     assert_eq!(expected, actual);
 }
 
+/// Each way round leads to every nested object again, so what is traced must not grow with the ways.
+#[test]
+fn nested_objects_whose_members_all_require_each_other_are_traced_once_per_schema() {
+    let names: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let asked: Value = json!({"title": "asked", "properties": defined(&names)});
+    let document: Value = json!({
+        "properties": defined(&names),
+        "definitions": names.map(|name: &str| (name.to_string(), json!({
+            "title": name,
+            "type": "object",
+            "optional": true,
+            "properties": defined(&names),
+            "requires": asked,
+        }))).into_iter().collect::<Map<String, Value>>(),
+    });
+    // Each object holds another in its first member, down to `innermost`.
+    let nested = |innermost: Value| -> Value {
+        (0..10).fold(innermost, |inner: Value, _| {
+            let mut object: Value = names
+                .iter()
+                .map(|name: &&str| ((*name).to_string(), json!({})))
+                .collect::<Map<String, Value>>()
+                .into();
+            object["a"] = inner;
+            object
+        })
+    };
+    let expected: Vec<bool> = vec![true, false];
+    let actual: Vec<bool> = accepts(&document, &[nested(json!({})), nested(json!(1))]);
+    assert_eq!(expected, actual);
+}
+
 /// What a long way round costs of the stack is counted, so it ends in the depth error.
 #[test]
 fn a_loop_through_many_members_never_overflows_the_stack() {

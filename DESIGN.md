@@ -644,18 +644,23 @@ counts one more from §5.13 on):
   loops](#recursion-and-in-place-loops)): no member asked for it.
   - The compiler marks the `requires` that lie in such a loop (`recursion::mark_requires_loops`), so the others, and
     schemas without one, pay nothing.
-  - While a `requires` is checked, what is known of the loop's schemas on that object is kept beside it on the stack
-    (`RequiresChecks`), so each is checked once however many ways lead to it. A failure stands, since it was found
-    with everything under way assumed to hold. That one holds may rest on such an assumption, so it is
-    forgotten when a `requires` it was found under fails, and none is kept past the keyword.
+  - Each schema of a `requires` is checked once per object for its verdict, however many ways lead to it
+    (`RequiresChecks`). A failure stands, since it was found with everything under way assumed to hold. That one
+    holds may rest on such an assumption, so it is forgotten when a `requires` it was found under fails.
+  - The errors of a loop, and the trace (`annotations()`, the output formats) of every `requires`, show such a schema
+    in full the first time it is met on an object, and only its verdict from then on, so their size is bounded by the
+    number of schemas times the number of objects. Showing it at every place grows with the number of ways instead:
+    gigabytes for a few members that require each other, nested three deep. The cost: a title or a default in it is
+    listed at one location, not at each.
+    Both look for the verdict first, so nothing is shown that an assumption could still overturn.
   - The reading has an answer only while nothing in the loop fails because something holds. Drafts 0 to 2 have no
     such keyword, but a `$ref` to a later draft may lead through `not`, `if` or `oneOf`. Such a loop
     gives `UndecidableRequires`, which names the member, as the whole result.
   - On the way to what it asks, a `requires` counts a level of the depth guard for each `$ref` and `extends` and two
     for a schema, near what these take of the stack. So a long chain of members that require each other gives the
     depth error and never overflows a 2 MiB thread stack.
-  - Rejected: an error for every such loop, which refuses objects the drafts allow; the remembered verdicts, whose
-    entries outlive the assumption.
+  - Rejected: an error for every such loop, which refuses objects the drafts allow;
+    the [verdicts remembered](#remembered-verdicts) for schemas with unions, whose entries outlive the assumption.
 - **The schema of a `requires` evaluates nothing for `unevaluated*`.** No draft has both keywords, so only a `$ref`
   between drafts mixes them, and no spec says what that means. `requires` is a condition one member puts on its
   object, not a description of the object. So a verdict says all there is to know of it, and can be used again

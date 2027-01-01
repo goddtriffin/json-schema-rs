@@ -541,13 +541,13 @@ pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
 }
 
 /// Marks each `requires` whose schema is in a loop through a `requires` on the same object (see
-/// [`Looping`]).
+/// [`Looping`]) and returns whether any `requires` asks a schema.
 ///
 /// The reading is that a `requires` being checked holds, so what a loop says is the most that is
 /// consistent with itself. That is well defined as long as nothing on the way turns the assumption
 /// round: `not`, the condition of an `if`, and `oneOf`. Only a schema that mixes drafts can have one
 /// of those in such a loop. `unevaluated*` does not: the more holds, the more is evaluated.
-pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) {
+pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) -> bool {
     let asks = |keyword: &Keyword| {
         matches!(keyword, Keyword::Requires(requires)
             if requires.iter().any(|entry| matches!(entry.asks, Asked::Schema { .. })))
@@ -557,7 +557,7 @@ pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) {
         .iter()
         .any(|node: &Node| node.keywords.iter().any(asks))
     {
-        return;
+        return false;
     }
     let component: Vec<usize> = Graph::new(schema).in_place().components();
     let mut loops: Vec<bool> = vec![false; component.len()];
@@ -596,6 +596,7 @@ pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) {
             }
         }
     }
+    true
 }
 
 /// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and returns whether
