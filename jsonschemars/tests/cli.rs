@@ -11786,6 +11786,93 @@ const LINT_FINDINGS: &str = r#"{
   "additionalProperties": false
 }"#;
 
+/// The value of each draft option for drafts 0 to 2, and what a `$ref` puts between the names of
+/// its fragment there.
+const DRAFTS_0_TO_2: [(&str, char); 3] = [("draft-00", '.'), ("draft-01", '.'), ("draft-02", '/')];
+
+/// A document without `$schema`, which means what it says only in drafts 0 to 2: `p` is required,
+/// `q` is not, and a sibling file holds the schema of `p`.
+fn schema_of_drafts_0_to_2(delimiter: char) -> String {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "p": {"$ref": format!("other.json#definitions{delimiter}name")},
+            "q": {"type": "integer", "minimum": 1, "minimumCanEqual": false, "optional": true}
+        }
+    })
+    .to_string()
+}
+
+/// The exit code of `validate` with the draft forced and defaulted, on an instance the schema
+/// accepts and two it refuses.
+#[test]
+fn cli_validate_takes_drafts_0_to_2_in_both_draft_options() {
+    let expected: Vec<(&str, &str, [i32; 3])> = DRAFTS_0_TO_2
+        .iter()
+        .flat_map(|(draft, _): &(&str, char)| {
+            ["--jss-forced-spec-version", "--jss-default-spec-version"]
+                .map(|option: &str| (*draft, option, [0, 1, 1]))
+        })
+        .collect();
+    let actual: Vec<(&str, &str, [i32; 3])> = expected
+        .iter()
+        .map(|(draft, option, _): &(&str, &str, [i32; 3])| {
+            let codes: [i32; 3] = [r#"{"p": 1}"#, r#"{"q": 2}"#, r#"{"p": 1, "q": 1}"#].map(
+                |instance: &str| {
+                    let schema: &str = r#"{"properties":{"p":{},"q":{"minimum":1,"minimumCanEqual":false,"optional":true}}}"#;
+                    run_cli_validate(schema, instance, &[option, draft]).1.0
+                },
+            );
+            (*draft, *option, codes)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// `bundle`, `dereference` and `canonicalize` keep the draft's keywords and its fragments, and
+/// `lint` has nothing to say.
+#[test]
+fn cli_schema_tools_take_drafts_0_to_2() {
+    use serde_json::{Value, json};
+    let q: Value =
+        json!({"type": "integer", "minimum": 1, "minimumCanEqual": false, "optional": true});
+    for (draft, delimiter) in DRAFTS_0_TO_2 {
+        let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+        let other: &str = r#"{"definitions": {"name": {"type": "string"}}}"#;
+        std::fs::write(dir.path().join("other.json"), other).expect("write");
+        std::fs::write(
+            dir.path().join("schema.json"),
+            schema_of_drafts_0_to_2(delimiter),
+        )
+        .expect("write");
+        let args: [&str; 3] = ["--jss-forced-spec-version", draft, "schema.json"];
+        let output = |result: (i32, String, String)| -> (i32, Option<Value>, String) {
+            (result.0, serde_json::from_str(&result.1).ok(), result.2)
+        };
+        let reference: Value = json!({"$ref": format!("other.json#definitions{delimiter}name")});
+        let expected: [(i32, Option<Value>, String); 4] = [
+            json!({
+                "type": "object",
+                "properties": {"p": reference, "q": q},
+                "definitions": {
+                    "other.json": {"id": "other.json", "definitions": {"name": {"type": "string"}}}
+                }
+            }),
+            json!({"type": "object", "properties": {"p": {"type": "string"}, "q": q}}),
+            json!({"type": "object", "properties": {"p": reference, "q": q}}),
+            Value::Null,
+        ]
+        .map(|value: Value| (0, (!value.is_null()).then_some(value), String::new()));
+        let actual: [(i32, Option<Value>, String); 4] = [
+            output(cli_bundle_from(dir.path(), &args)),
+            output(cli_dereference_from(dir.path(), &args)),
+            output(cli_canonicalize_from(dir.path(), &args)),
+            output(cli_lint_from(dir.path(), &args, "")),
+        ];
+        assert_eq!(expected, actual, "{draft}");
+    }
+}
+
 #[test]
 fn cli_lint_prints_each_finding_and_exits_1() {
     let dir = tempfile::tempdir().expect("temp dir");
