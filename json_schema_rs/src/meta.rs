@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Each breaks a rule of one metaschema of its own: `requires` beside a CanEqual modifier, the
+    /// Each breaks a rule of one metaschema of its own: `requires` beside `minimumCanEqual`, the
     /// names `disallow` takes, and the distinct values draft 2 alone asks for. Drafts 0 and 1
     /// have no `uniqueItems`.
     #[test]
