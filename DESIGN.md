@@ -3294,8 +3294,8 @@ A schema is compiled once and validates any number of instances. Usage is in
   of the value had already settled.
 - **For a verdict** (`is_valid`, and the branches of `anyOf`, `not`, `if` and the like) the plan answers alone. A
   keyword without an operation of its own (`contains`, `prefixItems`, the `dependent*` family, `propertyNames`
-  with more than string keywords, the content keywords, custom keywords and formats) runs as the evaluator's code
-  for it.
+  with more than string keywords, the content keywords, custom keywords and formats, the bounds and `maxDecimal` of
+  drafts 0 to 2, a `requires` that names properties) runs as the evaluator's code for it.
 - **For all errors** (`validate`) the evaluator runs, and the plan's table replaces the member keywords
   (`properties`, `patternProperties`, `additionalProperties`) of each object. The one walk decides the members that
   pass and calls the evaluator for each that fails; the errors are then put in the order in which the keywords one
@@ -3327,7 +3327,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   copy of everything.
 - **The evaluator alone decides** where the plan could not give the same answer or error location: a node that
   reaches a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its
-  members and items have plans); a node with more than 1024 pairs of a listed name and a pattern, whose table would take
+  members and items have plans); a node whose members have a `requires` with a schema, or one behind a `$ref` or
+  `extends`, since whether such a check is already being made is part of the answer, and everything that leads to
+  that node; a node with more than 1024 pairs of a listed name and a pattern, whose table would take
   time and memory that grow with their product; a schema with a loop that stays at one value; an instance type without
   `UNIQUE_NAMES`; an instance of a recursive schema that is large or may reach the depth limit, which a look at its
   nesting rules out beforehand, only in the members that can lead to a loop; and the limited and trace modes outside
