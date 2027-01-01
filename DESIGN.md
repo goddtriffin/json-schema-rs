@@ -1002,8 +1002,9 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
   as written.
 - **Forms 2 to 6** are never accepted: each is a valid reference to another place (or an anchor), and
   guessing would resolve some to the wrong schema. When such a `$ref` fails, the error adds "did you mean
-  …?" with the standard spelling. A loaded document is checked, so the hint names a schema that exists there;
-  for one that is not loaded the spelling alone decides. A hint walks the pointer, never the document, since a
+  …?" with the standard spelling. The hint names a schema that exists in the loaded document. A document that
+  is not loaded may be of any draft, and the draft says how a fragment is spelled, so there only form 5 has a
+  hint, with the fragment as written. A hint walks the pointer, never the document, since a
   schema can hold thousands of failing references. It joins at most 32 tokens into one key, which keeps the
   walk linear in the reference's length.
 - Each front end names its own fix in the message: the library's `set JsonSchemaSettings::lenient_refs`

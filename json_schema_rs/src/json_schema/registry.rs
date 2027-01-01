@@ -2715,9 +2715,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// to 2, whose fragments are property names joined by `.` or `/`, it is that spelling of a
     /// fragment written for another draft (`#/definitions/a`).
     ///
-    /// `None` when it is in none of them, or when the document it would name is loaded and has no
-    /// schema there. A document that is not loaded cannot be checked, so there the spelling alone
-    /// decides. The cost is a walk of the pointer, never of the document.
+    /// `None` when it is in none of them, or when the document it would name has no schema there.
+    /// How a fragment is spelled is for the draft of its document to say, so of one that is not
+    /// loaded only a `/` before the `#` is corrected, and the fragment kept as written. The cost
+    /// is a walk of the pointer, never of the document.
     fn standard_spelling(&mut self, scope: Scope, ref_str: &str) -> Option<String> {
         let encoded: Option<String> = encoded_spelling(ref_str);
         let (before, fragment) = encoded.as_deref().unwrap_or(ref_str).split_once('#')?;
@@ -2731,7 +2732,16 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 (None, Some(file)) => (file, loaded(file)),
                 (target, _) => (before, target),
             };
-        let target_dialect: Dialect = self.registry.resources[target.unwrap_or(scope).0].dialect;
+        let Some(target) = target else {
+            return (document != before).then(|| {
+                if fragment.is_empty() {
+                    document.to_string()
+                } else {
+                    format!("{document}#{fragment}")
+                }
+            });
+        };
+        let target_dialect: Dialect = self.registry.resources[target.0].dialect;
         if let Some(delimiter) = target_dialect.fragment_delimiter() {
             let written: char = if fragment.contains('/') { '/' } else { '.' };
             let names: Vec<String> = delimited_segments(fragment.trim_start_matches('/'), written)?
@@ -2744,10 +2754,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     }
                 })
                 .collect::<Option<Vec<String>>>()?;
-            let keys: Vec<String> = match target {
-                Some(target) => self.spelled_keys(target, &names)?,
-                None => names,
-            };
+            let keys: Vec<String> = self.spelled_keys(target, &names)?;
             if keys.iter().any(String::is_empty) {
                 return None;
             }
@@ -2759,11 +2766,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         if !pointer.contains('/') {
             // The whole document or an anchor: only the `/` before the `#` can be wrong.
             let exists: bool = pointer.is_empty()
-                || target.is_none_or(|target| {
-                    self.registry.resources[self.registry.anchor_scope(target).0]
-                        .anchors
-                        .contains_key(pointer.as_ref())
-                });
+                || self.registry.resources[self.registry.anchor_scope(target).0]
+                    .anchors
+                    .contains_key(pointer.as_ref());
             return (exists && document != before).then(|| {
                 if fragment.is_empty() {
                     document.to_string()
@@ -2784,16 +2789,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             .filter(|token| !token.is_empty())
             .cloned()
             .collect();
-        let keys: Vec<String> = match target {
-            // An empty token may be part of a key (`#/paths//pets` for the key `/pets`), so the
-            // pointer is read whole before its empty tokens are dropped.
-            Some(target) => self.spelled_keys(target, &tokens).or_else(|| {
-                (named.len() < tokens.len())
-                    .then(|| self.spelled_keys(target, &named))
-                    .flatten()
-            })?,
-            None => named,
-        };
+        // An empty token may be part of a key (`#/paths//pets` for the key `/pets`), so the
+        // pointer is read whole before its empty tokens are dropped.
+        let keys: Vec<String> = self.spelled_keys(target, &tokens).or_else(|| {
+            (named.len() < tokens.len())
+                .then(|| self.spelled_keys(target, &named))
+                .flatten()
+        })?;
         if document == before && rooted.is_some() && keys == tokens {
             return None;
         }
@@ -12587,7 +12589,7 @@ mod tests {
 
     #[test]
     fn suggested_spelling_is_a_uri_reference_to_a_schema_that_exists() {
-        let cases: [(&str, Option<&str>); 21] = [
+        let cases: [(&str, Option<&str>); 24] = [
             // Encoded as a fragment holds it.
             ("#/$defs/a%20b/c", Some("#/$defs/a%20b~1c")),
             ("#/$defs/a b/c", Some("#/$defs/a%20b~1c")),
@@ -12609,11 +12611,17 @@ mod tests {
             ("root.json/#here", Some("root.json#here")),
             ("root.json/#", Some("root.json")),
             ("root.json/#/", Some("root.json")),
-            // A document that is not loaded cannot be checked.
+            // A document that is not loaded may be of any draft, so its fragment is kept.
             (
                 "other.json/#/definitions/x",
                 Some("other.json#/definitions/x"),
             ),
+            (
+                "other.json/#definitions/x",
+                Some("other.json#definitions/x"),
+            ),
+            ("other.json#definitions/x", None),
+            ("other.json#/definitions//x", None),
             // The document is loaded and has nothing there.
             ("root.json/#/definitions/missing", None),
             ("root.json/#missing", None),

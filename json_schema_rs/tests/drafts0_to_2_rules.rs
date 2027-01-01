@@ -948,6 +948,37 @@ fn a_json_pointer_is_not_a_fragment_of_these_drafts() {
     assert_eq!(expected, actual);
 }
 
+/// The draft of a document that did not load is not known, so nor is the right spelling.
+#[test]
+fn a_ref_to_a_document_that_did_not_load_suggests_no_fragment() {
+    let references: [&str; 4] = [
+        "http://x/y#/definitions/q~1r",
+        "http://x/y#definitions.q",
+        "http://x/y#/definitions/q",
+        "http://x/y#definitions//q",
+    ];
+    let expected: Vec<Vec<bool>> = vec![vec![false; references.len()]; 5];
+    let actual: Vec<Vec<bool>> = [0, 1, 2, 3, 4]
+        .iter()
+        .map(|draft: &u8| {
+            references
+                .iter()
+                .map(|reference: &&str| {
+                    let schema: Schema = parsed(&in_draft(
+                        *draft,
+                        json!({"extends": {"$ref": reference}, "not": {"$ref": reference}}),
+                    ));
+                    Registry::new(&schema)
+                        .expect_err("nothing loads it")
+                        .to_string()
+                        .contains("did you mean")
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 /// An error's absolute location is a JSON Pointer, whatever joins the names of a `$ref`.
 #[test]
 fn the_absolute_location_of_an_error_is_a_json_pointer() {
