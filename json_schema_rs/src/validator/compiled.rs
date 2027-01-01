@@ -3539,7 +3539,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
             let error: CompileError = CompileError::InvalidKeywordValue {
                 location: JsonPointer::from(holder.to_vec()).to_string(),
                 keyword: key.clone(),
-                expected: ValueShape::Schema.expected_in(false),
+                // The keyword itself may take a boolean (`additionalProperties`).
+                expected: "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 3 schema",
             };
             // Several references may name it.
             if !self.errors.contains(&error) {

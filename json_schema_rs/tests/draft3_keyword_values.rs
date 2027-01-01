@@ -1253,23 +1253,26 @@ fn compile_errors(document: &Value) -> Vec<String> {
     )
 }
 
-/// With numeric bounds set, a bound is a limit of its own in draft 3 too, at the root and behind a
-/// `$ref`, also once the schema is written and read again.
+/// With numeric bounds set, a bound is a limit of its own in draft 3 too, at the root, behind a
+/// `$ref` and beside `extends`, also once the schema is written and read again.
 #[test]
 fn the_setting_for_numeric_bounds_applies_in_draft_3() {
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
         .exclusive_bounds(ExclusiveBounds::Numeric)
         .build();
-    let documents: [Value; 3] = [
+    let documents: [Value; 4] = [
         json!({"$schema": DRAFT3, "exclusiveMinimum": 5}),
         json!({"$schema": DRAFT3, "minimum": 1, "exclusiveMinimum": 5}),
         json!({"$schema": DRAFT3, "$ref": "#/definitions/a",
             "definitions": {"a": {"exclusiveMinimum": 5}}}),
+        json!({"$schema": DRAFT3, "exclusiveMinimum": 5, "extends": {"type": "integer"}}),
     ];
-    let expected: Vec<(Value, [bool; 2])> = documents
+    let mut expected: Vec<(Value, [bool; 2])> = documents
         .iter()
         .map(|document| (document.clone(), [false, true]))
         .collect();
+    // The model holds `extends` as a list.
+    expected[3].0["extends"] = json!([{"type": "integer"}]);
     let actual: Vec<(Value, [bool; 2])> = documents
         .iter()
         .map(|document| {
@@ -1336,6 +1339,8 @@ fn codegen_names_a_wrong_value_in_a_definition() {
 /// `$ref` when the reference is followed, by the validator, codegen and dereferencing.
 #[test]
 fn a_boolean_that_stands_for_a_schema_is_refused() {
+    const TARGET: &str =
+        "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 3 schema";
     let forced: JsonSchemaSettings = JsonSchemaSettings::builder()
         .forced_spec_version(SpecVersion::Draft03)
         .build();
@@ -1355,8 +1360,7 @@ fn a_boolean_that_stands_for_a_schema_is_refused() {
         "properties": {"a": {"$ref": "#/definitions/q"}}, "definitions": {"q": true}});
     let schema: Schema = Schema::new_from_serde_value(&reference, &JsonSchemaSettings::default())
         .expect("draft 3 does not read definitions");
-    let target: String =
-        "/definitions: the value of \"q\" must be a schema (an object)".to_string();
+    let target: String = format!("/definitions: the value of \"q\" must be {TARGET}");
     let expected: Vec<Vec<String>> = vec![
         vec![format!("invalid JSON Schema: {is_no_schema}")],
         vec![format!("invalid JSON Schema: {is_no_schema}")],
@@ -1364,9 +1368,16 @@ fn a_boolean_that_stands_for_a_schema_is_refused() {
             "$ref \"http://example.com/other.json\" at /properties/a (\"http://example.com/other.json\") does not resolve: \"http://example.com/other.json\" is not a valid schema: invalid JSON Schema: {is_no_schema}"
         )],
         vec![target.clone()],
-        vec!["the value of \"q\" at /definitions must be a schema (an object)".to_string()],
+        vec![format!(
+            "the value of \"q\" at /definitions must be {TARGET}"
+        )],
         vec![target],
+        vec![format!(
+            "root: the value of \"additionalProperties\" must be {TARGET}"
+        )],
     ];
+    let keyword: Value = json!({"$schema": DRAFT3, "additionalProperties": false,
+        "properties": {"a": {"$ref": "#/additionalProperties"}}});
     let (from_value, from_text): Errors = errors(&json!(false), &forced);
     let actual: Vec<Vec<String>> = vec![
         from_value,
@@ -1377,6 +1388,7 @@ fn a_boolean_that_stands_for_a_schema_is_refused() {
         compile_errors(&reference),
         generated(&schema).expect_err("codegen refuses it"),
         vec![dereferenced(&reference).expect_err("it is not copied")],
+        compile_errors(&keyword),
     ];
     assert_eq!(expected, actual);
 }
