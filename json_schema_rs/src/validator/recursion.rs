@@ -545,9 +545,8 @@ pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
 ///
 /// The reading is that a `requires` being checked holds, so what a loop says is the most that is
 /// consistent with itself. That is well defined as long as nothing on the way turns the assumption
-/// round: `not`, the condition of an `if`, `oneOf`, and `unevaluated*`, which fails for what
-/// another keyword did not evaluate. Only a schema that mixes drafts can have one of those in such
-/// a loop.
+/// round: `not`, the condition of an `if`, and `oneOf`. Only a schema that mixes drafts can have one
+/// of those in such a loop. `unevaluated*` does not: the more holds, the more is evaluated.
 pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) {
     let asks = |keyword: &Keyword| {
         matches!(keyword, Keyword::Requires(requires)
@@ -572,13 +571,12 @@ pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) {
                 matches!(&entry.asks, Asked::Schema { node, .. } if inside(node))
             }))
         });
-        undecided[here] |= node.has_unevaluated
-            || node.keywords.iter().any(|keyword: &Keyword| match keyword {
-                Keyword::Not(target) => inside(target),
-                Keyword::IfThenElse { condition, .. } => inside(condition),
-                Keyword::OneOf(union) => union.nodes.iter().any(inside),
-                _ => false,
-            });
+        undecided[here] |= node.keywords.iter().any(|keyword: &Keyword| match keyword {
+            Keyword::Not(target) => inside(target),
+            Keyword::IfThenElse { condition, .. } => inside(condition),
+            Keyword::OneOf(union) => union.nodes.iter().any(inside),
+            _ => false,
+        });
     }
     for node in &mut schema.nodes {
         for keyword in &mut node.keywords {

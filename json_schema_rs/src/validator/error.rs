@@ -738,9 +738,9 @@ pub enum ValidationErrorKind {
         ref_str: String,
     },
     /// The `requires` (drafts 0 to 2) in the schema of a member led back to itself on the same
-    /// object, through a keyword that fails when something holds: `not`, `if`, `oneOf`,
-    /// `unevaluatedProperties` or `unevaluatedItems`, of a later draft. Neither answer is then
-    /// right, so evaluation ends and this error is its whole result.
+    /// object, through a keyword that fails when something holds: `not`, `if` or
+    /// `oneOf`, of a later draft. Neither answer is then right, so evaluation ends and this error
+    /// is its whole result.
     UndecidableRequires {
         /// The member.
         property: String,

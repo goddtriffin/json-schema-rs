@@ -267,37 +267,72 @@ fn a_loop_through_not_has_no_answer() {
     assert_eq!(expected, actual);
 }
 
-/// `unevaluatedProperties` outside the loop reads which members the loop evaluated, although the
-/// members were all checked before.
-#[test]
-fn a_keyword_outside_a_loop_reads_the_members_it_evaluated() {
-    let document: Value = json!({
+/// `schema` of draft 2, and what the 2019-09 schema that refers to it did not evaluate refused.
+fn closed(mut schema: Value) -> Value {
+    schema["$schema"] = json!(DRAFT2);
+    schema["$id"] = json!("http://example.com/old");
+    schema["id"] = json!("http://example.com/old");
+    json!({
         "$schema": DRAFT2019,
-        "$ref": "http://example.com/pair",
+        "$id": "http://example.com/new",
+        "$ref": "http://example.com/old",
         "unevaluatedProperties": false,
-        "$defs": {"pair": {
-            "$schema": DRAFT2,
-            "$id": "http://example.com/pair",
-            "id": "http://example.com/pair",
-            "properties": defined(&["a"]),
-            "definitions": {"a": number_requiring(&["b"]), "b": number_requiring(&["a", "c"]),
-                "c": number_requiring(&["b"])},
-        }},
-    });
-    let expected: Vec<bool> = vec![true, false, false];
+        "$defs": {"old": schema},
+    })
+}
+
+/// A `requires` is a condition on the object and does not describe it.
+#[test]
+fn unevaluated_properties_counts_nothing_that_a_requires_evaluates() {
+    let looping: Value = closed(json!({
+        "properties": defined(&["a", "b"]),
+        "definitions": {
+            "a": number_requiring(&["b", "c"]),
+            "b": number_requiring(&["a"]),
+            "c": number_requiring(&["b"]),
+        },
+    }));
+    let straight: Value = closed(json!({
+        "properties": {
+            "a": {"optional": true, "requires": {"properties": {"c": {"type": "number"}}}},
+            "b": {"optional": true},
+        },
+    }));
+    let instances: [Value; 3] = [
+        json!({"a": 1, "b": 2}),
+        json!({"b": 2}),
+        json!({"a": 1, "b": 2, "c": 3}),
+    ];
+    let expected: [Vec<bool>; 2] = [vec![true, true, false], vec![false, true, false]];
+    let actual: [Vec<bool>; 2] =
+        [looping, straight].map(|document: Value| accepts(&document, &instances));
+    assert_eq!(expected, actual);
+}
+
+/// The more holds in the loop, the more is evaluated, so the loop has an answer.
+#[test]
+fn a_loop_may_go_through_unevaluated_properties() {
+    let document: Value = closed(json!({
+        "properties": {
+            "a": {"optional": true, "requires": {"$ref": "http://example.com/new"}},
+            "b": {"type": "number", "optional": true},
+        },
+    }));
+    let expected: Vec<bool> = vec![true, false, false, false];
     let actual: Vec<bool> = accepts(
         &document,
         &[
-            json!({"a": 1, "b": 2, "c": 3}),
-            json!({"a": 1, "b": 2, "c": 3, "d": 4}),
-            json!({"a": 1, "b": 2, "c": "x"}),
+            json!({"a": 1, "b": 2}),
+            json!({"a": 1, "b": "x"}),
+            json!({"a": 1, "c": 3}),
+            json!({"c": 3}),
         ],
     );
     assert_eq!(expected, actual);
 }
 
 /// Members that all require each other are checked in time that grows with their number, not with
-/// the ways round.
+/// the ways round, whether or not a keyword asks which members were evaluated.
 #[test]
 fn members_that_all_require_each_other_are_checked_once_each() {
     let names: Vec<String> = (0..24).map(|index: u32| format!("m{index}")).collect();
@@ -317,8 +352,10 @@ fn members_that_all_require_each_other_are_checked_once_each() {
         members.insert("m23".to_string(), last);
         members.into()
     };
-    let expected: Vec<bool> = vec![true, false];
-    let actual: Vec<bool> = accepts(&document, &[holding(json!(1)), holding(json!("x"))]);
+    let instances: [Value; 2] = [holding(json!(1)), holding(json!("x"))];
+    let expected: [Vec<bool>; 2] = [vec![true, false], vec![true, false]];
+    let actual: [Vec<bool>; 2] =
+        [document.clone(), closed(document)].map(|document: Value| accepts(&document, &instances));
     assert_eq!(expected, actual);
 }
 

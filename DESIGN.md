@@ -649,15 +649,17 @@ counts one more from §5.13 on):
     with everything under way assumed to hold. That one holds may rest on such an assumption, so it is
     forgotten when a `requires` it was found under fails, and none is kept past the keyword.
   - The reading has an answer only while nothing in the loop fails because something holds. Drafts 0 to 2 have no
-    such keyword, but a `$ref` to a later draft may lead through `not`, `if`, `oneOf` or `unevaluated*`. Such a loop
+    such keyword, but a `$ref` to a later draft may lead through `not`, `if` or `oneOf`. Such a loop
     gives `UndecidableRequires`, which names the member, as the whole result.
-  - An `unevaluated*` outside the loop reads the members the loop evaluated, so there a schema that holds
-    is evaluated again each time it is met.
   - On the way to what it asks, a `requires` counts a level of the depth guard for each `$ref` and `extends` and two
     for a schema, near what these take of the stack. So a long chain of members that require each other gives the
     depth error and never overflows a 2 MiB thread stack.
   - Rejected: an error for every such loop, which refuses objects the drafts allow; the remembered verdicts, whose
     entries outlive the assumption.
+- **The schema of a `requires` evaluates nothing for `unevaluated*`.** No draft has both keywords, so only a `$ref`
+  between drafts mixes them, and no spec says what that means. `requires` is a condition one member puts on its
+  object, not a description of the object. So a verdict says all there is to know of it, and can be used again
+  wherever the schema is met.
 - **A `$ref` fragment is the draft's own.** The hyper-schema's default is dot-delimited in drafts 0 and 1
   (`#definitions.a`, draft-01 §6.2.1) and slash-delimited in draft 2 (`#definitions/a`, §6.2.2): property
   names from the root, percent-decoded, with `#` for the root. The draft of the document pointed into decides,

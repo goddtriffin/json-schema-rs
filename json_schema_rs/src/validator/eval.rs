@@ -2693,9 +2693,7 @@ impl CompiledSchema {
                 _ => true,
             },
             Keyword::Requires(requires) => match instance.view() {
-                InstanceRef::Object(object) => {
-                    self.requires::<M, _>(requires, object, at, cx, evaluated)
-                }
+                InstanceRef::Object(object) => self.requires::<M, _>(requires, object, at, cx),
                 _ => true,
             },
             Keyword::UnevaluatedProperties(node) => match instance.view() {
@@ -4122,14 +4120,14 @@ impl CompiledSchema {
         )
     }
 
-    /// The `requires` of drafts 0 to 2.
+    /// The `requires` of drafts 0 to 2. It is a condition that a member puts on the object and does
+    /// not describe the object, so `unevaluated*` counts nothing its schema evaluates.
     fn requires<M: Mode, I: Instance>(
         &self,
         requires: &[Requires],
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
-        mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
         let checks: RequiresChecks = RequiresChecks::default();
         each!(M, requires, |entry| {
@@ -4169,7 +4167,6 @@ impl CompiledSchema {
                         ..at
                     },
                     cx,
-                    evaluated.as_deref_mut(),
                 );
                 cx.depth -= levels;
                 valid
@@ -4187,7 +4184,6 @@ impl CompiledSchema {
         object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
-        evaluated: Option<&mut Evaluated>,
     ) -> bool {
         if let Some((step, rest)) = path.split_first() {
             let location: Location<'_> = at.location.in_place(match step {
@@ -4203,7 +4199,6 @@ impl CompiledSchema {
                     ..at
                 },
                 cx,
-                evaluated,
             );
         }
         match asks {
@@ -4226,11 +4221,11 @@ impl CompiledSchema {
                 looping: Looping::No,
             } => {
                 let location: Location<'_> = at.location.in_place(Via::Keyword(Kw::Requires));
-                self.in_place::<M, _>(*node, at.instance, &location, cx, evaluated)
+                self.in_place::<M, _>(*node, at.instance, &location, cx, None)
             }
             Asked::Schema { node, looping } => {
                 let checks: &RequiresChecks = at.location.requires_checks().unwrap_or(checks);
-                self.looping_requires::<M, _>((member, *node, *looping), checks, at, cx, evaluated)
+                self.looping_requires::<M, _>((member, *node, *looping), checks, at, cx)
             }
         }
     }
@@ -4244,7 +4239,6 @@ impl CompiledSchema {
         checks: &RequiresChecks,
         at: At<'_, '_, I>,
         cx: &mut Context,
-        evaluated: Option<&mut Evaluated>,
     ) -> bool {
         if cx.guard.is_some() || M::LIMITED && cx.stopped {
             return false;
@@ -4268,10 +4262,7 @@ impl CompiledSchema {
                 ));
                 return false;
             }
-            // Which members it evaluated was not kept, so that is found again.
-            Some(RequiresCheck::Holds(units))
-                if evaluated.is_none() && (!M::TRACE || cx.trace().keeps_units(units)) =>
-            {
+            Some(RequiresCheck::Holds(units)) if !M::TRACE || cx.trace().keeps_units(units) => {
                 return true;
             }
             Some(RequiresCheck::Fails(errors))
@@ -4296,7 +4287,7 @@ impl CompiledSchema {
             parent: Some(at.location),
             step: Step::Requires(checks),
         };
-        let valid: bool = self.in_place::<M, _>(node, at.instance, &entered, cx, evaluated);
+        let valid: bool = self.in_place::<M, _>(node, at.instance, &entered, cx, None);
         let mut checks = checks.0.borrow_mut();
         if cx.guard.is_some() || M::LIMITED && cx.stopped {
             // Cut short, so nothing is known.
