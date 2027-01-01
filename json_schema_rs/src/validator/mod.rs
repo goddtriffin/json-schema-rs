@@ -66,7 +66,6 @@ pub use instance_text::{
     InstanceParseError, InstanceSettings, InstanceSettingsBuilder, instance_value_from_slice,
     instance_value_from_str,
 };
-#[cfg(feature = "codegen")]
 pub(crate) use member_summary::{MemberSummaries, MemberSummary};
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
 #[cfg(feature = "codegen")]
