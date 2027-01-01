@@ -73,3 +73,28 @@ fn members_of_a_type_may_require_each_other() {
     .map(|instance: Value| requires_loop::schema_0::Root::try_from(instance).is_ok());
     assert_eq!(expected, actual);
 }
+
+mod unique_items {
+    use json_schema_rs_macro::json_schema_to_rust;
+
+    json_schema_to_rust!(
+        r##"{
+  "$schema": "http://json-schema.org/draft-01/schema#",
+  "type": "object",
+  "properties": { "a": { "uniqueItems": true, "divisibleBy": 2 } }
+}"##
+    );
+}
+
+#[test]
+fn a_keyword_draft_1_lacks_says_nothing_of_a_type() {
+    let expected: [bool; 4] = [true; 4];
+    let actual: [bool; 4] = [
+        json!({"a": "s"}),
+        json!({"a": [1, 1]}),
+        json!({"a": 3}),
+        json!({"a": null}),
+    ]
+    .map(|instance: Value| unique_items::schema_0::Root::try_from(instance).is_ok());
+    assert_eq!(expected, actual);
+}

@@ -134,8 +134,11 @@ impl<'r> Keywords<'r> {
         self.assertions.max_items
     }
 
+    /// `uniqueItems`, from draft 2: before, it is an unknown keyword.
     pub(super) fn unique_items(&self) -> Option<bool> {
-        self.assertions.unique_items
+        self.assertions
+            .unique_items
+            .filter(|_| self.defines("uniqueItems"))
     }
 
     pub(super) fn required(&self) -> Option<&'r [String]> {

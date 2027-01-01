@@ -7520,6 +7520,79 @@ pub struct Root {
     assert_eq!(expected, actual);
 }
 
+/// The type generated for `member`, the one member of an object in `draft`.
+fn member_type_in_draft(draft: u8, member: &serde_json::Value) -> String {
+    let document: serde_json::Value = serde_json::json!({
+        "$schema": format!("http://json-schema.org/draft-0{draft}/schema#"),
+        "properties": {"a": member}
+    });
+    let schema: Schema = Schema::try_from(&document).expect("parse schema");
+    let settings: CodeGenSettings = CodeGenSettings::builder().self_validating(false).build();
+    let output = generate_rust(&[schema], &settings).expect("generate");
+    String::from_utf8(output.per_schema[0].clone()).expect("utf8")
+}
+
+/// Codegen in drafts 0 to 2: a keyword the draft does not define says nothing of the type.
+#[test]
+fn keywords_drafts_0_to_2_lack_do_not_change_the_type() {
+    let later: [serde_json::Value; 18] = [
+        serde_json::json!({"additionalItems": false}),
+        serde_json::json!({"allOf": [{"type": "string"}]}),
+        serde_json::json!({"anyOf": [{"type": "string"}]}),
+        serde_json::json!({"const": "x"}),
+        serde_json::json!({"contains": {"type": "string"}}),
+        serde_json::json!({"dependencies": {"b": "c"}}),
+        serde_json::json!({"exclusiveMaximum": true, "maximum": 3}),
+        serde_json::json!({"exclusiveMinimum": true, "minimum": 1}),
+        serde_json::json!({"if": {}, "then": {"type": "string"}}),
+        serde_json::json!({"maxProperties": 1}),
+        serde_json::json!({"minProperties": 1}),
+        serde_json::json!({"multipleOf": 2}),
+        serde_json::json!({"not": {"type": "string"}}),
+        serde_json::json!({"oneOf": [{"type": "string"}]}),
+        serde_json::json!({"patternProperties": {"^x": {"type": "string"}}}),
+        serde_json::json!({"prefixItems": [{"type": "string"}]}),
+        serde_json::json!({"propertyNames": {"type": "string"}}),
+        serde_json::json!({"required": ["b"]}),
+    ];
+    let first_two: [serde_json::Value; 2] = [
+        serde_json::json!({"divisibleBy": 2}),
+        serde_json::json!({"uniqueItems": true}),
+    ];
+    let lacked: Vec<(u8, &serde_json::Value)> = (0..3)
+        .flat_map(|draft: u8| later.iter().map(move |member| (draft, member)))
+        .chain((0..2).flat_map(|draft: u8| first_two.iter().map(move |member| (draft, member))))
+        .collect();
+    let defined: [&str; 2] = ["maximum", "minimum"];
+    let expected: Vec<(u8, &serde_json::Value, String)> = lacked
+        .iter()
+        .map(|(draft, member)| {
+            let mut without: serde_json::Value = (*member).clone();
+            without
+                .as_object_mut()
+                .expect("an object")
+                .retain(|key, _| defined.contains(&key.as_str()));
+            (*draft, *member, member_type_in_draft(*draft, &without))
+        })
+        .collect();
+    let actual: Vec<(u8, &serde_json::Value, String)> = lacked
+        .iter()
+        .map(|(draft, member)| (*draft, *member, member_type_in_draft(*draft, member)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Codegen: draft 2 is the first with `uniqueItems`, which speaks of arrays.
+#[test]
+fn unique_items_makes_an_array_from_draft_2_on() {
+    let expected: [bool; 3] = [false, false, true];
+    let actual: [bool; 3] = [0, 1, 2].map(|draft: u8| {
+        member_type_in_draft(draft, &serde_json::json!({"uniqueItems": true}))
+            .contains("Vec<serde_json::Value>")
+    });
+    assert_eq!(expected, actual);
+}
+
 /// Codegen: `required: true` makes a required field; `type: "any"` makes an any value.
 #[test]
 fn draft3_forms_generate_a_required_any_value_field() {
