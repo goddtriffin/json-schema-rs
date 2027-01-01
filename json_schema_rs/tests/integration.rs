@@ -4996,7 +4996,7 @@ fn main() {
             .collect::<serde_json::Map<String, serde_json::Value>>()
             .into()
     };
-    // Every set of the properties a field's schemas name.
+    // `null`, and every set of the properties a field's schemas name.
     let mut valid: Vec<serde_json::Value> = Vec::new();
     let mut invalid: Vec<serde_json::Value> = Vec::new();
     for field in text["properties"].as_object().unwrap().keys() {
@@ -5007,10 +5007,13 @@ fn main() {
             "own_ids" => &["i1", "i2", "leaf"],
             _ => &["p0", "p1", "p2", "leaf", "ex"],
         };
-        for set in 0..1_usize << names.len() {
+        let sets = (0..1_usize << names.len()).map(|set| {
             let held: Vec<&str> =
                 (0..names.len()).filter(|i| set & (1 << i) != 0).map(|i| names[i]).collect();
-            let instance: serde_json::Value = serde_json::json!({field: object(&held)});
+            object(&held)
+        });
+        for value in sets.chain([serde_json::Value::Null]) {
+            let instance: serde_json::Value = serde_json::json!({field: value});
             if json_schema_rs::validate(&schema, &instance).is_ok() {
                 valid.push(instance);
             } else {
@@ -5035,6 +5038,7 @@ fn main() {
     for field in text["properties"].as_object().unwrap().keys() {
         let sets: &[&[&str]] = match field.as_str() {
             "judged_inside" => &[&["p2", "leaf"]],
+            "validating" | "validating_one" => &[&["leaf"], &["p0", "leaf"]],
             "wrapped" | "nullable" => &[&["leaf"], &["p0", "leaf"], &["p0", "p1", "leaf"]],
             "exits" => &[&["p0", "x01"], &["p0", "p1", "x12"]],
             "base" => &[&["kind", "leaf"], &["kind", "c0", "leaf"]],
@@ -5067,6 +5071,8 @@ fn main() {
 /// - `way_out_*`: three definitions, the second and the third with a branch off the loop, in every
 ///   order of the definitions and of the branches;
 /// - `wrapped`, `nullable`, `exits`, `base`: each reference sits in an `anyOf` with something else;
+/// - `validating`, `validating_one`: each reference sits in a union with `null` that has
+///   validation keywords beside it, the second in a `oneOf` of definitions without a `type`;
 /// - `own_ids`: the definitions are resources of their own.
 #[expect(clippy::too_many_lines)]
 fn union_loop_shapes_schema() -> String {
@@ -5160,6 +5166,19 @@ fn union_loop_shapes_schema() -> String {
             branches("N", &|_| serde_json::json!({"type": "null"}));
         nullable.push(to("Leaf"));
         define(&format!("N{i}"), own(&property, "anyOf", nullable));
+        let validating = |prefix: &str| -> Vec<serde_json::Value> {
+            let mut out: Vec<serde_json::Value> =
+                branches(prefix, &|_| serde_json::json!({"type": "null"}));
+            for wrapper in &mut out {
+                wrapper["required"] = serde_json::json!(["ex"]);
+            }
+            out.push(to("Leaf"));
+            out
+        };
+        define(&format!("V{i}"), own(&property, "anyOf", validating("V")));
+        let mut untyped: serde_json::Value = own(&property, "oneOf", validating("U"));
+        untyped.as_object_mut().expect("object").remove("type");
+        define(&format!("U{i}"), untyped);
         define(
             &format!("X{i}"),
             own(
@@ -5178,6 +5197,8 @@ fn union_loop_shapes_schema() -> String {
     }
     properties.insert("wrapped".to_string(), to("W0"));
     properties.insert("nullable".to_string(), to("N0"));
+    properties.insert("validating".to_string(), to("V0"));
+    properties.insert("validating_one".to_string(), to("U0"));
     properties.insert("exits".to_string(), to("X0"));
 
     define(
@@ -5828,12 +5849,21 @@ fn main() {
             let code_gen: CodeGenSettings = CodeGenSettings::builder().build();
             let main_rs: &str = union_loop_shapes_main!(
                 r#"fn read(json: serde_json::Value) -> Option<serde_json::Value> {
-    let root: compile_test::Root = compile_test::Root::try_from(json).ok()?;
+    // Read as text, these values get the same verdict.
+    let text: String = json.to_string();
+    let same: bool = json.get("validating").is_some_and(serde_json::Value::is_object)
+        || json.get("validating_one").is_some_and(serde_json::Value::is_null);
+    let root: Option<compile_test::Root> = compile_test::Root::try_from(json).ok();
+    if same {
+        let from_text: bool = serde_json::from_str::<compile_test::Root>(&text).is_ok();
+        assert_eq!((&text, root.is_some()), (&text, from_text));
+    }
+    let root: compile_test::Root = root?;
     Some(serde_json::to_value(&root).unwrap())
 }
 const VALIDATES: bool = true;
 const DROPS: bool = false;
-const VALID: usize = 392;
+const VALID: usize = 424;
 "#
             );
             (
@@ -5854,7 +5884,7 @@ const VALID: usize = 392;
 }
 const VALIDATES: bool = true;
 const DROPS: bool = false;
-const VALID: usize = 392;
+const VALID: usize = 424;
 "#
             );
             (
@@ -5875,7 +5905,7 @@ const VALID: usize = 392;
 }
 const VALIDATES: bool = true;
 const DROPS: bool = true;
-const VALID: usize = 392;
+const VALID: usize = 424;
 "#
             );
             (
@@ -5895,7 +5925,7 @@ const VALID: usize = 392;
 }
 const VALIDATES: bool = false;
 const DROPS: bool = false;
-const VALID: usize = 392;
+const VALID: usize = 424;
 "#
             );
             (
@@ -5917,7 +5947,7 @@ const VALID: usize = 392;
 }
 const VALIDATES: bool = false;
 const DROPS: bool = false;
-const VALID: usize = 392;
+const VALID: usize = 424;
 "#
             );
             (
@@ -5939,7 +5969,7 @@ const VALID: usize = 392;
 }
 const VALIDATES: bool = false;
 const DROPS: bool = true;
-const VALID: usize = 392;
+const VALID: usize = 424;
 "#
             );
             (

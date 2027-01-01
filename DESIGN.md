@@ -4037,10 +4037,16 @@ of them. The builder finds the loops as the strongly connected components of the
 is not a step, since a union there shapes another type or none).
 
 **Rule.** The branches of a union with a branch that leads back to its owner are first read through the unions
-inside them: a branch on the loop that is only a union (besides a `type` and annotations), written in place or
-named by a `$ref`, stands for its own branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as
-`{"$ref": X}` is; left whole, the wrapper is a schema of its own that no conjunction holds, and every set of
-wrappers gets a type.
+inside them: a branch on the loop that is only a union (besides a `type`, annotations and keywords that only
+validate, such as `required`, `enum` or `minLength`), written in place or named by a `$ref`, stands for its own
+branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as `{"$ref": X}` is; left whole, the wrapper
+is a schema of its own that no conjunction holds, and every set of wrappers gets a type.
+
+A wrapper's validation keywords go with each of its branches: a variant's conjunction holds the wrapper too, its
+union consumed, so the variant validates at the whole wrapper and a property the wrapper requires is a required
+field. They have no say in whether a union is answered, which the branches alone decide. With
+self-validating types, a `null` branch with such keywords around it stays a variant, since an `Option` would read
+`null` without checking them.
 
 The union is *answered* when one of these branches is in the conjunction, or the same union was distributed into it
 before. An answered union adds only the branches that add something to the type:
@@ -4060,7 +4066,8 @@ variants are those branches, then the conjunction without the union, which reads
 | a base and n children that name it | n + 1, and one per child definition when self-validating |
 | n definitions that each name all the others | one struct per pair, one union per definition |
 | the same, each reference inside a union with `null` | the same |
-| the same, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
+| the same, with validation keywords beside each of those unions | the same |
+| n definitions that each name all the others, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
 
 - **Sound for `anyOf` and `oneOf` alike.** A type may read more than its schema accepts, never less, and the verdict
   is the validator's, which still applies the whole keyword (`oneOf`'s exactly one included). Leaving out a branch
@@ -4072,11 +4079,13 @@ variants are those branches, then the conjunction without the union, which reads
   decided at once, round by round. The branches kept stay in schema order, those of other schemas after them, then
   what adds nothing: the conjunction without the union, or a branch that is the union's owner again.
 - **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown,
-  and a value that holds through several branches keeps the properties of the first variant that takes it, as in any
-  `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like any
-  other of the loop. The number of types stays exponential where the combinations are real: a loop with
-  exponentially many paths on which no schema names an earlier one, and definitions that name only later ones (no
-  loop). Every combination is then a set of typed properties that a value can have.
+  and a value that holds through several branches keeps the properties of the first variant that takes it, as in
+  any `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like
+  any other of the loop, and so is a union reached a second time with other validation keywords around it: opened
+  once per path, a chain of n unions that each name the next under two sets of `required` would have 2^n branches.
+  The number of types stays exponential where the combinations are real: a loop with exponentially many paths on
+  which no schema names an earlier one, and definitions that name only later ones (no loop). Every combination is
+  then a set of typed properties that a value can have.
 - Rejected: `serde_json::Value` for a branch that leads back (small loops lose their typed variants); a limit on
   the number of types; answering a union by any branch in the conjunction without a loop, which changes types that
   are small and exact.
