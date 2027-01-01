@@ -184,7 +184,7 @@ impl Dialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Formats {
-    /// What the draft says: asserted in drafts 4 to 7, an annotation in 2019-09 and 2020-12.
+    /// What the draft says: asserted in drafts 0 to 7, an annotation in 2019-09 and 2020-12.
     #[default]
     Draft,
     Assert,

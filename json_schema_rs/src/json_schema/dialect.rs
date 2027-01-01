@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 /// How `$ref` treats the other keywords in the same schema object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefSiblings {
-    /// Keywords next to `$ref` are ignored (drafts 4, 6 and 7).
+    /// Keywords next to `$ref` are ignored (drafts 0 to 7).
     Ignored,
     /// Keywords next to `$ref` are evaluated alongside it (2019-09 and 2020-12).
     Evaluated,
@@ -35,7 +35,7 @@ pub enum IntegerSemantics {
 pub enum FormatMode {
     /// `format` is an annotation and never fails validation (2019-09 and 2020-12 default).
     Annotation,
-    /// Every format this library implements is checked (drafts 4, 6 and 7 default).
+    /// Every format this library implements is checked (drafts 0 to 7 default).
     Assertion,
 }
 

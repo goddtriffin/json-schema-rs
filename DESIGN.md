@@ -163,9 +163,10 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   costs a large share of parse, registry and compile time on every load, and most schemas come from their
   author's own repository, already checked. Competitors differ (ajv checks by default; jsonschema, boon and
   python-jsonschema's `validate()` check, their lower-level entry points do not), so it is a setting.
-- **Not checked:** a custom metaschema (known only once the registry loads it), and drafts 0 to 3, whose
-  metaschemas are not embedded (such a document gets its keyword values checked by shape, as in every
-  draft). The embedded standard metaschemas are trusted and never checked.
+- **Not checked:** a custom metaschema (known only once the registry loads it), and draft 3, whose
+  metaschema is not embedded (such a document gets its keyword values checked by shape, as in every
+  draft). Drafts 0 to 2 are checked against `schema`, not `hyper-schema`, which adds only keywords that are not
+  for validation. The embedded standard metaschemas are trusted and never checked.
 - Documents the registry loads are checked with the builder's settings, so a `$ref` to a nonconforming
   document is unresolvable.
 - **Each resource by its own draft.** An embedded resource of another draft (see *Embedded resources of
@@ -173,7 +174,8 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   `{}` in its place, so each keyword is judged once, by the draft that reads it. Failures point into the whole
   document. A metaschema's recursion into subschemas (`$ref: "#"`, `$recursiveRef`, `$dynamicRef: "#meta"`)
   ignores an embedded `$schema` and carries the enclosing draft into the resource, which is why the check
-  splits the document rather than validating it in one pass. An embedded resource of drafts 0 to 3 is left unchecked, as such a root is.
+  splits the document rather than validating it in one pass. An embedded resource of draft 3 is left unchecked,
+  as such a root is.
 
 #### Strict parsing
 
@@ -259,11 +261,15 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   of the schema has no effect. The CLI exits 1 on either, so lint fails a CI step by default.
 - **Draft** follows [Choosing the draft](#choosing-the-draft) and switches at an embedded resource
   with its own `$schema`, as parsing does. Where the draft is not known (an unrecognised `$schema`, a
-  custom metaschema's own keywords, drafts 0 to 2, and draft 3 under `lenient_draft3_keywords`), the keyword rules (`unknown-keyword`,
+  custom metaschema's own keywords, and draft 3 under `lenient_draft3_keywords`), the keyword rules (`unknown-keyword`,
   `other-draft-keyword`, `items-array`), `ignored-ref-sibling`, `required-unevaluated` and
   `unreachable-definition` do not run, so a custom vocabulary never reads as typos. Drafts 0 to 3
   have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
   either.
+- **Keywords of drafts 0 to 3 only** (`extends`, `optional`, ...) are another draft's keywords in drafts 0 to 2,
+  whose authors mix up those drafts, and extensions from draft 3 on, where `optional` or `requires` is more
+  likely a key of someone's own. Advice names what the draft at hand has: `extends` for `allOf`,
+  `"optional": true` for `required`.
 - **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as
   parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry and each inline
   schema under `paths` and `webhooks`, at its location in the document, in the draft of its `OpenAPI`
@@ -615,10 +621,15 @@ counts one more from §5.13 on):
   relation `full`, where the target replaces the schema (§6.1). The target's own `optional` counts.
 - **Why not one rewriting for both.** A `required` array has to name the property at load, and a `$ref` may
   lead to a document that is not loaded yet. The compiler has every target, so it follows them there
-  (`Compiler::member_forms`, explicit stack, a circle ends) and the compiled schema pays nothing at
+  (explicit stack, a circle ends) and the compiled schema pays nothing at
   validation. `required` in the model therefore lists the properties known to be required. Rejected:
   draft 4's `dependencies` for `requires`, which would move it from the property to the parent and lose the
   place errors name, and cannot carry one that is behind a `$ref`.
+- **Validator and generator read members with the same code** (`validator/member_summary.rs`): what a schema
+  says of the member it describes, whether `optional` and whether a `requires` is on the way. So a generated
+  field is an `Option` exactly where the validator lets the property be absent. The answer is kept per schema:
+  members that share a long chain would otherwise cost members times its length. Codegen checks every root
+  `definitions` entry, as it writes a type for each, and the validator only those a `$ref` reaches, as in draft 3.
 - **`requires` speaks of the object that holds the member,** whichever keyword gives the member its schema:
   `properties`, or `additionalProperties` for a member the object has. Items are no members. It is compiled
   once per schema, and where nothing asks it too, so a wrong value in it is refused before an output writes
@@ -628,12 +639,15 @@ counts one more from §5.13 on):
   names from the root, percent-decoded, with `#` for the root. The draft of the document pointed into decides,
   since the fragment is its media type's. A JSON Pointer (`#/definitions/a`) reads as an empty first name, so it does
   not resolve, and the error gives the right spelling. `fragmentResolution` is ignored: it is about instances
-  (§6.2). `id` names a document, never a fragment.
+  (§6.2). `id` names a document, never a fragment. Lint reads fragments by the same
+  rule (`Dialect::fragment_pointer`); schema generation sees JSON Pointers only, as it rewrites these drafts first
+  ([Writing drafts 0 to 2](#writing-drafts-0-to-2)).
 - **Formats.** `ip-address` is `ipv4`. `time` (`hh:mm:ss`, no offset) is not checked. `contentEncoding` is an
   annotation: §5.20 names no encoding a validator must know.
 - **Errors** name `optional`'s failure as `required`, at the object's schema, since the keyword that fails is
   the one that is not there. `requires`, `minimumCanEqual`, `maximumCanEqual` and `maxDecimal` keep their names
-  in locations; the rest follow [Draft 3](#draft-3).
+  in locations; the rest follow [Draft 3](#draft-3). An absolute location has a JSON Pointer for its fragment in
+  these drafts too: it goes on below the `$ref`'s target, to keywords, and the output formats define it so.
 - **Settings.** `lenient_draft3_keywords` does nothing in these drafts, and neither does `exclusive_bounds`.
 
 ### OpenAPI input
@@ -5498,6 +5512,11 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 
 #### Writing drafts 0 to 2
 
+- **A schema of drafts 0 to 2 given to the generator** is first read as draft 3 (`before_draft3.rs`), then goes
+  the way of a draft-3 one ([above](#draft-5-and-draft-3)). `optional`, its own or inherited, becomes the
+  parent's `required`, a member's `requires` the object's `dependencies`, and a delimited fragment a JSON
+  Pointer. What draft 3 cannot hold is an error, except `contentEncoding`, an annotation, which is left
+  out. Rejected: reading it straight into draft 4, which needs every one of draft 3's rewrites a second time.
 - **Drafts 0 to 2 are the draft-3 pass with a different spelling.** The same pass (`draft_03.rs`) takes
   the draft as a parameter. Draft 0 and draft 1 differ only in wording; draft 2 adds `divisibleBy` and
   `uniqueItems` and drops `maxDecimal`. Their tests read each document back with the loader
@@ -5628,7 +5647,7 @@ schemars' `Transform`, for output tools need in a shape the spec does not requir
   `FnMut(&mut Value)` is one). The output in a target dialect is JSON, not the model, so a transform must see
   JSON to see what is written. `transform_subschemas` reaches the direct subschemas by keyword name across
   every dialect, the names read from the dialects' keyword tables (draft 3's `disallow` and schemas in
-  `type` included) so the list cannot drift from them; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
+  `type`, and drafts 0 to 2's `requires` included) so the list cannot drift from them; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
   what the transform just wrote).
 - **`ReverseCodeGenSettings::transforms` run after the target-dialect conversion**, in order, each once on
   the root (its definitions taken out) and once on each definition, whatever the definitions path
@@ -7056,6 +7075,9 @@ cross-implementation view. Both run the same pinned suite commit.
   schema's own `$schema` still wins). The matching follows the suite's own algorithm, in one module
   shared by every reader of the suite, so the gate and the annotation-suite gate cannot disagree on
   which cases apply.
+- **The suite starts at draft 3.** For drafts 0 to 2 our own tests (`json_schema_rs/tests/drafts0_to_2_*.rs`) go through their
+  texts rule by rule instead, and the official metaschemas decide what loads
+  ([Drafts 0 to 2](#drafts-0-to-2)).
 - **Tags are handled deliberately.** `format-assertion` and `format-annotation` select the
   [`format`](#format) mode the suite asks for; an unknown tag fails the run, so a new tag is never
   silently ignored.

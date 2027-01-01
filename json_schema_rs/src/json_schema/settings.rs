@@ -116,13 +116,13 @@ pub struct JsonSchemaSettings {
     /// the specification requires.
     pub default_spec_version: Option<SpecVersion>,
 
-    /// Whether `format` is checked. `None` follows the draft: drafts 4, 6 and 7 check it,
+    /// Whether `format` is checked. `None` follows the draft: drafts 0 to 7 check it,
     /// 2019-09 and 2020-12 treat it as an annotation.
     pub format_mode: Option<FormatMode>,
 
     /// Whether `contentEncoding` and `contentMediaType` are checked. `None` follows the draft:
-    /// draft 7 checks them, 2019-09 and 2020-12 treat them as annotations (drafts 4 and 6 have
-    /// no content keywords). Asserting them under 2019-09 or 2020-12 goes beyond those drafts'
+    /// draft 7 checks them, 2019-09 and 2020-12 treat them as annotations (drafts 3 to 6 have
+    /// no content keywords, and drafts 0 to 2 a `contentEncoding` that is never checked). Asserting them under 2019-09 or 2020-12 goes beyond those drafts'
     /// default, which must not decode content; their failures are then ordinary validation
     /// errors.
     pub content_mode: Option<ContentMode>,
@@ -133,16 +133,17 @@ pub struct JsonSchemaSettings {
     /// schema fail to compile wherever such a format would be asserted.
     pub unknown_formats: Option<UnknownFormats>,
 
-    /// Which numbers `"type": "integer"` accepts. `None` follows the draft: draft 4 is lexical
+    /// Which numbers `"type": "integer"` accepts. `None` follows the draft: drafts 0 to 4 are lexical
     /// (`1.0` is not an integer), draft 6 and later numeric (`1.0` is an integer).
     pub integer_semantics: Option<IntegerSemantics>,
 
-    /// How `exclusiveMinimum` / `exclusiveMaximum` are read. `None` follows the draft: draft 4's
-    /// boolean modifier of `minimum` / `maximum`, or draft 6+'s numeric bound.
+    /// How `exclusiveMinimum` / `exclusiveMaximum` are read. `None` follows the draft: draft 3
+    /// and 4's boolean modifier of `minimum` / `maximum`, or draft 6+'s numeric bound. Drafts 0 to 2
+    /// have neither keyword, so there it does nothing.
     pub exclusive_bounds: Option<ExclusiveBounds>,
 
     /// How `$ref` treats the other keywords in its schema object. `None` follows the draft:
-    /// drafts 4, 6 and 7 ignore them, 2019-09 and 2020-12 evaluate them alongside `$ref`.
+    /// drafts 0 to 7 ignore them, 2019-09 and 2020-12 evaluate them alongside `$ref`.
     pub ref_siblings: Option<RefSiblings>,
 
     /// What to do when `$schema` is not a recognised metaschema URI.
