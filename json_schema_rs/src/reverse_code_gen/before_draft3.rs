@@ -195,6 +195,9 @@ struct Translation<'v> {
     references: BTreeMap<String, Reference>,
     edits: BTreeMap<String, Vec<Edit>>,
     moves: BTreeMap<String, Place>,
+    /// By the resource that holds them, the names of the definitions that `moves` adds, each with
+    /// the last number tried after it.
+    named: HashMap<String, HashMap<String, usize>>,
     lost: BTreeSet<Lost>,
 }
 
@@ -246,6 +249,7 @@ fn translate(
         references: BTreeMap::new(),
         edits: BTreeMap::new(),
         moves: BTreeMap::new(),
+        named: HashMap::new(),
         lost: BTreeSet::new(),
     };
     translation.find_nodes();
@@ -437,9 +441,10 @@ impl Translation<'_> {
     }
 
     /// What the member schema at `member` asks of its object: its `requires` and those of the
-    /// schemas it stands for.
+    /// schemas it stands for, each name once.
     fn asked(&self, member: String) -> Vec<Asked> {
         let mut asked: Vec<Asked> = Vec::new();
+        let mut names: HashSet<&str> = HashSet::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut stack: Vec<String> = vec![member];
         while let Some(at) = stack.pop() {
@@ -463,7 +468,9 @@ impl Translation<'_> {
                 );
             }
             match map.get("requires") {
-                Some(Value::String(name)) => asked.push(Asked::Name(name.clone())),
+                Some(Value::String(name)) if names.insert(name) => {
+                    asked.push(Asked::Name(name.clone()));
+                }
                 Some(Value::Object(_)) => asked.push(Asked::Schema(format!("{at}/requires"))),
                 _ => {}
             }
@@ -531,32 +538,28 @@ impl Translation<'_> {
         let Some(inside) = self.resource_around(at).filter(|_| self.standalone) else {
             return false;
         };
-        let root: &Value = self.document.pointer(&inside).unwrap_or(&Value::Null);
+        let document: &Value = self.document;
+        let root: &Value = document.pointer(&inside).unwrap_or(&Value::Null);
         let Some(container) = ["definitions", "$defs"]
             .into_iter()
             .find(|container| root.get(container).is_none_or(Value::is_object))
         else {
             return false;
         };
-        let taken: HashSet<&str> = self
-            .moves
-            .values()
-            .filter(|place| place.inside == inside)
-            .map(|place| place.below.as_str())
-            .collect();
+        let is_free = |key: &str| -> bool {
+            root.get(container)
+                .is_none_or(|entries| entries.get(key).is_none())
+        };
+        let named: &mut HashMap<String, usize> = self.named.entry(inside.clone()).or_default();
+        let mut number: usize = named.get(name).copied().unwrap_or(1);
         let mut key: String = name.to_string();
-        let mut number: usize = 1;
-        let below: String = loop {
-            let below: String = format!("/{container}/{}", escape_pointer_token(&key));
-            let is_free: bool = root
-                .get(container)
-                .is_none_or(|entries| entries.get(&key).is_none());
-            if is_free && !taken.contains(below.as_str()) {
-                break below;
-            }
+        while named.contains_key(&key) || !is_free(&key) {
             number += 1;
             key = format!("{name}{number}");
-        };
+        }
+        named.insert(name.to_string(), number);
+        let below: String = format!("/{container}/{}", escape_pointer_token(&key));
+        named.entry(key).or_insert(1);
         self.moves.insert(at.to_string(), Place { inside, below });
         true
     }
@@ -1136,6 +1139,61 @@ mod tests {
             }),
             &json!([[{}, true], [{"a": 1}, false], [{"b": 1}, false], [{"a": 1, "b": 1, "c": 1}, true]]),
         );
+    }
+
+    #[test]
+    fn a_name_required_twice_is_written_once() {
+        let document = |base: &Value| -> Value {
+            let member = json!({"extends": base, "optional": true, "requires": "b"});
+            let document: Value = in_draft(2, &json!({"properties": {"a": member}}));
+            generated(TargetDialect::Draft04, &document)
+                .expect("written")
+                .to_value()["dependencies"]
+                .clone()
+        };
+        let expected: Value = document(&json!({}));
+        let actual: Value = document(&json!({"optional": true, "requires": "b"}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn requires_get_definitions_with_names_that_are_free() {
+        let asking = json!({"optional": true, "requires": {"properties": {"z": {}}}});
+        let document: Value = in_draft(
+            2,
+            &json!({
+                "properties": {
+                    "a": {"$ref": "#definitions~a"},
+                    "b": {"$ref": "#definitions~b"},
+                    "c": {"$ref": "#definitions~c"},
+                },
+                "definitions": {
+                    "a": asking, "b": asking, "c": asking,
+                    "requires": {}, "requires3": {},
+                },
+            }),
+        );
+        let expected: BTreeSet<&str> = [
+            "a",
+            "b",
+            "c",
+            "requires",
+            "requires2",
+            "requires3",
+            "requires4",
+            "requires5",
+        ]
+        .into();
+        let written: Value = generated(TargetDialect::Draft04, &document)
+            .expect("written")
+            .to_value();
+        let actual: BTreeSet<&str> = written["definitions"]
+            .as_object()
+            .expect("definitions")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(expected, actual);
     }
 
     #[test]

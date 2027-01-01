@@ -1,12 +1,16 @@
 //! Generating Rust takes time close to linear in the size of a schema whose one keyword lists
 //! many values or subschemas (`enum`, `oneOf`, `allOf`), whose many types all want one name, or
 //! whose definitions form a long `$ref` chain, which in drafts 0 to 2 decides of each member
-//! whether the object must have it.
+//! whether the object must have it. So does writing a schema of drafts 0 to 2, whose `requires`
+//! each get a definition, for a later draft.
 //!
 //! These tests time themselves, so they are ignored by default: in a debug build, or next to other
 //! tests, noise decides the ratio. `make test_codegen_linear` runs them in release, one at a time.
 
-use json_schema_rs::{CodeGenSettings, CompiledSchema, Registry, Schema, generate_rust};
+use json_schema_rs::reverse_code_gen::{ReverseCodeGenSettings, SchemaGenerator};
+use json_schema_rs::{
+    CodeGenSettings, CompiledSchema, JsonSchema, Registry, Schema, generate_rust,
+};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
@@ -25,6 +29,7 @@ const ALL_OF_N: usize = 8_000;
 const SAME_N: usize = 4_000;
 const REF_CHAIN_N: usize = 500;
 const MEMBERS_N: usize = 250;
+const REQUIRES_N: usize = 250;
 
 /// Generates Rust from `schema`.
 fn generation(schema: &Schema) {
@@ -35,6 +40,14 @@ fn generation(schema: &Schema) {
 fn compilation(schema: &Schema) {
     let registry: Registry<'_> = Registry::new(schema).expect("registry");
     CompiledSchema::new(&registry).expect("compile");
+}
+
+/// Writes `schema`, as the schema of a type, in the default draft.
+fn reverse_generation(schema: &Schema) {
+    let schema: &JsonSchema = schema.as_object().expect("a schema object");
+    SchemaGenerator::new(ReverseCodeGenSettings::default())
+        .into_root_schema(schema.clone())
+        .expect("write");
 }
 
 /// The fastest of three runs of `work` on `document`.
@@ -220,6 +233,40 @@ fn compile_time_grows_linearly_with_members_of_one_ref_chain() {
 #[ignore = "timing"]
 fn generation_time_grows_linearly_with_members_of_one_ref_chain() {
     let ratio: f64 = growth(MEMBERS_N, members_of_one_chain);
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(expected, actual, "{ratio:.1}x");
+}
+
+/// A draft-2 object of `n` members, each a `$ref` to a definition with a `requires` of its own.
+fn members_that_require_schemas(n: usize) -> Value {
+    let members: Map<String, Value> = (0..n)
+        .map(|i| {
+            let definition: Value = json!({"$ref": format!("#definitions/D{i}")});
+            (format!("m{i}"), definition)
+        })
+        .collect();
+    let definitions: Map<String, Value> = (0..n)
+        .map(|i| {
+            let required: Value = json!({"properties": {(format!("r{i}")): {"type": "string"}}});
+            (
+                format!("D{i}"),
+                json!({"optional": true, "requires": required}),
+            )
+        })
+        .collect();
+    json!({
+        "$schema": "http://json-schema.org/draft-02/schema#",
+        "type": "object",
+        "properties": members,
+        "definitions": definitions
+    })
+}
+
+#[test]
+#[ignore = "timing"]
+fn reverse_generation_time_grows_linearly_with_requires_that_are_schemas() {
+    let ratio: f64 = growth_of(reverse_generation, REQUIRES_N, members_that_require_schemas);
     let expected: bool = true;
     let actual: bool = ratio < MAX_RATIO;
     assert_eq!(expected, actual, "{ratio:.1}x");
