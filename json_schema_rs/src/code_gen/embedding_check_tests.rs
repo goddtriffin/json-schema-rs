@@ -290,6 +290,14 @@ fn embedded_types_validate_like_the_documents_read_on_the_benchmark_fixtures() {
     assert_eq!(expected, actual);
 }
 
+/// A `$ref` of `dialect` to the schema `names` lead to from the root.
+fn fragment(dialect: Dialect, names: &[&str]) -> String {
+    match dialect.fragment_delimiter() {
+        Some(delimiter) => format!("#{}", names.join(&delimiter.to_string())),
+        None => format!("#/{}", names.join("/")),
+    }
+}
+
 /// The metaschema of a dialect with only the core and validation vocabularies.
 const NO_APPLICATORS: &str = "https://example.com/meta/no-applicators";
 
@@ -313,7 +321,7 @@ fn schemas_holding(
     } else {
         "id"
     };
-    let reference = |name: &str| json!({"$ref": format!("#/{definitions}/{name}")});
+    let reference = |name: &str| json!({"$ref": fragment(dialect, &[definitions, name])});
     let contents: [(&str, Value); 3] = [
         ("a reference", reference("Only")),
         (
@@ -328,11 +336,13 @@ fn schemas_holding(
     ];
     let mut out: Vec<(String, Value)> = Vec::new();
     for (content_name, content) in contents {
-        let (value, path): (Value, &str) = match position {
-            SubschemaPosition::Single => (content, ""),
+        let (value, entry): (Value, Option<&str>) = match position {
+            SubschemaPosition::Single => (content, None),
             // Draft 3's one schema is read as an array of one.
-            SubschemaPosition::Array | SubschemaPosition::SingleOrArray => (json!([content]), "/0"),
-            SubschemaPosition::Map => (json!({"k": content}), "/k"),
+            SubschemaPosition::Array | SubschemaPosition::SingleOrArray => {
+                (json!([content]), Some("0"))
+            }
+            SubschemaPosition::Map => (json!({"k": content}), Some("k")),
         };
         for (beside_name, beside) in [("$ref", Some(reference("Named"))), ("nothing", None)] {
             for named in [false, true] {
@@ -340,20 +350,28 @@ fn schemas_holding(
                 q[keyword] = value.clone();
                 let mut properties: Value = json!({"q": q});
                 if named {
-                    let target: String = format!("#/properties/q/{keyword}{path}");
-                    properties["l"] = json!({"$ref": target});
+                    let mut names: Vec<&str> = vec!["properties", "q", keyword];
+                    names.extend(entry);
+                    properties["l"] = json!({"$ref": fragment(dialect, &names)});
+                }
+                let mut document: Value = json!({
+                    "$schema": schema,
+                    "type": "object",
+                    "properties": properties,
+                    definitions: {
+                        "Only": {"type": "object", "minProperties": 1},
+                        "Named": {"type": "object", "maxProperties": 1}
+                    }
+                });
+                // So that the instances, which have one property, tell the schemas apart.
+                if dialect.before_draft3() {
+                    for path in ["/properties/q", "/definitions/Only", "/definitions/Named"] {
+                        document.pointer_mut(path).expect("it is there")["optional"] = json!(true);
+                    }
                 }
                 out.push((
                     format!("{keyword} with {content_name} beside {beside_name}, named: {named}"),
-                    json!({
-                        "$schema": schema,
-                        "type": "object",
-                        "properties": properties,
-                        definitions: {
-                            "Only": {"type": "object", "minProperties": 1},
-                            "Named": {"type": "object", "maxProperties": 1}
-                        }
-                    }),
+                    document,
                 ));
             }
         }
@@ -397,6 +415,18 @@ fn keywords_validation_ignores_leave_the_embedded_documents_valid() {
     let mut report: Report = Report::default();
     let mut unchecked: Vec<String> = Vec::new();
     for (schema, spec_version) in [
+        (
+            "http://json-schema.org/draft-00/schema#",
+            SpecVersion::Draft00,
+        ),
+        (
+            "http://json-schema.org/draft-01/schema#",
+            SpecVersion::Draft01,
+        ),
+        (
+            "http://json-schema.org/draft-02/schema#",
+            SpecVersion::Draft02,
+        ),
         (
             "http://json-schema.org/draft-03/schema#",
             SpecVersion::Draft03,
@@ -752,7 +782,19 @@ fn resource_below_an_unknown_keyword_stays_reachable_in_the_embedded_document() 
 /// keeps as written.
 #[test]
 fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
-    let drafts: [(&str, SpecVersion); 6] = [
+    let drafts: [(&str, SpecVersion); 9] = [
+        (
+            "http://json-schema.org/draft-00/schema#",
+            SpecVersion::Draft00,
+        ),
+        (
+            "http://json-schema.org/draft-01/schema#",
+            SpecVersion::Draft01,
+        ),
+        (
+            "http://json-schema.org/draft-02/schema#",
+            SpecVersion::Draft02,
+        ),
         (
             "http://json-schema.org/draft-03/schema#",
             SpecVersion::Draft03,
@@ -791,7 +833,7 @@ fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
                 if dialect.keyword(keyword.name).is_some() {
                     continue;
                 }
-                let only: Value = json!({"$ref": "#/definitions/Only"});
+                let only: Value = json!({"$ref": fragment(dialect, &["definitions", "Only"])});
                 let mut foo: Value = json!({"type": "object", "maxProperties": 1});
                 foo[keyword.name] = match position {
                     SubschemaPosition::Single => only,
@@ -801,7 +843,7 @@ fn keywords_the_dialect_lacks_leave_the_embedded_documents_valid() {
                 let value: Value = json!({
                     "$schema": schema,
                     "type": "object",
-                    "properties": {"q": {"$ref": "#/x-shared/Foo"}},
+                    "properties": {"q": {"$ref": fragment(dialect, &["x-shared", "Foo"])}},
                     "x-shared": {"Foo": foo},
                     "definitions": {"Only": {"type": "object", "minProperties": 1}}
                 });

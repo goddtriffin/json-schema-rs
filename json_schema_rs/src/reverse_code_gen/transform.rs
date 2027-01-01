@@ -97,6 +97,9 @@ impl fmt::Debug for dyn GenTransform {
 static SUBSCHEMA_KEYWORDS: LazyLock<Vec<(&'static str, SubschemaPosition)>> = LazyLock::new(|| {
     let mut by_name: BTreeMap<&'static str, SubschemaPosition> = BTreeMap::new();
     for spec_version in [
+        SpecVersion::Draft00,
+        SpecVersion::Draft01,
+        SpecVersion::Draft02,
         SpecVersion::Draft03,
         SpecVersion::Draft04,
         SpecVersion::Draft06,
@@ -567,6 +570,7 @@ mod tests {
             "not": {"n": 1},
             "properties": {"p": {"p": {"deep": 1}}},
             "required": ["r"],
+            "requires": {"r": 1},
             "type": "object"
         });
         transform_subschemas(&mut |s: &mut Value| seen.push(s.clone()), &mut schema);
@@ -577,6 +581,7 @@ mod tests {
             json!({"i": 1}),
             json!({"n": 1}),
             json!({"p": {"deep": 1}}),
+            json!({"r": 1}),
         ];
         assert_eq!(expected, seen);
     }
