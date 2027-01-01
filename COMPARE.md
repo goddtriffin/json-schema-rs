@@ -25,6 +25,25 @@ where one exists, and from the benchmark otherwise.
 
 For what json-schema-rs itself does, see the [README](README.md).
 
+## Drafts
+
+json-schema-rs is the only one here that reads and writes every draft ever released.
+
+| Library | Reads | Writes |
+|---|---|---|
+| **json-schema-rs** | **0, 1, 2, 3, 4, 5, 6, 7, 2019-09, 2020-12** | **0, 1, 2, 3, 4, 5, 6, 7, 2019-09, 2020-12**, OpenAPI 3.0 and 3.1 |
+| jsonschema | 4, 6, 7, 2019-09, 2020-12 | – |
+| boon | 4, 6, 7, 2019-09, 2020-12 | – |
+| corvus-json-schema | 4, 6, 7, 2019-09, 2020-12 | – |
+| jsonschema-valid | 4, 6, 7 | – |
+| valico | 7 | – |
+| typify | 7 (through schemars 0.8) | – |
+| schemafy | 4 | – |
+| jsonschema_code_generator | 4 | – |
+| schemars | – | 7, 2019-09, 2020-12, OpenAPI 3.0 |
+
+Source: each library's own docs, or our report on it. –: the library does not do that.
+
 ## Validators
 
 ### jsonschema (with jsonschema-macros)
@@ -57,8 +76,8 @@ For what json-schema-rs itself does, see the [README](README.md).
 Both libraries have custom keywords and formats, annotations, the standard output formats, async
 retrieval, a choice of regex engine and an instance representation trait.
 
-**Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
-91.69% (ours 93.73%).
+**Compliance**: 100.00% of the required suite on the five drafts it reads, same as ours. Optional
+suite on those five: 91.69% (ours 93.73%).
 
 **When to pick it**: you only validate, you want the fastest validator, or you need bindings for
 another language.
@@ -83,8 +102,8 @@ another language.
 - In the CLI tier, faster on all 13 validate fixtures (valid and invalid), with lower peak RSS on
   6 of 13 fixtures, valid and invalid.
 
-**Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
-89.21% (ours 93.73%).
+**Compliance**: 100.00% of the required suite on the five drafts it reads, same as ours. Optional
+suite on those five: 89.21% (ours 93.73%).
 
 **When to pick it**: you want a small, focused validator, mostly reject invalid input, or need the
 Apache-2.0 licence option.
@@ -141,7 +160,7 @@ CLI (`cargo typify`), the `import_types!` macro or a builder.
 
 **What we do that it doesn't**
 
-- Every draft from 4 to 2020-12. typify reads draft-07-style schemas through schemars 0.8.
+- Every draft. typify reads draft-07-style schemas through schemars 0.8.
 - External `$ref`s. typify resolves fragment references only.
 - `if`/`then`/`else`, `unevaluated*` and the content keywords.
 - Types that enforce the whole schema. typify's constrained newtypes cover string constraints only;
@@ -175,7 +194,7 @@ macro or a build step.
 
 **What we do that it doesn't**
 
-- Drafts 6 to 2020-12. schemafy reads draft 4 only.
+- Every other draft. schemafy reads draft 4 only.
 - Validation: schemafy's types do not enforce `minLength`, `minimum` and other assertions, and most
   `anyOf`s become `serde_json::Value`.
 - Maintained: schemafy's last commit is from October 2022.
@@ -219,7 +238,7 @@ benchmark.
 
 **What we do that it doesn't**
 
-- Draft 4 and draft 6 output, and OpenAPI 3.1 (schemars emits 2020-12, 2019-09, draft-07 and
+- Draft 0, 1, 2, 3, 4, 5 and 6 output, and OpenAPI 3.1 (schemars emits 2020-12, 2019-09, draft-07 and
   OpenAPI 3.0).
 - The other direction: codegen from a schema and validation, so a generated schema can be checked
   and turned back into types with one library.
