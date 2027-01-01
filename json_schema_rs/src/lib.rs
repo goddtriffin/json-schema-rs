@@ -1,8 +1,8 @@
-//! JSON Schema for Rust: a validator, a code generator (Rust types from a schema) and a schema
-//! generator (a schema from Rust types). The validator passes 100% of the required tests of the
-//! official [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) on
-//! drafts 4, 6, 7, 2019-09 and 2020-12
-//! ([results](https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_differential/results.md)).
+//! Every JSON Schema draft ever released. 100% spec compliant
+//! ([proof](https://github.com/goddtriffin/json-schema-rs#compliance)).
+//!
+//! Draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. Validate, generate Rust types, or generate
+//! schemas in any of them.
 //!
 //! Try it in the browser: [jsonschemars.com](https://www.jsonschemars.com).
 //!
