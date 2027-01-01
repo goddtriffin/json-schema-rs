@@ -96,7 +96,7 @@ fn render_header(out: &mut String, report: &DifferentialReport) {
         report.ours
     );
     out.push_str("Definitions: **compliance** = tests passed / all tests; **coverage** = tests we ran / all tests (skips are unsupported features); **correctness** = tests passed / tests we ran with a real verdict; **majority** = strict majority of competitors with a real verdict (skipped/errored competitors do not vote; ties are no consensus).\n\n");
-    out.push_str("_Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and its `format-annotation` cases before 2019-09); `make test` runs all of them._\n\n");
+    out.push_str("_Bowtie skips the suite's `format-assertion` cases for drafts 3 to 2020-12 (and its `format-annotation` cases before 2019-09); `make test` runs all of them._\n\n");
     out.push_str("## Implementations\n\n| Id | Name | Language | Version |\n|---|---|---|---|\n");
     for (id, info) in &report.implementations {
         let _ = writeln!(
@@ -672,7 +672,7 @@ Built by `differential_report` from Bowtie reports over the official JSON Schema
 
 Definitions: **compliance** = tests passed / all tests; **coverage** = tests we ran / all tests (skips are unsupported features); **correctness** = tests passed / tests we ran with a real verdict; **majority** = strict majority of competitors with a real verdict (skipped/errored competitors do not vote; ties are no consensus).
 
-_Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and its `format-annotation` cases before 2019-09); `make test` runs all of them._
+_Bowtie skips the suite's `format-assertion` cases for drafts 3 to 2020-12 (and its `format-annotation` cases before 2019-09); `make test` runs all of them._
 
 ## Implementations
 

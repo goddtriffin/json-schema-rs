@@ -27,7 +27,7 @@ pub enum TargetDialect {
     Draft03,
     /// JSON Schema draft-04.
     Draft04,
-    /// JSON Schema draft-05, which only edited draft-04's text and published no metaschema of
+    /// JSON Schema draft-05, which has draft-04's keywords and published no metaschema of
     /// its own: the draft-04 document, `$schema` included.
     Draft05,
     /// JSON Schema draft-06.

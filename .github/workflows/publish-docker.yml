@@ -42,6 +42,6 @@ jobs:
             ghcr.io/goddtriffin/jsonschemars:latest
           labels: |
             org.opencontainers.image.source=https://github.com/goddtriffin/json-schema-rs
-            org.opencontainers.image.description=jsonschemars: validate JSON and YAML against a JSON Schema, generate Rust types, bundle, dereference or canonicalize schemas
+            org.opencontainers.image.description=jsonschemars: JSON Schema CLI for every draft ever released, 100% spec compliant: draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12. Validate JSON and YAML, generate Rust types or schemas, and bundle, dereference or canonicalize schemas.
             org.opencontainers.image.licenses=MIT
             org.opencontainers.image.version=${{ steps.version.outputs.version }}

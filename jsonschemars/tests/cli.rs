@@ -11415,7 +11415,7 @@ fn cli_generate_json_schema_prints_each_website_examples_committed_schema() {
         let dialects = committed["dialects"]
             .as_object()
             .expect("a dialects object");
-        assert_eq!(11, dialects.len(), "{example}");
+        assert_eq!(12, dialects.len(), "{example}");
         let source: String = format!("json_schema_rs_website/reverse/{example}.rs");
         for (key, generated) in dialects {
             let dialect: String = rcgs_dialect(key);

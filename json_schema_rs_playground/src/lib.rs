@@ -104,6 +104,8 @@ pub enum Dialect {
     Draft03,
     #[serde(rename = "draft-04")]
     Draft04,
+    #[serde(rename = "draft-05")]
+    Draft05,
     #[serde(rename = "draft-06")]
     Draft06,
     #[serde(rename = "draft-07")]
@@ -116,12 +118,13 @@ pub enum Dialect {
 
 impl Dialect {
     /// Every choice, in the order the selector lists them.
-    pub const ALL: [Dialect; 10] = [
+    pub const ALL: [Dialect; 11] = [
         Dialect::Auto,
         Dialect::Draft202012,
         Dialect::Draft201909,
         Dialect::Draft07,
         Dialect::Draft06,
+        Dialect::Draft05,
         Dialect::Draft04,
         Dialect::Draft03,
         Dialect::Draft02,
@@ -138,6 +141,7 @@ impl Dialect {
             Dialect::Draft02 => Some(SpecVersion::Draft02),
             Dialect::Draft03 => Some(SpecVersion::Draft03),
             Dialect::Draft04 => Some(SpecVersion::Draft04),
+            Dialect::Draft05 => Some(SpecVersion::Draft05),
             Dialect::Draft06 => Some(SpecVersion::Draft06),
             Dialect::Draft07 => Some(SpecVersion::Draft07),
             Dialect::Draft201909 => Some(SpecVersion::Draft201909),
@@ -155,6 +159,7 @@ impl Dialect {
             Dialect::Draft02 => "draft-02",
             Dialect::Draft03 => "draft-03",
             Dialect::Draft04 => "draft-04",
+            Dialect::Draft05 => "draft-05",
             Dialect::Draft06 => "draft-06",
             Dialect::Draft07 => "draft-07",
             Dialect::Draft201909 => "2019-09",
@@ -172,6 +177,7 @@ impl Dialect {
             Dialect::Draft02 => "Draft 2",
             Dialect::Draft03 => "Draft 3",
             Dialect::Draft04 => "Draft 4",
+            Dialect::Draft05 => "Draft 5",
             Dialect::Draft06 => "Draft 6",
             Dialect::Draft07 => "Draft 7",
             Dialect::Draft201909 => "2019-09",

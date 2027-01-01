@@ -26,7 +26,7 @@
 #
 # Env knobs:
 #   DIFF_DRAFTS             space-separated suite drafts to run
-#                           (default: draft4 draft6 draft7 draft2019-09 draft2020-12)
+#                           (default: draft3 draft4 draft6 draft7 draft2019-09 draft2020-12)
 #   DIFF_SKIP_IMAGE_BUILD=1 reuse an existing localhost/json-schema-rs:latest image
 #   DIFF_SKIP_BOWTIE=1      reuse existing reports/ and only rebuild results.{json,md}
 #   DIFF_BOWTIE_TIMEOUT     seconds before a single bowtie invocation is treated as hung
@@ -73,7 +73,7 @@ COMPETITORS=(
   go-jsonschema
 )
 
-DIFF_DRAFTS="${DIFF_DRAFTS:-draft4 draft6 draft7 draft2019-09 draft2020-12}"
+DIFF_DRAFTS="${DIFF_DRAFTS:-draft3 draft4 draft6 draft7 draft2019-09 draft2020-12}"
 DIFF_BOWTIE_TIMEOUT="${DIFF_BOWTIE_TIMEOUT:-900}"
 
 echo "==> json-schema-rs differential-testing harness"
@@ -143,6 +143,7 @@ schema_dialect() {
   local uri
   uri="$(grep -o '"\$schema"[[:space:]]*:[[:space:]]*"[^"]*"' "$1" | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/' || true)"
   case "${uri}" in
+    *draft-03*) echo 3 ;;
     *draft-04*) echo 4 ;;
     *draft-06*) echo 6 ;;
     *draft-07*) echo 7 ;;

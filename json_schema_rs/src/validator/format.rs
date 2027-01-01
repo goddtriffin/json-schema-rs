@@ -11,6 +11,7 @@ mod nfc_table;
 mod uts46_table;
 
 use super::ecma_regex;
+use crate::json_schema::dialect::Dialect;
 
 use idna_table::{
     BIDI_AN, BIDI_EN, BIDI_L, BIDI_MASK, BIDI_NEUTRAL, BIDI_NSM, BIDI_RTL, GREEK, HEBREW,
@@ -31,6 +32,10 @@ pub(crate) enum Format {
     Date,
     /// RFC 3339 `full-time`.
     Time,
+    /// `time` of drafts 0 to 3: `hh:mm:ss`, without an offset.
+    LocalTime,
+    /// `color` of draft 3: a CSS 2.1 color.
+    Color,
     /// RFC 3339 Appendix A `duration`.
     Duration,
     /// RFC 5321 `Mailbox`.
@@ -80,7 +85,8 @@ impl Format {
             "ipv4" => Format::Ipv4,
             "ipv6" => Format::Ipv6,
             "uri" => Format::Uri,
-            "uri-reference" => Format::UriReference,
+            // `uriref` is draft 5's name.
+            "uri-reference" | "uriref" => Format::UriReference,
             "iri" => Format::Iri,
             "iri-reference" => Format::IriReference,
             "uri-template" => Format::UriTemplate,
@@ -93,12 +99,38 @@ impl Format {
         Some(format)
     }
 
+    /// The check of the format `name` in `dialect`: `None` when its draft does not define `name`
+    /// ([`Dialect::defines_format`]), or does not say what to check.
+    pub(crate) fn in_dialect(name: &str, dialect: Dialect) -> Option<Format> {
+        if !dialect.defines_format(name) {
+            None
+        } else if dialect.draft3_forms() {
+            Format::from_early_name(name, dialect)
+        } else {
+            Format::from_name(name)
+        }
+    }
+
+    /// The format drafts 0 to 3 name `name`: some have a name or a meaning of their own there.
+    fn from_early_name(name: &str, dialect: Dialect) -> Option<Format> {
+        match name {
+            // Drafts 0 to 2 name no CSS version, so any version's color is one.
+            "color" if dialect.before_draft3() => None,
+            "color" => Some(Format::Color),
+            "host-name" => Some(Format::Hostname),
+            "ip-address" => Some(Format::Ipv4),
+            "time" => Some(Format::LocalTime),
+            name => Format::from_name(name),
+        }
+    }
+
     /// The format's name as written in a schema.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Format::DateTime => "date-time",
             Format::Date => "date",
-            Format::Time => "time",
+            Format::Time | Format::LocalTime => "time",
+            Format::Color => "color",
             Format::Duration => "duration",
             Format::Email => "email",
             Format::IdnEmail => "idn-email",
@@ -124,6 +156,8 @@ impl Format {
             Format::DateTime => is_valid_date_time(value.as_bytes()),
             Format::Date => is_valid_date(value.as_bytes()),
             Format::Time => is_valid_time(value.as_bytes()),
+            Format::LocalTime => is_valid_local_time(value.as_bytes()),
+            Format::Color => is_valid_color(value),
             Format::Duration => is_valid_duration(value.as_bytes()),
             Format::Email => is_valid_email(value, false),
             Format::IdnEmail => is_valid_email(value, true),
@@ -142,6 +176,98 @@ impl Format {
             Format::Uuid => is_valid_uuid(value.as_bytes()),
         }
     }
+}
+
+// --- Colors (CSS 2.1) ---------------------------------------------------------------------------
+
+/// The color keywords of CSS 2.1 §4.3.6, then the system colors of §18.2.
+const COLOR_KEYWORDS: [&str; 45] = [
+    "aqua",
+    "black",
+    "blue",
+    "fuchsia",
+    "gray",
+    "green",
+    "lime",
+    "maroon",
+    "navy",
+    "olive",
+    "orange",
+    "purple",
+    "red",
+    "silver",
+    "teal",
+    "white",
+    "yellow",
+    "ActiveBorder",
+    "ActiveCaption",
+    "AppWorkspace",
+    "Background",
+    "ButtonFace",
+    "ButtonHighlight",
+    "ButtonShadow",
+    "ButtonText",
+    "CaptionText",
+    "GrayText",
+    "Highlight",
+    "HighlightText",
+    "InactiveBorder",
+    "InactiveCaption",
+    "InactiveCaptionText",
+    "InfoBackground",
+    "InfoText",
+    "Menu",
+    "MenuText",
+    "Scrollbar",
+    "ThreeDDarkShadow",
+    "ThreeDFace",
+    "ThreeDHighlight",
+    "ThreeDLightShadow",
+    "ThreeDShadow",
+    "Window",
+    "WindowFrame",
+    "WindowText",
+];
+
+/// A CSS 2.1 `<color>` (§4.3.6): a keyword, `#rgb`, `#rrggbb`, or `rgb()` of three integers or
+/// three percentages. Case-insensitive, as CSS is (§4.1.3).
+fn is_valid_color(value: &str) -> bool {
+    if let Some(digits) = value.strip_prefix('#') {
+        return matches!(digits.len(), 3 | 6) && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let channels: Option<&str> = value
+        .split_at_checked(4)
+        .filter(|(function, _)| function.eq_ignore_ascii_case("rgb("))
+        .and_then(|(_, rest)| rest.strip_suffix(')'));
+    let Some(channels) = channels else {
+        return COLOR_KEYWORDS
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(value));
+    };
+    let mut count: usize = 0;
+    let mut percentages: usize = 0;
+    for channel in channels.split(',') {
+        let channel: &str =
+            channel.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{c}'));
+        let percentage: Option<&str> = channel.strip_suffix('%');
+        let number: &str = percentage.unwrap_or(channel);
+        let number: &str = number.strip_prefix(['+', '-']).unwrap_or(number);
+        // Only a percentage may have a fraction (§4.3.1, §4.3.3).
+        let digits: &str = match number.split_once('.') {
+            Some((whole, fraction))
+                if percentage.is_some() && whole.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                fraction
+            }
+            _ => number,
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+        percentages += usize::from(percentage.is_some());
+    }
+    count == 3 && matches!(percentages, 0 | 3)
 }
 
 // --- Dates and times (RFC 3339) -----------------------------------------------------------------
@@ -232,6 +358,22 @@ fn is_valid_time(bytes: &[u8]) -> bool {
         return (local - offset).rem_euclid(24 * 60) == 23 * 60 + 59;
     }
     true
+}
+
+/// `hh:mm:ss`. Second 60 is valid in every minute: the time names no zone, and a leap second ends
+/// any minute in some zone.
+fn is_valid_local_time(bytes: &[u8]) -> bool {
+    bytes.len() == 8
+        && bytes[2] == b':'
+        && bytes[5] == b':'
+        && matches!(
+            (
+                two_digits(bytes, 0),
+                two_digits(bytes, 3),
+                two_digits(bytes, 6)
+            ),
+            (Some(0..=23), Some(0..=59), Some(0..=60))
+        )
 }
 
 /// RFC 3339 `date-time`: `full-date` `T` `full-time`, `T` case-insensitive.
@@ -1356,6 +1498,8 @@ fn is_valid_uuid(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Format, punycode_encode};
+    use crate::json_schema::SpecVersion;
+    use crate::json_schema::dialect::Dialect;
 
     const ALL_FORMATS: [Format; 19] = [
         Format::DateTime,
@@ -1413,6 +1557,138 @@ mod tests {
             "uuid",
         ];
         let actual: Vec<&str> = ALL_FORMATS.iter().map(|format| format.name()).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The formats each draft lists and does not check.
+    #[test]
+    fn in_dialect_checks_every_format_a_draft_lists_but_those_without_a_grammar() {
+        let addresses: [&str; 5] = [
+            "country",
+            "locality",
+            "postal-code",
+            "region",
+            "street-address",
+        ];
+        let early: Vec<&str> = ["color", "phone", "style", "utc-millisec"]
+            .into_iter()
+            .chain(addresses)
+            .collect();
+        let expected: Vec<(SpecVersion, Vec<&str>)> = vec![
+            (SpecVersion::Draft00, early.clone()),
+            (SpecVersion::Draft01, early.clone()),
+            (SpecVersion::Draft02, early),
+            (SpecVersion::Draft03, vec!["phone", "style", "utc-millisec"]),
+            (SpecVersion::Draft04, Vec::new()),
+            (SpecVersion::Draft05, Vec::new()),
+            (SpecVersion::Draft06, Vec::new()),
+            (SpecVersion::Draft07, Vec::new()),
+            (SpecVersion::Draft201909, Vec::new()),
+            (SpecVersion::Draft202012, Vec::new()),
+        ];
+        let actual: Vec<(SpecVersion, Vec<&str>)> = expected
+            .iter()
+            .map(|(version, _)| {
+                let dialect: Dialect = Dialect::for_spec_version(*version);
+                let unchecked: Vec<&str> = dialect
+                    .formats()
+                    .filter(|name| Format::in_dialect(name, dialect).is_none())
+                    .collect();
+                (*version, unchecked)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn in_dialect_reads_the_names_of_draft_3() {
+        let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft03);
+        let expected: [Option<Format>; 7] = [
+            Some(Format::Color),
+            Some(Format::Hostname),
+            Some(Format::Ipv4),
+            Some(Format::LocalTime),
+            Some(Format::Date),
+            None,
+            None,
+        ];
+        let actual: [Option<Format>; 7] = [
+            "color",
+            "host-name",
+            "ip-address",
+            "time",
+            "date",
+            "hostname",
+            "ipv4",
+        ]
+        .map(|name| Format::in_dialect(name, dialect));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn local_time_is_hours_minutes_and_seconds_only() {
+        let expected: Vec<&str> = vec!["00:00:00", "08:30:06", "08:30:60", "23:59:60"];
+        let actual: Vec<&str> = [
+            "00:00:00",
+            "08:30:06",
+            "08:30:60",
+            "23:59:60",
+            "",
+            "8:30:06",
+            "08:30",
+            "08:30:06Z",
+            "08:30:06.5",
+            "08-30-06",
+            "24:00:00",
+            "00:60:00",
+            "08:30:61",
+            "ab:cd:ef",
+        ]
+        .into_iter()
+        .filter(|value: &&str| Format::LocalTime.is_valid(value))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn color_is_a_css_2_1_color() {
+        let valid: Vec<&str> = vec![
+            "red",
+            "ORANGE",
+            "windowtext",
+            "#F00",
+            "#ff0000",
+            "rgb(255,0,0)",
+            "RGB( 300 , -1,\t+0 )",
+            "rgb(100%, 0.5%, .5%)",
+        ];
+        let invalid: [&str; 19] = [
+            "",
+            "puce",
+            " red",
+            "transparent",
+            "#",
+            "#FF",
+            "#FFFF",
+            "#GGG",
+            "#\u{e9}f",
+            "rgb",
+            "rgb()",
+            "rgb(1,2)",
+            "rgb(1,2,3,4)",
+            "rgb(1,2,3%)",
+            "rgb(1.5,2,3)",
+            "rgb(1.%,2%,3%)",
+            "rgb(1,2,3",
+            "rgb (1,2,3)",
+            "rg\u{e9}(1,2,3)",
+        ];
+        let expected: Vec<&str> = valid.clone();
+        let actual: Vec<&str> = valid
+            .into_iter()
+            .chain(invalid)
+            .filter(|value: &&str| Format::Color.is_valid(value))
+            .collect();
         assert_eq!(expected, actual);
     }
 

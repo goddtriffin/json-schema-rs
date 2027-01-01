@@ -68,7 +68,16 @@ setting. Each draft's keyword table is the single answer to "does this draft def
 
 - Draft 3 has draft 4's rules and a keyword table of its own, and its forms are given one shape at parse
   time ([Draft 3](#draft-3)). Drafts 0 to 2 are read the same way, by tables of their own
-  ([Drafts 0 to 2](#drafts-0-to-2)); draft 5 is draft 4 (editorial changes only).
+  ([Drafts 0 to 2](#drafts-0-to-2)).
+- Draft 5 is draft 4 with two differences. It adds the format `uriref`
+  ([validation §7.3.7](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-validation-00#section-7.3.7)),
+  and `1.0` is an integer: it drops draft 4's "without a fraction or exponent part", and its numbers are values
+  whose trailing zeros are insignificant
+  ([core §4.2, §4.3](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-00#section-4.2)). Its
+  "integer JSON numbers SHOULD NOT be encoded with a fractional part"
+  ([core §5.3](https://datatracker.ietf.org/doc/html/draft-wright-json-schema-00#section-5.3)) is advice to
+  writers, and presupposes that an integer can be written so. It has no metaschema of its own, so draft 4's
+  decides what loads, with draft 5's integers (`"minLength": 2.0` loads).
 - Draft 7 asserts the content keywords because its validation spec allows it and its optional suite
   expects it; 2019-09 and later must not decode by default
   ([Content](#content)).
@@ -675,8 +684,8 @@ counts one more from §5.13 on):
   (§6.2). `id` names a document, never a fragment. Lint reads fragments by the same
   rule (`Dialect::fragment_pointer`); schema generation sees JSON Pointers only, as it rewrites these drafts first
   ([Writing drafts 0 to 2](#writing-drafts-0-to-2)).
-- **Formats.** `ip-address` is `ipv4`. `time` (`hh:mm:ss`, no offset) is not checked. `contentEncoding` is an
-  annotation: §5.20 names no encoding a validator must know.
+- **Formats** are in [`format`](#format). `contentEncoding` is an annotation: §5.20 names no encoding a validator
+  must know.
 - **Errors** name `optional`'s failure as `required`, at the object's schema, since the keyword that fails is
   the one that is not there. `requires`, `minimumCanEqual`, `maximumCanEqual` and `maxDecimal` keep their names
   in locations; the rest follow [Draft 3](#draft-3). An absolute location has a JSON Pointer for its fragment in
@@ -1242,7 +1251,7 @@ anchor.
 A URI no resource has is looked up, in order, in:
 
 1. the parsed documents given to the builder, by retrieval URI and root `$id`;
-2. the embedded standard metaschemas (drafts 4–2020-12 with their vocabulary metaschemas);
+2. the embedded standard metaschemas (every draft but draft 3, with their vocabulary metaschemas);
 3. the raw documents given to the builder, by URI;
 4. the `$id`s embedded in the given documents, parsed or raw;
 5. the `Retrieve`r.
@@ -2560,6 +2569,7 @@ Spec: [2020-12 validation §7](https://json-schema.org/draft/2020-12/draft-bhutt
 
 | Draft | Default | What the spec says |
 |---|---|---|
+| 0 to 3 | asserted | a validator MAY check; the suite's `format-assertion` cases cover draft 3 |
 | 4, 6, 7 | asserted | an implementation SHOULD check, with an option to turn it off |
 | 2019-09 | annotation | the metaschema declares the format vocabulary `false`; asserting is optional |
 | 2020-12 | annotation | assertion "MUST be disabled by default"; asserted with the `format-assertion` vocabulary (a custom metaschema listing it, see [Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)) |
@@ -2567,10 +2577,17 @@ Spec: [2020-12 validation §7](https://json-schema.org/draft/2020-12/draft-bhutt
 `JsonSchemaSettings::format_mode` overrides either way. In annotation mode the validator runs no format
 check. Non-strings are ignored.
 
-**A format is checked only in the drafts that define it** (draft 4: `date-time`, `email`, `hostname`,
+**A format is checked only in the drafts that define it** (drafts 0 to 3: `date`, `date-time`, `email`,
+`ip-address`, `ipv6`, `regex`, `time`, `uri`, and in draft 3 `color` and `host-name`; draft 4: `date-time`, `email`, `hostname`,
 `ipv4`, `ipv6`, `uri`; draft 6 adds `json-pointer`, `uri-reference`, `uri-template`; draft 7 adds
 `date`, `time`, `idn-email`, `idn-hostname`, `iri`, `iri-reference`, `regex`, `relative-json-pointer`;
-2019-09 adds `duration`, `uuid`). Elsewhere it is an unknown format.
+2019-09 adds `duration`, `uuid`; draft 5 has draft 4's and `uriref`, which draft 6 renamed `uri-reference`).
+Elsewhere it is an unknown format.
+
+**Known, not checked** (drafts 0 to 3): `phone`, `style`, `utc-millisec`, and in drafts 0 to 2 the address
+formats, media types and `color`. The texts give no grammar for them: drafts 0 to 2 say only "a CSS color",
+of no CSS version, where draft 3 names CSS 2.1. Any string passes, and `UnknownFormats::Reject` accepts the
+name.
 
 **Unknown formats.** Ignored by default (drafts 4 to 2019-09: unknown formats SHOULD be ignored, and many
 schemas use custom names as documentation), except under the 2020-12 `format-assertion` vocabulary, which MUST
@@ -2588,7 +2605,10 @@ every draft and replace a built-in of the same name (see [Validator](#validator)
 Hand-written, allocation-free. Spec choices the code cannot show:
 
 - `date-time`, `time`: RFC 3339; a leap second is valid only at `23:59:60` UTC. `duration`: RFC 3339
-  appendix A.
+  appendix A. The `time` of drafts 0 to 3 is `hh:mm:ss`. It names no zone, and a leap
+  second falls at a different local minute in each, so second 60 is valid in any minute.
+- `ip-address` is `ipv4` and `host-name` is `hostname`, and an error names them so.
+- `color` (draft 3): a CSS 2.1 color: a keyword (system colors included), `#rgb`, `#rrggbb` or `rgb()`.
 - `email` / `idn-email`: RFC 5321 / 6531, quoted local parts and address literals included.
 - `uri`, `uri-reference`, `iri`, `iri-reference`: `fluent-uri`. `uri-template`: RFC 6570 level 4, with
   literals as corrected by Verified Errata 6937 (so `'` is a literal); non-ASCII literals are RFC 3987
@@ -5493,7 +5513,7 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 
 #### Draft 5 and draft 3
 
-- **Draft 5 is draft 4.** Draft 5 changed only wording and published no metaschema, so a draft-05 target
+- **Draft 5 is written as draft 4.** Draft 5 has draft 4's keywords and published no metaschema, so a draft-05 target
   writes the draft-04 document byte for byte, `$schema` `http://json-schema.org/draft-04/schema#` included.
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
@@ -7105,11 +7125,13 @@ regression gate; the [Differential-testing harness](#differential-testing-harnes
 cross-implementation view. Both run the same pinned suite commit.
 
 - **Every case, once per draft it applies to.** The suite keeps all drafts' cases in the same files and
-  tags each with a `compatibility`; the gate runs drafts 4, 6, 7, 2019-09 and 2020-12, required and
+  tags each with a `compatibility`; the gate runs drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12, required and
   `optional/` (not the unaccepted `proposals/`), each with that draft as `default_spec_version` (a
   schema's own `$schema` still wins). The matching follows the suite's own algorithm, in one module
   shared by every reader of the suite, so the gate and the annotation-suite gate cannot disagree on
   which cases apply.
+- **The suite does not name draft 5.** Draft 5 has draft 4's keywords, so the gate runs draft 4's cases on
+  it, except the one that says `1.0` is not an integer ([Drafts](#drafts-dialects-and-vocabularies)).
 - **The suite starts at draft 3.** For drafts 0 to 2 our own tests (`json_schema_rs/tests/drafts0_to_2_*.rs`) go through their
   texts rule by rule instead, and the official metaschemas decide what loads
   ([Drafts 0 to 2](#drafts-0-to-2)).
@@ -7241,6 +7263,8 @@ Setup, prerequisites, output files and the competitor list are in
   cases it skips: it runs only the format cases whose tag it expects for a dialect (no
   `format-assertion` cases, no `format-annotation` before 2019-09). The in-repo gate runs them all, and
   `results.md` says so.
+- **Draft 3 has one competitor.** Of the implementations compared, only Python's `jsonschema` declares draft 3
+  to Bowtie, so nobody else has a draft 3 figure and the majority there is its verdict alone.
 - **No per-response timeout.** Bowtie's default stops waiting for a harness's response after a few
   seconds and then reads that late response as the answer to the next case, so one slow moment under
   machine load turns every later case of that implementation's run into an error, a different tail on

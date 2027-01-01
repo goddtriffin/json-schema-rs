@@ -4396,10 +4396,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
         id
     }
 
-    /// Compiles `format`: a check when the dialect asserts formats and defines this one (or a
-    /// user registered it). An unknown format is an error under the `format-assertion`
-    /// vocabulary (2020-12 validation §7.2.3) and, where formats are asserted, under
-    /// `UnknownFormats::Reject`; otherwise it is ignored.
+    /// Compiles `format`: a check when the dialect asserts formats and its draft says what this one
+    /// checks (or a user registered it). A format the draft does not define is an error under the
+    /// `format-assertion` vocabulary (2020-12 validation §7.2.3) and, where formats are asserted,
+    /// under `UnknownFormats::Reject`; otherwise it is ignored.
     fn lower_format(
         &mut self,
         name: &str,
@@ -4417,21 +4417,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
             }
             return;
         }
-        let format: Option<Format> = dialect
-            .defines_format(name)
-            .then(|| match name {
-                // The name drafts 0 to 2 have for it.
-                "ip-address" => Some(Format::Ipv4),
-                name => Format::from_name(name),
-            })
-            .flatten();
-        match format {
+        match Format::in_dialect(name, dialect) {
             Some(format) if dialect.format_mode == FormatMode::Assertion => {
                 out.push(Keyword::Format(format));
             }
-            None if dialect.vocabulary_active(VocabularyKind::FormatAssertion)
+            None if (dialect.vocabulary_active(VocabularyKind::FormatAssertion)
                 || (dialect.unknown_formats == UnknownFormats::Reject
-                    && dialect.format_mode == FormatMode::Assertion) =>
+                    && dialect.format_mode == FormatMode::Assertion))
+                && !dialect.defines_format(name) =>
             {
                 let location: String = self.location_string(location);
                 self.errors.push(CompileError::UnknownFormat {

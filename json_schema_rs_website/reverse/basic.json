@@ -298,6 +298,41 @@
         "type": "object"
       }
     },
+    "draft-05": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "number"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "number"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",

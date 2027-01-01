@@ -220,6 +220,7 @@ fn every_dialect_generates_and_says_whether_it_validates() {
         ("2019-09", true, true),
         ("draft-07", true, true),
         ("draft-06", true, true),
+        ("draft-05", true, true),
         ("draft-04", true, true),
         ("draft-03", true, true),
         ("draft-02", true, true),
@@ -228,6 +229,25 @@ fn every_dialect_generates_and_says_whether_it_validates() {
         ("openapi-3.1", true, false),
         ("openapi-3.0", true, false),
     ];
+    assert_eq!(expected, actual);
+}
+
+/// The two pickers name a draft the same way, and offer the same ones: all ten.
+#[test]
+fn the_drafts_are_named_as_the_validator_names_them() {
+    let expected: Vec<(&str, &str)> = crate::Dialect::ALL
+        .iter()
+        .filter(|dialect: &&crate::Dialect| dialect.spec_version().is_some())
+        .map(|dialect: &crate::Dialect| (dialect.value(), dialect.label()))
+        .chain([
+            ("openapi-3.1", "OpenAPI 3.1"),
+            ("openapi-3.0", "OpenAPI 3.0"),
+        ])
+        .collect();
+    let actual: Vec<(&str, &str)> = ReverseDialect::ALL
+        .iter()
+        .map(|dialect: &ReverseDialect| (dialect.value(), dialect.label()))
+        .collect();
     assert_eq!(expected, actual);
 }
 

@@ -174,7 +174,7 @@ fn other_metaschema_resources<'a>(
     dialect: Dialect,
     settings: &JsonSchemaSettings,
 ) -> Vec<(JsonPointer, &'a Value, Dialect)> {
-    let own: Option<&'static str> = own_metaschema(dialect.spec_version);
+    let own: Option<usize> = metaschema_slot(dialect.spec_version);
     let mut found: Vec<(JsonPointer, &'a Value, Dialect)> = Vec::new();
     let mut stack: Vec<(JsonPointer, &'a Value, Dialect)> =
         vec![(JsonPointer::root(), resource, dialect)];
@@ -186,7 +186,7 @@ fn other_metaschema_resources<'a>(
             parent
         } else {
             match embedded_dialect(map, parent, settings) {
-                Some(embedded) if own_metaschema(embedded.spec_version) != own => {
+                Some(embedded) if metaschema_slot(embedded.spec_version) != own => {
                     found.push((at, node, embedded));
                     continue;
                 }
@@ -267,32 +267,40 @@ fn draft_of(schema: &Value) -> SpecVersion {
         .unwrap_or(SpecVersion::Draft202012)
 }
 
-/// Whether the metaschema of `version` is embedded: every draft's but draft 3's (draft 5, an
-/// editorial revision, has draft 4's).
+/// Whether the metaschema of `version` is embedded: every draft's but draft 3's (draft 5, a
+/// revision without one of its own, has draft 4's).
 pub(crate) fn has_metaschema(version: SpecVersion) -> bool {
-    version != SpecVersion::Draft03
+    metaschema_slot(version).is_some()
 }
 
-/// The compiled metaschema of `version` (draft 4's for drafts 3 to 5).
+/// How many metaschemas [`metaschema`] compiles.
+const METASCHEMA_COUNT: usize = 9;
+
+/// Which compiled metaschema checks a schema of `version`; `None` for draft 3, whose own is not
+/// embedded. Draft 5 reads draft 4's document by its own rule for integers, so it has its own.
+fn metaschema_slot(version: SpecVersion) -> Option<usize> {
+    match version {
+        SpecVersion::Draft00 => Some(0),
+        SpecVersion::Draft01 => Some(1),
+        SpecVersion::Draft02 => Some(2),
+        SpecVersion::Draft03 => None,
+        SpecVersion::Draft04 => Some(3),
+        SpecVersion::Draft05 => Some(4),
+        SpecVersion::Draft06 => Some(5),
+        SpecVersion::Draft07 => Some(6),
+        SpecVersion::Draft201909 => Some(7),
+        SpecVersion::Draft202012 => Some(8),
+    }
+}
+
+/// The compiled metaschema of `version` (draft 4's for draft 3).
 pub(crate) fn metaschema(version: SpecVersion) -> &'static CompiledSchema {
-    static COMPILED: [OnceLock<CompiledSchema>; 8] = [const { OnceLock::new() }; 8];
-    let uri: &'static str = metaschema_uri(version);
-    let slot: usize = match version {
-        SpecVersion::Draft00 => 0,
-        SpecVersion::Draft01 => 1,
-        SpecVersion::Draft02 => 2,
-        SpecVersion::Draft03 | SpecVersion::Draft04 | SpecVersion::Draft05 => 3,
-        SpecVersion::Draft06 => 4,
-        SpecVersion::Draft07 => 5,
-        SpecVersion::Draft201909 => 6,
-        SpecVersion::Draft202012 => 7,
-    };
-    COMPILED[slot].get_or_init(|| compile(uri))
-}
-
-/// The URI of `version`'s own embedded metaschema; `None` for draft 3, which has none.
-fn own_metaschema(version: SpecVersion) -> Option<&'static str> {
-    has_metaschema(version).then(|| metaschema_uri(version))
+    static COMPILED: [OnceLock<CompiledSchema>; METASCHEMA_COUNT] =
+        [const { OnceLock::new() }; METASCHEMA_COUNT];
+    metaschema_slot(version).map_or_else(
+        || metaschema(SpecVersion::Draft04),
+        |slot| COMPILED[slot].get_or_init(|| compile(version)),
+    )
 }
 
 /// The URI of the embedded metaschema [`metaschema`] gives for `version` (draft 4's for drafts 3
@@ -313,16 +321,21 @@ fn metaschema_uri(version: SpecVersion) -> &'static str {
     }
 }
 
-/// Compiles the embedded metaschema at `uri`. The embedded documents are fixed, so a failure is a
-/// bug in this library.
-fn compile(uri: &str) -> CompiledSchema {
+/// Compiles the embedded metaschema for `version`, with the integers of `version`: draft 4's
+/// document asks for integers, and `2.0` is one in draft 5. The embedded documents are fixed, so a
+/// failure is a bug in this library.
+fn compile(version: SpecVersion) -> CompiledSchema {
+    let uri: &str = metaschema_uri(version);
     let text: &str = METASCHEMAS
         .iter()
         .find(|(known, _)| *known == uri)
         .map(|(_, text)| *text)
         .expect("every draft's metaschema is embedded");
-    let schema: Schema = Schema::new_from_str(text, &JsonSchemaSettings::default())
-        .expect("the embedded metaschema parses");
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .integer_semantics(Dialect::for_spec_version(version).integer_semantics)
+        .build();
+    let schema: Schema =
+        Schema::new_from_str(text, &settings).expect("the embedded metaschema parses");
     let registry: Registry<'_> = Registry::new(&schema).expect("the embedded metaschema resolves");
     CompiledSchema::new(&registry).expect("the embedded metaschema compiles")
 }
@@ -436,6 +449,44 @@ mod tests {
                 is_valid(&schema)
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 5 has draft 4's metaschema and integers by value. Each embedded resource follows its
+    /// own draft.
+    #[test]
+    fn validate_takes_a_whole_number_as_a_count_in_draft_5_only() {
+        let schema = |draft: &str, inner: &str| -> Value {
+            let uri = |draft: &str| format!("http://json-schema.org/{draft}/schema#");
+            json!({
+                "$schema": uri(draft),
+                "minLength": if draft == "draft-05" { json!(2.0) } else { json!(2) },
+                "properties": {"a": {
+                    "$schema": uri(inner),
+                    "id": "http://example.com/a",
+                    "maxLength": 3.0
+                }}
+            })
+        };
+        let integer: &str = "/properties/a/maxLength: expected integer, got number";
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Ok(()),
+            Err(vec![integer.to_string()]),
+            Ok(()),
+            Err(vec![integer.to_string()]),
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = [
+            schema("draft-05", "draft-05"),
+            schema("draft-05", "draft-04"),
+            schema("draft-04", "draft-05"),
+            schema("draft-04", "draft-04"),
+        ]
+        .iter()
+        .map(|schema: &Value| {
+            validate(schema)
+                .map_err(|errors| errors.iter().map(ValidationError::to_string).collect())
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 

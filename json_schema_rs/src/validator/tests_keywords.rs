@@ -3856,6 +3856,110 @@ fn every_format_follows_each_drafts_default_format_mode() {
     assert_eq!(expected, actual);
 }
 
+/// Whether `instance` is valid against `schema`, which names its draft in `$schema`.
+fn is_valid_in_its_draft(schema: &Value, instance: &Value) -> bool {
+    let schema: JsonSchema = schema_with(&schema.to_string(), &JsonSchemaSettings::default());
+    validate_usable(&schema, instance).is_ok()
+}
+
+/// Draft 3 checks the formats its text (§5.23) gives a grammar for, by its own names.
+#[test]
+fn draft_3_checks_its_own_formats() {
+    let samples: [(&str, &str, &str); 10] = [
+        ("date-time", "2024-01-31T08:30:06Z", "2024-01-31"),
+        ("date", "2024-02-29", "2023-02-29"),
+        ("time", "08:30:06", "08:30:06Z"),
+        ("regex", "^a+(b|c)$", "^(abc]"),
+        ("color", "#ff0000", "puce"),
+        ("uri", "http://example.com/", "//example.com/a"),
+        ("email", "joe@example.com", "joe.example.com"),
+        ("ip-address", "192.168.0.1", "256.256.256.256"),
+        ("ipv6", "::1", "12345::"),
+        ("host-name", "www.example.com", "-www.example.com"),
+    ];
+    let expected: Vec<(&str, bool, bool)> = samples
+        .iter()
+        .map(|(name, _, _): &(&str, &str, &str)| (*name, true, false))
+        .collect();
+    let actual: Vec<(&str, bool, bool)> = samples
+        .iter()
+        .map(|(name, member, non_member): &(&str, &str, &str)| {
+            let schema: Value =
+                json!({"$schema": "http://json-schema.org/draft-03/schema#", "format": name});
+            (
+                *name,
+                is_valid_in_its_draft(&schema, &json!(member)),
+                is_valid_in_its_draft(&schema, &json!(non_member)),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// `hostname` and `ipv4` are draft 4's names, unknown in draft 3.
+#[test]
+fn draft_3_does_not_check_draft_4s_names_of_its_formats() {
+    let expected: [bool; 2] = [true, true];
+    let actual: [bool; 2] = ["hostname", "ipv4"].map(|name| {
+        let schema: Value =
+            json!({"$schema": "http://json-schema.org/draft-03/schema#", "format": name});
+        is_valid_in_its_draft(&schema, &json!("-not a member-"))
+    });
+    assert_eq!(expected, actual);
+}
+
+/// A document that names draft 5 is read by draft 4's keywords: a boolean `exclusiveMinimum`, an
+/// array `required`, `id`, and no `const`.
+#[test]
+fn a_document_naming_draft_5_follows_draft_4s_keywords() {
+    let schema: Value = json!({
+        "$schema": "http://json-schema.org/draft-05/schema#",
+        "required": ["a"],
+        "properties": {
+            "a": {"minimum": 1, "exclusiveMinimum": true},
+            "b": {"const": 1},
+            "c": {"$ref": "http://example.com/c", "type": "string"}
+        },
+        "definitions": {"c": {"id": "http://example.com/c", "type": "integer"}}
+    });
+    let expected: Vec<bool> = vec![true, false, false, true, true, false];
+    let actual: Vec<bool> = [
+        json!({"a": 2}),
+        json!({"a": 1}),
+        json!({}),
+        json!({"a": 2, "b": 2}),
+        json!({"a": 2, "c": 3}),
+        json!({"a": 2, "c": "text"}),
+    ]
+    .iter()
+    .map(|instance: &Value| is_valid_in_its_draft(&schema, instance))
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+/// What draft 5 changed: `1.0` is an integer, and `uriref` is a format. Draft 4 has neither.
+#[test]
+fn draft_5_takes_integers_by_value_and_has_the_format_uriref() {
+    let verdicts = |draft: &str| -> Vec<bool> {
+        let uri: String = format!("http://json-schema.org/{draft}/schema#");
+        vec![
+            is_valid_in_its_draft(&json!({"$schema": uri, "type": "integer"}), &json!(1.0)),
+            is_valid_in_its_draft(&json!({"$schema": uri, "type": "integer"}), &json!(1.5)),
+            is_valid_in_its_draft(
+                &json!({"$schema": uri, "format": "uriref"}),
+                &json!("../a?b"),
+            ),
+            is_valid_in_its_draft(&json!({"$schema": uri, "format": "uriref"}), &json!("a b")),
+        ]
+    };
+    let expected: (Vec<bool>, Vec<bool>) = (
+        vec![false, false, true, true],
+        vec![true, false, true, false],
+    );
+    let actual: (Vec<bool>, Vec<bool>) = (verdicts("draft-04"), verdicts("draft-05"));
+    assert_eq!(expected, actual);
+}
+
 // --- contentEncoding / contentMediaType ---
 
 fn invalid_encoding(value: &str) -> ValidationResult {
@@ -4673,6 +4777,72 @@ fn unknown_formats_reject_fails_on_format_the_draft_does_not_define() {
     let actual: Result<(), CompileErrors> = compile_rejecting_unknown_formats(
         r#"{"$schema":"http://json-schema.org/draft-07/schema#","format":"uuid"}"#,
     );
+    assert_eq!(expected, actual);
+}
+
+/// A format the draft lists without a grammar is known, and accepts every string. The names other
+/// drafts give a format stay unknown.
+#[test]
+fn unknown_formats_reject_compiles_every_format_the_draft_lists() {
+    let names: [&str; 12] = [
+        "color",
+        "country",
+        "host-name",
+        "http://example.com/format",
+        "image/png",
+        "ip-address",
+        "ipv4",
+        "phone",
+        "style",
+        "uri-reference",
+        "uriref",
+        "utc-millisec",
+    ];
+    let early: Vec<&str> = vec![
+        "color",
+        "country",
+        "image/png",
+        "ip-address",
+        "phone",
+        "style",
+        "utc-millisec",
+    ];
+    let expected: Vec<(&str, Vec<&str>)> = vec![
+        ("draft-00", early.clone()),
+        ("draft-01", early.clone()),
+        ("draft-02", early),
+        (
+            "draft-03",
+            vec![
+                "color",
+                "host-name",
+                "ip-address",
+                "phone",
+                "style",
+                "utc-millisec",
+            ],
+        ),
+        ("draft-04", vec!["ipv4"]),
+        ("draft-05", vec!["ipv4", "uriref"]),
+        ("draft-06", vec!["ipv4", "uri-reference"]),
+        ("draft-07", vec!["ipv4", "uri-reference"]),
+    ];
+    let actual: Vec<(&str, Vec<&str>)> = expected
+        .iter()
+        .map(|(draft, _)| {
+            let known: Vec<&str> = names
+                .into_iter()
+                .filter(|name| {
+                    let schema: Value = json!({
+                        "$schema": format!("http://json-schema.org/{draft}/schema#"),
+                        "format": name
+                    });
+                    compile_rejecting_unknown_formats(&schema.to_string()).is_ok()
+                })
+                .collect();
+            (*draft, known)
+        })
+        .collect();
     assert_eq!(expected, actual);
 }
 

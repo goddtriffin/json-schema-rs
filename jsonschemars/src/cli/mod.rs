@@ -100,12 +100,12 @@ fn jss_args() -> [Arg; 18] {
             .long("jss-forced-spec-version")
             .value_name("VERSION")
             .value_parser(SPEC_VERSIONS.map(|(name, _)| name))
-            .help("JSON Schema Settings: process the whole document (embedded resources included) with this draft's rules, ignoring every $schema (default: follow $schema)"),
+            .help("JSON Schema Settings: process the whole document (embedded resources included) with this draft's rules, ignoring every $schema; every draft ever released is supported (default: follow $schema)"),
         Arg::new("jss-default-spec-version")
             .long("jss-default-spec-version")
             .value_name("VERSION")
             .value_parser(SPEC_VERSIONS.map(|(name, _)| name))
-            .help("JSON Schema Settings: the draft for a document without $schema (or with an unloadable one) (default: 2020-12)"),
+            .help("JSON Schema Settings: the draft for a document without $schema (or with an unloadable one); every draft ever released is supported (default: 2020-12)"),
         Arg::new("jss-format-mode")
             .long("jss-format-mode")
             .value_name("MODE")
@@ -736,7 +736,7 @@ pub fn run() {
     // command's startup does not pay for the others' arguments.
     let cmd = Command::new("jsonschemars")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("JSON Schema tooling: generate Rust types, validate JSON, bundle, dereference and lint schemas")
+        .about("JSON Schema tooling for every draft ever released (draft 0, 1, 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12): validate JSON, generate Rust types or schemas, bundle, dereference and lint schemas")
         .subcommand(
             Command::new("generate")
                 .about("Generate Rust types from JSON Schema files or directories (`generate rust`), or a JSON Schema from the #[derive(ToJsonSchema)] types of a Rust file (`generate json-schema`)")

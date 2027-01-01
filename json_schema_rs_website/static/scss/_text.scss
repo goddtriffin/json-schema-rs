@@ -28,6 +28,10 @@ body:not(:has(.pg)) {
   color: var(--muted);
 }
 
+.lead strong {
+  color: var(--text);
+}
+
 .cta {
   display: flex;
   flex-wrap: wrap;

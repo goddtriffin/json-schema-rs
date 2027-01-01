@@ -17,6 +17,7 @@ const CHOICES: Choices = {
     "2019-09",
     "draft-07",
     "draft-06",
+    "draft-05",
     "draft-04",
     "draft-03",
     "draft-02",
