@@ -824,6 +824,14 @@ impl SchemaNode<'_> {
         self.dialect.ref_siblings == RefSiblings::Ignored
             && self.map.get("$ref").is_some_and(Value::is_string)
     }
+
+    /// Whether the value of `key` is draft 3's boolean `required`, which the schema that holds
+    /// this one as a property reads, whatever this one's `type` and beside a `$ref` too.
+    fn is_read_by_parent(&self, key: &str) -> bool {
+        key == "required"
+            && self.dialect.draft3_forms()
+            && self.map.get(key).is_some_and(Value::is_boolean)
+    }
 }
 
 /// Every schema object in the schema at `at` (`start`, read in `dialect`), the schema first,
@@ -1119,6 +1127,7 @@ fn ignored_ref_siblings<'a>(
         if loses_nothing
             || key == "$ref"
             || (node.dialect.keyword(key).is_none() && !is_nullable)
+            || node.is_read_by_parent(key)
             || NON_ASSERTING.contains(&key.as_str())
             || ANNOTATIONS.contains(&key.as_str())
             || surroundings.is_pointed_into(value)
@@ -1600,7 +1609,7 @@ fn inapplicable_keywords(node: &SchemaNode<'_>, types: &[&str], findings: &mut V
         };
         let allowed: bool =
             types.contains(&target) || (target == "number" && types.contains(&"integer"));
-        if allowed || node.dialect.keyword(key).is_none() {
+        if allowed || node.dialect.keyword(key).is_none() || node.is_read_by_parent(key) {
             continue;
         }
         findings.push(LintFinding {
@@ -2408,6 +2417,23 @@ mod tests {
         .into_iter()
         .map(|path: &str| (path.to_string(), "other-draft-keyword"))
         .collect();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// The parent reads a property's boolean `required`: it says nothing of the property's type,
+    /// and a `$ref` beside it does not hide it.
+    #[test]
+    fn a_boolean_required_of_a_draft_3_property_has_no_finding() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "definitions": {"a": {"type": "string"}},
+            "properties": {
+                "a": {"type": "string", "required": true},
+                "b": {"$ref": "#/definitions/a", "required": true}
+            }
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
         let actual: Vec<(String, &str)> = found(&schema);
         assert_eq!(expected, actual);
     }
