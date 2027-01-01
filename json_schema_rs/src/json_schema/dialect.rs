@@ -690,7 +690,7 @@ impl Dialect {
     /// Whether this dialect's specification defines the format `name`, whether or not its text says
     /// enough to check it (`phone` in drafts 0 to 3). A format a draft does not define is an
     /// unknown format there (drafts 4 to 7: ignored), even when a later draft defines it. Drafts
-    /// 0 to 2 also define every media type (`image/png`) as a format.
+    /// 0 to 2 also define every media type without parameters (`image/png`) as a format.
     #[must_use]
     pub fn defines_format(&self, name: &str) -> bool {
         self.formats().any(|format| format == name) || (self.before_draft3() && is_media_type(name))
