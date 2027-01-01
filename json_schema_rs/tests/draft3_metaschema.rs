@@ -1,12 +1,14 @@
 //! A draft-3 schema loads exactly when draft 3's official metaschema accepts it, whether it is
 //! parsed or read straight through serde, and for codegen as for the validator.
 
+mod loader_table;
+
 use json_schema_rs::{
-    CodeGenSettings, CompiledSchema, ExclusiveBounds, FormatMode, JsonSchemaSettings, Registry,
-    Schema, SpecVersion, generate_rust,
+    CodeGenSettings, CompiledSchema, ExclusiveBounds, JsonSchemaSettings, Registry, Schema,
+    SpecVersion, generate_rust,
 };
+use loader_table::{Loads, Metaschema, differences, values};
 use serde_json::{Map, Value, json};
-use std::fmt;
 
 const DRAFT3: &str = "http://json-schema.org/draft-03/schema#";
 const DRAFT4: &str = "http://json-schema.org/draft-04/schema#";
@@ -47,160 +49,12 @@ const KEYWORDS: [&str; 29] = [
     "uniqueItems",
 ];
 
-/// Whether draft 3's metaschema accepts a document.
-struct Metaschema {
-    schema: Schema,
-}
-
-impl Metaschema {
-    /// Without its `format`s: a `$ref` such as `#`, which the metaschema itself writes, is no
-    /// `uri`.
-    fn new() -> Metaschema {
-        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
-            .format_mode(FormatMode::Annotation)
-            .build();
-        let schema: Schema =
-            Schema::new_from_str(METASCHEMA, &settings).expect("the metaschema loads");
-        Metaschema { schema }
-    }
-
-    /// The documents it accepts, in order.
-    fn accepted<'a>(&self, documents: &'a [Value]) -> Vec<&'a Value> {
-        let registry: Registry<'_> = Registry::new(&self.schema).expect("registry");
-        let compiled: CompiledSchema =
-            CompiledSchema::new(&registry).expect("the metaschema compiles");
-        documents
-            .iter()
-            .filter(|document: &&Value| compiled.is_valid(*document))
-            .collect()
-    }
-}
-
-/// Whether each way of reading a schema takes it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each is the answer of one way of reading"
-)]
-struct Loads {
-    parsed: bool,
-    parsed_from_text: bool,
-    serde_built: bool,
-    serde_built_codegen: bool,
-}
-
-impl Loads {
-    const fn all(loads: bool) -> Loads {
-        Loads {
-            parsed: loads,
-            parsed_from_text: loads,
-            serde_built: loads,
-            serde_built_codegen: loads,
-        }
-    }
-
-    fn of(document: &Value) -> Loads {
-        let settings: JsonSchemaSettings = JsonSchemaSettings::default();
-        let unread: Option<Schema> = serde_json::from_value(document.clone()).ok();
-        Loads {
-            parsed: Schema::new_from_serde_value(document, &settings).is_ok(),
-            parsed_from_text: Schema::new_from_str(&document.to_string(), &settings).is_ok(),
-            serde_built: unread
-                .as_ref()
-                .is_some_and(|schema| Registry::new(schema).is_ok()),
-            serde_built_codegen: unread.is_some_and(|schema| {
-                generate_rust(&[schema][..], &CodeGenSettings::default()).is_ok()
-            }),
-        }
-    }
-}
-
-impl fmt::Debug for Loads {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "parsed: {}, from text: {}, serde-built: {}, in codegen: {}",
-            self.parsed, self.parsed_from_text, self.serde_built, self.serde_built_codegen
-        )
-    }
-}
-
 /// `schema` with draft 3's `$schema`, unless it has one.
 fn in_draft3(mut schema: Value) -> Value {
     if let Some(object) = schema.as_object_mut() {
         object.entry("$schema").or_insert_with(|| json!(DRAFT3));
     }
     schema
-}
-
-/// One value of every kind a keyword could be given: each JSON type, the edges of numbers, and
-/// lists and objects of each, with and without repeats.
-fn values() -> Vec<Value> {
-    let huge: Value = serde_json::from_str("123456789012345678901234567890").expect("a number");
-    vec![
-        json!(null),
-        json!(true),
-        json!(false),
-        json!(0),
-        json!(1),
-        json!(1.0),
-        json!(2.5),
-        json!(-1),
-        json!(-1.0),
-        json!(-0.5),
-        json!(1e300),
-        huge,
-        json!("a"),
-        json!(""),
-        json!("any"),
-        json!("string"),
-        json!({}),
-        json!({"type": "string"}),
-        json!({"a": {}}),
-        json!({"a": true}),
-        json!({"a": false}),
-        json!({"a": 1}),
-        json!({"a": null}),
-        json!({"a": "b"}),
-        json!({"a": []}),
-        json!({"a": ["b", "b"]}),
-        json!({"a": ["b", 1]}),
-        json!({"a": [{}]}),
-        json!({"a": {"type": {}}}),
-        json!({"a": {"type": ["any", "any"]}}),
-        json!([]),
-        json!([true]),
-        json!([null]),
-        json!([1]),
-        json!([1, 1]),
-        json!([1, 1.0]),
-        json!([0, 0.0, 1]),
-        json!([1, "1"]),
-        json!([[1, {"a": 1}], [1.0, {"a": 1.0}]]),
-        json!(["any"]),
-        json!(["any", "any"]),
-        json!(["string"]),
-        json!(["string", "null"]),
-        json!(["string", "string"]),
-        json!(["string", "null", "string"]),
-        json!(["custom", "custom"]),
-        json!(["string", {}]),
-        json!(["string", true]),
-        json!(["string", 1]),
-        json!(["string", null]),
-        json!(["string", []]),
-        json!([{}]),
-        json!([{}, {}]),
-        json!([{"minimum": 1}, {"minimum": 2}]),
-        json!([{"minimum": 1}, {"minimum": 1.0}]),
-        json!([{"type": "string"}, {"type": ["string"]}]),
-        json!([{"type": {}}]),
-        json!([{"disallow": {}}]),
-        json!([{"required": ["a"]}]),
-        json!(["any", {"enum": []}]),
-        json!(["custom", {"exclusiveMinimum": true}]),
-        json!([{"extends": true}]),
-    ]
 }
 
 /// Whether a schema with `value` under `keyword` cannot be compared: `value` is a string that names
@@ -261,22 +115,6 @@ fn places(schema: &Value) -> Vec<Value> {
     .to_vec()
 }
 
-/// What each way of reading `documents` says, beside what the metaschema says, where they differ.
-fn differences(documents: &[Value]) -> Vec<(Value, Loads)> {
-    let metaschema: Metaschema = Metaschema::new();
-    let mut accepted = metaschema.accepted(documents).into_iter().peekable();
-    documents
-        .iter()
-        .filter_map(|document: &Value| {
-            let takes: bool = accepted
-                .next_if(|next| std::ptr::eq(*next, document))
-                .is_some();
-            let loads: Loads = Loads::of(document);
-            (loads != Loads::all(takes)).then(|| (document.clone(), loads))
-        })
-        .collect()
-}
-
 #[test]
 fn the_keywords_are_those_of_the_metaschema() {
     let metaschema: Value = serde_json::from_str(METASCHEMA).expect("JSON");
@@ -290,7 +128,8 @@ fn the_keywords_are_those_of_the_metaschema() {
 #[test]
 fn every_keyword_takes_the_values_the_metaschema_takes() {
     let expected: Vec<(Value, Loads)> = Vec::new();
-    let actual: Vec<(Value, Loads)> = differences(&keywords_with_values());
+    let actual: Vec<(Value, Loads)> =
+        differences(&Metaschema::new(METASCHEMA), &keywords_with_values());
     assert_eq!(expected, actual);
 }
 
@@ -322,7 +161,7 @@ fn a_nested_schema_is_held_to_the_metaschema_at_every_place() {
     ];
     let documents: Vec<Value> = schemas.iter().flat_map(places).collect();
     let expected: Vec<(Value, Loads)> = Vec::new();
-    let actual: Vec<(Value, Loads)> = differences(&documents);
+    let actual: Vec<(Value, Loads)> = differences(&Metaschema::new(METASCHEMA), &documents);
     assert_eq!(expected, actual);
 }
 
@@ -418,7 +257,7 @@ fn the_loader_differs_from_the_metaschema_only_where_it_reads_another_way() {
         .iter()
         .map(|(_, document, answers)| (in_draft3(document.clone()), *answers))
         .collect();
-    let metaschema: Metaschema = Metaschema::new();
+    let metaschema: Metaschema = Metaschema::new(METASCHEMA);
     let actual: Vec<(Value, [bool; 4])> = rows
         .iter()
         .zip(&expected)

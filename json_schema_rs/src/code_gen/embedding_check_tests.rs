@@ -641,6 +641,84 @@ fn draft3_forms_leave_the_embedded_documents_valid() {
     assert_eq!(expected, actual);
 }
 
+/// The forms of drafts 0 to 2, parsed and as a `$ref` finds them below an unknown keyword.
+#[test]
+fn forms_of_drafts_0_to_2_leave_the_embedded_documents_valid() {
+    let mut report: Report = Report::default();
+    let mut unchecked: Vec<String> = Vec::new();
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    for (draft, delimiter) in [(0, "."), (1, "."), (2, "/")] {
+        let to = |path: &[&str]| json!({"$ref": format!("#{}", path.join(delimiter))});
+        let inner: [Value; 6] = [
+            json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            json!({"properties": {"a": {"type": "string", "optional": true, "requires": "b"}}}),
+            json!({"properties": {"a": to(&["definitions", "Named"])}}),
+            json!({"properties": {"b": {"optional": true,
+                "requires": {"properties": {"a": to(&["definitions", "Only"])}}}}}),
+            json!({"additionalProperties": {"requires": {"properties": {"a": {"type": "string"}}}}}),
+            json!({"minimum": 6, "minimumCanEqual": false}),
+        ];
+        let forms: Vec<Value> = inner
+            .iter()
+            .flat_map(|schema: &Value| {
+                [
+                    schema.clone(),
+                    json!({"extends": schema}),
+                    json!({"extends": [schema, {"title": "T", "disallow": "null"}]}),
+                    json!({"type": ["integer", schema]}),
+                    json!({"type": ["any", schema]}),
+                    json!({"items": schema}),
+                    json!({"properties": {"b": {"optional": true, "requires": schema}}}),
+                ]
+            })
+            .collect();
+        for form in forms {
+            for (place, q, unknown) in [
+                ("a property", form.clone(), json!({})),
+                (
+                    "a target",
+                    to(&["x-shared", "Foo"]),
+                    json!({"Foo": form.clone()}),
+                ),
+                (
+                    "a target in a target",
+                    json!({"extends": to(&["x-shared", "Outer", "items"])}),
+                    json!({"Outer": {"items": form.clone()}}),
+                ),
+            ] {
+                let name: String = format!("draft {draft}: {form} in {place}");
+                let value: Value = json!({
+                    "$schema": format!("http://json-schema.org/draft-0{draft}/schema#"),
+                    "type": "object",
+                    "properties": {"q": q},
+                    "x-shared": unknown,
+                    "definitions": {
+                        "Named": {"type": ["object", "string"], "optional": true},
+                        "Only": {"type": "object"}
+                    }
+                });
+                let parsed: Schema =
+                    Schema::new_from_serde_value(&value, &settings).expect("schema parses");
+                let checked: usize = report.checked;
+                check_generation(
+                    &name,
+                    &parsed,
+                    &BTreeMap::new(),
+                    &settings,
+                    &draft3_instances(),
+                    &mut report,
+                );
+                if report.checked == checked {
+                    unchecked.push(name);
+                }
+            }
+        }
+    }
+    let expected: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let actual: (Vec<String>, Vec<String>) = (report.mismatches, unchecked);
+    assert_eq!(expected, actual);
+}
+
 /// A type's schema in a resource only the `$ref`s to it lead to, one of them pruned with the root.
 #[test]
 fn resource_below_an_unknown_keyword_stays_reachable_in_the_embedded_document() {
