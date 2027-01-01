@@ -3480,6 +3480,7 @@ fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
         // Checked as they are walked.
         extensions: _,
         draft3_forms: _,
+        draft3_numeric_bounds: _,
         dialect_settings: _,
         openapi: _,
     } = schema;

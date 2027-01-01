@@ -457,7 +457,7 @@ registry! {
         };
     INVALID_KEYWORD_VALUE: "JSRS01003", "invalid-keyword-value", Error, Active,
         "A keyword's value is not of the type or shape its draft allows.",
-        fix: "Give the keyword a value of the type its draft defines (a number for `minLength`, an array of strings for `required`).",
+        fix: "Give the keyword a value of the type its draft defines (a number for `minLength`, an array of strings for `required`). In draft 3, put `\"required\": true` in the property's own schema and a boolean `exclusiveMinimum` beside `minimum`, or accept the later drafts' forms with `--jss-lenient-draft3-keywords` (`JsonSchemaSettings::lenient_draft3_keywords`).",
         example: Example::Schema {
             failing: r#"{"minLength": "3"}"#,
             fixed: r#"{"minLength": 3}"#,

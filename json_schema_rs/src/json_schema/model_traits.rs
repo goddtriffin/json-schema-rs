@@ -181,6 +181,7 @@ fn detach(schema: &mut JsonSchema, sink: &mut impl FnMut(Detached)) {
         extensions,
         dialect_settings: _,
         draft3_forms: _,
+        draft3_numeric_bounds: _,
         openapi: _,
     } = schema;
     let is_object = |schema: &Schema| matches!(schema, Schema::Object(_));
@@ -293,6 +294,7 @@ fn clone_with(
         one_of,
         extensions,
         draft3_forms,
+        draft3_numeric_bounds,
         dialect_settings,
         openapi,
     } = schema;
@@ -342,6 +344,7 @@ fn clone_with(
             .map(|(key, data)| (key.clone(), value(data)))
             .collect(),
         draft3_forms: *draft3_forms,
+        draft3_numeric_bounds: *draft3_numeric_bounds,
         dialect_settings: *dialect_settings,
         openapi: openapi.clone(),
     }
@@ -496,6 +499,7 @@ fn fields_eq<'a>(
         one_of,
         extensions,
         draft3_forms,
+        draft3_numeric_bounds,
         dialect_settings,
         openapi,
     } = a;
@@ -521,6 +525,7 @@ fn fields_eq<'a>(
         && *format == b.format
         && *deprecated == b.deprecated
         && *draft3_forms == b.draft3_forms
+        && *draft3_numeric_bounds == b.draft3_numeric_bounds
         && *dialect_settings == b.dialect_settings
         && *openapi == b.openapi
         && options_eq(enum_values.as_ref(), b.enum_values.as_ref(), |a, b| {
@@ -709,6 +714,7 @@ impl fmt::Debug for JsonSchema {
             one_of,
             extensions,
             draft3_forms,
+            draft3_numeric_bounds,
             dialect_settings,
             openapi,
         } = self;
@@ -748,6 +754,7 @@ impl fmt::Debug for JsonSchema {
             .field("one_of", one_of)
             .field("extensions", &DebugExtensions(extensions))
             .field("draft3_forms", draft3_forms)
+            .field("draft3_numeric_bounds", draft3_numeric_bounds)
             .field("dialect_settings", dialect_settings)
             .field("openapi", openapi)
             .finish()
@@ -1058,12 +1065,14 @@ impl JsonSchema {
             one_of,
             extensions,
             draft3_forms,
+            draft3_numeric_bounds,
             dialect_settings: _,
             openapi: _,
         } = self;
         let writing: Writing = SERIALIZING.with(Cell::get);
         let as_held: bool = writing == Writing::AsHeld;
         let own_values: bool = *draft3_forms && writing != Writing::Modelled;
+        let boolean_bounds: bool = own_values && !*draft3_numeric_bounds;
         let mut map: S::SerializeMap = serializer.serialize_map(None)?;
         let defs: Option<&BTreeMap<String, Schema>> =
             defs.as_ref().filter(|m| as_held || !m.is_empty());
@@ -1082,7 +1091,7 @@ impl JsonSchema {
             .filter(|name| properties.is_none_or(|properties| !properties.contains_key(*name)))
             .map(|name| (name.as_str(), RequiredOnly { required: true }))
             .collect();
-        let (minimum, above): (Option<&Number>, Option<bool>) = if own_values {
+        let (minimum, above): (Option<&Number>, Option<bool>) = if boolean_bounds {
             draft3_bound(
                 minimum.as_ref(),
                 exclusive_minimum.as_ref(),
@@ -1091,7 +1100,7 @@ impl JsonSchema {
         } else {
             (minimum.as_ref(), None)
         };
-        let (maximum, below): (Option<&Number>, Option<bool>) = if own_values {
+        let (maximum, below): (Option<&Number>, Option<bool>) = if boolean_bounds {
             draft3_bound(maximum.as_ref(), exclusive_maximum.as_ref(), Ordering::Less)
         } else {
             (maximum.as_ref(), None)
@@ -1139,7 +1148,7 @@ impl JsonSchema {
         entry(&mut map, "maxItems", max_items.as_ref())?;
         entry(&mut map, "minimum", minimum)?;
         entry(&mut map, "maximum", maximum)?;
-        if own_values {
+        if boolean_bounds {
             entry(&mut map, "exclusiveMinimum", above.as_ref())?;
             entry(&mut map, "exclusiveMaximum", below.as_ref())?;
         } else {

@@ -409,6 +409,7 @@ fn schema_children<'v>(schema: &'v JsonSchema, out: &mut Vec<(Step<'v>, Node<'v>
         one_of,
         extensions,
         draft3_forms: _,
+        draft3_numeric_bounds: _,
         dialect_settings: _,
         openapi: _,
     } = schema;
@@ -577,6 +578,7 @@ pub(super) fn schema_fits(schema: &JsonSchema, depth: usize) -> bool {
         one_of,
         extensions,
         draft3_forms: _,
+        draft3_numeric_bounds: _,
         dialect_settings: _,
         openapi: _,
     } = schema;

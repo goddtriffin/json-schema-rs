@@ -2425,15 +2425,21 @@ fn metaschema_shape(
 }
 
 /// Adds to `errors` each keyword of `source`, a schema object read in draft 3 (`dialect`), whose
-/// value draft 3 refuses, unless it is there already. Parsing has checked every schema it knows to
-/// be one; a `$ref` may reach another (under `definitions`, which draft 3 does not define).
+/// value draft 3 refuses, with the words parsing has for it: they replace those of an error that
+/// is there already. Parsing has checked every schema it knows to be one; a `$ref` may reach
+/// another (under `definitions`, which draft 3 does not define).
 fn check_draft3_values(
     source: Source<'_>,
     dialect: Dialect,
     errors: &mut Vec<(&'static str, &'static str)>,
 ) {
     let mut wrong = |keyword: &'static str, expected: &'static str| {
-        if !errors.iter().any(|(reported, _)| *reported == keyword) {
+        let mut reported: bool = false;
+        for (_, said) in errors.iter_mut().filter(|(name, _)| *name == keyword) {
+            *said = expected;
+            reported = true;
+        }
+        if !reported {
             errors.push((keyword, expected));
         }
     };
@@ -2452,7 +2458,8 @@ fn check_draft3_values(
             }
         }
     }
-    for (modifier, bound, expected) in BOOLEAN_BOUNDS {
+    let boolean_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
+    for (modifier, bound, expected) in BOOLEAN_BOUNDS.into_iter().filter(|_| boolean_bounds) {
         let has_bound: bool = source.raw(bound).is_some()
             || matches!(source, Source::Typed(s) if match bound {
                 "minimum" => s.minimum.is_some(),

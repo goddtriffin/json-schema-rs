@@ -480,6 +480,11 @@ pub struct JsonSchema {
     /// keywords in [`extensions`](Self::extensions). Not serialized itself.
     pub draft3_forms: bool,
 
+    /// Whether the exclusive bounds of an object marked [`draft3_forms`](Self::draft3_forms) are
+    /// serialized as numbers, not as draft 3's booleans: it was parsed with
+    /// [`ExclusiveBounds::Numeric`]. Not serialized itself.
+    pub draft3_numeric_bounds: bool,
+
     /// The dialect settings this root was parsed with, when any is set (a forced or default
     /// draft, a per-flag override); `None` means the defaults (follow `$schema`, Draft 2020-12
     /// when absent). [`JsonSchema::dialect`] and the [`Registry`](super::Registry) read them;
@@ -2183,8 +2188,8 @@ fn check_keywords(
         let draft3: bool = dialect.draft3_forms();
         let lexical_counts: bool =
             checks.lexical_counts && dialect.integer_semantics == IntegerSemantics::Lexical;
-        if (checks.reject_unknown && dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier)
-            || (draft3 && frame.vocabularies_known)
+        if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
+            && (checks.reject_unknown || (draft3 && frame.vocabularies_known))
         {
             check_boolean_bounds(map, &steps, at, &mut errors);
         }
@@ -2928,7 +2933,8 @@ fn unread_values(root: &JsonSchema, frame: Frame, settings: &JsonSchemaSettings)
             }
             if draft3
                 && (refused
-                    || (frame.dialect.strict_draft3() && draft3::is_unadopted(schema))
+                    || (frame.dialect.strict_draft3()
+                        && draft3::is_unadopted(schema, frame.dialect))
                     || (frame.checks() && holds_wrong_draft3_list(schema, frame)))
             {
                 Unread::Draft3Forms
@@ -7646,7 +7652,7 @@ mod tests {
     fn draft3_keyword_of_wrong_shape_is_reported() {
         let expected: Vec<String> = vec![
             r#"invalid "disallow" value 2 at root: expected a type name, or an array of distinct type names and schemas (put a schema in an array)"#.to_string(),
-            r#"invalid "required" value 1 at /properties/a: expected a boolean"#.to_string(),
+            r#"invalid "required" value 1 at /properties/a: expected a boolean: put "required": true in the property's own schema (an array of names is draft 4's form, which `lenient_draft3_keywords` accepts)"#.to_string(),
         ];
         let actual: Vec<String> = Schema::new_from_str(
             r#"{"$schema":"http://json-schema.org/draft-03/schema#","disallow":2,"properties":{"a":{"required":1}}}"#,

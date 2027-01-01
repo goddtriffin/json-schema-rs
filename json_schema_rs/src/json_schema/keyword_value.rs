@@ -11,6 +11,18 @@ use crate::number;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// What strict draft 3 says `required` must be.
+const DRAFT3_REQUIRED: &str = "a boolean: put \"required\": true in the property's own schema (an \
+    array of names is draft 4's form, which `lenient_draft3_keywords` accepts)";
+
+/// What strict draft 3 says `exclusiveMinimum` must be.
+const DRAFT3_EXCLUSIVE_MINIMUM: &str = "a boolean beside \"minimum\" (a number is draft 6's form, \
+    which `lenient_draft3_keywords` accepts)";
+
+/// What strict draft 3 says `exclusiveMaximum` must be.
+const DRAFT3_EXCLUSIVE_MAXIMUM: &str = "a boolean beside \"maximum\" (a number is draft 6's form, \
+    which `lenient_draft3_keywords` accepts)";
+
 /// The JSON a keyword's value must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValueShape {
@@ -20,6 +32,9 @@ pub(crate) enum ValueShape {
     String,
     /// A boolean.
     Boolean,
+    /// A boolean in strict draft 3 where a later draft has another form; this is what an error
+    /// says it must be, which names that form.
+    Draft3Boolean(&'static str),
     /// A number.
     Number,
     /// A number strictly greater than 0 (`multipleOf`).
@@ -78,7 +93,10 @@ impl ValueShape {
         match (self, value) {
             (ValueShape::Any, _)
             | (ValueShape::String, Value::String(_))
-            | (ValueShape::Boolean | ValueShape::BooleanBound, Value::Bool(_))
+            | (
+                ValueShape::Boolean | ValueShape::Draft3Boolean(_) | ValueShape::BooleanBound,
+                Value::Bool(_),
+            )
             | (ValueShape::Number | ValueShape::BooleanBound, Value::Number(_))
             | (ValueShape::Array, Value::Array(_)) => true,
             (ValueShape::PositiveNumber, Value::Number(n)) => number::is_positive(n),
@@ -130,6 +148,7 @@ impl ValueShape {
             (ValueShape::Any, _) => "any JSON value",
             (ValueShape::String, _) => "a string",
             (ValueShape::Boolean | ValueShape::BooleanBound, _) => "a boolean",
+            (ValueShape::Draft3Boolean(expected), _) => expected,
             (ValueShape::Number, _) => "a number",
             (ValueShape::PositiveNumber, _) => "a number strictly greater than 0",
             (ValueShape::Count, _) => "a non-negative integer",
@@ -239,10 +258,14 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
         "const" => validation(S::Any),
         "multipleOf" | "divisibleBy" => validation(S::PositiveNumber),
         "minimum" | "maximum" => validation(S::Number),
-        "exclusiveMinimum" | "exclusiveMaximum" if dialect.strict_draft3() => {
-            validation(S::Boolean)
-        }
         "exclusiveMinimum" | "exclusiveMaximum" => validation(match dialect.exclusive_bounds {
+            ExclusiveBounds::BooleanModifier if dialect.strict_draft3() => {
+                S::Draft3Boolean(if keyword.name == "exclusiveMinimum" {
+                    DRAFT3_EXCLUSIVE_MINIMUM
+                } else {
+                    DRAFT3_EXCLUSIVE_MAXIMUM
+                })
+            }
             ExclusiveBounds::BooleanModifier => S::BooleanBound,
             ExclusiveBounds::Numeric => S::Number,
         }),
@@ -251,7 +274,7 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
         | "minProperties" | "maxProperties" => validation(S::Count),
         "pattern" => validation(S::String),
         "uniqueItems" => validation(S::Boolean),
-        "required" if dialect.strict_draft3() => validation(S::Boolean),
+        "required" if dialect.strict_draft3() => validation(S::Draft3Boolean(DRAFT3_REQUIRED)),
         "required" if dialect.draft3_forms() => validation(S::BooleanOrStrings),
         "required" => validation(S::Strings),
         "dependentRequired" => validation(S::StringsMap),

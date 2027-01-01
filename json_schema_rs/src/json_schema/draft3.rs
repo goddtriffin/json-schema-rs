@@ -28,7 +28,7 @@
 //! draft-3 shape is left as written: it is only there where nothing checks it, and the validator
 //! refuses it if a `$ref` reaches it.
 
-use super::dialect::{Dialect, SubschemaPosition};
+use super::dialect::{Dialect, ExclusiveBounds, SubschemaPosition};
 use super::json_schema::{
     JsonSchema, Schema, embedded_dialect, normalize_raw_bounds, opens_embedded_resource,
 };
@@ -591,8 +591,10 @@ fn adopt_object(schema: &mut JsonSchema, dialect: Dialect, settings: &JsonSchema
         multiple_of,
         extensions,
         draft3_forms,
+        draft3_numeric_bounds,
         ..
     } = schema;
+    let numeric_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::Numeric;
     let mut put_aside = |key: &str, value: Option<Value>| {
         if let Some(value) = value {
             extensions.insert(key.to_string(), value);
@@ -603,8 +605,10 @@ fn adopt_object(schema: &mut JsonSchema, dialect: Dialect, settings: &JsonSchema
     put_aside("oneOf", taken(one_of));
     put_aside("multipleOf", taken(multiple_of));
     put_aside("required", taken(required));
-    put_aside("exclusiveMinimum", taken(exclusive_minimum));
-    put_aside("exclusiveMaximum", taken(exclusive_maximum));
+    if !numeric_bounds {
+        put_aside("exclusiveMinimum", taken(exclusive_minimum));
+        put_aside("exclusiveMaximum", taken(exclusive_maximum));
+    }
     // The object that holds this one as a property has read its boolean by now.
     if matches!(extensions.get("required"), Some(Value::Bool(_))) {
         extensions.remove("required");
@@ -630,7 +634,8 @@ fn adopt_object(schema: &mut JsonSchema, dialect: Dialect, settings: &JsonSchema
         ("exclusiveMinimum", minimum, &mut *exclusive_minimum),
         ("exclusiveMaximum", maximum, &mut *exclusive_maximum),
     ] {
-        if bound.is_some()
+        if !numeric_bounds
+            && bound.is_some()
             && let Some(&Value::Bool(exclusive)) = extensions.get(modifier)
         {
             extensions.remove(modifier);
@@ -642,18 +647,19 @@ fn adopt_object(schema: &mut JsonSchema, dialect: Dialect, settings: &JsonSchema
     *all_of = moved(extensions, "extends", are_schemas);
     *any_of = moved(extensions, "type", is_union);
     *multiple_of = moved(extensions, "divisibleBy", is_divisor);
+    let exclusive_bounds: bool = exclusive_minimum.is_some() || exclusive_maximum.is_some();
     *draft3_forms = all_of.is_some()
         || any_of.is_some()
         || multiple_of.is_some()
         || required.is_some()
-        || exclusive_minimum.is_some()
-        || exclusive_maximum.is_some()
+        || (!numeric_bounds && exclusive_bounds)
         || extensions.get("disallow").is_some_and(are_distinct_schemas);
+    *draft3_numeric_bounds = numeric_bounds && exclusive_bounds;
 }
 
-/// Whether [`adopt`] would change `schema`, one read in strict draft 3: it holds a draft 4 keyword
-/// in a typed field, or a draft-3 form that has one.
-pub(crate) fn is_unadopted(schema: &JsonSchema) -> bool {
+/// Whether [`adopt`] would change `schema`, one read in `dialect`, strict draft 3: it holds a
+/// draft 4 keyword in a typed field, or a draft-3 form that has one.
+pub(crate) fn is_unadopted(schema: &JsonSchema, dialect: Dialect) -> bool {
     let fits = |key: &str, fits: fn(&Value) -> bool| schema.extensions.get(key).is_some_and(fits);
     // The object that holds this one as a property takes it, whatever this one's own state is.
     if fits("required", Value::is_boolean) {
@@ -667,10 +673,11 @@ pub(crate) fn is_unadopted(schema: &JsonSchema) -> bool {
         || schema.one_of.is_some()
         || schema.multiple_of.is_some()
         || schema.required.is_some()
-        || schema.exclusive_minimum.is_some()
-        || schema.exclusive_maximum.is_some()
-        || (schema.minimum.is_some() && fits("exclusiveMinimum", Value::is_boolean))
-        || (schema.maximum.is_some() && fits("exclusiveMaximum", Value::is_boolean))
+        || (dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
+            && (schema.exclusive_minimum.is_some()
+                || schema.exclusive_maximum.is_some()
+                || (schema.minimum.is_some() && fits("exclusiveMinimum", Value::is_boolean))
+                || (schema.maximum.is_some() && fits("exclusiveMaximum", Value::is_boolean))))
         || fits("extends", are_schemas)
         || fits("type", is_union)
         || fits("divisibleBy", is_divisor)
