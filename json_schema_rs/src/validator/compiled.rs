@@ -4117,9 +4117,16 @@ impl<'r, 'a> Compiler<'r, 'a> {
             self.required_schema(schema, scope, location);
         }
         if !parts.requires.is_empty() {
+            // A name that a member asks for itself and through what it extends is asked once.
+            let mut named: HashSet<(Option<&str>, &str)> = HashSet::new();
             let requires: Box<[Requires]> = parts
                 .requires
                 .iter()
+                .filter(|part| {
+                    part.value
+                        .as_str()
+                        .is_none_or(|name: &str| named.insert((part.property, name)))
+                })
                 .filter_map(|part| {
                     let known = || KnownProperties {
                         names: properties,

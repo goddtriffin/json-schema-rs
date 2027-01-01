@@ -303,6 +303,40 @@ fn a_property_inherits_optional_and_requires() {
     }
 }
 
+/// A name a member requires itself and through what it extends is missing once.
+#[test]
+fn a_name_required_twice_is_reported_once() {
+    let base: Value = json!({"optional": true, "requires": "b"});
+    let member: Value = json!({"extends": [base, base], "optional": true, "requires": "b"});
+    let cases: [(Value, &str); 2] = [
+        (
+            json!({"properties": {"a": member}}),
+            "/properties/a/requires",
+        ),
+        (
+            json!({"additionalProperties": member}),
+            "/additionalProperties/requires",
+        ),
+    ];
+    let expected: Vec<Vec<String>> = vec![
+        cases
+            .iter()
+            .map(|(_, location)| (*location).to_string())
+            .collect();
+        DRAFTS.len()
+    ];
+    let actual: Vec<Vec<String>> = DRAFTS
+        .map(|draft: u8| {
+            cases
+                .iter()
+                .flat_map(|(schema, _)| errors(&in_draft(draft, schema.clone()), &json!({"a": 1})))
+                .map(|(location, _)| location)
+                .collect()
+        })
+        .to_vec();
+    assert_eq!(expected, actual);
+}
+
 /// A `requires` is compiled once, however many objects have a member it is asked by.
 #[test]
 fn a_chain_of_requires_compiles_in_linear_size() {
