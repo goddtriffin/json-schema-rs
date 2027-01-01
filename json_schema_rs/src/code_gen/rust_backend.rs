@@ -91,7 +91,7 @@ impl CodeGenBackend for RustBackend {
             })
             .collect::<CodeGenResult<Vec<Registry<'_>>>>()?;
         for (index, registry) in registries.iter().enumerate() {
-            if let Some(errors) = wrong_values_behind_refs(registry) {
+            if let Some(errors) = wrong_values_in_definitions(registry) {
                 return Err(CodeGenError::Batch {
                     index,
                     source: Box::new(CodeGenError::Registry(errors)),
@@ -141,28 +141,30 @@ impl CodeGenBackend for RustBackend {
     }
 }
 
-/// The keyword values that `registry`'s schemas may not hold and only a `$ref` reaches, under a
-/// keyword draft 3 does not define (`definitions`): reading the document leaves them unchecked,
-/// and the validator refuses them when it compiles. `None` when there are none, or when no
-/// resource is read in draft 3: the other drafts define the keywords that hold schemas to refer
-/// to.
-fn wrong_values_behind_refs(registry: &Registry<'_>) -> Option<RegistryErrors> {
-    if !registry.holds_draft3() || registry.ref_targets().next().is_none() {
+/// The wrong keyword values in the `definitions` entries of `registry`'s root and behind its
+/// `$ref`s: draft 3 does not define `definitions`, so reading the document leaves them unchecked.
+/// `None` when there are none, or when no resource is read in draft 3: the other drafts define
+/// the keywords that hold schemas to refer to.
+fn wrong_values_in_definitions(registry: &Registry<'_>) -> Option<RegistryErrors> {
+    if !registry.holds_draft3() {
         return None;
     }
-    let errors: Vec<RegistryError> = CompiledSchema::new(registry)
-        .err()?
+    // An entry a `$ref` leads to by its own `id` is compiled for each, with the same errors.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let errors: Vec<RegistryError> = CompiledSchema::definition_errors(registry)?
         .into_iter()
         .filter_map(|error| match error {
             CompileError::InvalidKeywordValue {
                 location,
                 keyword,
                 expected,
-            } => Some(RegistryError::InvalidKeywordValue {
-                location,
-                keyword,
-                expected,
-            }),
+            } if seen.insert((location.clone(), keyword.clone())) => {
+                Some(RegistryError::InvalidKeywordValue {
+                    location,
+                    keyword,
+                    expected,
+                })
+            }
             _ => None,
         })
         .collect();

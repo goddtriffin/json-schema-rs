@@ -1732,6 +1732,13 @@ impl CompiledSchema {
         Compiler::new(registry).compile_entries(entries)
     }
 
+    /// Every error of the root and of its `$defs` and `definitions` entries, which codegen gives
+    /// types whether or not a `$ref` leads to them.
+    #[cfg(feature = "codegen")]
+    pub(crate) fn definition_errors(registry: &Registry<'_>) -> Option<CompileErrors> {
+        Compiler::new(registry).definition_errors()
+    }
+
     /// [`CompiledSchema::with_entries`] for entries given as the schema objects themselves, each
     /// with the scope it is evaluated in (after [`Registry::enter`] on it), as a walk of
     /// `registry` found them: no URI to resolve. Error locations are not meaningful (each entry
@@ -2538,6 +2545,30 @@ impl<'r, 'a> Compiler<'r, 'a> {
         let root_source: Source<'r> = Source::from_schema_ref(self.registry.root());
         let root: NodeId = self.node_for(root_source, self.registry.root_scope(), 0);
         self.finish(root)
+    }
+
+    /// See [`CompiledSchema::definition_errors`].
+    #[cfg(feature = "codegen")]
+    fn definition_errors(mut self) -> Option<CompileErrors> {
+        let root: SchemaRef<'r> = self.registry.root();
+        let scope: Scope = self.registry.root_scope();
+        if let SchemaRef::Object(schema) = root {
+            for (keyword, map) in [
+                ("$defs", &schema.defs),
+                ("definitions", &schema.definitions),
+            ] {
+                let holder: usize = self.child_location(0, Step::Key(keyword));
+                for (key, definition) in map.iter().flatten() {
+                    if let Schema::Object(definition) = definition {
+                        let location: usize = self.child_location(holder, Step::Key(key));
+                        let scope: Scope = self.registry.enter(scope, definition);
+                        self.node_for(Source::Typed(definition), scope, location);
+                    }
+                }
+            }
+        }
+        let root: NodeId = self.node_for(Source::from_schema_ref(root), scope, 0);
+        self.finish(root).err()
     }
 
     /// See [`CompiledSchema::with_schema_entries`].
