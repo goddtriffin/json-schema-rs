@@ -2477,6 +2477,13 @@ fn check_draft3_values(
         }
     }
     if let Source::Typed(s) = source {
+        let boolean = |schema: &Schema| matches!(schema, Schema::Bool(_));
+        if s.properties.values().any(boolean) {
+            wrong("properties", ValueShape::SchemaMap.expected_in(false));
+        }
+        if s.items.as_ref().is_some_and(boolean) {
+            wrong("items", ValueShape::SchemaOrSchemas.expected_in(false));
+        }
         if s.type_.is_some_and(TypeSet::repeats_a_name) {
             wrong("type", ValueShape::TypesOrSchemas.expected());
         }

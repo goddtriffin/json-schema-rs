@@ -1426,3 +1426,52 @@ fn a_wrong_value_behind_a_ref_is_not_dereferenced() {
     let actual: Vec<Result<Value, String>> = documents.iter().map(dereferenced).collect();
     assert_eq!(expected, actual);
 }
+
+/// A boolean inside a definition is named by codegen without a `$ref`, and by compiling and
+/// dereferencing behind one.
+#[test]
+fn a_boolean_inside_a_definition_is_refused() {
+    let definitions: [(Value, &str, &str); 2] = [
+        (
+            json!({"items": true}),
+            "items",
+            "a schema (an object) or an array of schemas (objects)",
+        ),
+        (
+            json!({"properties": {"b": false}}),
+            "properties",
+            "an object whose values are schemas (objects)",
+        ),
+    ];
+    let expected: Vec<[Vec<String>; 3]> = definitions
+        .iter()
+        .map(|(_, keyword, shape)| {
+            let behind_a_ref: String =
+                format!("/definitions/q: the value of \"{keyword}\" must be {shape}");
+            [
+                vec![format!(
+                    "the value of \"{keyword}\" at /definitions/q must be {shape}"
+                )],
+                vec![behind_a_ref.clone()],
+                vec![behind_a_ref],
+            ]
+        })
+        .collect();
+    let actual: Vec<[Vec<String>; 3]> = definitions
+        .iter()
+        .map(|(definition, _, _)| {
+            let unreferenced: Value = json!({"$schema": DRAFT3, "definitions": {"q": definition}});
+            let referenced: Value = json!({"$schema": DRAFT3, "$ref": "#/definitions/q",
+                "definitions": {"q": definition}});
+            let schema: Schema =
+                Schema::new_from_serde_value(&unreferenced, &JsonSchemaSettings::default())
+                    .expect("draft 3 does not read definitions");
+            [
+                generated(&schema).expect_err("codegen refuses it"),
+                compile_errors(&referenced),
+                vec![dereferenced(&referenced).expect_err("it is not copied")],
+            ]
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
