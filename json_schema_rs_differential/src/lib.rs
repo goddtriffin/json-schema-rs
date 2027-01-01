@@ -34,7 +34,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use suite::SuiteIndex;
 
 /// The drafts the suite comparison covers, in report order (directory names under `tests/`).
-pub const DRAFTS: [&str; 5] = ["draft4", "draft6", "draft7", "draft2019-09", "draft2020-12"];
+pub const DRAFTS: [&str; 6] = [
+    "draft3",
+    "draft4",
+    "draft6",
+    "draft7",
+    "draft2019-09",
+    "draft2020-12",
+];
 
 /// The suite inputs for one draft.
 #[derive(Debug, Clone)]

@@ -18,6 +18,7 @@ pub use compatibility::compatible;
 #[must_use]
 pub fn release(draft: &str) -> Option<u32> {
     match draft {
+        "draft3" => Some(3),
         "draft4" => Some(4),
         "draft6" => Some(6),
         "draft7" => Some(7),
@@ -334,7 +335,8 @@ mod tests {
 
     #[test]
     fn every_draft_has_a_release() {
-        let expected: Vec<Option<u32>> = vec![Some(4), Some(6), Some(7), Some(2019), Some(2020)];
+        let expected: Vec<Option<u32>> =
+            vec![Some(3), Some(4), Some(6), Some(7), Some(2019), Some(2020)];
         let actual: Vec<Option<u32>> = crate::DRAFTS.iter().map(|d: &&str| release(d)).collect();
         assert_eq!(expected, actual);
     }
@@ -342,7 +344,7 @@ mod tests {
     #[test]
     fn bowtie_runs_format_annotation_only_from_2019_09() {
         let tags: Vec<String> = vec!["format-annotation".to_string()];
-        let expected: Vec<bool> = vec![false, false, false, true, true];
+        let expected: Vec<bool> = vec![false, false, false, false, true, true];
         let actual: Vec<bool> = crate::DRAFTS
             .iter()
             .map(|d: &&str| bowtie_runs_tags(d, &tags))
@@ -353,7 +355,7 @@ mod tests {
     #[test]
     fn bowtie_never_runs_format_assertion() {
         let tags: Vec<String> = vec!["format-assertion".to_string()];
-        let expected: Vec<bool> = vec![false, false, false, false, false];
+        let expected: Vec<bool> = vec![false; 6];
         let actual: Vec<bool> = crate::DRAFTS
             .iter()
             .map(|d: &&str| bowtie_runs_tags(d, &tags))
@@ -363,7 +365,7 @@ mod tests {
 
     #[test]
     fn bowtie_runs_untagged_everywhere() {
-        let expected: Vec<bool> = vec![true, true, true, true, true];
+        let expected: Vec<bool> = vec![true; 6];
         let actual: Vec<bool> = crate::DRAFTS
             .iter()
             .map(|d: &&str| bowtie_runs_tags(d, &[]))

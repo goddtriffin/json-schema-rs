@@ -40,7 +40,7 @@ Settings (environment variables):
 
 | Variable | Effect |
 |---|---|
-| `DIFF_DRAFTS="draft7 draft2020-12"` | Run only the drafts you list. The default is all five; the report builder needs all five. |
+| `DIFF_DRAFTS="draft7 draft2020-12"` | Run only the drafts you list. The default is all six; the report builder needs all six. |
 | `DIFF_SKIP_IMAGE_BUILD=1` | Reuse the existing `localhost/json-schema-rs:latest` image. |
 | `DIFF_SKIP_BOWTIE=1` | Skip Bowtie and rebuild `results.{json,md}` from the existing `reports/`. |
 | `DIFF_BOWTIE_TIMEOUT=900` | Seconds before one Bowtie call is treated as hung and the run fails. |
