@@ -6,7 +6,7 @@ Built by `differential_report` from Bowtie reports over the official JSON Schema
 
 Definitions: **compliance** = tests passed / all tests; **coverage** = tests we ran / all tests (skips are unsupported features); **correctness** = tests passed / tests we ran with a real verdict; **majority** = strict majority of competitors with a real verdict (skipped/errored competitors do not vote; ties are no consensus).
 
-_Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and its `format-annotation` cases before 2019-09); `make test` runs all of them._
+_Bowtie skips the suite's `format-assertion` cases for drafts 3 to 2020-12 (and its `format-annotation` cases before 2019-09); `make test` runs all of them._
 
 ## Implementations
 
@@ -29,6 +29,7 @@ _Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and 
 
 | Draft | Tests | Compliance | Coverage | Correctness | Failed | Skipped (unsupported) | Errored | Disagree with majority | Wrong vs expected |
 |---|---|---|---|---|---|---|---|---|---|
+| draft3 | 603 | 100.00% | 100.00% | 100.00% | 0 | 0 | 0 | 0 | 0 |
 | draft4 | 666 | 100.00% | 100.00% | 100.00% | 0 | 0 | 0 | 0 | 0 |
 | draft6 | 869 | 100.00% | 100.00% | 100.00% | 0 | 0 | 0 | 0 | 0 |
 | draft7 | 955 | 100.00% | 100.00% | 100.00% | 0 | 0 | 0 | 0 | 0 |
@@ -39,14 +40,14 @@ _Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and 
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
+| `localhost/json-schema-rs` (ours) | 100.00% | 5704 | 0 | 0 | 0 | 5704 |
 | `cpp-blaze` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
 | `dotnet-jsonschema-net` | 100.00% | 4435 | 0 | 0 | 0 | 4435 |
 | `go-jsonschema` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
 | `java-networknt-json-schema-validator` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
 | `js-ajv` | 84.36% | 4303 | 63 | 0 | 735 | 5101 |
 | `js-hyperjump` | 99.27% | 5064 | 5 | 32 | 0 | 5101 |
-| `python-jsonschema` | 99.76% | 5089 | 3 | 0 | 9 | 5101 |
+| `python-jsonschema` | 99.79% | 5692 | 3 | 0 | 9 | 5704 |
 | `rust-boon` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
 | `rust-jsonschema` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
 
@@ -54,13 +55,13 @@ _Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and 
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 93.73% | 643 | 43 | 0 | 0 | 686 |
+| `localhost/json-schema-rs` (ours) | 93.62% | 734 | 50 | 0 | 0 | 784 |
 | `dotnet-jsonschema-net` | 78.76% | 456 | 112 | 0 | 11 | 579 |
 | `go-jsonschema` | 81.92% | 562 | 99 | 0 | 25 | 686 |
 | `java-networknt-json-schema-validator` | 86.44% | 593 | 88 | 0 | 5 | 686 |
 | `js-ajv` | 82.07% | 563 | 69 | 0 | 54 | 686 |
 | `js-hyperjump` | 80.03% | 549 | 119 | 0 | 18 | 686 |
-| `python-jsonschema` | 72.89% | 500 | 147 | 0 | 39 | 686 |
+| `python-jsonschema` | 73.09% | 573 | 168 | 0 | 43 | 784 |
 | `rust-boon` | 89.21% | 612 | 69 | 0 | 5 | 686 |
 | `rust-jsonschema` | 91.69% | 629 | 52 | 0 | 5 | 686 |
 
@@ -85,6 +86,59 @@ Every suite test our harness skipped, grouped by reason and sorted by impact. Th
 _No tests were skipped._
 
 ## Per-draft results
+
+### draft3
+
+Dialect: `http://json-schema.org/draft-03/schema#`.
+
+Non-optional suite:
+
+| Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
+|---|---|---|---|---|---|---|
+| `localhost/json-schema-rs` (ours) | 100.00% | 603 | 0 | 0 | 0 | 603 |
+| `python-jsonschema` | 100.00% | 603 | 0 | 0 | 0 | 603 |
+
+Optional suite:
+
+| Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
+|---|---|---|---|---|---|---|
+| `localhost/json-schema-rs` (ours) | 92.86% | 91 | 7 | 0 | 0 | 98 |
+| `python-jsonschema` | 74.49% | 73 | 21 | 0 | 4 | 98 |
+
+**Disagreements with the competitor majority: 14**
+
+<details><summary>Disagreements with the competitor majority (14)</summary>
+
+One row per case; each test lists its expected verdict. Majority is `agreeing/voters`.
+
+| File | Case | Tests (expected) | Majority | Triage |
+|---|---|---|---|---|
+| `optional/ecmascript-regex.json` | ECMA 262 \\d matches ascii digits only | NKO DIGIT ZERO does not match (unlike e.g. Python) (invalid); NKO DIGIT ZERO (as \\u escape) does not match (invalid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | ECMA 262 \\D matches everything but ascii digits | NKO DIGIT ZERO matches (unlike e.g. Python) (valid); NKO DIGIT ZERO (as \\u escape) matches (valid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | ECMA 262 \\w matches ascii letters only | latin-1 e-acute does not match (unlike e.g. Python) (invalid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | ECMA 262 \\W matches everything but ascii letters | latin-1 e-acute matches (unlike e.g. Python) (valid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | ECMA 262 \\s matches whitespace | zero-width whitespace matches (valid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | ECMA 262 \\S matches everything but whitespace | zero-width whitespace does not match (invalid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | \\w in patterns matches [A-Za-z0-9_], not unicode letters | literal unicode character in json string (invalid); unicode character in hex format in string (invalid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | \\d in pattern matches [0-9], not unicode digits | non-ascii digits (BENGALI DIGIT FOUR, BENGALI DIGIT TWO) (invalid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | \\w in patternProperties matches [A-Za-z0-9_], not unicode letters | literal unicode character in json string (invalid); unicode character in hex format in string (invalid) | 1/1 | competitors differ from expected |
+| `optional/ecmascript-regex.json` | \\d in patternProperties matches [0-9], not unicode digits | non-ascii digits (BENGALI DIGIT FOUR, BENGALI DIGIT TWO) (invalid) | 1/1 | competitors differ from expected |
+
+</details>
+
+**Wrong vs. expected with no competitor consensus: 0**
+
+**Wrong vs. expected but agreeing with the competitor majority: 7**
+
+<details><summary>Wrong vs. expected, majority agrees with us (aggregated per file)</summary>
+
+| File | Tests | Majority (agreeing/voters: tests) |
+|---|---|---|
+| `optional/bignum.json` | 7 | 1/1: 7 |
+
+</details>
+
+**Tests our harness errored on: 0**
 
 ### draft4
 
