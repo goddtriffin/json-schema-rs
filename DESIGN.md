@@ -67,8 +67,8 @@ setting. Each draft's keyword table is the single answer to "does this draft def
 | vocabularies | — | — | — | metaschema's six (`format` optional) | metaschema's seven (all required) |
 
 - Draft 3 has draft 4's rules and a keyword table of its own, and its forms are given one shape at parse
-  time ([Draft 3](#draft-3)). Drafts 00 to 02 use draft 4's rules with a `DialectWarning::UnsupportedDraft`;
-  draft 5 is draft 4 (editorial changes only).
+  time ([Draft 3](#draft-3)). Drafts 0 to 2 are read the same way, by tables of their own
+  ([Drafts 0 to 2](#drafts-0-to-2)); draft 5 is draft 4 (editorial changes only).
 - Draft 7 asserts the content keywords because its validation spec allows it and its optional suite
   expects it; 2019-09 and later must not decode by default
   ([Content](#content)).
@@ -163,9 +163,10 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   costs a large share of parse, registry and compile time on every load, and most schemas come from their
   author's own repository, already checked. Competitors differ (ajv checks by default; jsonschema, boon and
   python-jsonschema's `validate()` check, their lower-level entry points do not), so it is a setting.
-- **Not checked:** a custom metaschema (known only once the registry loads it), and drafts 0 to 3, whose
-  metaschemas are not embedded (a draft-3 document gets its keyword values checked by shape, as every
-  draft does). The embedded standard metaschemas are trusted and never checked.
+- **Not checked:** a custom metaschema (known only once the registry loads it), and draft 3, whose
+  metaschema is not embedded (such a document gets its keyword values checked by shape, as in every
+  draft). Drafts 0 to 2 are checked against `schema`, not `hyper-schema`, which adds only keywords that are not
+  for validation. The embedded standard metaschemas are trusted and never checked.
 - Documents the registry loads are checked with the builder's settings, so a `$ref` to a nonconforming
   document is unresolvable.
 - **Each resource by its own draft.** An embedded resource of another draft (see *Embedded resources of
@@ -173,7 +174,8 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   `{}` in its place, so each keyword is judged once, by the draft that reads it. Failures point into the whole
   document. A metaschema's recursion into subschemas (`$ref: "#"`, `$recursiveRef`, `$dynamicRef: "#meta"`)
   ignores an embedded `$schema` and carries the enclosing draft into the resource, which is why the check
-  splits the document rather than validating it in one pass. An embedded resource of drafts 0 to 3 is left unchecked, as such a root is.
+  splits the document rather than validating it in one pass. An embedded resource of draft 3 is left unchecked,
+  as such a root is.
 
 #### Strict parsing
 
@@ -259,11 +261,16 @@ never run it, so their behaviour and speed do not change, and a finding never ch
   of the schema has no effect. The CLI exits 1 on either, so lint fails a CI step by default.
 - **Draft** follows [Choosing the draft](#choosing-the-draft) and switches at an embedded resource
   with its own `$schema`, as parsing does. Where the draft is not known (an unrecognised `$schema`, a
-  custom metaschema's own keywords, drafts 0 to 2, and draft 3 under `lenient_draft3_keywords`), the keyword rules (`unknown-keyword`,
+  custom metaschema's own keywords, and draft 3 under `lenient_draft3_keywords`), the keyword rules (`unknown-keyword`,
   `other-draft-keyword`, `items-array`), `ignored-ref-sibling`, `required-unevaluated` and
   `unreachable-definition` do not run, so a custom vocabulary never reads as typos. Drafts 0 to 3
   have no `allOf`, `anyOf`, `oneOf` or `const`, so `empty-combinator` and `enum-with-const` do not run there
   either.
+- **Keywords of drafts 0 to 3 only** (`extends`, `optional`, ...) are another draft's keywords in drafts 0 to 2,
+  whose authors mix up those drafts, and extensions from draft 3 on, except `optional` and `requires`: a schema
+  that still has one of these accepts objects its author means to refuse, and `requires` would otherwise read as
+  a typo of `required`, which means something else. Advice names what the draft at hand has: `extends` for
+  `allOf`, `"optional": true` for `required`, `dependentRequired` or `dependentSchemas` for `requires`.
 - **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as
   parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry and each inline
   schema under `paths` and `webhooks`, at its location in the document, in the draft of its `OpenAPI`
@@ -514,7 +521,7 @@ stack, pre-order):
   compiler refuses a wrong value there, or a boolean for a schema, when a `$ref` reaches it. Dereferencing
   compiles first and refuses the same: inlining rewrites or drops a wrong value, which would leave a valid
   schema. Codegen gives each of the root's `definitions` a type, so it checks them all, with or without a
-  `$ref`. Drafts 0 to 2 follow draft 4's rules.
+  `$ref`.
 - **What we write is held to the same rule.** Rewriting a form can make two entries of a `type` or
   `disallow` equal (`["string", {"type": "string"}]`), as can pruning, canonicalising, dereferencing and
   writing draft 3 from a Rust type. A later one then gets `extends` entries that say nothing (`{}`), so the
@@ -522,7 +529,7 @@ stack, pre-order):
   would name another entry).
 - **The fields hold what a form means, the mark says how it is written.** The validator and codegen read
   `all_of`, `any_of` and `multiple_of` and need no draft-3 case. An object whose fields came from draft 3's
-  forms is marked (`JsonSchema::draft3_forms`), and serialising it writes `extends`, `type`,
+  forms is marked with that draft (`JsonSchema::forms_of`), and serialising it writes `extends`, `type`,
   `divisibleBy`, a boolean `required` on each property and boolean exclusive bounds again (numbers when
   the setting made them numeric: `JsonSchema::draft3_numeric_bounds`), so a parsed schema written out
   means the same when it is read. A draft 4 keyword the document wrote is an unknown one and stays in
@@ -575,6 +582,106 @@ stack, pre-order):
   the set it compares and prints as, because the other drafts read repeats as one name.
 - **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
   field is `serde_json::Value`.
+
+#### Drafts 0 to 2
+
+Draft 0 and draft 1 have the same keywords with the same meaning, so they share a table (`Draft::Draft0`);
+draft 2 adds `uniqueItems` and has `divisibleBy` for `maxDecimal` (`Draft::Draft2`). Both have draft 4's flags
+and draft 3's names, `definitions` left out like the rest of what came later. What draft 3 rewrites is
+rewritten by the same code, and everything in [Draft 3](#draft-3) that is not named here holds. What is new
+([draft-00](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-00),
+[draft-01](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-01),
+[draft-02](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-02); sections of draft 0, where draft 2
+counts one more from §5.13 on):
+
+| Drafts 0 to 2 | Becomes | Field of the model |
+|---|---|---|
+| a property that does not say `"optional": true` (§5.4) | the name joins the parent's `required`, when the property's schema says so itself | `required` |
+| the same, when the property's schema is a `$ref` or has an `extends` and no `optional` | read when the schema is compiled, from the schemas it leads to | |
+| `requires` (§5.6), a name or a schema | checked by a keyword of its own (`Keyword::Requires`) on the object that holds the property | `extensions` |
+| `minimumCanEqual: false`, `maximumCanEqual: false` (§5.9, §5.10) | the exclusive bound | `exclusive_minimum`, `exclusive_maximum` |
+| `maxDecimal: n` (§5.22, drafts 0 and 1) | `multipleOf: 10^-n` | `multiple_of` |
+| `additionalProperties` beside an `items` array (§5.3) | also the schema of the items after the array's | |
+| `disallow` (§5.23), names only | checked as names | `extensions` |
+
+- **The official metaschema decides what loads, the text what it means.** Each draft has two: `schema`, and
+  `hyper-schema`, which extends it and alone defines `$ref`, `$schema` and `id`. Where they and the text differ:
+  - The text lets `disallow` hold schemas; the metaschemas take type names only, so a schema there is refused.
+  - `minimumCanEqual` and `maximumCanEqual` need `minimum` and `maximum` beside them (the metaschema's
+    `requires`).
+  - `type`, `disallow` and `enum` must be distinct from draft 2 on; drafts 0 and 1 take repeats.
+  - The metaschemas set no type for `$ref`, `$schema` and `id`, so a `$ref` or `id` that is no string loads and
+    means nothing. A `$schema` that is no string names no draft and is refused, as in every draft.
+- **`optional` is inherited.** §5.24 says nothing of `optional`, which speaks of the parent. Draft 2's
+  hyper-schema decides it: its `links` schema gives `targetSchema` a `$ref` to the hyper-schema, which has no
+  `optional` of its own and `extends` `schema`, whose root is `"optional": true`. Were it not inherited, every
+  link would need a `targetSchema`, and the hyper-schema's own links have none. So the property's own
+  `optional` wins, else a base that says `false`, else one that says `true`, else the property is required.
+  Each `requires` on the way holds.
+- **Nothing beside a `$ref` counts,** `optional` and `requires` included: the hyper-schema gives it the
+  relation `full`, where the target replaces the schema (§6.1). The target's own `optional` counts.
+- **Why not one rewriting for both.** A `required` array has to name the property at load, and a `$ref` may
+  lead to a document that is not loaded yet. The compiler has every target, so it follows them there
+  (explicit stack, a circle ends) and the compiled schema pays nothing at
+  validation. `required` in the model therefore lists the properties known to be required. Rejected:
+  draft 4's `dependencies` for `requires`, which would move it from the property to the parent and lose the
+  place errors name, and cannot carry one that is behind a `$ref`.
+- **Validator and generator read members with the same code** (`validator/member_summary.rs`): what a schema
+  says of the member it describes, whether `optional` and whether a `requires` is on the way. So a generated
+  field is an `Option` exactly where the validator lets the property be absent. The answer is kept per schema:
+  members that share a long chain would otherwise cost members times its length. Codegen checks every root
+  `definitions` entry, as it writes a type for each, and the validator only those a `$ref` reaches, as in draft 3.
+- **`requires` speaks of the object that holds the member,** whichever keyword gives the member its schema:
+  `properties`, or `additionalProperties` for a member the object has. Items are no members. It is compiled
+  once per schema, and where nothing asks it too, so a wrong value in it is refused before an output writes
+  it.
+- **A `requires` already being checked on the same object holds.** Two members that require each other
+  (`lat` and `lon`, each `requires` a schema whose `properties` holds the other) lead back to the same question.
+  The drafts say nothing of it, and only this answer lets such an object be valid at all. An object is then
+  valid exactly when the schemas that lead to each other can all hold together (the greatest fixed point), which
+  is also what reading the conditions one by one, without a loop, gives. `requires: {"$ref": "#"}` is the
+  smallest case. A loop of references alone keeps its `RefCycle` error ([in-place
+  loops](#recursion-and-in-place-loops)): no member asked for it.
+  - The compiler marks the `requires` that lie in such a loop (`recursion::mark_requires_loops`), so the others, and
+    schemas without one, pay nothing.
+  - Each schema of a `requires` is checked once per object for its verdict, however many ways lead to it
+    (`RequiresChecks`). A failure stands, since it was found with everything under way assumed to hold. That one
+    holds may rest on such an assumption, so it is forgotten when a `requires` it was found under fails.
+  - The errors of a loop, and the trace (`annotations()`, the output formats) of every `requires`, show such a schema
+    in full the first time it is met on an object, and only its verdict from then on, so their size is bounded by the
+    number of schemas times the number of objects. Showing it at every place grows with the number of ways instead:
+    gigabytes for a few members that require each other, nested three deep. The cost: a title or a default in it is
+    listed at one location, not at each.
+    A failure met again is one `UnmetRequires`, unless its errors are in the same list already: the causes of an
+    `anyOf` or `oneOf` are a list of their own, and would else be empty.
+    Both look for the verdict first, so nothing is shown that an assumption could still overturn.
+  - The reading has an answer only while nothing in the loop fails because something holds. Drafts 0 to 2 have no
+    such keyword, but a `$ref` to a later draft may lead through `not`, `if` or `oneOf`. Such a loop
+    gives `UndecidableRequires`, which names the member, as the whole result.
+  - On the way to what it asks, a `requires` counts a level of the depth guard for each `$ref` and `extends` and two
+    for a schema, near what these take of the stack. So a long chain of members that require each other gives the
+    depth error and never overflows a 2 MiB thread stack.
+  - Rejected: an error for every such loop, which refuses objects the drafts allow;
+    the [verdicts remembered](#remembered-verdicts) for schemas with unions, whose entries outlive the assumption.
+- **The schema of a `requires` evaluates nothing for `unevaluated*`.** No draft has both keywords, so only a `$ref`
+  between drafts mixes them, and no spec says what that means. `requires` is a condition one member puts on its
+  object, not a description of the object. So a verdict says all there is to know of it, and can be used again
+  wherever the schema is met.
+- **A `$ref` fragment is the draft's own.** The hyper-schema's default is dot-delimited in drafts 0 and 1
+  (`#definitions.a`, draft-01 §6.2.1) and slash-delimited in draft 2 (`#definitions/a`, §6.2.2): property
+  names from the root, percent-decoded, with `#` for the root. The draft of the document pointed into decides,
+  since the fragment is its media type's. A JSON Pointer (`#/definitions/a`) reads as an empty first name, so it does
+  not resolve, and the error gives the right spelling. `fragmentResolution` is ignored: it is about instances
+  (§6.2). `id` names a document, never a fragment. Lint reads fragments by the same
+  rule (`Dialect::fragment_pointer`); schema generation sees JSON Pointers only, as it rewrites these drafts first
+  ([Writing drafts 0 to 2](#writing-drafts-0-to-2)).
+- **Formats.** `ip-address` is `ipv4`. `time` (`hh:mm:ss`, no offset) is not checked. `contentEncoding` is an
+  annotation: §5.20 names no encoding a validator must know.
+- **Errors** name `optional`'s failure as `required`, at the object's schema, since the keyword that fails is
+  the one that is not there. `requires`, `minimumCanEqual`, `maximumCanEqual` and `maxDecimal` keep their names
+  in locations; the rest follow [Draft 3](#draft-3). An absolute location has a JSON Pointer for its fragment in
+  these drafts too: it goes on below the `$ref`'s target, to keywords, and the output formats define it so.
+- **Settings.** `lenient_draft3_keywords` does nothing in these drafts, and neither does `exclusive_bounds`.
 
 ### OpenAPI input
 
@@ -905,8 +1012,9 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
   as written.
 - **Forms 2 to 6** are never accepted: each is a valid reference to another place (or an anchor), and
   guessing would resolve some to the wrong schema. When such a `$ref` fails, the error adds "did you mean
-  …?" with the standard spelling. A loaded document is checked, so the hint names a schema that exists there;
-  for one that is not loaded the spelling alone decides. A hint walks the pointer, never the document, since a
+  …?" with the standard spelling. The hint names a schema that exists in the loaded document. A document that
+  is not loaded may be of any draft, and the draft says how a fragment is spelled, so there only form 5 has a
+  hint, with the fragment as written. A hint walks the pointer, never the document, since a
   schema can hold thousands of failing references. It joins at most 32 tokens into one key, which keeps the
   walk linear in the reference's length.
 - Each front end names its own fix in the message: the library's `set JsonSchemaSettings::lenient_refs`
@@ -1489,8 +1597,8 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
 - **Schema generation:** no Rust construct emits `allOf`, so an `allOf` does not survive a codegen →
   derive round trip (see [Schema generation (reverse codegen)](#schema-generation-reverse-codegen)).
 
-Draft differences: none from draft 4. Draft 3 has no `allOf`; its `extends` means the same ([Draft 3](#draft-3)); drafts
-00–02 take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)).
+Draft differences: none from draft 4. Draft 3 has no `allOf`; its `extends`, which drafts
+0 to 2 share, means the same ([Draft 3](#draft-3)).
 
 #### anyOf
 
@@ -2048,7 +2156,8 @@ Spec: [2020-12 validation §6.5.3](https://json-schema.org/draft/2020-12/draft-b
   the key is kept with the unknown keys.
 
 Draft differences: draft 3's boolean `required` on a property joins the parent's array
-([Draft 3](#draft-3)); drafts 00–02 take draft 4's rules. Draft 4's metaschema needs at least one name; from draft 6 `[]` is allowed. Both are accepted.
+([Draft 3](#draft-3)); in drafts 0 to 2 a property is required unless it is `optional`
+([Drafts 0 to 2](#drafts-0-to-2)). Draft 4's metaschema needs at least one name; from draft 6 `[]` is allowed. Both are accepted.
 
 #### minProperties / maxProperties
 
@@ -2201,7 +2310,8 @@ Spec: [2020-12 validation §6.2.2–§6.2.5](https://json-schema.org/draft/2020-
   the wrong type.
 - A model read straight through serde or built in code is not normalised; the compiler applies the same
   rules to the boolean it finds in `extensions` ([Draft-4 normalisation](#draft-4-normalisation)). `JsonSchemaSettings::exclusive_bounds` overrides the draft.
-- Drafts 00–02's `minimumCanEqual` / `maximumCanEqual` are not modelled; those drafts use draft 4's rules.
+- `minimumCanEqual: false` / `maximumCanEqual: false` in drafts 0 to 2 fill the same fields
+  ([Drafts 0 to 2](#drafts-0-to-2)). Those drafts have no `exclusiveMinimum`, so the setting does nothing there.
 - **Codegen.** Exclusive bounds count for integer type selection (`exclusiveMinimum: -1` with
   `exclusiveMaximum: 256` gives `u8`). Across an `allOf`, each bound keeps the tighter value, compared
   exactly; bounds no number satisfies give an uninhabited type.
@@ -2228,8 +2338,8 @@ The test is exact, never an epsilon:
   strictly greater than 0"), so parsing rejects `0` and negatives in lenient and strict mode alike. A
   hand-built model that bypasses parsing still gets a defined answer: only `0` is a multiple of `0`, and
   signs are ignored.
-- **Draft differences:** drafts 2 and 3 call it `divisibleBy`; draft 3's fills the
-  same field ([Draft 3](#draft-3)); draft 2's is not modelled (draft 2 uses draft 4's rules).
+- **Draft differences:** drafts 2 and 3 call it `divisibleBy`, and drafts 0 and 1 have `maxDecimal`, a
+  number of decimal places. All fill the same field ([Draft 3](#draft-3), [Drafts 0 to 2](#drafts-0-to-2)).
 - **Codegen.** `multipleOf` does not change the emitted type; the generated type checks it (see
   [Self-validating types](#self-validating-types)). A constrained newtype's `#[json_schema(...)]`
   attributes carry one value: across a conjunction, the least common multiple of its values, in the same
@@ -3325,6 +3435,7 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
   path fails that branch with `RefCycle`. Each reference followed in place adds a step to the location's
   linked list, so the guard reads the steps since the location was entered and keeps no state of its own.
   `{"anyOf":[{"type":"string"},{"$ref":"#"}]}` gives a normal error for `{"x":1}` and still accepts `"hi"`.
+  A loop that goes through a `requires` of drafts 0 to 2 [ends there](#drafts-0-to-2) instead.
 - **A re-entry under a larger dynamic scope is not a loop**: once the scope gained a resource that declares
   a dynamic anchor, a `$dynamicRef` / `$recursiveRef` inside may resolve elsewhere. That set only grows
   along a path and is finite, so every loop still ends.
@@ -5434,13 +5545,18 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   a schema no ref reaches; the wrapped form is exact all the same. Rejected: hoisting an unmarked
   copy into `definitions` (it duplicates the schema and any `id` in it).
 
-#### Drafts 0 to 2
+#### Writing drafts 0 to 2
 
+- **A schema of drafts 0 to 2 given to the generator** is first read as draft 3 (`before_draft3.rs`), then goes
+  the way of a draft-3 one ([above](#draft-5-and-draft-3)). `optional`, its own or inherited, becomes the
+  parent's `required`, a member's `requires` the object's `dependencies`, and a delimited fragment a JSON
+  Pointer. What draft 3 cannot hold is an error, except `contentEncoding`, an annotation, which is left
+  out. Rejected: reading it straight into draft 4, which needs every one of draft 3's rewrites a second time.
 - **Drafts 0 to 2 are the draft-3 pass with a different spelling.** The same pass (`draft_03.rs`) takes
   the draft as a parameter. Draft 0 and draft 1 differ only in wording; draft 2 adds `divisibleBy` and
-  `uniqueItems` and drops `maxDecimal`. Their tests read each document back through a second test-only
-  translator (`tests/draft_00_02/mod.rs`, to draft 3, then on to draft 4): each draft's official metaschema
-  checks every golden, and the read-back document must accept and reject what the model does.
+  `uniqueItems` and drops `maxDecimal`. Their tests read each document back with the loader
+  ([Drafts 0 to 2](#drafts-0-to-2)): each draft's official metaschema checks every golden, and the read-back
+  document must accept and reject what the model does.
 
 | Draft 4 | Drafts 0 to 2 | Why / quirk |
 |---|---|---|
@@ -5459,12 +5575,11 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
 | `$ref: "#/definitions/A"` | drafts 0, 1: `#definitions.A`; draft 2: `#definitions/A` | dot- and slash-delimited fragment resolution, the hyper-schema default; a delimiter inside a name is percent-encoded; a pointer through an empty name: `UnrepresentableKeyword` |
 | a `$ref` to another document with a non-empty fragment | `UnrepresentableKeyword` | its document's fragment resolution is unknown |
 | `format` `ipv4` | `ip-address` | `hostname` stays (no host-name format before draft 3) |
-| `$schema` | `http://json-schema.org/draft-0N/hyper-schema#` | the hyper-schema defines `$ref` (its `full` link) and `id`; it is the URI the reader recognizes |
+| `$schema` | `http://json-schema.org/draft-0N/hyper-schema#` | the hyper-schema defines `$ref` (its `full` link) and `id` |
 | unknown keywords these drafts read (`extends`, `disallow`, `optional`, `requires`, `minimumCanEqual`, `maximumCanEqual`, `maxDecimal` in 0, 1, `divisibleBy` in 2, and the hyper-schema's `links`, `fragmentResolution`, `root`, `readonly`, `pathStart`, `mediaType`, `alternate`) | `UnrepresentableKeyword` | they would change the meaning |
 
-- **The hyper-schema URI, not the core one.** The issues proposed `draft-0N/schema#`. Rejected: the core
-  schema does not define `$ref` or `id` (only the hyper-schema's links do), and `SpecVersion::from_schema_uri`
-  reads only the hyper-schema URIs for these drafts.
+- **The hyper-schema URI, not the core one.** Rejected: `draft-0N/schema#`. That schema does not define
+  `$ref` or `id` (only the hyper-schema's links do). `SpecVersion::from_schema_uri` reads both.
 - **The draft-2 fragment has no leading slash.** Draft 2 §6.2.1 and §6.2.2 resolve `#definitions/A` from the
   root, property name by property name. Rejected: `#/definitions/A`, which reads as an empty first name there.
 - **A `$ref` to a property's own schema points past `optional` and `requires`,** as in draft 3: the schema
@@ -5567,7 +5682,7 @@ schemars' `Transform`, for output tools need in a shape the spec does not requir
   `FnMut(&mut Value)` is one). The output in a target dialect is JSON, not the model, so a transform must see
   JSON to see what is written. `transform_subschemas` reaches the direct subschemas by keyword name across
   every dialect, the names read from the dialects' keyword tables (draft 3's `disallow` and schemas in
-  `type` included) so the list cannot drift from them; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
+  `type`, and drafts 0 to 2's `requires` included) so the list cannot drift from them; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
   what the transform just wrote).
 - **`ReverseCodeGenSettings::transforms` run after the target-dialect conversion**, in order, each once on
   the root (its definitions taken out) and once on each definition, whatever the definitions path
@@ -6681,10 +6796,8 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
   dialect overrides, strictness); `CodeGenSettings` decide what codegen writes and are
   language-agnostic, passed to every `CodeGenBackend`. The CLI's flag prefixes mirror them: `--jss-` for
   JSON Schema settings, `--cgs-` for codegen settings.
-- **`SpecVersion` has a variant for every vendored draft**, 00 through 2020-12, though drafts 00 to 02
-  run with draft 4's rules: their `$schema` is then recognised and reported as unsupported
-  (`DialectWarning::UnsupportedDraft`) instead of being an unknown URI. How a draft is chosen and what
-  each one changes is in [Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies).
+- **`SpecVersion` has a variant for every vendored draft**, 00 through 2020-12, and each runs by
+  its own rules. How a draft is chosen and what each one changes is in [Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies).
 
 ### Diagnostics
 
@@ -6997,6 +7110,9 @@ cross-implementation view. Both run the same pinned suite commit.
   schema's own `$schema` still wins). The matching follows the suite's own algorithm, in one module
   shared by every reader of the suite, so the gate and the annotation-suite gate cannot disagree on
   which cases apply.
+- **The suite starts at draft 3.** For drafts 0 to 2 our own tests (`json_schema_rs/tests/drafts0_to_2_*.rs`) go through their
+  texts rule by rule instead, and the official metaschemas decide what loads
+  ([Drafts 0 to 2](#drafts-0-to-2)).
 - **Tags are handled deliberately.** `format-assertion` and `format-annotation` select the
   [`format`](#format) mode the suite asks for; an unknown tag fails the run, so a new tag is never
   silently ignored.

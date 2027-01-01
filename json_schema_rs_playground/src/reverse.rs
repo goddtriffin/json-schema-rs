@@ -33,6 +33,14 @@ pub enum ReverseDialect {
     Draft06,
     #[serde(rename = "draft-04")]
     Draft04,
+    #[serde(rename = "draft-03")]
+    Draft03,
+    #[serde(rename = "draft-02")]
+    Draft02,
+    #[serde(rename = "draft-01")]
+    Draft01,
+    #[serde(rename = "draft-00")]
+    Draft00,
     #[serde(rename = "openapi-3.1")]
     OpenApi31,
     #[serde(rename = "openapi-3.0")]
@@ -41,12 +49,16 @@ pub enum ReverseDialect {
 
 impl ReverseDialect {
     /// Every dialect, in selector order; the first is the library's default.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Draft202012,
         Self::Draft201909,
         Self::Draft07,
         Self::Draft06,
         Self::Draft04,
+        Self::Draft03,
+        Self::Draft02,
+        Self::Draft01,
+        Self::Draft00,
         Self::OpenApi31,
         Self::OpenApi30,
     ];
@@ -60,6 +72,10 @@ impl ReverseDialect {
             Self::Draft07 => TargetDialect::Draft07,
             Self::Draft06 => TargetDialect::Draft06,
             Self::Draft04 => TargetDialect::Draft04,
+            Self::Draft03 => TargetDialect::Draft03,
+            Self::Draft02 => TargetDialect::Draft02,
+            Self::Draft01 => TargetDialect::Draft01,
+            Self::Draft00 => TargetDialect::Draft00,
             Self::OpenApi31 => TargetDialect::OpenApi31,
             Self::OpenApi30 => TargetDialect::OpenApi30,
         }
@@ -74,6 +90,10 @@ impl ReverseDialect {
             Self::Draft07 => "draft-07",
             Self::Draft06 => "draft-06",
             Self::Draft04 => "draft-04",
+            Self::Draft03 => "draft-03",
+            Self::Draft02 => "draft-02",
+            Self::Draft01 => "draft-01",
+            Self::Draft00 => "draft-00",
             Self::OpenApi31 => "openapi-3.1",
             Self::OpenApi30 => "openapi-3.0",
         }

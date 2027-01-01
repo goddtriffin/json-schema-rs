@@ -280,8 +280,10 @@ impl Playground {
                 report,
                 last,
             } => {
-                if self.unreadable.is_some() && matches!(action, Action::SetSource { .. }) {
+                if matches!(action, Action::SetSource { .. }) {
                     self.unreadable = None;
+                    // It was the schema of other types.
+                    *last = None;
                 }
                 Self::apply_reverse(request, action);
                 *report = reverse::generate(request);

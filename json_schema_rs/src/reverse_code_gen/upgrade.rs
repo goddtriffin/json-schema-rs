@@ -72,7 +72,8 @@ use crate::json_schema::registry::{
     INSTANCE_KEYWORDS, has_id_in_effect, is_schema_content, names_schema_container,
 };
 use crate::json_schema::{
-    Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
+    Dialect, ExclusiveBounds, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition,
+    embedded_spec_version, normalize_raw_bounds,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -575,7 +576,7 @@ pub(super) fn read_in_own_draft(
     }
     let mut original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
-        Err(error) => return vec![invalid_schema(schema, &error)],
+        Err(error) => return vec![invalid_schema(schema, error.to_string())],
     };
     if let Value::Object(object) = &mut original {
         object.remove("$schema");
@@ -612,7 +613,7 @@ pub(super) fn read_array_items_in_target_draft(
     };
     let original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
-        Err(error) => return vec![invalid_schema(schema, &error)],
+        Err(error) => return vec![invalid_schema(schema, error.to_string())],
     };
     if !holds_array_items(&original) {
         return Vec::new();
@@ -663,7 +664,7 @@ pub(super) fn hold_inert_keywords(
     };
     let original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
-        Err(error) => return vec![invalid_schema(schema, &error)],
+        Err(error) => return vec![invalid_schema(schema, error.to_string())],
     };
     let dialect: Dialect = Dialect::for_spec_version(version);
     let (reserved, inert): (Option<String>, bool) = scan_for_inert(&original, target, dialect);
@@ -757,20 +758,17 @@ fn rewrite(
                 ..converted
             };
         }
-        Err(error) => errors.push(invalid_schema(schema, &error)),
+        Err(error) => errors.push(invalid_schema(schema, error.to_string())),
     }
     errors
 }
 
 /// The error for a standalone `schema` that does not convert into the model.
-pub(super) fn invalid_schema(
-    schema: &JsonSchema,
-    error: &serde_json::Error,
-) -> ReverseCodeGenError {
+pub(super) fn invalid_schema(schema: &JsonSchema, reason: String) -> ReverseCodeGenError {
     ReverseCodeGenError::InvalidSchema {
         json: crate::json_schema::to_value_unchecked(schema)
             .map_or_else(|_| String::new(), |json: Value| json.to_string()),
-        reason: error.to_string(),
+        reason,
     }
 }
 
@@ -2078,6 +2076,9 @@ fn convert_object(
     }
     if dialect.strict_draft3() {
         draft3_forms_to_draft4(object, &mut changes);
+    }
+    if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
+        normalize_raw_bounds(object);
     }
     if object.get("items").is_some_and(Value::is_array) {
         array_items_to_prefix_items(object, &mut changes);

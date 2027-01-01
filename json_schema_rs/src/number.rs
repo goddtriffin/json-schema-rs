@@ -412,6 +412,26 @@ pub(crate) fn least_common_multiple(numbers: &[&serde_json::Number]) -> Option<s
     )
 }
 
+/// `10^-places`, which a number with at most `places` decimal places is a multiple of (the
+/// `maxDecimal` of drafts 0 and 1); `None` when a [`serde_json::Number`] cannot hold it, since no
+/// number then has more places either.
+pub(crate) fn power_of_tenth(places: u64) -> Option<serde_json::Number> {
+    if places == 0 {
+        return Some(serde_json::Number::from(1));
+    }
+    let n: serde_json::Number = format!("1e-{places}").parse().ok()?;
+    (decimal_places(&n) == Some(places)).then_some(n)
+}
+
+/// The `places` of an `n` that is exactly `10^-places` (`1`, `0.1`, `1e-7`), from the decimal it
+/// is written as; `None` for any other number.
+pub(crate) fn decimal_places(n: &serde_json::Number) -> Option<u64> {
+    match positive_decimal(n)? {
+        (1, exponent) => u64::try_from(exponent.checked_neg()?).ok(),
+        _ => None,
+    }
+}
+
 /// `n` as `mantissa · 10^exponent` with a mantissa not divisible by 10, from the decimal it is
 /// written as; `None` unless it is positive and the mantissa fits in `u128`.
 fn positive_decimal(n: &serde_json::Number) -> Option<(u128, i64)> {

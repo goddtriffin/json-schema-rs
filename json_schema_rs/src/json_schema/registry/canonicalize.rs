@@ -25,13 +25,14 @@ const TYPE_ORDER: [&str; 7] = [
 
 /// The validation keywords whose value is a number or holds instance values, where a number
 /// counts by its value alone, not its spelling.
-const NUMBER_KEYWORDS: [&str; 16] = [
+const NUMBER_KEYWORDS: [&str; 17] = [
     "const",
     "divisibleBy",
     "enum",
     "exclusiveMaximum",
     "exclusiveMinimum",
     "maxContains",
+    "maxDecimal",
     "maxItems",
     "maxLength",
     "maxProperties",
@@ -139,7 +140,7 @@ impl Registry<'_> {
                     };
                     if let Value::Object(object) = slot {
                         rewrite(object, dialect);
-                        if dialect.strict_draft3() {
+                        if dialect.strict_draft3() && !dialect.before_draft2() {
                             for keyword in ["type", "disallow"] {
                                 if let Some(Value::Array(schemas)) = object.get_mut(keyword) {
                                     draft3::make_distinct(schemas);
@@ -202,7 +203,10 @@ fn rewrite_assertions(object: &mut Map<String, Value>, dialect: Dialect) {
         }
     }
     // Draft 3's own, in the schema of a property.
-    if dialect.strict_draft3() && object.get("required") == Some(&Value::Bool(false)) {
+    if defines("required")
+        && dialect.strict_draft3()
+        && object.get("required") == Some(&Value::Bool(false))
+    {
         object.remove("required");
     }
     if defines("dependentRequired")
@@ -233,7 +237,7 @@ fn rewrite_assertions(object: &mut Map<String, Value>, dialect: Dialect) {
     match dialect.exclusive_bounds {
         ExclusiveBounds::BooleanModifier => {
             for keyword in ["exclusiveMinimum", "exclusiveMaximum"] {
-                if object.get(keyword) == Some(&Value::Bool(false)) {
+                if defines(keyword) && object.get(keyword) == Some(&Value::Bool(false)) {
                     object.remove(keyword);
                 }
             }
@@ -730,11 +734,13 @@ mod tests {
     fn whole_decimals_of_every_number_keyword_become_integers() {
         let expected: Vec<String> = NUMBER_KEYWORDS[3..]
             .iter()
+            .filter(|keyword| **keyword != "maxDecimal")
             .map(|keyword| format!(r#"{{"not":{{"{keyword}":2}},"{keyword}":2}}"#))
             .map(|text| canonicalize(&parse(&text)).to_string())
             .collect();
         let actual: Vec<String> = NUMBER_KEYWORDS[3..]
             .iter()
+            .filter(|keyword| **keyword != "maxDecimal")
             .map(|keyword| format!(r#"{{"not":{{"{keyword}":2.0}},"{keyword}":2.0}}"#))
             .map(|text| canonicalize(&parse(&text)).to_string())
             .collect();

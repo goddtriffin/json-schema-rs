@@ -15,7 +15,7 @@
 //! | `JSRS02006` | `items-array` | error | `{"items": [{}, {}]}` (2020-12) | 2020-12 writes a tuple as `prefixItems`. |
 //! | `JSRS02007` | `enum-with-const` | warning | `{"enum": [1, 2], "const": 1}` | `const` alone decides; `enum` is redundant or contradicts it. |
 //! | `JSRS02008` | `empty-combinator` | error | `{"anyOf": []}` | No draft allows an empty `allOf`, `anyOf` or `oneOf`. |
-//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 3 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
+//! | `JSRS02009` | `ignored-ref-sibling` | warning | `{"$ref": "#/definitions/a", "minLength": 1}` (draft 7) | Drafts 0 to 7 ignore the keywords beside a `$ref`, and `OpenAPI` 3.0 a `nullable`. |
 //! | `JSRS02010` | `dependent-required-undeclared` | warning | `{"dependentRequired": {"a": ["b"]}, "properties": {"a": {}}, "additionalProperties": false}` | An object with `a` needs `b`, which is forbidden. |
 //! | `JSRS02011` | `required-unevaluated` | error | `{"required": ["b"], "unevaluatedProperties": false}` | The property is required, and nothing evaluates it, so it is forbidden: no object is valid. |
 //! | `JSRS02012` | `inapplicable-format` | warning | `{"type": "integer", "format": "email"}` | The format describes a type that `type` excludes, so it never applies. |
@@ -53,7 +53,7 @@ use std::str::FromStr;
 use serde_json::{Map, Value};
 
 use crate::diagnostics::{self, Diagnostic, HasDiagnostic};
-use crate::json_pointer::{JsonPointer, fragment_to_pointer};
+use crate::json_pointer::JsonPointer;
 use crate::json_schema::dialect::{Dialect, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::opens_embedded_resource;
 use crate::json_schema::registry::{Uri, parse_uri, resolve_ref, resolve_uri};
@@ -70,8 +70,9 @@ use crate::validator::ecma_regex::{self, EcmaRegex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum LintRule {
-    /// A key no draft (4 to 2020-12) defines as a keyword, within one edit (two for keys longer
-    /// than seven characters) of a keyword of the schema's draft: a likely typo. Any other
+    /// A key that no draft from 4 to 2020-12 defines as a keyword, nor for a schema of drafts 0 to
+    /// 2 any draft, within one edit (two for keys longer than seven characters) of a keyword of
+    /// the schema's draft: a likely typo. Any other
     /// unknown key is an extension (`nullable`, `errorMessage`, `x-*`) and is not reported.
     UnknownKeyword,
     /// A keyword another draft defines, but not the schema's own. Annotations (`examples`,
@@ -93,7 +94,7 @@ pub enum LintRule {
     EnumWithConst,
     /// An empty `allOf`, `anyOf` or `oneOf`.
     EmptyCombinator,
-    /// A keyword beside a `$ref` whose siblings are ignored: drafts 3 to 7, unless
+    /// A keyword beside a `$ref` whose siblings are ignored: drafts 0 to 7, unless
     /// [`JsonSchemaSettings::ref_siblings`] evaluates them. Annotations, identifiers, definitions,
     /// a keyword a reference points into and one that only restates the target's are not reported.
     /// In `OpenAPI` 3.0, `nullable: true` beside a `$ref` whose target, in the same document, surely
@@ -245,7 +246,7 @@ impl fmt::Display for LintFinding {
 /// (`forced_spec_version`, then the root's `$schema`, then `default_spec_version`, then
 /// 2020-12); an embedded resource with its own `$schema` is read in that draft. Where the
 /// draft is not known (an unrecognised `$schema`, which may name a custom metaschema with
-/// keywords of its own, or drafts 0 to 2, or draft 3 with
+/// keywords of its own, or draft 3 with
 /// [`JsonSchemaSettings::lenient_draft3_keywords`]), the rules that depend on it (`unknown-keyword`,
 /// `other-draft-keyword`, `items-array`, `ignored-ref-sibling`, `required-unevaluated` and
 /// `unreachable-definition`) do not run. Only the schema positions the draft defines are walked:
@@ -374,6 +375,15 @@ impl<'a> Schemas<'a> {
             self.node(start)
         }
     }
+
+    /// The JSON Pointer the fragment of `reference` holds, written as the draft of the resource at
+    /// `start`, which it points into, writes one. `None` without a `#` too.
+    fn fragment_pointer(&self, start: &Value, reference: &str) -> Option<JsonPointer> {
+        let (_, fragment) = reference.split_once('#')?;
+        self.node_of_resource(start)
+            .map_or_else(Dialect::default, |node: &SchemaNode<'a>| node.dialect)
+            .fragment_pointer(fragment)
+    }
 }
 
 /// What the rules read of the document around a schema object.
@@ -458,9 +468,9 @@ impl<'a> Surroundings<'a> {
         if self.embeds_resources || !reference.starts_with('#') {
             return None;
         }
-        self.schemas
-            .document
-            .pointer(fragment_pointer(reference)?.as_str())
+        let document: &'a Value = self.schemas.document;
+        let pointer: JsonPointer = self.schemas.fragment_pointer(document, reference)?;
+        document.pointer(pointer.as_str())
     }
 
     /// What `reference`, written in `resource`, names, and the nearest schema object on the way to
@@ -484,7 +494,7 @@ impl<'a> Surroundings<'a> {
             (RefEnd::Schema(value), near)
         };
         if reference.starts_with('#')
-            && let Some(pointer) = fragment_pointer(reference)
+            && let Some(pointer) = self.schemas.fragment_pointer(resource.start, reference)
         {
             return found(resource.start, &pointer);
         }
@@ -494,9 +504,18 @@ impl<'a> Surroundings<'a> {
         let Ok(uri) = resolve_ref(base, reference, true) else {
             return (RefEnd::Nowhere, None);
         };
-        let pointer: Option<JsonPointer> = fragment_pointer(uri.as_str());
+        let document: &str = without_fragment(uri.as_str());
+        // The draft of what the URI names says how the fragment is written. It is read as written,
+        // as resolving decodes the `.` of a name.
+        let start: &'a Value = self
+            .named
+            .get(document)
+            .copied()
+            .flatten()
+            .unwrap_or(&Value::Null);
+        let pointer: Option<JsonPointer> = self.schemas.fragment_pointer(start, reference);
         let name: &str = if pointer.is_some() {
-            without_fragment(uri.as_str())
+            document
         } else {
             uri.as_str()
         };
@@ -788,15 +807,10 @@ fn root_dialect(schema_uri: Option<&str>, settings: &JsonSchemaSettings) -> (Dia
     (dialect, known && judges_keywords(dialect))
 }
 
-/// Whether the keyword rules judge a schema read in `dialect`: drafts 3 to 2020-12. The others are
-/// read with a keyword table no draft describes: drafts 0 to 2 with draft 4's, and draft 3 with
-/// [`JsonSchemaSettings::lenient_draft3_keywords`] with its own and draft 4's.
+/// Whether the keyword rules judge a schema read in `dialect`: every draft, but not draft 3 with
+/// [`JsonSchemaSettings::lenient_draft3_keywords`], whose keyword table no draft describes.
 fn judges_keywords(dialect: Dialect) -> bool {
-    match dialect.spec_version {
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 => false,
-        SpecVersion::Draft03 => dialect.strict_draft3(),
-        _ => true,
-    }
+    !dialect.draft3_forms() || dialect.strict_draft3()
 }
 
 /// One schema object the walk reached.
@@ -827,10 +841,11 @@ impl SchemaNode<'_> {
             && self.map.get("$ref").is_some_and(Value::is_string)
     }
 
-    /// Whether the value of `key` is draft 3's boolean `required`.
+    /// Whether the value of `key` is draft 3's boolean `required`, which drafts 0 to 2 lack.
     fn is_draft3_required(&self, key: &str) -> bool {
         key == "required"
             && self.dialect.draft3_forms()
+            && !self.dialect.before_draft3()
             && self.map.get(key).is_some_and(Value::is_boolean)
     }
 
@@ -995,8 +1010,8 @@ fn lint_node<'a>(
         ignored_ref_siblings(node, surroundings, findings);
         return;
     }
-    // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though drafts 0 to 2 are read
-    // with draft 4's keyword table, and draft 3 may be.
+    // Draft 3 has no `allOf`, `anyOf` or `oneOf`, though it may be read with draft 4's keyword
+    // table.
     let defined = |key: &str| judges_keywords(node.dialect) && node.dialect.keyword(key).is_some();
     if node.known
         && let Some(Value::Array(_)) = node.map.get("items")
@@ -1073,11 +1088,20 @@ fn keyword_findings(
             continue;
         }
         let draft: &str = draft_name(node.dialect.spec_version);
-        if Dialect::is_standard_keyword(key) {
+        // A keyword only drafts 0 to 3 define is another draft's for drafts 0 to 2, an extension
+        // for the later ones, but for the two that say which members an object must have: a
+        // schema that still has one accepts objects its author means to refuse.
+        let old: bool =
+            node.dialect.before_draft3() || matches!(key.as_str(), "optional" | "requires");
+        if Dialect::is_standard_keyword(key) || (old && Dialect::is_draft3_only_keyword(key)) {
             if ANNOTATIONS.contains(&key.as_str()) || surroundings.is_pointed_into(value) {
                 continue;
             }
             let others: Vec<&str> = [
+                SpecVersion::Draft00,
+                SpecVersion::Draft01,
+                SpecVersion::Draft02,
+                SpecVersion::Draft03,
                 SpecVersion::Draft04,
                 SpecVersion::Draft06,
                 SpecVersion::Draft07,
@@ -1085,8 +1109,10 @@ fn keyword_findings(
                 SpecVersion::Draft202012,
             ]
             .into_iter()
-            .filter(|v| Dialect::for_spec_version(*v).keyword(key).is_some())
-            .map(draft_name)
+            .map(Dialect::for_spec_version)
+            .filter(|other| old || !other.draft3_forms())
+            .filter(|other| other.keyword(key).is_some())
+            .map(|other| draft_name(other.spec_version))
             .collect();
             let (noun, verb): (&str, &str) = if others.len() == 1 {
                 ("draft", "defines")
@@ -1188,7 +1214,44 @@ const IGNORED_NULLABLE_MESSAGE: &str = "\"nullable\" beside \"$ref\" is ignored;
 
 /// What `dialect` writes in place of `key`, another draft's keyword, when it has one.
 fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
+    if dialect.before_draft3() {
+        let instead: Option<&'static str> = match key {
+            "required" => Some(
+                "\"optional\": true in the schema of each property that may be missing (the others are required)",
+            ),
+            "dependencies" | "dependentRequired" | "dependentSchemas" => {
+                Some("\"requires\" in the property's schema")
+            }
+            "exclusiveMinimum" => Some("\"minimumCanEqual\": false beside \"minimum\""),
+            "exclusiveMaximum" => Some("\"maximumCanEqual\": false beside \"maximum\""),
+            "additionalItems" => Some(
+                "\"additionalProperties\", which holds for the items after an array \"items\" too",
+            ),
+            "not" => Some("\"disallow\", which takes only type names"),
+            _ => None,
+        };
+        if instead.is_some() {
+            return instead;
+        }
+    }
     let defines = |name: &str| dialect.keyword(name).is_some();
+    match key {
+        "optional" if dialect.draft3_forms() => {
+            return Some("\"required\": true in the schema of each property that must be there");
+        }
+        "optional" => {
+            return Some(
+                "\"required\" beside \"properties\", which lists the properties that must be there",
+            );
+        }
+        "requires" if defines("dependentRequired") => {
+            return Some(
+                "\"dependentRequired\" (for a name) or \"dependentSchemas\" (for a schema) beside \"properties\"",
+            );
+        }
+        "requires" => return Some("\"dependencies\" beside \"properties\""),
+        _ => {}
+    }
     let instead: &'static str = match key {
         "$defs" => "\"definitions\"",
         "id" => "\"$id\"",
@@ -1324,6 +1387,9 @@ fn required_undeclared<'a>(
     patterns: &mut Patterns<'a>,
     findings: &mut Vec<LintFinding>,
 ) {
+    if node.dialect.keyword("required").is_none() {
+        return;
+    }
     for (index, name) in names_in(node.map.get("required")) {
         if is_forbidden(node, name, patterns) {
             let shown: Cow<'_, str> = shown_key(name);
@@ -1598,7 +1664,8 @@ fn constrained_type(keyword: &str) -> Option<&'static str> {
     Some(match keyword {
         "minLength" | "maxLength" | "pattern" | "contentEncoding" | "contentMediaType"
         | "contentSchema" => "string",
-        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => "number",
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+        | "minimumCanEqual" | "maximumCanEqual" | "divisibleBy" | "maxDecimal" => "number",
         "items" | "prefixItems" | "additionalItems" | "contains" | "minItems" | "maxItems"
         | "uniqueItems" | "minContains" | "maxContains" | "unevaluatedItems" => "array",
         "properties"
@@ -1641,7 +1708,15 @@ fn inapplicable_keywords(node: &SchemaNode<'_>, types: &[&str], findings: &mut V
         };
         let allowed: bool =
             types.contains(&target) || (target == "number" && types.contains(&"integer"));
-        if allowed || node.dialect.keyword(key).is_none() || node.is_read_by_parent(key) {
+        // Drafts 0 to 2 have no `additionalItems`: this holds for the rest of a tuple too.
+        let checks_items: bool = key == "additionalProperties" && node.dialect.before_draft3();
+        let is_tuple: bool =
+            types.contains(&"array") && node.map.get("items").is_some_and(Value::is_array);
+        if allowed
+            || (checks_items && is_tuple)
+            || node.dialect.keyword(key).is_none()
+            || node.is_read_by_parent(key)
+        {
             continue;
         }
         findings.push(LintFinding {
@@ -1649,6 +1724,9 @@ fn inapplicable_keywords(node: &SchemaNode<'_>, types: &[&str], findings: &mut V
             location: node.at.push(key),
             message: if node.is_draft3_required(key) {
                 UNREAD_DRAFT3_REQUIRED_MESSAGE.to_string()
+            } else if checks_items && types.contains(&"array") {
+                "\"additionalProperties\" applies to an array only beside an array \"items\", so it never applies"
+                    .to_string()
             } else {
                 format!(
                     "\"{key}\" applies only to {target}s, but \"type\": {} excludes them, so it never applies",
@@ -1845,6 +1923,9 @@ struct Walk<'a> {
     /// The references followed, each as the start of the resource it is relative to (`None` for
     /// any) and its JSON Pointer.
     followed: HashSet<(Option<*const Value>, String)>,
+    /// For each way the resources write a fragment ([`Dialect::fragment_pointer`]), a draft that
+    /// does.
+    syntaxes: Vec<Dialect>,
     /// Where references relative to any resource lead, the resources themselves first.
     places: Vec<Place<'a>>,
     /// The objects still to read, each with the schema object whose draft and resource apply
@@ -1888,9 +1969,21 @@ impl<'a> Walk<'a> {
             std::iter::once((schemas.document, schemas.node_of_resource(schemas.document)))
                 .chain(embedded)
                 .collect();
+        let mut syntaxes: Vec<Dialect> = Vec::new();
+        for (_, node) in &resources {
+            let dialect: Dialect =
+                node.map_or_else(Dialect::default, |node: &SchemaNode<'a>| node.dialect);
+            let is_new: bool = !syntaxes
+                .iter()
+                .any(|known| known.fragment_delimiter() == dialect.fragment_delimiter());
+            if is_new {
+                syntaxes.push(dialect);
+            }
+        }
         Walk {
             schemas,
             definitions,
+            syntaxes,
             passed: HashSet::new(),
             followed: HashSet::new(),
             places: vec![Place::new(resources)],
@@ -1930,24 +2023,31 @@ impl<'a> Walk<'a> {
     /// Follows `reference`, written in `node` or in what `node` is the context of: from its own
     /// resource and from the document's root, and with a URI before `#` from every resource.
     fn follow(&mut self, reference: &str, node: &'a SchemaNode<'a>) {
-        let Some(pointer) = fragment_pointer(reference) else {
+        let Some((uri, fragment)) = reference.split_once('#') else {
             return;
         };
-        let document: &'a Value = self.schemas.document;
-        let resource: &'a Value = node.resource.start;
-        let base: Option<*const Value> = reference
-            .starts_with('#')
-            .then_some(std::ptr::from_ref(resource));
-        if !self.followed.insert((base, pointer.as_str().to_string())) {
+        if uri.is_empty() {
+            self.follow_in(self.schemas.document, reference, node);
+            self.follow_in(node.resource.start, reference, node);
             return;
         }
-        if base.is_none() {
-            self.follow_from_every_resource(&pointer, node);
-            return;
+        for dialect in self.syntaxes.clone() {
+            if let Some(pointer) = dialect.fragment_pointer(fragment)
+                && self.followed.insert((None, pointer.as_str().to_string()))
+            {
+                self.follow_from_every_resource(&pointer, node);
+            }
         }
-        self.follow_from(document, &pointer, node);
-        if !std::ptr::eq(document, resource) {
-            self.follow_from(resource, &pointer, node);
+    }
+
+    /// Follows `reference`, a fragment alone, from `base`, a resource, written as its draft does.
+    fn follow_in(&mut self, base: &'a Value, reference: &str, node: &'a SchemaNode<'a>) {
+        if let Some(pointer) = self.schemas.fragment_pointer(base, reference)
+            && self
+                .followed
+                .insert((Some(std::ptr::from_ref(base)), pointer.as_str().to_string()))
+        {
+            self.follow_from(base, &pointer, node);
         }
     }
 
@@ -2053,12 +2153,6 @@ fn references_in(map: &Map<String, Value>, dialect: Dialect) -> impl Iterator<It
         .into_iter()
         .filter(move |key: &&str| *key == "$ref" || dialect.keyword(key).is_some())
         .filter_map(|key: &str| map.get(key).and_then(Value::as_str))
-}
-
-/// The JSON Pointer a reference's fragment holds, whatever the URI before `#`.
-fn fragment_pointer(reference: &str) -> Option<JsonPointer> {
-    let (_, fragment) = reference.split_once('#')?;
-    JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
 }
 
 /// The entry of `value`, an object or array, a JSON Pointer's `segment` names.
@@ -2457,6 +2551,49 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// From draft 3 on, `optional` and `requires` are keywords of drafts 0 to 2, not typos.
+    #[test]
+    fn optional_and_requires_name_what_replaced_them() {
+        let messages = |draft: &str, optional: &str, requires: &str| -> Vec<String> {
+            [("optional", optional), ("requires", requires)]
+                .map(|(key, instead): (&str, &str)| {
+                    format!("\"{key}\" is not a draft {draft} keyword, so it is ignored (drafts 0, 1 and 2 define it); use {instead}")
+                })
+                .to_vec()
+        };
+        let listed: &str =
+            "\"required\" beside \"properties\", which lists the properties that must be there";
+        let dependencies: &str = "\"dependencies\" beside \"properties\"";
+        let dependent: &str = "\"dependentRequired\" (for a name) or \"dependentSchemas\" (for a schema) beside \"properties\"";
+        let expected: Vec<Vec<String>> = vec![
+            messages(
+                "3",
+                "\"required\": true in the schema of each property that must be there",
+                dependencies,
+            ),
+            messages("4", listed, dependencies),
+            messages("6", listed, dependencies),
+            messages("7", listed, dependencies),
+            messages("2019-09", listed, dependent),
+            messages("2020-12", listed, dependent),
+        ];
+        let draft3: &str = "http://json-schema.org/draft-03/schema#";
+        let actual: Vec<Vec<String>> = [draft3, DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020]
+            .iter()
+            .map(|uri: &&str| {
+                let schema = json!({
+                    "$schema": uri,
+                    "properties": {"a": {"type": "string", "optional": true, "requires": "b"}},
+                });
+                found_by_default(&schema)
+                    .into_iter()
+                    .map(|finding: LintFinding| finding.message)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// The parent reads a property's boolean `required`: it says nothing of the property's type,
     /// and a `$ref` beside it does not hide it.
     #[test]
@@ -2541,6 +2678,304 @@ mod tests {
                     .collect()
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Each finding of `schema` read in draft 0, 1 and 2, as its location, rule and message.
+    fn found_before_draft_3(
+        schema: &serde_json::Value,
+    ) -> [Vec<(String, &'static str, String)>; 3] {
+        [
+            SpecVersion::Draft00,
+            SpecVersion::Draft01,
+            SpecVersion::Draft02,
+        ]
+        .map(|draft| {
+            let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+                .forced_spec_version(draft)
+                .build();
+            lint(schema, &settings, &[])
+                .expect("a JSON Schema")
+                .into_iter()
+                .map(|f: LintFinding| {
+                    let location: String = f.location.as_str().to_string();
+                    (location, f.rule.diagnostic().name, f.message)
+                })
+                .collect()
+        })
+    }
+
+    /// The same findings for drafts 0, 1 and 2: `{draft}` in a message is the draft's number.
+    fn in_each_old_draft(
+        findings: &[(&str, &'static str, &str)],
+    ) -> [Vec<(String, &'static str, String)>; 3] {
+        ["0", "1", "2"].map(|draft| {
+            findings
+                .iter()
+                .map(|(at, rule, message)| {
+                    ((*at).to_string(), *rule, message.replace("{draft}", draft))
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn drafts_0_to_2_report_later_keywords_with_what_they_write_instead() {
+        let schema = json!({
+            "additionalItems": false,
+            "allOf": [],
+            "anyOf": [],
+            "const": 1,
+            "dependencies": {"a": ["b"]},
+            "exclusiveMaximum": true,
+            "exclusiveMinimum": true,
+            "not": {},
+            "patternProperties": {},
+            "required": ["a"]
+        });
+        let expected = in_each_old_draft(&[
+            (
+                "/additionalItems",
+                "other-draft-keyword",
+                "\"additionalItems\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7 and 2019-09 define it); use \"additionalProperties\", which holds for the items after an array \"items\" too",
+            ),
+            (
+                "/allOf",
+                "other-draft-keyword",
+                "\"allOf\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it); use \"extends\"",
+            ),
+            (
+                "/anyOf",
+                "other-draft-keyword",
+                "\"anyOf\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it); use an array \"type\" of schemas",
+            ),
+            (
+                "/const",
+                "other-draft-keyword",
+                "\"const\" is not a draft {draft} keyword, so it is ignored (drafts 6, 7, 2019-09 and 2020-12 define it); use a one-value \"enum\"",
+            ),
+            (
+                "/dependencies",
+                "other-draft-keyword",
+                "\"dependencies\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"requires\" in the property's schema",
+            ),
+            (
+                "/exclusiveMaximum",
+                "other-draft-keyword",
+                "\"exclusiveMaximum\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"maximumCanEqual\": false beside \"maximum\"",
+            ),
+            (
+                "/exclusiveMinimum",
+                "other-draft-keyword",
+                "\"exclusiveMinimum\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"minimumCanEqual\": false beside \"minimum\"",
+            ),
+            (
+                "/not",
+                "other-draft-keyword",
+                "\"not\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it); use \"disallow\", which takes only type names",
+            ),
+            (
+                "/patternProperties",
+                "other-draft-keyword",
+                "\"patternProperties\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it)",
+            ),
+            (
+                "/required",
+                "other-draft-keyword",
+                "\"required\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"optional\": true in the schema of each property that may be missing (the others are required)",
+            ),
+        ]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn drafts_0_to_2_report_each_others_keywords() {
+        let schema = json!({"divisibleBy": 2, "maxDecimal": 2, "uniqueItems": true});
+        let before_draft_2 = |draft: u8| {
+            vec![
+                (
+                    "/divisibleBy".to_string(),
+                    "other-draft-keyword",
+                    format!(
+                        "\"divisibleBy\" is not a draft {draft} keyword, so it is ignored (drafts 2 and 3 define it)"
+                    ),
+                ),
+                (
+                    "/uniqueItems".to_string(),
+                    "other-draft-keyword",
+                    format!(
+                        "\"uniqueItems\" is not a draft {draft} keyword, so it is ignored (drafts 2, 3, 4, 6, 7, 2019-09 and 2020-12 define it)"
+                    ),
+                ),
+            ]
+        };
+        let expected: [Vec<(String, &str, String)>; 3] = [
+            before_draft_2(0),
+            before_draft_2(1),
+            vec![("/maxDecimal".to_string(), "other-draft-keyword", "\"maxDecimal\" is not a draft 2 keyword, so it is ignored (drafts 0 and 1 define it)".to_string())],
+        ];
+        let actual: [Vec<(String, &str, String)>; 3] = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn drafts_0_to_2_report_a_likely_typo_of_their_own_keywords() {
+        let schema = json!({"properties": {"a": {"optionl": true, "nullable": true}}});
+        let expected = in_each_old_draft(&[(
+            "/properties/a/optionl",
+            "unknown-keyword",
+            "\"optionl\" is not a draft {draft} keyword, so it is ignored; did you mean \"optional\"?",
+        )]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn drafts_0_to_2_report_their_keywords_beside_a_type_they_say_nothing_of() {
+        let schema = json!({
+            "properties": {
+                "a": {"type": "string", "minimum": 1, "minimumCanEqual": false},
+                "b": {"type": "array", "items": {}, "additionalProperties": false},
+                "c": {"type": "string", "additionalProperties": false}
+            }
+        });
+        let expected = in_each_old_draft(&[
+            (
+                "/properties/a/minimum",
+                "inapplicable-keyword",
+                "\"minimum\" applies only to numbers, but \"type\": \"string\" excludes them, so it never applies",
+            ),
+            (
+                "/properties/a/minimumCanEqual",
+                "inapplicable-keyword",
+                "\"minimumCanEqual\" applies only to numbers, but \"type\": \"string\" excludes them, so it never applies",
+            ),
+            (
+                "/properties/b/additionalProperties",
+                "inapplicable-keyword",
+                "\"additionalProperties\" applies to an array only beside an array \"items\", so it never applies",
+            ),
+            (
+                "/properties/c/additionalProperties",
+                "inapplicable-keyword",
+                "\"additionalProperties\" applies only to objects, but \"type\": \"string\" excludes them, so it never applies",
+            ),
+        ]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// `required` is no keyword there, whatever it holds.
+    #[test]
+    fn drafts_0_to_2_read_no_required() {
+        let schema = json!({
+            "additionalProperties": false,
+            "required": ["a"],
+            "properties": {"b": {"type": "string", "required": true}}
+        });
+        let message: &str = "\"required\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"optional\": true in the schema of each property that may be missing (the others are required)";
+        let expected = in_each_old_draft(&[
+            ("/properties/b/required", "other-draft-keyword", message),
+            ("/required", "other-draft-keyword", message),
+        ]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn drafts_0_to_2_report_an_optional_beside_a_ref() {
+        let schema = json!({
+            "properties": {"a": {"$ref": "#", "optional": true, "title": "A"}}
+        });
+        let expected = in_each_old_draft(&[(
+            "/properties/a/optional",
+            "ignored-ref-sibling",
+            "\"optional\" beside \"$ref\" is ignored; to apply both, put the \"$ref\" in an \"extends\"",
+        )]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_schema_of_drafts_0_to_2_that_uses_their_keywords_has_no_finding() {
+        let schema = json!({
+            "type": "object",
+            "extends": {"description": "base"},
+            "properties": {
+                "a": {"type": "integer", "minimum": 0, "minimumCanEqual": false, "optional": true, "requires": "b"},
+                "b": {"type": "string", "contentEncoding": "base64", "optional": true},
+                "c": {"type": ["array", "null"], "items": [{}], "additionalProperties": false},
+                "d": {"disallow": "null"}
+            },
+            "additionalProperties": {"type": "string"}
+        });
+        let expected = in_each_old_draft(&[]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// The fragment of a `$ref` is read as the draft of the document it points into writes it, so
+    /// the `definitions` it uses are not reported, and a keyword that restates the target's is not
+    /// either.
+    #[test]
+    fn a_delimited_fragment_of_drafts_0_to_2_reaches_what_it_names() {
+        let schema = |draft: u8, fragment: &str| {
+            json!({
+                "$schema": format!("http://json-schema.org/draft-0{draft}/schema#"),
+                "id": "http://example.com/a",
+                "definitions": {"x.y/z": {"type": "string"}},
+                "properties": {
+                    "a": {"$ref": format!("#{fragment}"), "type": "string"},
+                    "b": {"$ref": format!("http://example.com/a#{fragment}"), "type": "string"}
+                }
+            })
+        };
+        let expected: Vec<Vec<(String, &str)>> = vec![Vec::new(); 3];
+        let actual: Vec<Vec<(String, &str)>> = vec![
+            found(&schema(0, "definitions.x%2Ey/z")),
+            found(&schema(1, "definitions.x%2Ey/z")),
+            found(&schema(2, "definitions/x.y%2Fz")),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// A JSON Pointer names nothing in these drafts.
+    #[test]
+    fn a_json_pointer_in_drafts_0_to_2_reaches_no_definition() {
+        let schema = json!({
+            "definitions": {"a": {"type": "string"}},
+            "properties": {"b": {"$ref": "#/definitions/a"}}
+        });
+        let expected = in_each_old_draft(&[(
+            "/definitions",
+            "other-draft-keyword",
+            "\"definitions\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it)",
+        )]);
+        let actual = found_before_draft_3(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_fragment_is_read_in_the_draft_of_the_resource_it_points_into() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "$id": "http://example.com/new",
+            "definitions": {"a": {"type": "string"}},
+            "properties": {
+                "old": {
+                    "$schema": "http://json-schema.org/draft-02/schema#",
+                    "$id": "http://example.com/old",
+                    "definitions": {"b": {"type": "string"}},
+                    "properties": {"c": {"$ref": "http://example.com/new#/definitions/a"}}
+                },
+                "new": {"$ref": "http://example.com/old#definitions/b"}
+            }
+        });
+        // Draft 7 opens the embedded resource with its own id keyword, which draft 2 lacks.
+        let expected: Vec<(String, &str)> =
+            pairs(&[("/properties/old/$id", "other-draft-keyword")]);
+        let actual: Vec<(String, &str)> = found(&schema);
         assert_eq!(expected, actual);
     }
 

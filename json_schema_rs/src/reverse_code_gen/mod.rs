@@ -4,6 +4,7 @@
 //! serialized via [`TryFrom`] to String or `Vec<u8>`.
 
 mod anchors;
+mod before_draft3;
 #[doc(hidden)]
 pub mod derive_support;
 mod dialect;
@@ -1418,8 +1419,28 @@ impl SchemaGenerator {
                     pointer: at.as_str().to_string(),
                 })
                 .collect(),
-            Err(error) => vec![upgrade::invalid_schema(schema, &error)],
+            Err(error) => vec![upgrade::invalid_schema(schema, error.to_string())],
         };
+        self.report_new_errors(errors);
+    }
+
+    /// [`before_draft3::read_as_draft3`] on `schema`, reporting what draft 3 cannot hold.
+    fn read_drafts_before_3(&mut self, schema: &mut JsonSchema) {
+        let target: TargetDialect = self.settings.target();
+        let errors: Vec<ReverseCodeGenError> =
+            match before_draft3::read_as_draft3(schema, target.spec_version()) {
+                Ok(lost) => lost
+                    .into_iter()
+                    .map(
+                        |(keyword, pointer)| ReverseCodeGenError::UnrepresentableKeyword {
+                            dialect: target,
+                            keyword: keyword.to_string(),
+                            pointer,
+                        },
+                    )
+                    .collect(),
+                Err(reason) => vec![upgrade::invalid_schema(schema, reason)],
+            };
         self.report_new_errors(errors);
     }
 
@@ -1488,6 +1509,7 @@ impl SchemaGenerator {
     ///   in a draft 4-7 target's draft.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
+        self.read_drafts_before_3(&mut body);
         if self.resolve_self_refs(&mut body) || draft3::names_draft3(&body) {
             self.read_draft3_forms(&mut body);
         }
@@ -2303,6 +2325,7 @@ impl SchemaGenerator {
     /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
     /// [`drop_inert_anchors`]).
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
+        self.read_drafts_before_3(&mut schema);
         let read_in_target_draft: bool = schema
             .schema
             .as_deref()
@@ -6417,7 +6440,7 @@ fn for_each_ref(
 /// data, so it is not visited.
 ///
 /// Returns whether a typed schema it visited holds draft 3's own forms
-/// ([`JsonSchema::draft3_forms`]), so a caller that needs to know walks the schema once.
+/// ([`JsonSchema::forms_of`]), so a caller that needs to know walks the schema once.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
@@ -6438,7 +6461,7 @@ fn for_each_ref_of(
                 if skip_resources && resource_uri::is_resource(current) {
                     continue;
                 }
-                holds_draft3_forms |= current.draft3_forms;
+                holds_draft3_forms |= current.forms_of.is_some();
                 if let Some(reference) = current.ref_.as_mut() {
                     visit(reference);
                 }

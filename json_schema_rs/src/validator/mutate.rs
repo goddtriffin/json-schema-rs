@@ -1,7 +1,7 @@
 //! Changing an instance before validating it (see [`CompiledSchema::validate_mut`]): type
 //! coercion, removing additional properties and inserting defaults.
 
-use super::compiled::{CompiledSchema, Keyword, NodeId, PropertiesId, RegexId};
+use super::compiled::{Asked, CompiledSchema, Keyword, NodeId, PropertiesId, RegexId};
 use super::error::ValidationResult;
 use super::name_index::PropertyTable;
 use crate::json_schema::{IntegerSemantics, JsonType, TypeSet};
@@ -469,6 +469,14 @@ impl CompiledSchema {
                     }
                     Keyword::DependentSchemas { dependencies, .. } => {
                         stack.extend(dependencies.iter().map(|(_, node)| *node));
+                    }
+                    Keyword::Requires(requires) => {
+                        for entry in requires {
+                            match &entry.asks {
+                                Asked::Property(name) => declared.required.push(name),
+                                Asked::Schema { node, .. } => stack.push(*node),
+                            }
+                        }
                     }
                     _ => {}
                 }

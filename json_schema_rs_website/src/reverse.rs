@@ -97,12 +97,16 @@ pub const EXAMPLES: [Example; 6] = [
 ];
 
 /// The target dialects, in selector order; the first is the library's default.
-pub const DIALECTS: [TargetDialect; 7] = [
+pub const DIALECTS: [TargetDialect; 11] = [
     TargetDialect::Draft202012,
     TargetDialect::Draft201909,
     TargetDialect::Draft07,
     TargetDialect::Draft06,
     TargetDialect::Draft04,
+    TargetDialect::Draft03,
+    TargetDialect::Draft02,
+    TargetDialect::Draft01,
+    TargetDialect::Draft00,
     TargetDialect::OpenApi31,
     TargetDialect::OpenApi30,
 ];

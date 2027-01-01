@@ -490,9 +490,9 @@ registry! {
             failing: r#"{"$schema": "https://example.com/my-dialect", "type": "string"}"#,
             fixed: r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}"#,
         };
-    UNSUPPORTED_DRAFT: "JSRS01007", "unsupported-draft", Warning, Active,
-        "The draft (00 to 02) has no rule set of its own, so draft 4's rules apply.",
-        fix: "Move the schema to draft 4 or later, and set `$schema` to match.",
+    UNSUPPORTED_DRAFT: "JSRS01007", "unsupported-draft", Warning, Removed,
+        "The draft had no rule set of its own, so draft 4's rules applied. Every draft has its own rules.",
+        fix: "Nothing: the draft's own rules apply.",
         example: Example::Command {
             files: &[ExampleFile { path: "user.json", text: r#"{"type": "object", "properties": {"name": {"type": "string"}}}"# }],
             failing: "jsonschemars generate rust user.json -o out --jss-default-spec-version draft-02",
@@ -761,7 +761,7 @@ registry! {
             fixed: r#"{"type": "string"}"#,
         };
     IGNORED_REF_SIBLING: "JSRS02009", "ignored-ref-sibling", Warning, Active,
-        "A keyword beside a `$ref` in drafts 4 to 7, which ignore everything beside a `$ref`, or a `nullable: true` beside one in OpenAPI 3.0 when the schema it names rejects `null`.",
+        "A keyword beside a `$ref` in drafts 0 to 7, which ignore everything beside a `$ref`, or a `nullable: true` beside one in OpenAPI 3.0 when the schema it names rejects `null`.",
         fix: "Put the `$ref` in an `allOf` to apply both, or remove the keyword. From draft 2019-09 on, the keywords beside a `$ref` apply. For `nullable`, write `{\"anyOf\": [{\"$ref\": ...}, {\"enum\": [null]}]}`, or set `openapi_nullable_ref` to `AllowsNull`.",
         example: Example::Schema {
             failing: r##"{"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"name": {"$ref": "#/definitions/text", "minLength": 1}}, "definitions": {"text": {"type": "string"}}}"##,
@@ -1756,8 +1756,8 @@ enum Contact {
             fixed: r#"{"debug": true}"#,
         };
     DEPENDENT_SCHEMAS: "JSRS04044", "dependent-schemas", Error, Active,
-        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`.",
-        fix: "Remove the property whose dependent schema is `false`.",
+        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`, or whose `requires` schema (drafts 0 to 2) it does not match for reasons given at another location.",
+        fix: "Remove the property, or fix what its `requires` asks for.",
         example: Example::Instance {
             schema: r#"{"dependentSchemas": {"legacy": false}}"#,
             failing: r#"{"legacy": 1}"#,

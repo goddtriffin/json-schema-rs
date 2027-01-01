@@ -18,6 +18,7 @@ mod instance;
 mod instance_text;
 #[cfg(feature = "linear-regex")]
 mod linear_regex;
+mod member_summary;
 mod messages;
 mod mutate;
 mod name_index;
@@ -65,6 +66,7 @@ pub use instance_text::{
     InstanceParseError, InstanceSettings, InstanceSettingsBuilder, instance_value_from_slice,
     instance_value_from_str,
 };
+pub(crate) use member_summary::{MemberSummaries, MemberSummary};
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
 #[cfg(feature = "codegen")]
 pub(crate) use mutate::Mutations;

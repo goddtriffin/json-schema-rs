@@ -471,16 +471,22 @@ pub struct JsonSchema {
     /// field holds never appears here when parsed; one inserted by hand would be written twice.
     pub extensions: BTreeMap<String, Value>,
 
-    /// Whether [`all_of`](Self::all_of), [`any_of`](Self::any_of) and
-    /// [`multiple_of`](Self::multiple_of) hold what draft 3's own `extends`, `type` (an array of
-    /// schemas) and `divisibleBy` say, which draft 3 has instead of `allOf`, `anyOf` and
-    /// `multipleOf`. The schema object is then serialized with draft 3's names. Set by parsing a
-    /// draft-3 schema, unless [`JsonSchemaSettings::lenient_draft3_keywords`] is set; where it is
-    /// not, draft 3 ignores those fields and [`one_of`](Self::one_of), and parsing keeps the
+    /// The draft, 0 to 3, whose own keywords the fields of this object hold, if they do:
+    /// [`all_of`](Self::all_of) and [`any_of`](Self::any_of) hold `extends` and a `type` of
+    /// schemas, [`multiple_of`](Self::multiple_of) `divisibleBy` or `maxDecimal`, and
+    /// [`required`](Self::required) and the exclusive bounds what those drafts say with booleans
+    /// (`required` or `optional` in each property, `exclusiveMinimum` or `minimumCanEqual`). The
+    /// schema object is then serialized with that draft's names. Set by parsing a schema of those
+    /// drafts, except draft 3 with [`JsonSchemaSettings::lenient_draft3_keywords`]; where it is
+    /// `None`, those drafts ignore the fields and [`one_of`](Self::one_of), and parsing keeps the
     /// keywords in [`extensions`](Self::extensions). Not serialized itself.
-    pub draft3_forms: bool,
+    ///
+    /// Drafts 0 to 2 require each property without `"optional": true`. `required` lists them,
+    /// except one that is a `$ref` to a schema, which is required unless that schema has it. Drafts
+    /// 0 and 1 write only a `multiple_of` of 1, 0.1, 0.01 and so on; they ignore any other.
+    pub forms_of: Option<SpecVersion>,
 
-    /// Whether the exclusive bounds of an object marked [`draft3_forms`](Self::draft3_forms) are
+    /// Whether the exclusive bounds of an object whose [`forms_of`](Self::forms_of) is draft 3 are
     /// serialized as numbers, not as draft 3's booleans: it was parsed with
     /// [`ExclusiveBounds::Numeric`]. Not serialized itself.
     pub draft3_numeric_bounds: bool,
@@ -1971,7 +1977,7 @@ fn parse_value_with_keywords(
     root: RootKind,
 ) -> JsonSchemaParseResult<Schema> {
     if value.is_boolean() && resolved.dialect.draft3_forms() {
-        return Err(boolean_draft3_document().into());
+        return Err(boolean_document(resolved.dialect.spec_version).into());
     }
     // An embedded resource of draft 4 has draft-4 shapes and counts of its own.
     let embeds_draft4: bool = embeds_draft4_resource(&value, resolved.dialect, settings);
@@ -2006,7 +2012,7 @@ fn parse_value_with_keywords(
             return Err(found);
         }
     }
-    // Draft 3's own forms become the forms the model holds, after the checks above read them
+    // The forms of drafts 0 to 3 become the forms the model holds, after the checks above read them
     // as written. A borrowed document is copied only when it has some.
     let mut value: Cow<'_, Value> = value;
     if holds_draft3 {
@@ -2054,11 +2060,13 @@ fn parse_value_with_keywords(
     }
 }
 
-/// The error of a document that is a boolean, read in draft 3: a schema is an object there.
-pub(super) fn boolean_draft3_document() -> JsonSchemaParseError {
-    JsonSchemaParseError::Serde(de::Error::custom(
-        "a draft 3 schema is an object, not a boolean: write true as {} and false as {\"disallow\": \"any\"}",
-    ))
+/// The error of a document that is a boolean, read in `version`, a draft from 0 to 3: a schema is
+/// an object there.
+pub(super) fn boolean_document(version: SpecVersion) -> JsonSchemaParseError {
+    JsonSchemaParseError::Serde(de::Error::custom(format_args!(
+        "a {} schema is an object, not a boolean: write true as {{}} and false as {{\"disallow\": \"any\"}}",
+        draft3::draft_name(version),
+    )))
 }
 
 /// Whether the vocabularies of the dialect `resolved` parses a document in are known: its root
@@ -2094,7 +2102,7 @@ fn finish_checked(
 /// Validates `value` against the metaschema of the draft `resolved` parses it in, and each
 /// embedded resource of another draft against its own draft's (see
 /// [`crate::meta::validate_resources`]). A root whose `$schema` was not recognised (parsed in a
-/// fallback draft), or parsed under a draft with no embedded metaschema (0 to 3), is not
+/// fallback draft), or parsed under a draft with no embedded metaschema (3), is not
 /// checked: its own metaschema is not the one at hand.
 fn check_metaschema(
     value: &Value,
@@ -2114,8 +2122,9 @@ fn check_metaschema(
 }
 
 /// The count keywords: their value is a non-negative integer.
-const COUNT_KEYWORDS: [&str; 8] = [
+const COUNT_KEYWORDS: [&str; 9] = [
     "maxContains",
+    "maxDecimal",
     "maxItems",
     "maxLength",
     "maxProperties",
@@ -2162,8 +2171,8 @@ struct KeywordChecks {
 ///   [`JsonSchemaParseError::InvalidKeywordValue`]. `serde_json` reads such a
 ///   number as a float and an integer literal as an integer, so the float form is the written
 ///   form;
-/// - in an object read in draft 3, each keyword value that does not have the shape draft 3's
-///   metaschema gives it ([`keyword_value::checked_shape`]), and each boolean bound without the
+/// - in an object read in a draft from 0 to 3, each keyword value that does not have the shape the
+///   draft's metaschema gives it ([`keyword_value::checked_shape`]), and each boolean bound without the
 ///   bound it modifies, is a [`JsonSchemaParseError::InvalidKeywordValue`]. These are read here,
 ///   as written, because [`draft3::normalize`] then drops or moves some. The objects of the other
 ///   drafts are left to [`check_model`].
@@ -2201,7 +2210,7 @@ fn check_keywords(
         if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
             && (checks.reject_unknown || (draft3 && frame.vocabularies_known))
         {
-            check_boolean_bounds(map, &steps, at, &mut errors);
+            check_boolean_bounds(map, dialect, &steps, at, &mut errors);
         }
         for (key, child) in map {
             let components: bool =
@@ -2285,8 +2294,8 @@ fn check_keywords(
 }
 
 /// What `value` must be when it is wrong for `key`, a keyword of an object in `frame`: with
-/// `counts`, how a count is written ([`has_wrong_count`]); with `shapes`, the shape draft 3 gives
-/// the keyword ([`wrong_shape`]).
+/// `counts`, how a count is written ([`has_wrong_count`]); with `shapes`, the shape the draft
+/// gives the keyword ([`wrong_shape`]).
 fn wrong_value(
     key: &str,
     value: &Value,
@@ -2307,32 +2316,32 @@ fn wrong_value(
     Some(shape.expected_in(keyword_value::takes_boolean_schemas(key, dialect)))
 }
 
-/// Each keyword that a boolean makes a bound's modifier, with that bound and what an error says it
-/// must be.
-pub(crate) const BOOLEAN_BOUNDS: [(&str, &str, &str); 2] = [
-    (
-        "exclusiveMinimum",
-        "minimum",
-        "a boolean beside \"minimum\"",
-    ),
-    (
-        "exclusiveMaximum",
-        "maximum",
-        "a boolean beside \"maximum\"",
-    ),
-];
+/// Each keyword that a boolean makes a bound's modifier in drafts 0 to 4, with that bound and what
+/// an error says it must be.
+pub(crate) fn boolean_bounds(dialect: Dialect) -> [(&'static str, &'static str, &'static str); 2] {
+    let (minimum, maximum): (&'static str, &'static str) = if dialect.before_draft3() {
+        ("minimumCanEqual", "maximumCanEqual")
+    } else {
+        ("exclusiveMinimum", "exclusiveMaximum")
+    };
+    [
+        (minimum, "minimum", "a boolean beside \"minimum\""),
+        (maximum, "maximum", "a boolean beside \"maximum\""),
+    ]
+}
 
-/// Reports each boolean `exclusiveMinimum` / `exclusiveMaximum` in `map` without the `minimum` /
-/// `maximum` it modifies: draft 3's metaschema and draft 4 (validation §5.1.2, §5.1.3) require the
+/// Reports each boolean modifier in `map` ([`boolean_bounds`]) without the `minimum` / `maximum` it
+/// modifies: the metaschemas of drafts 0 to 3 and draft 4 (validation §5.1.2, §5.1.3) require the
 /// bound beside it. In draft 4 only strict parsing reports it; lenient parsing drops such a
 /// modifier instead, since alone it changes nothing.
 fn check_boolean_bounds(
     map: &serde_json::Map<String, Value>,
+    dialect: Dialect,
     steps: &[PathStep<'_>],
     at: Option<usize>,
     errors: &mut Vec<JsonSchemaParseError>,
 ) {
-    for (modifier, bound, expected) in BOOLEAN_BOUNDS {
+    for (modifier, bound, expected) in boolean_bounds(dialect) {
         if let Some(value @ Value::Bool(_)) = map.get(modifier)
             && !map.contains_key(bound)
         {
@@ -2409,14 +2418,14 @@ fn needs_draft4_normalization(dialect: Dialect) -> bool {
 /// is scanned at most three times. Draft 4's boolean bounds need no `Value`: [`check_model`]
 /// rewrites them on the model.
 fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaSettings) -> bool {
-    // Draft 3's own forms are rewritten on the `Value` (see `draft3::normalize`).
+    // The forms of drafts 0 to 3 are rewritten on the `Value` (see `draft3::normalize`).
     if dialect.draft3_forms() {
         return true;
     }
     let lexical_counts: bool = dialect.integer_semantics == IntegerSemantics::Lexical;
     let unforced: bool = settings.forced_spec_version.is_none();
     let embedded: bool = unforced && !needs_draft4_normalization(dialect);
-    // A document that follows draft 4's rules can still embed a draft-3 resource.
+    // A document that follows draft 4's rules can still embed a resource of drafts 0 to 3.
     let embedded3: bool = unforced && !embedded;
     if !lexical_counts && !embedded && !embedded3 {
         return false;
@@ -2432,7 +2441,9 @@ fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaS
     memmem::find(bytes, b"\\u").is_some()
         || (lexical_counts && contains_count_key(text))
         || (embedded && may_name_draft4_metaschema(bytes))
-        || (embedded3 && memmem::find(bytes, b"draft-03").is_some())
+        || (embedded3
+            && memmem::find_iter(bytes, b"draft-0")
+                .any(|at| matches!(bytes.get(at + 7), Some(b'0'..=b'3'))))
 }
 
 /// Whether raw JSON text can hold the URI of a metaschema that follows draft 4's rules
@@ -2494,17 +2505,18 @@ pub(crate) fn embedded_spec_version(
 ) -> Option<SpecVersion> {
     let version: SpecVersion =
         SpecVersion::from_schema_uri(map.get("$schema").and_then(Value::as_str)?)?;
-    opens_embedded_resource(parent, map.contains_key("$ref"), |key: &str| {
+    let has_ref: bool = map.get("$ref").is_some_and(Value::is_string);
+    opens_embedded_resource(parent, has_ref, |key: &str| {
         map.get(key).and_then(Value::as_str)
     })
     .then_some(version)
 }
 
-/// Whether `root`, a document of `dialect`, has a schema object read in draft 3, whose forms
-/// [`draft3::normalize`] rewrites: its root is, or, unless a draft is forced, an embedded
-/// resource whose `$schema` names draft 3 is (`embeds_draft4`: one naming a draft that follows
+/// Whether `root`, a document of `dialect`, has a schema object read in a draft from 0 to 3, whose
+/// forms [`draft3::normalize`] rewrites: its root is, or, unless a draft is forced, an embedded
+/// resource whose `$schema` names one is (`embeds_draft4`: one naming a draft that follows
 /// draft 4's rules was found already). The walk by keywords runs only after a cheap screen for
-/// a `$schema` naming draft 3.
+/// such a `$schema`.
 fn holds_draft3(
     root: &Value,
     dialect: Dialect,
@@ -2518,7 +2530,8 @@ fn holds_draft3(
             && draft3::has_draft3_object(root, dialect, settings))
 }
 
-/// Whether any object under `root`, at any position, has a `$schema` naming draft 3. Iterative.
+/// Whether any object under `root`, at any position, has a `$schema` naming a draft from 0 to 3.
+/// Iterative.
 fn has_draft3_schema_key(root: &Value) -> bool {
     let mut stack: Vec<&Value> = vec![root];
     while let Some(node) = stack.pop() {
@@ -2528,7 +2541,7 @@ fn has_draft3_schema_key(root: &Value) -> bool {
                     .get("$schema")
                     .and_then(Value::as_str)
                     .and_then(SpecVersion::from_schema_uri)
-                    == Some(SpecVersion::Draft03)
+                    .is_some_and(|version| Dialect::for_spec_version(version).draft3_forms())
                 {
                     return true;
                 }
@@ -2668,8 +2681,8 @@ fn contains_count_key(text: &str) -> bool {
 /// Under draft 4, a boolean in a schema position other than `additionalProperties` /
 /// `additionalItems` is reported too: draft 4 has no boolean schemas.
 ///
-/// The values of a schema object read in draft 3 are not checked here: [`check_keywords`] has read
-/// them as written. Its boolean bounds are rewritten here only with
+/// The values of a schema object read in drafts 0 to 3 are not checked here: [`check_keywords`] has
+/// read them as written. In draft 3, its boolean bounds are rewritten here only with
 /// [`lenient_draft3_keywords`](JsonSchemaSettings::lenient_draft3_keywords); without it
 /// [`draft3::adopt`] reads them.
 ///
@@ -2737,10 +2750,10 @@ fn check_model(
                     any_of,
                     one_of,
                     extensions,
-                    draft3_forms,
+                    forms_of,
                     ..
                 } = schema;
-                let draft3_forms: bool = *draft3_forms;
+                let own_forms: bool = forms_of.is_some();
                 for (index, keyword, map) in [
                     (DEFS, "$defs", defs.as_mut()),
                     (DEFINITIONS, "definitions", definitions.as_mut()),
@@ -2784,7 +2797,7 @@ fn check_model(
                     (ANY_OF, any_of_keyword, any_of.as_mut()),
                     (ONE_OF, "oneOf", one_of.as_mut()),
                 ] {
-                    let Some(list) = list.filter(|_| frame.applies(index, draft3_forms)) else {
+                    let Some(list) = list.filter(|_| frame.applies(index, own_forms)) else {
                         continue;
                     };
                     let mut keyword_at: Option<usize> = None;
@@ -2836,7 +2849,7 @@ fn check_model(
 
 /// Reads a model that may not have been parsed (read with serde's `Deserialize`, or built in
 /// code) as parsing reads it: checks its keyword values, one [`JsonSchemaParseError`] per
-/// problem, and rewrites draft 4's boolean bounds ([`check_model`]) and draft 3's own forms
+/// problem, and rewrites draft 4's boolean bounds ([`check_model`]) and the forms of drafts 0 to 3
 /// ([`draft3::normalize`]). `dialect` is the root's where the registry resolved it (a document
 /// without `$schema` is read in the draft of the resource that refers to it); without it, the
 /// one its `$schema` and its [`dialect_settings`](JsonSchema::dialect_settings) give.
@@ -2863,7 +2876,7 @@ pub(crate) fn read_unparsed_model(
     } else {
         RootKind::Schema
     };
-    // Draft 3 has no vocabularies: a custom metaschema the registry found based on it declares
+    // Drafts 0 to 3 have no vocabularies: a custom metaschema the registry found based on it declares
     // none.
     let known: bool = vocabularies_known(&resolved) || (given && dialect.draft3_forms());
     let frame: Frame = Frame::of_root(dialect, known, root_kind);
@@ -2912,7 +2925,7 @@ enum Unread {
     Nothing,
     /// Values [`check_model`] refuses or rewrites.
     Values,
-    /// Forms [`draft3::normalize`] rewrites or [`draft3::adopt`] moves, or values draft 3 refuses
+    /// Forms [`draft3::normalize`] rewrites or [`draft3::adopt`] moves, or values drafts 0 to 3 refuse
     /// ([`check_keywords`]), and maybe values as above.
     Draft3Forms,
 }
@@ -2992,14 +3005,15 @@ fn unread_entries<'a>(
                 || (draft3
                     && frame.vocabularies_known
                     && value.is_boolean()
-                    && modified_bound(key).is_some_and(|bound| get(bound).is_none())));
+                    && modified_bound(key, frame.dialect)
+                        .is_some_and(|bound| get(bound).is_none())));
         if draft3 && (wrong || draft3::is_form(key, value, frame.dialect)) {
             return Unread::Draft3Forms;
         }
         unread |= wrong
             || (frame.rewrites_bounds()
                 && value.is_boolean()
-                && modified_bound(key)
+                && modified_bound(key, frame.dialect)
                     .is_some_and(|bound| get(bound).is_none_or(Value::is_number)));
         let Some(position) = keyword.subschemas else {
             continue;
@@ -3029,23 +3043,23 @@ fn has_wrong_count(key: &str, value: &Value, dialect: Dialect) -> bool {
             .is_some_and(|n| !number::is_integer(n, dialect.integer_semantics))
 }
 
-/// The bound that `key`, `exclusiveMinimum` or `exclusiveMaximum`, modifies as a boolean; `None`
-/// for any other keyword.
-fn modified_bound(key: &str) -> Option<&'static str> {
-    match key {
-        "exclusiveMinimum" => Some("minimum"),
-        "exclusiveMaximum" => Some("maximum"),
-        _ => None,
-    }
+/// The bound that `key`, one of `dialect`'s [`boolean_bounds`], modifies as a boolean; `None` for
+/// any other keyword.
+fn modified_bound(key: &str, dialect: Dialect) -> Option<&'static str> {
+    boolean_bounds(dialect)
+        .into_iter()
+        .find(|(modifier, _, _)| *modifier == key)
+        .map(|(_, bound, _)| bound)
 }
 
-/// Whether the `type` or `enum` of `schema`, read in draft 3 in `frame`, is one draft 3 refuses.
-/// Any other value it refuses fits no typed field.
+/// Whether the `type` or `enum` of `schema`, read in a draft from 0 to 3 in `frame`, is one that
+/// draft refuses. Any other value it refuses fits no typed field.
 fn holds_wrong_draft3_list(schema: &JsonSchema, frame: Frame) -> bool {
+    let distinct: bool = !frame.dialect.before_draft2();
     frame.vocabularies_known
-        && (schema.type_.is_some_and(TypeSet::repeats_a_name)
+        && ((distinct && schema.type_.is_some_and(TypeSet::repeats_a_name))
             || schema.enum_values.as_ref().is_some_and(|values| {
-                values.is_empty() || number::first_duplicate(values).is_some()
+                values.is_empty() || (distinct && number::first_duplicate(values).is_some())
             }))
 }
 
@@ -3093,7 +3107,7 @@ fn for_each_typed_subschema<'a>(
         (ANY_OF, "anyOf", schema.any_of.as_ref()),
         (ONE_OF, "oneOf", schema.one_of.as_ref()),
     ] {
-        if let Some(list) = list.filter(|_| frame.applies(index, schema.draft3_forms)) {
+        if let Some(list) = list.filter(|_| frame.applies(index, schema.forms_of.is_some())) {
             for child in list {
                 visit(keyword, child, frame);
             }
@@ -3214,9 +3228,9 @@ impl Frame {
     }
 
     /// Whether the typed list `index` of a schema object applies: the dialect defines its keyword,
-    /// or the object holds draft 3's own ([`JsonSchema::draft3_forms`]).
-    fn applies(self, index: u8, draft3_forms: bool) -> bool {
-        self.defines(index) || (draft3_forms && index != ONE_OF)
+    /// or the object holds the own keywords of drafts 0 to 3 ([`JsonSchema::forms_of`]).
+    fn applies(self, index: u8, own_forms: bool) -> bool {
+        self.defines(index) || (own_forms && index != ONE_OF)
     }
 
     /// Whether the dialect defines the typed field `index` as a keyword.
@@ -3284,7 +3298,7 @@ impl Frame {
     ) -> Frame {
         self.resource(
             map.get("$schema").and_then(Value::as_str),
-            map.contains_key("$ref"),
+            map.get("$ref").is_some_and(Value::is_string),
             |key| map.get(key).and_then(Value::as_str),
             settings,
         )
@@ -3603,7 +3617,7 @@ fn normalize_typed_bounds(schema: &mut JsonSchema) {
 /// Draft 4's boolean bounds of a raw schema object rewritten into the numeric shape (see
 /// [`check_model`]). A bound that is not a number leaves its modifier as written, so the check
 /// names the bound.
-pub(super) fn normalize_raw_bounds(map: &mut serde_json::Map<String, Value>) {
+pub(crate) fn normalize_raw_bounds(map: &mut serde_json::Map<String, Value>) {
     for (modifier, bound) in [
         ("exclusiveMinimum", "minimum"),
         ("exclusiveMaximum", "maximum"),
@@ -3637,18 +3651,22 @@ fn log_lone_modifier(modifier: &str, exclusive: bool, bound: &str) {
 }
 
 impl JsonSchema {
-    /// The keyword [`all_of`](Self::all_of) is written as: `allOf`, or draft 3's `extends`.
+    /// The keyword [`all_of`](Self::all_of) is written as: `allOf`, or drafts 0 to 3's `extends`.
     pub(crate) fn all_of_keyword(&self) -> &'static str {
-        if self.draft3_forms {
+        if self.forms_of.is_some() {
             "extends"
         } else {
             "allOf"
         }
     }
 
-    /// The keyword [`any_of`](Self::any_of) is written as: `anyOf`, or draft 3's `type`.
+    /// The keyword [`any_of`](Self::any_of) is written as: `anyOf`, or drafts 0 to 3's `type`.
     pub(crate) fn any_of_keyword(&self) -> &'static str {
-        if self.draft3_forms { "type" } else { "anyOf" }
+        if self.forms_of.is_some() {
+            "type"
+        } else {
+            "anyOf"
+        }
     }
 
     /// The effective [`Dialect`] of this schema as a document root, from its `$schema` and the
@@ -8370,9 +8388,32 @@ mod metaschema_check_tests {
     fn validate_skips_a_draft_without_an_embedded_metaschema() {
         let expected: Result<(), Vec<String>> = Ok(());
         let actual: Result<(), Vec<String>> = parse(
-            r#"{"$schema":"http://json-schema.org/draft-02/schema#","required":["a","a"]}"#,
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"required":true}}}"#,
             &validating(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_a_schema_of_drafts_0_to_2() {
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Err(vec![
+                "does not conform to its metaschema: /title: expected string, got number"
+                    .to_string(),
+            ]);
+            3
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = ["00", "01", "02"]
+            .iter()
+            .map(|draft| {
+                parse(
+                    &format!(
+                        r#"{{"$schema":"http://json-schema.org/draft-{draft}/schema#","title":1,"properties":{{"a":{{"optional":true,"requires":"b"}}}}}}"#
+                    ),
+                    &validating(),
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

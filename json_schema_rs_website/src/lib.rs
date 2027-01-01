@@ -302,7 +302,7 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
         .static_page(
             PageTemplateData::new("validate", "Validator playground", VALIDATE_PATH)
                 .with_description(
-                    "Validate JSON against a JSON Schema (drafts 4, 6, 7, 2019-09 and 2020-12) \
+                    "Validate JSON against a JSON Schema (drafts 0 to 7, 2019-09 and 2020-12) \
                      in your browser, with json-schema-rs compiled to WebAssembly: validation \
                      runs on your device, not on a server.",
                 )
@@ -323,7 +323,7 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
             PageTemplateData::new("reverse", "Reverse codegen playground", REVERSE_PATH)
                 .with_description(
                     "Generate a JSON Schema from Rust types in your browser: the schema \
-                     #[derive(ToJsonSchema)] writes, in drafts 4, 6, 7, 2019-09 and 2020-12 and \
+                     #[derive(ToJsonSchema)] writes, in drafts 0 to 7, 2019-09 and 2020-12 and \
                      OpenAPI 3.0 and 3.1, generated on your device as you type.",
                 )
                 .extend_scripts(["static/script/reverse.js"]),

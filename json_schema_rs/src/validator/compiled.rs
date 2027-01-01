@@ -14,6 +14,7 @@ use super::format::Format;
 use super::instance::{Instance, InstanceObject, InstanceRef};
 #[cfg(feature = "linear-regex")]
 use super::linear_regex;
+use super::member_summary::{MemberSummaries, MemberSummary};
 use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
 use super::name_index::{NameIndex, PropertyTable};
 use super::recursion;
@@ -23,20 +24,22 @@ use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::draft3;
 use crate::json_schema::{
-    BOOLEAN_BOUNDS, ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics,
-    JsonSchema, JsonType, Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef,
-    Scope, SpecVersion, TypeSet, UnknownFormats, ValueShape, VocabularyKind, checked_shape,
+    ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, JsonSchema, JsonType,
+    Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef, Scope, SpecVersion,
+    TypeSet, UnknownFormats, ValueShape, VocabularyKind, boolean_bounds, checked_shape,
     takes_boolean_schemas, vocabulary_read,
 };
 use crate::number;
 use crate::shown::escaped;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroUsize;
+use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 /// A problem that keeps a schema from compiling, with its location.
@@ -259,6 +262,10 @@ keywords! {
     Ref => "$ref",
     DynamicRef => "$dynamicRef",
     RecursiveRef => "$recursiveRef",
+    Requires => "requires",
+    MinimumCanEqual => "minimumCanEqual",
+    MaximumCanEqual => "maximumCanEqual",
+    MaxDecimal => "maxDecimal",
 }
 
 /// A user-defined format check: answers whether an instance is a member of the format.
@@ -551,6 +558,64 @@ fn mark_bounded(nodes: &mut [Node], enums: &[EnumList], patterns: &[Pattern]) {
                 _ => true,
             });
     }
+}
+
+/// A numeric keyword under the name drafts 0 to 2 have for it: an exclusive bound
+/// (`minimumCanEqual`, `maximumCanEqual`) or a multiple (`maxDecimal`).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Renamed {
+    pub(crate) check: Keyword,
+    pub(crate) name: Kw,
+}
+
+/// What an object must satisfy when it has a member, by the `requires` of drafts 0 to 2
+/// (draft-02 §5.6) in the member's schema.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Requires {
+    pub(crate) member: RequiringMember,
+    /// What leads from the member's schema to the one with the `requires`.
+    pub(crate) path: Box<[StandsFor]>,
+    pub(crate) asks: Asked,
+}
+
+/// A step from a member's schema to another that speaks for it in drafts 0 to 2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StandsFor {
+    /// To the schema its `$ref` names.
+    Ref,
+    /// To the schema at this index of its `extends`, whose attributes it inherits (draft-02
+    /// §5.25).
+    Base(u32),
+}
+
+/// The member whose presence makes a `requires` apply.
+#[derive(Debug, PartialEq)]
+pub(crate) enum RequiringMember {
+    /// The one `properties` names.
+    Named(Box<str>),
+    /// Any that is not one of these: the `requires` is in `additionalProperties`.
+    Additional(KnownProperties),
+}
+
+/// The value of a `requires`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Asked {
+    /// A property the object must have.
+    Property(Box<str>),
+    /// A schema the object must match.
+    Schema { node: NodeId, looping: Looping },
+}
+
+/// Whether the schema of a `requires` leads back to itself on the same object through a
+/// `requires`, and what that means (see [`recursion::mark_requires_loops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Looping {
+    /// It does not.
+    No,
+    /// It does, and holds while it is being checked.
+    Holds,
+    /// It does, through a keyword that can fail because it holds.
+    Undecided,
 }
 
 /// How a property or item applicator sees an object's members: the names `properties` lists
@@ -901,6 +966,10 @@ pub(crate) enum Keyword {
     },
     UnevaluatedProperties(NodeId),
     UnevaluatedItems(NodeId),
+    /// A check whose errors name the keyword drafts 0 to 2 write it with.
+    Renamed(Box<Renamed>),
+    /// `requires` of drafts 0 to 2, of the property schemas that have one.
+    Requires(Box<[Requires]>),
     /// A keyword the user defined. Last, so every built-in keyword keeps its discriminant and
     /// the evaluator's dispatch over them compiles as it would without this variant.
     Custom(CustomKeywordId),
@@ -1126,6 +1195,8 @@ pub struct CompiledSchema {
     /// Whether any node has an `anyOf` / `oneOf`: without one there is no union choice to
     /// record.
     pub(crate) has_unions: bool,
+    /// Whether any `requires` asks a schema.
+    pub(crate) requires_schemas: bool,
     /// Whether any node [`remembers`](Node::remembers) its verdicts.
     pub(crate) remembers: bool,
     /// How deep evaluation may nest (see [`CompiledSchemaBuilder::max_depth`]).
@@ -2083,7 +2154,7 @@ impl CompiledSchema {
 /// A schema position seen while compiling: a boolean schema, a schema object of the typed model,
 /// or a raw schema object the model keeps in `extensions` (under `not`, `if`, ...).
 #[derive(Debug, Clone, Copy)]
-enum Source<'r> {
+pub(super) enum Source<'r> {
     Bool(bool),
     Typed(&'r JsonSchema),
     Raw(&'r Map<String, Value>),
@@ -2099,7 +2170,7 @@ fn default_of(source: Source<'_>) -> Option<Value> {
 }
 
 impl<'r> Source<'r> {
-    fn from_schema_ref(schema: SchemaRef<'r>) -> Source<'r> {
+    pub(super) fn from_schema_ref(schema: SchemaRef<'r>) -> Source<'r> {
         match schema {
             SchemaRef::Bool(b) => Source::Bool(b),
             SchemaRef::Object(o) => Source::Typed(o),
@@ -2120,7 +2191,7 @@ impl<'r> Source<'r> {
 
     /// The key compiled nodes are shared by: the schema object's address (a boolean schema
     /// gets a fixed key).
-    fn key(self) -> usize {
+    pub(super) fn key(self) -> usize {
         match self {
             Source::Bool(b) => usize::from(b),
             Source::Typed(s) => std::ptr::from_ref(s) as usize,
@@ -2129,11 +2200,54 @@ impl<'r> Source<'r> {
     }
 
     /// A keyword the typed model does not hold (or any keyword of a raw object).
-    fn raw(self, key: &str) -> Option<&'r Value> {
+    pub(super) fn raw(self, key: &str) -> Option<&'r Value> {
         match self {
             Source::Bool(_) => None,
             Source::Typed(s) => s.extensions.get(key),
             Source::Raw(o) => o.get(key),
+        }
+    }
+
+    /// Its `$ref`.
+    pub(super) fn reference(self) -> Option<&'r str> {
+        match self {
+            Source::Bool(_) => None,
+            Source::Typed(s) => s.ref_.as_deref(),
+            Source::Raw(o) => o.get("$ref").and_then(Value::as_str),
+        }
+    }
+
+    /// The resource it is read in, met in the resource `scope`.
+    pub(super) fn enter(self, registry: &Registry<'_>, scope: Scope) -> Scope {
+        match self {
+            Source::Bool(_) => scope,
+            Source::Typed(s) => registry.enter(scope, s),
+            Source::Raw(o) => registry.enter_raw(scope, o),
+        }
+    }
+
+    /// The other schemas it stands for as a property schema read in `dialect`.
+    pub(super) fn others(self, dialect: Dialect) -> draft3::Others {
+        draft3::Others {
+            named: self.reference().is_some(),
+            extended: dialect.before_draft3() && !self.bases().is_empty(),
+        }
+    }
+
+    /// The schemas it `extends`, read as one of drafts 0 to 2.
+    pub(super) fn bases(self) -> Vec<Source<'r>> {
+        match self {
+            Source::Typed(s) if s.forms_of.is_some() => {
+                s.all_of.iter().flatten().map(Source::from_schema).collect()
+            }
+            _ => self
+                .raw("extends")
+                .filter(|value| draft3::are_schemas(value))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Source::from_value)
+                .collect(),
         }
     }
 }
@@ -2249,6 +2363,8 @@ struct Compiler<'r, 'a> {
     /// Interned `enum` lists by the hash of their values.
     enum_ids: IntMap<u64, Vec<EnumId>>,
     properties: Vec<PropertyTable>,
+    /// What the member schemas of drafts 0 to 2 say of their object, each worked out once.
+    member_summaries: MemberSummaries,
     /// [`DialectFacts`] of each dialect met so far.
     facts: Vec<(Dialect, DialectFacts)>,
     /// See [`maps_are_sorted`].
@@ -2305,7 +2421,7 @@ struct Parts<'r> {
     maximum: Option<&'r Number>,
     exclusive_minimum: Option<&'r Number>,
     exclusive_maximum: Option<&'r Number>,
-    multiple_of: Option<&'r Number>,
+    multiple_of: Option<Cow<'r, Number>>,
     min_length: Option<u64>,
     max_length: Option<u64>,
     pattern: Option<&'r str>,
@@ -2342,6 +2458,13 @@ struct Parts<'r> {
     not: Option<Source<'r>>,
     /// Draft 3's `disallow`: each of them must fail.
     disallow: Vec<Source<'r>>,
+    /// The `disallow` of drafts 0 to 2, which holds type names.
+    disallowed_types: Option<Disallowed>,
+    /// The `requires` of each member schema in drafts 0 to 2.
+    requires: Vec<RequiresPart<'r>>,
+    /// The object's own `requires`, when it holds a schema. It asserts nothing here, but is
+    /// compiled to report what is wrong in it.
+    own_requires: Option<&'r Map<String, Value>>,
     /// Whether `all_of` and `any_of` were read from draft 3's `extends` and `type`.
     draft3_names: bool,
     if_: Option<Source<'r>>,
@@ -2349,6 +2472,54 @@ struct Parts<'r> {
     else_: Option<Source<'r>>,
     unevaluated_properties: Option<Source<'r>>,
     unevaluated_items: Option<Source<'r>>,
+}
+
+/// The type names a `disallow` of drafts 0 to 2 holds.
+#[derive(Clone, Copy)]
+enum Disallowed {
+    /// `"any"` is one of them.
+    Any,
+    Types(TypeSet),
+}
+
+impl Disallowed {
+    /// Reads `value`, a name or an array of them. A name the draft does not define disallows
+    /// nothing; `None` when none is left.
+    fn read(value: &Value) -> Option<Disallowed> {
+        let items: &[Value] = match value {
+            Value::Array(items) => items,
+            single => std::slice::from_ref(single),
+        };
+        let mut types: TypeSet = TypeSet::empty();
+        for name in items.iter().filter_map(Value::as_str) {
+            if name == "any" {
+                return Some(Disallowed::Any);
+            }
+            if let Ok(ty) = JsonType::from_str(name) {
+                types.insert(ty);
+            }
+        }
+        (!types.is_empty()).then_some(Disallowed::Types(types))
+    }
+}
+
+/// A `requires` of drafts 0 to 2, as read.
+struct RequiresPart<'r> {
+    /// The property whose schema has it, or `None` for `additionalProperties`.
+    property: Option<&'r str>,
+    value: &'r Value,
+    /// The schema that holds it.
+    holder: MemberSchema<'r>,
+}
+
+/// A schema that speaks for a member: its own, or one that its `$ref`s and `extends` lead to.
+struct MemberSchema<'r> {
+    source: Source<'r>,
+    /// The resource `source` is read in.
+    scope: Scope,
+    path: Vec<StandsFor>,
+    /// Where the schema the last `$ref` of `path` names is in its document.
+    target: &'r [String],
 }
 
 /// The draft-3 forms of a schema object that hold schemas, as [`draft3::normalize`] writes them.
@@ -2362,7 +2533,11 @@ struct Draft3Forms<'r> {
 impl<'r> Draft3Forms<'r> {
     /// Reads them with `get`. A `type` of schemas is one only in a raw object (`is_raw`): a typed
     /// one holds it in its `any_of`.
-    fn read(get: &impl Fn(&str) -> Option<&'r Value>, is_raw: bool) -> Draft3Forms<'r> {
+    fn read(
+        get: &impl Fn(&str) -> Option<&'r Value>,
+        is_raw: bool,
+        dialect: Dialect,
+    ) -> Draft3Forms<'r> {
         let schemas = |value: &'r Value| -> Option<Vec<Source<'r>>> {
             draft3::are_schemas(value)
                 .then(|| value.as_array())
@@ -2372,7 +2547,7 @@ impl<'r> Draft3Forms<'r> {
         Draft3Forms {
             extends: get("extends").and_then(schemas),
             union: get("type")
-                .filter(|types| is_raw && draft3::is_union(types))
+                .filter(|types| is_raw && draft3::is_union(types, dialect))
                 .and_then(schemas),
             disallow: get("disallow").and_then(schemas).unwrap_or_default(),
         }
@@ -2382,8 +2557,8 @@ impl<'r> Draft3Forms<'r> {
 /// `dependentRequired` as read: each property and the names it requires.
 type DependencyNames<'r> = Vec<(&'r str, Vec<&'r str>)>;
 
-/// A numeric keyword's value and how to lower it.
-type NumericKeyword<'n> = (Option<&'n Number>, fn(Number) -> Keyword);
+/// A numeric keyword's value, how to lower it, and its name in drafts 0 to 2 when it is another.
+type NumericKeyword<'n> = (Option<&'n Number>, fn(Number) -> Keyword, Option<Kw>);
 
 /// A schema-list keyword: its name, its subschemas, and how to lower it.
 type ListKeyword<'p, 'r> = (
@@ -2465,8 +2640,8 @@ fn check_draft3_values(
             }
         }
     }
-    let boolean_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
-    for (modifier, bound, expected) in BOOLEAN_BOUNDS.into_iter().filter(|_| boolean_bounds) {
+    let are_boolean: bool = dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
+    for (modifier, bound, expected) in boolean_bounds(dialect).into_iter().filter(|_| are_boolean) {
         let has_bound: bool = source.raw(bound).is_some()
             || matches!(source, Source::Typed(s) if match bound {
                 "minimum" => s.minimum.is_some(),
@@ -2484,14 +2659,15 @@ fn check_draft3_values(
         if s.items.as_ref().is_some_and(boolean) {
             wrong("items", ValueShape::SchemaOrSchemas.expected_in(false));
         }
-        if s.type_.is_some_and(TypeSet::repeats_a_name) {
-            wrong("type", ValueShape::TypesOrSchemas.expected());
+        // Drafts 0 and 1 allow repeats.
+        let distinct: bool = !dialect.before_draft2();
+        if distinct && s.type_.is_some_and(TypeSet::repeats_a_name) {
+            wrong("type", ValueShape::TypesOrSchemas { distinct }.expected());
         }
-        if s.enum_values
-            .as_ref()
-            .is_some_and(|values| values.is_empty() || number::first_duplicate(values).is_some())
-        {
-            wrong("enum", ValueShape::DistinctValues.expected());
+        if s.enum_values.as_ref().is_some_and(|values| {
+            values.is_empty() || (distinct && number::first_duplicate(values).is_some())
+        }) {
+            wrong("enum", ValueShape::Values { distinct }.expected());
         }
     }
 }
@@ -2522,6 +2698,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             enums: Vec::new(),
             enum_ids: IntMap::default(),
             properties: Vec::new(),
+            member_summaries: MemberSummaries::default(),
             facts: Vec::new(),
             sorted_maps: maps_are_sorted(),
             dynamic_names: BTreeSet::new(),
@@ -2698,6 +2875,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             user_formats: self.user_formats.into_boxed_slice(),
             custom_keywords: self.custom_keywords.into_boxed_slice(),
             has_unions: !unions.is_empty(),
+            requires_schemas: false,
             remembers: false,
             max_depth: self.max_depth,
             max_errors: self.max_errors,
@@ -2714,6 +2892,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_array_leaves(nodes);
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
+        compiled.requires_schemas = recursion::mark_requires_loops(&mut compiled);
         compiled.remembers = recursion::mark_remembered(&mut compiled);
         Ok(compiled)
     }
@@ -2974,15 +3153,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
         let version: SpecVersion = dialect.spec_version;
         let content: bool = !matches!(
             version,
-            SpecVersion::Draft00
-                | SpecVersion::Draft01
-                | SpecVersion::Draft02
-                | SpecVersion::Draft03
+            SpecVersion::Draft03
                 | SpecVersion::Draft04
                 | SpecVersion::Draft05
                 | SpecVersion::Draft06
         );
-        let content_schema: bool = content && version != SpecVersion::Draft07;
+        let content_schema: bool =
+            matches!(version, SpecVersion::Draft201909 | SpecVersion::Draft202012);
         let mut annotations: Vec<NodeAnnotation> = Vec::new();
         for (key, value) in object {
             let (annotates, strings_only): (bool, bool) = match key.as_str() {
@@ -3052,7 +3229,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         // Strict draft 3 has its own forms in place of `allOf`, `anyOf`, `oneOf`, `not` and
         // `multipleOf`, and the typed fields of those count when they hold the forms.
         let strict_draft3: bool = dialect.strict_draft3();
-        let typed_forms: bool = matches!(source, Source::Typed(s) if s.draft3_forms);
+        let typed_forms: bool = matches!(source, Source::Typed(s) if s.forms_of.is_some());
         let typed_lists: bool = !strict_draft3 || typed_forms;
         parts.draft3_names = strict_draft3 || typed_forms;
 
@@ -3073,13 +3250,18 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.maximum = s.maximum.as_ref();
                 parts.exclusive_minimum = s.exclusive_minimum.as_ref();
                 parts.exclusive_maximum = s.exclusive_maximum.as_ref();
-                parts.multiple_of = s.multiple_of.as_ref().filter(|_| typed_lists);
+                parts.multiple_of = s
+                    .multiple_of
+                    .as_ref()
+                    .filter(|_| typed_lists)
+                    .map(Cow::Borrowed);
                 parts.min_length = s.min_length;
                 parts.max_length = s.max_length;
                 parts.pattern = s.pattern.as_deref();
                 parts.min_items = s.min_items;
                 parts.max_items = s.max_items;
-                parts.unique_items = s.unique_items == Some(true);
+                parts.unique_items =
+                    s.unique_items == Some(true) && defined("uniqueItems").is_some();
                 parts.required = s.required.iter().flatten().map(String::as_str).collect();
             }
             parts.format = s.format.as_deref();
@@ -3186,7 +3368,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
         parts.dynamic_ref = string_at("$dynamicRef", &mut errors);
         parts.recursive_ref = string_at("$recursiveRef", &mut errors);
         if raw_fields {
-            parts.ref_ = string_at("$ref", &mut errors).or(parts.ref_);
+            // The metaschemas of drafts 0 to 2 give `$ref` no type.
+            parts.ref_ = if dialect.before_draft3() {
+                get("$ref").and_then(Value::as_str)
+            } else {
+                string_at("$ref", &mut errors)
+            }
+            .or(parts.ref_);
             parts.format = string_at("format", &mut errors).or(parts.format);
         }
         if dialect.content_mode == ContentMode::Assertion {
@@ -3210,7 +3398,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
             let Some(shape) = metaschema_shape(key, meta_data, content, content_strings) else {
                 continue;
             };
+            // The metaschemas of drafts 0 to 2 give the identifiers no type.
+            let untyped: bool = dialect.before_draft3() && matches!(key.as_str(), "id" | "$schema");
             if let Some(keyword) = defined(key)
+                && !untyped
                 && !shape.fits(value)
             {
                 errors.push((keyword.name, shape.expected()));
@@ -3232,7 +3423,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             }
             if raw_fields {
                 let type_names: Option<&'r Value> = get("type")
-                    .filter(|types| !(is_raw && strict_draft3 && draft3::is_union(types)));
+                    .filter(|types| !(is_raw && strict_draft3 && draft3::is_union(types, dialect)));
                 match type_names.map(TypeSet::deserialize) {
                     Some(Ok(types)) => parts.types = Some(types),
                     // Draft 3's `type` has a check of its own ([`check_draft3_values`]).
@@ -3258,11 +3449,19 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     };
                 parts.minimum = number("minimum", &mut errors).or(parts.minimum);
                 parts.maximum = number("maximum", &mut errors).or(parts.maximum);
-                parts.multiple_of = number("multipleOf", &mut errors).or(parts.multiple_of);
+                parts.multiple_of = number("multipleOf", &mut errors)
+                    .map(Cow::Borrowed)
+                    .or(parts.multiple_of);
                 if strict_draft3 {
                     parts.multiple_of = get("divisibleBy")
                         .filter(|divisor| draft3::is_divisor(divisor))
                         .and_then(Value::as_number)
+                        .map(Cow::Borrowed)
+                        .or_else(|| {
+                            get("maxDecimal")
+                                .and_then(draft3::decimal_step)
+                                .map(Cow::Owned)
+                        })
                         .or(parts.multiple_of);
                 }
                 let boolean_bounds: bool =
@@ -3294,6 +3493,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
                         None => {}
                     }
                 }
+                if get("minimumCanEqual") == Some(&Value::Bool(false)) {
+                    parts.exclusive_minimum = parts.minimum.take().or(parts.exclusive_minimum);
+                }
+                if get("maximumCanEqual") == Some(&Value::Bool(false)) {
+                    parts.exclusive_maximum = parts.maximum.take().or(parts.exclusive_maximum);
+                }
                 parts.min_length = count_at("minLength", &mut errors).or(parts.min_length);
                 parts.max_length = count_at("maxLength", &mut errors).or(parts.max_length);
                 parts.min_items = count_at("minItems", &mut errors).or(parts.min_items);
@@ -3312,9 +3517,6 @@ impl<'r, 'a> Compiler<'r, 'a> {
                         None => errors.push(("required", "an array of strings")),
                     },
                     None => {}
-                }
-                if strict_draft3 && let Some(Value::Object(properties)) = get("properties") {
-                    parts.required = self.required_properties(properties, scope);
                 }
             }
         }
@@ -3356,10 +3558,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 parts.any_of = list_at("anyOf", &mut errors).or(parts.any_of.take());
                 parts.one_of = list_at("oneOf", &mut errors).or(parts.one_of.take());
                 if strict_draft3 {
-                    let forms: Draft3Forms<'r> = Draft3Forms::read(&get, is_raw);
+                    let forms: Draft3Forms<'r> = Draft3Forms::read(&get, is_raw, dialect);
                     parts.all_of = forms.extends.or(parts.all_of.take());
                     parts.any_of = forms.union.or(parts.any_of.take());
                     parts.disallow = forms.disallow;
+                }
+                if dialect.before_draft3() {
+                    parts.disallowed_types = get("disallow").and_then(Disallowed::read);
+                    parts.own_requires = get("requires").and_then(Value::as_object);
                 }
             }
             // `items`: 2020-12 splits the tuple form out as `prefixItems`; earlier drafts take
@@ -3368,7 +3574,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
             if tuple_items && let Some(Value::Array(_)) = items_value {
                 parts.tuple_form = true;
                 parts.prefix_items = list_at("items", &mut errors).unwrap_or_default();
-                parts.items = schema_at("additionalItems", &mut errors);
+                // Before draft 3, `additionalProperties` covers the items after the tuple too
+                // (draft-02 §5.3).
+                parts.items = if dialect.before_draft3() {
+                    parts.additional_properties
+                } else {
+                    schema_at("additionalItems", &mut errors)
+                };
             } else {
                 if is_raw {
                     parts.items = schema_at("items", &mut errors);
@@ -3386,6 +3598,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             parts.unevaluated_items = schema_at("unevaluatedItems", &mut errors);
         }
         if dialect.draft3_forms() {
+            self.read_member_forms(&mut parts, is_raw, dialect, scope);
             check_draft3_values(source, dialect, &mut errors);
         }
         for (keyword, expected) in errors {
@@ -3394,27 +3607,109 @@ impl<'r, 'a> Compiler<'r, 'a> {
         parts
     }
 
-    /// The names of `properties`, raw ones of a strict draft-3 schema of the resource `scope`,
-    /// whose schema says `"required": true` (draft-03 §5.7). One that is a resource of another
-    /// draft says nothing about its presence.
-    fn required_properties(
+    /// Reads into `parts`, those of an object read in `dialect` (a draft from 0 to 3) in the
+    /// resource `scope`, what its member schemas say of the object itself: which properties it
+    /// must have, and the `requires` of drafts 0 to 2. A typed object lists its required
+    /// properties already, but for those that leave it to another schema (see
+    /// [`draft3::is_required_property`]).
+    fn read_member_forms(
         &self,
-        properties: &'r Map<String, Value>,
+        parts: &mut Parts<'r>,
+        is_raw: bool,
+        dialect: Dialect,
         scope: Scope,
-    ) -> Vec<&'r str> {
-        properties
+    ) {
+        let members = parts
+            .properties
             .iter()
-            .filter(|(_, property)| {
-                property.as_object().is_some_and(|property| {
-                    property.get("required") == Some(&Value::Bool(true))
-                        && self
-                            .registry
-                            .dialect(self.registry.enter_raw(scope, property))
-                            .draft3_forms()
-                })
-            })
-            .map(|(name, _)| name.as_str())
-            .collect()
+            .map(|(name, source)| (Some(*name), *source))
+            .chain(parts.additional_properties.map(|source| (None, source)));
+        for (property, source) in members {
+            let scope: Scope = source.enter(self.registry, scope);
+            let own: Dialect = self.registry.dialect(scope);
+            let others: draft3::Others = source.others(own);
+            let stated: Option<bool> =
+                draft3::is_required_property(own, dialect, others, |keyword| source.raw(keyword));
+            let mut required: bool = is_raw && dialect.strict_draft3() && stated == Some(true);
+            if own.before_draft3() {
+                let summary: MemberSummary = self.member_summaries.of(self.registry, source, scope);
+                required |= stated.is_none() && summary.optional != Some(true);
+                if summary.requires {
+                    for (value, holder) in self.member_requires(source, scope) {
+                        parts.requires.push(RequiresPart {
+                            property,
+                            value,
+                            holder,
+                        });
+                    }
+                }
+            }
+            if let Some(name) = property
+                && required
+            {
+                parts.required.push(name);
+            }
+        }
+    }
+
+    /// Every `requires` that holds for the object whose member has the schema `source`, in the
+    /// resource `scope`: its own and those of the schemas that speak for it (see
+    /// [`MemberSummaries`]), each with the schema that holds it. One that leads to others is read
+    /// once, so circles end; compiling or evaluating the schema reports them, and the `$ref`s
+    /// that lead nowhere.
+    fn member_requires(
+        &self,
+        source: Source<'r>,
+        scope: Scope,
+    ) -> Vec<(&'r Value, MemberSchema<'r>)> {
+        let mut requires: Vec<(&'r Value, MemberSchema<'r>)> = Vec::new();
+        let mut seen: IntSet<(usize, Scope)> = IntSet::default();
+        let mut stack: Vec<MemberSchema<'r>> = vec![MemberSchema {
+            source,
+            scope,
+            path: Vec::new(),
+            target: &[],
+        }];
+        while let Some(mut at) = stack.pop() {
+            at.scope = at.source.enter(self.registry, at.scope);
+            if !seen.insert((at.source.key(), at.scope))
+                || !self
+                    .member_summaries
+                    .of(self.registry, at.source, at.scope)
+                    .requires
+            {
+                continue;
+            }
+            if let Some(ref_str) = at.source.reference() {
+                if let Ok(resolved) = self.registry.resolve(at.scope, ref_str) {
+                    at.path.push(StandsFor::Ref);
+                    stack.push(MemberSchema {
+                        source: Source::from_schema_ref(resolved.schema),
+                        scope: resolved.scope,
+                        target: resolved.pointer,
+                        ..at
+                    });
+                }
+                continue;
+            }
+            for (index, base) in at.source.bases().into_iter().enumerate().rev() {
+                let mut path: Vec<StandsFor> = at.path.clone();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "fewer than u32::MAX schemas fit in memory"
+                )]
+                path.push(StandsFor::Base(index as u32));
+                stack.push(MemberSchema {
+                    source: base,
+                    path,
+                    ..at
+                });
+            }
+            if let Some(value) = at.source.raw("requires") {
+                requires.push((value, at));
+            }
+        }
+        requires
     }
 
     /// Compiles `pattern`, written under `keyword` of the schema at `location` (`pattern`, or
@@ -3531,7 +3826,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         };
         let entry: usize = self.target_location(resolved.pointer);
         let source: Source<'r> = Source::from_schema_ref(resolved.schema);
-        // Draft 3 has no boolean schemas. A document that is one is refused when it is read.
+        // Drafts 0 to 3 have no boolean schemas. A document that is one is refused when it is read.
         if matches!(source, Source::Bool(_))
             && self.registry.dialect(resolved.scope).draft3_forms()
             && let Some((key, holder)) = resolved.pointer.split_last()
@@ -3540,7 +3835,20 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 location: JsonPointer::from(holder.to_vec()).to_string(),
                 keyword: key.clone(),
                 // The keyword itself may take a boolean (`additionalProperties`).
-                expected: "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 3 schema",
+                expected: match self.registry.dialect(resolved.scope).spec_version {
+                    SpecVersion::Draft00 => {
+                        "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 0 schema"
+                    }
+                    SpecVersion::Draft01 => {
+                        "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 1 schema"
+                    }
+                    SpecVersion::Draft02 => {
+                        "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 2 schema"
+                    }
+                    _ => {
+                        "a schema (an object), since a \"$ref\" leads to it: a boolean is not a draft 3 schema"
+                    }
+                },
             };
             // Several references may name it.
             if !self.errors.contains(&error) {
@@ -3602,16 +3910,33 @@ impl<'r, 'a> Compiler<'r, 'a> {
         if let Some(values) = parts.enum_values {
             out.push(Keyword::Enum(self.intern_enum(values)));
         }
+        let old_names: bool = dialect.before_draft3();
         let numbers: [NumericKeyword<'_>; 5] = [
-            (parts.minimum, Keyword::Minimum),
-            (parts.maximum, Keyword::Maximum),
-            (parts.exclusive_minimum, Keyword::ExclusiveMinimum),
-            (parts.exclusive_maximum, Keyword::ExclusiveMaximum),
-            (parts.multiple_of, Keyword::MultipleOf),
+            (parts.minimum, Keyword::Minimum, None),
+            (parts.maximum, Keyword::Maximum, None),
+            (
+                parts.exclusive_minimum,
+                Keyword::ExclusiveMinimum,
+                old_names.then_some(Kw::MinimumCanEqual),
+            ),
+            (
+                parts.exclusive_maximum,
+                Keyword::ExclusiveMaximum,
+                old_names.then_some(Kw::MaximumCanEqual),
+            ),
+            (
+                parts.multiple_of.as_deref(),
+                Keyword::MultipleOf,
+                dialect.before_draft2().then_some(Kw::MaxDecimal),
+            ),
         ];
-        for (number, keyword) in numbers {
+        for (number, keyword, old_name) in numbers {
             if let Some(n) = number {
-                out.push(keyword(n.clone()));
+                let check: Keyword = keyword(n.clone());
+                out.push(match old_name {
+                    None => check,
+                    Some(name) => Keyword::Renamed(Box::new(Renamed { check, name })),
+                });
             }
         }
         out.extend(parts.min_length.map(Keyword::MinLength));
@@ -3775,18 +4100,46 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 pattern_properties.into_boxed_slice(),
             ));
         }
+        let mut additional: Option<NodeId> = None;
         match parts.additional_properties {
             None | Some(Source::Bool(false)) => {}
             Some(source) => {
                 let node: NodeId =
                     self.child((source, "additionalProperties", None), scope, location);
+                additional = Some(node);
                 out.push(Keyword::AdditionalProperties {
                     node,
                     known: Box::new(KnownProperties {
                         names: properties,
-                        patterns: known_patterns.into_boxed_slice(),
+                        patterns: known_patterns.clone().into_boxed_slice(),
                     }),
                 });
+            }
+        }
+        if let Some(schema) = parts.own_requires {
+            self.required_schema(schema, scope, location);
+        }
+        if !parts.requires.is_empty() {
+            // A name that a member asks for itself and through what it extends is asked once.
+            let mut named: HashSet<(Option<&str>, &str)> = HashSet::new();
+            let requires: Box<[Requires]> = parts
+                .requires
+                .iter()
+                .filter(|part| {
+                    part.value
+                        .as_str()
+                        .is_none_or(|name: &str| named.insert((part.property, name)))
+                })
+                .filter_map(|part| {
+                    let known = || KnownProperties {
+                        names: properties,
+                        patterns: known_patterns.clone().into_boxed_slice(),
+                    };
+                    self.lower_requires(part, known, location)
+                })
+                .collect();
+            if !requires.is_empty() {
+                out.push(Keyword::Requires(requires));
             }
         }
         if let Some(source) = parts.property_names {
@@ -3818,7 +4171,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
 
         // Array applicators.
         let tuple_items: bool = facts.tuple_items;
-        let (prefix_keyword, rest_keyword): (Kw, Kw) = if parts.tuple_form {
+        let (prefix_keyword, rest_keyword): (Kw, Kw) = if parts.tuple_form && old_names {
+            (Kw::Items, Kw::AdditionalProperties)
+        } else if parts.tuple_form {
             (Kw::Items, Kw::AdditionalItems)
         } else {
             (Kw::PrefixItems, Kw::Items)
@@ -3835,9 +4190,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 )
             })
             .collect();
-        let rest: Option<NodeId> = parts
-            .items
-            .map(|source| self.child((source, rest_keyword.as_str(), None), scope, location));
+        let rest: Option<NodeId> = match additional {
+            // The one schema of drafts 0 to 2 for the members and the items nothing else covers.
+            Some(node) if rest_keyword == Kw::AdditionalProperties => Some(node),
+            _ => parts
+                .items
+                .map(|source| self.child((source, rest_keyword.as_str(), None), scope, location)),
+        };
         match (prefix.is_empty(), rest) {
             (true, None) => {}
             (true, Some(rest)) => out.push(Keyword::Items {
@@ -3901,6 +4260,11 @@ impl<'r, 'a> Compiler<'r, 'a> {
             let child: Child<'r> = (*source, "disallow", Some(Step::Index(i)));
             out.push(Keyword::Not(self.child(child, scope, location)));
         }
+        if let Some(disallowed) = parts.disallowed_types {
+            out.push(Keyword::Not(
+                self.disallowed_node(disallowed, dialect, scope),
+            ));
+        }
         if let Some(source) = parts.if_ {
             let condition: NodeId = self.child((source, "if", None), scope, location);
             let then: Option<NodeId> = parts
@@ -3928,6 +4292,110 @@ impl<'r, 'a> Compiler<'r, 'a> {
         out
     }
 
+    /// The node of `schema`, the `requires` of the schema at `holder`. Not a [`Compiler::child`]:
+    /// every object with a member `holder` describes reaches it, and it may lead to itself.
+    fn required_schema(
+        &mut self,
+        schema: &'r Map<String, Value>,
+        scope: Scope,
+        holder: usize,
+    ) -> NodeId {
+        let entry: usize = self.child_location(holder, Step::Key("requires"));
+        self.node_for(Source::Raw(schema), scope, entry)
+    }
+
+    /// Lowers one `requires` of the object at `location`, whose `properties` (and patterns) are
+    /// `known`. `None` for a value that is none (the check of the schema that holds it reports
+    /// it).
+    fn lower_requires(
+        &mut self,
+        part: &RequiresPart<'r>,
+        known: impl FnOnce() -> KnownProperties,
+        location: usize,
+    ) -> Option<Requires> {
+        let MemberSchema {
+            scope,
+            path,
+            target,
+            ..
+        } = &part.holder;
+        let asks: Asked = match part.value {
+            Value::String(name) => Asked::Property(Box::from(name.as_str())),
+            Value::Object(schema) => {
+                let after_ref: usize = path
+                    .iter()
+                    .rposition(|step: &StandsFor| *step == StandsFor::Ref)
+                    .map_or(0, |index: usize| index + 1);
+                let mut holder: usize = if after_ref > 0 {
+                    self.target_location(target)
+                } else {
+                    match part.property {
+                        Some(name) => {
+                            let entry: usize =
+                                self.child_location(location, Step::Key("properties"));
+                            self.child_location(entry, Step::Key(name))
+                        }
+                        None => self.child_location(location, Step::Key("additionalProperties")),
+                    }
+                };
+                for step in &path[after_ref..] {
+                    if let StandsFor::Base(index) = step {
+                        let entry: usize = self.child_location(holder, Step::Key("extends"));
+                        holder = self.child_location(entry, Step::Index(*index as usize));
+                    }
+                }
+                Asked::Schema {
+                    node: self.required_schema(schema, *scope, holder),
+                    looping: Looping::No,
+                }
+            }
+            _ => return None,
+        };
+        Some(Requires {
+            member: match part.property {
+                Some(name) => RequiringMember::Named(Box::from(name)),
+                None => RequiringMember::Additional(known()),
+            },
+            path: path.as_slice().into(),
+            asks,
+        })
+    }
+
+    /// The node that matches what the `disallow` of drafts 0 to 2 names.
+    fn disallowed_node(
+        &mut self,
+        disallowed: Disallowed,
+        dialect: Dialect,
+        scope: Scope,
+    ) -> NodeId {
+        let only_type: Option<(TypeSet, IntegerSemantics)> = match disallowed {
+            Disallowed::Any => None,
+            Disallowed::Types(types) => Some((types, dialect.integer_semantics)),
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a schema with more than u32::MAX nodes cannot be held in memory"
+        )]
+        let id: NodeId = NodeId(self.nodes.len() as u32);
+        self.nodes.push(Some(Node {
+            keywords: only_type
+                .iter()
+                .map(|(types, integer_semantics)| Keyword::Type {
+                    types: *types,
+                    integer_semantics: *integer_semantics,
+                })
+                .collect(),
+            scope,
+            has_unevaluated: false,
+            leaf_levels: u8::from(only_type.is_some()),
+            only_type,
+            chooses: false,
+            bounded: false,
+            remembers: false,
+        }));
+        id
+    }
+
     /// Compiles `format`: a check when the dialect asserts formats and defines this one (or a
     /// user registered it). An unknown format is an error under the `format-assertion`
     /// vocabulary (2020-12 validation §7.2.3) and, where formats are asserted, under
@@ -3951,7 +4419,11 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
         let format: Option<Format> = dialect
             .defines_format(name)
-            .then(|| Format::from_name(name))
+            .then(|| match name {
+                // The name drafts 0 to 2 have for it.
+                "ip-address" => Some(Format::Ipv4),
+                name => Format::from_name(name),
+            })
             .flatten();
         match format {
             Some(format) if dialect.format_mode == FormatMode::Assertion => {

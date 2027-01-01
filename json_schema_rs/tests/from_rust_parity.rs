@@ -1,13 +1,18 @@
 //! Every type `from_rust` knows without a definition (std's and each third-party crate's the
 //! library maps) gives the compiled impl's schema, in every dialect and with
 //! `inline_subschemas`, both as the root and as a generic argument, whose `$defs` name is
-//! `generic_name` of the argument's `type_name`.
+//! `generic_name` of the argument's `type_name`. Each is also written in drafts 0 to 2 and read
+//! back: it gives the verdicts of the draft 2020-12 schema.
 
 #[path = "from_rust_support/mod.rs"]
 mod support;
 
-use json_schema_rs::ToJsonSchema;
+use json_schema_rs::{
+    FormatMode, JsonSchemaSettings, ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect,
+    ToJsonSchema, validate,
+};
 use json_schema_rs_macro::ToJsonSchema;
+use serde_json::{Value, json};
 use support::assert_parity;
 
 compiled_and_text! {
@@ -30,6 +35,74 @@ compiled_and_text! {
 fn check<T: ToJsonSchema + ?Sized>(written: &str) {
     assert_parity::<T>("", "from_rust_parity", Some(written));
     assert_parity::<H<T>>(HOLDER, "from_rust_parity", Some(&format!("H<{written}>")));
+    assert_same_verdicts_in_old_drafts::<T>();
+}
+
+/// The verdicts on `instances` of the schema of `T` written in `dialect`; `None` when the dialect
+/// cannot say it.
+fn verdicts<T: ToJsonSchema + ?Sized>(
+    dialect: TargetDialect,
+    instances: &[Value],
+) -> Option<Vec<bool>> {
+    let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+        dialect: Some(dialect),
+        ..ReverseCodeGenSettings::default()
+    };
+    let document: Value = SchemaGenerator::new(settings)
+        .into_root_schema_for::<T>()
+        .ok()?
+        .to_value();
+    // `uuid` is no format of drafts 0 to 2.
+    let format_mode: FormatMode = if document.to_string().contains(r#""format":"uuid""#) {
+        FormatMode::Annotation
+    } else {
+        FormatMode::Assertion
+    };
+    let reading: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .format_mode(format_mode)
+        .build();
+    let schema: Schema = Schema::new_from_serde_value(&document, &reading)
+        .unwrap_or_else(|errors| panic!("{document}: {errors}"));
+    Some(
+        instances
+            .iter()
+            .map(|instance: &Value| validate(&schema, instance).is_ok())
+            .collect(),
+    )
+}
+
+/// Asserts that `T` and `H<T>` written in each of drafts 0 to 2, when the draft can say them, give
+/// the verdicts they give written in draft 2020-12.
+fn assert_same_verdicts_in_old_drafts<T: ToJsonSchema + ?Sized>() {
+    let instances: Vec<Value> = json!([
+        null, true, 0, 1, -1, 300, 1.5, "", "a", "ab", "1", "127.0.0.1", "::1", "127.0.0.1:80",
+        "2010-01-02", "2010-01-02T03:04:05Z", "03:04:05", [], [1], [1, 1], [1, 2, 3], ["a"],
+        ["a", "a"], [1, "a"], [null], {}, {"a": 1}, {"a": "a"}, {"1": 1}, {"1": "a"},
+        {"true": 1}, {"secs": 1, "nanos": 2}, {"secs_since_epoch": 1, "nanos_since_epoch": 2},
+        {"Unix": [1]}, {"Ok": 1}, {"Err": "a"}, {"start": 1, "end": 2},
+    ])
+    .as_array()
+    .expect("array")
+    .clone();
+    let held: Vec<Value> = instances
+        .iter()
+        .map(|instance: &Value| json!({"w": {"x": instance}, "again": [{"x": instance}]}))
+        .chain([json!({"w": {}, "again": []}), json!({"again": []})])
+        .collect();
+    let alone: Option<Vec<bool>> = verdicts::<T>(TargetDialect::Draft202012, &instances);
+    let as_argument: Option<Vec<bool>> = verdicts::<H<T>>(TargetDialect::Draft202012, &held);
+    for dialect in [
+        TargetDialect::Draft00,
+        TargetDialect::Draft01,
+        TargetDialect::Draft02,
+    ] {
+        if let Some(actual) = verdicts::<T>(dialect, &instances) {
+            assert_eq!(alone, Some(actual), "{dialect}");
+        }
+        if let Some(actual) = verdicts::<H<T>>(dialect, &held) {
+            assert_eq!(as_argument, Some(actual), "{dialect}");
+        }
+    }
 }
 
 /// One test per type, each written as both the compiled type and its text.

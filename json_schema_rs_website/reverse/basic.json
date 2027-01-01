@@ -131,6 +131,138 @@
         "type": "object"
       }
     },
+    "draft-00": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-00/hyper-schema#",
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maxDecimal": 0,
+            "maximum": 4294967295,
+            "minimum": 0,
+            "optional": true,
+            "type": "number"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maxDecimal": 0,
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "number"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "optional": true,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-01": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-01/hyper-schema#",
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maxDecimal": 0,
+            "maximum": 4294967295,
+            "minimum": 0,
+            "optional": true,
+            "type": "number"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maxDecimal": 0,
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "number"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "optional": true,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-02": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-02/hyper-schema#",
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "divisibleBy": 1,
+            "maximum": 4294967295,
+            "minimum": 0,
+            "optional": true,
+            "type": "number"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "divisibleBy": 1,
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "number"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "optional": true,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-03": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-03/schema#",
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "required": true,
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "divisibleBy": 1,
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "number"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "divisibleBy": 1,
+            "maximum": 65535,
+            "minimum": 0,
+            "required": true,
+            "type": "number"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
     "draft-04": {
       "schema": {
         "$schema": "http://json-schema.org/draft-04/schema#",

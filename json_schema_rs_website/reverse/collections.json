@@ -191,6 +191,104 @@
         "type": "object"
       }
     },
+    "draft-00": {
+      "errors": [
+        "`uniqueItems` at \"/properties/tags\" cannot be written exactly in draft-00"
+      ]
+    },
+    "draft-01": {
+      "errors": [
+        "`uniqueItems` at \"/properties/tags\" cannot be written exactly in draft-01"
+      ]
+    },
+    "draft-02": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-02/hyper-schema#",
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "divisibleBy": 1,
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "number"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "type": "object"
+      }
+    },
+    "draft-03": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-03/schema#",
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "required": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "required": true,
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "divisibleBy": 1,
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "number"
+            },
+            "description": "Product code to quantity.",
+            "required": true,
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along.",
+            "required": true
+          },
+          "placed_at": {
+            "format": "date-time",
+            "required": true,
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "required": true,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "type": "object"
+      }
+    },
     "draft-04": {
       "schema": {
         "$schema": "http://json-schema.org/draft-04/schema#",

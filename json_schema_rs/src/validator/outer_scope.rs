@@ -262,9 +262,11 @@ impl Possible<'_> {
                 true
             }
             (Keyword::Contains(contains), _) if self.redirectable[contains.node.index()] => true,
-            // The last two depend on what the dynamic references beside them evaluate.
+            // The last two depend on what the dynamic references beside them evaluate. What a
+            // member `requires` may lead to one in a newer resource.
             (
-                Keyword::DynamicRef(_)
+                Keyword::Requires(_)
+                | Keyword::DynamicRef(_)
                 | Keyword::RecursiveRef { .. }
                 | Keyword::UnevaluatedProperties(_)
                 | Keyword::UnevaluatedItems(_),

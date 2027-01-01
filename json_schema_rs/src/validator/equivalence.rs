@@ -17,7 +17,7 @@
 //! A schema that tracks the dynamic scope (`$dynamicRef`, `$recursiveRef`) is left out: there a
 //! node's evaluation also depends on the resources it is reached through.
 
-use super::compiled::{CompiledSchema, Keyword, KnownProperties, NodeId};
+use super::compiled::{Asked, CompiledSchema, Keyword, KnownProperties, NodeId, RequiringMember};
 use crate::json_schema::IntegerSemantics;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -196,6 +196,7 @@ fn node_shape(schema: &CompiledSchema, index: usize, out: &mut String, edges: &m
             | Keyword::ExclusiveMinimum(_)
             | Keyword::ExclusiveMaximum(_)
             | Keyword::MultipleOf(_)
+            | Keyword::Renamed(_)
             | Keyword::Format(_)
             | Keyword::Content(_)
             | Keyword::DependentRequired { .. } => {
@@ -279,6 +280,25 @@ fn node_shape(schema: &CompiledSchema, index: usize, out: &mut String, edges: &m
                 for (name, node) in dependencies {
                     let _ = write!(out, ", {name:?}");
                     edges.push(*node);
+                }
+                out.push(')');
+            }
+            Keyword::Requires(requires) => {
+                out.push_str("Requires(");
+                for entry in requires {
+                    match &entry.member {
+                        RequiringMember::Named(name) => {
+                            let _ = write!(out, "{name:?}");
+                        }
+                        RequiringMember::Additional(known) => known_shape(schema, known, out),
+                    }
+                    let _ = write!(out, ", {:?}: ", entry.path);
+                    match &entry.asks {
+                        Asked::Property(name) => {
+                            let _ = write!(out, "{name:?}, ");
+                        }
+                        Asked::Schema { node, .. } => edges.push(*node),
+                    }
                 }
                 out.push(')');
             }

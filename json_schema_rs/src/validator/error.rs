@@ -416,13 +416,15 @@ impl fmt::Display for MaskedValidationError<'_> {
 
 impl ValidationErrorKind {
     /// Whether the error is a crash guard's ([`ValidationErrorKind::DepthLimitExceeded`] or
-    /// [`ValidationErrorKind::PatternMemoryLimitExceeded`]), which ends evaluation and is its
-    /// whole result.
+    /// [`ValidationErrorKind::PatternMemoryLimitExceeded`]) or
+    /// [`ValidationErrorKind::UndecidableRequires`], which ends evaluation and is its whole
+    /// result.
     pub(crate) fn is_guard(&self) -> bool {
         matches!(
             self,
             ValidationErrorKind::DepthLimitExceeded { .. }
                 | ValidationErrorKind::PatternMemoryLimitExceeded { .. }
+                | ValidationErrorKind::UndecidableRequires { .. }
         )
     }
 
@@ -704,6 +706,13 @@ pub enum ValidationErrorKind {
         /// The present property that requires it.
         required_by: String,
     },
+    /// The object does not match the schema that the `requires` (drafts 0 to 2) of a member asks
+    /// for, whose errors are reported at another location: each schema is reported in full once
+    /// for an object, the first time a `requires` asks for it.
+    UnmetRequires {
+        /// The member.
+        property: String,
+    },
     /// A member name failed the `propertyNames` schema.
     InvalidPropertyName {
         /// The member name.
@@ -734,6 +743,14 @@ pub enum ValidationErrorKind {
     RefCycle {
         /// The `$ref` (or `$dynamicRef` / `$recursiveRef`) that closed the loop.
         ref_str: String,
+    },
+    /// The `requires` (drafts 0 to 2) in the schema of a member led back to itself on the same
+    /// object, through a keyword that fails when something holds: `not`, `if` or
+    /// `oneOf`, of a later draft. Neither answer is then right, so evaluation ends and this error
+    /// is its whole result.
+    UndecidableRequires {
+        /// The member.
+        property: String,
     },
     /// Evaluation nested deeper than the validator's depth guard (deeply nested instances under
     /// a recursive schema), which stops before the native stack can overflow.
@@ -972,6 +989,11 @@ impl fmt::Display for ValidationErrorKind {
                 shown_key(property),
                 shown_key(required_by)
             ),
+            ValidationErrorKind::UnmetRequires { property } => write!(
+                f,
+                "object does not match what property \"{}\" requires; the errors are given where it was first checked",
+                shown_key(property)
+            ),
             ValidationErrorKind::InvalidPropertyName { property, .. } => {
                 write!(
                     f,
@@ -1005,6 +1027,11 @@ impl fmt::Display for ValidationErrorKind {
             ValidationErrorKind::RefCycle { ref_str, .. } => write!(
                 f,
                 "$ref \"{ref_str}\" loops back to itself without consuming the instance"
+            ),
+            ValidationErrorKind::UndecidableRequires { property } => write!(
+                f,
+                "requires of property \"{}\" loops back to itself through a keyword that fails when it holds",
+                shown_key(property)
             ),
             ValidationErrorKind::DepthLimitExceeded { limit, .. } => {
                 write!(f, "evaluation nested deeper than {limit} levels")
@@ -1141,6 +1168,7 @@ impl ValidationErrorKind {
             ValidationErrorKind::MissingDependentProperty { .. } => {
                 crate::diagnostics::DEPENDENT_REQUIRED
             }
+            ValidationErrorKind::UnmetRequires { .. } => crate::diagnostics::DEPENDENT_SCHEMAS,
             ValidationErrorKind::InvalidPropertyName { .. } => crate::diagnostics::PROPERTY_NAMES,
             ValidationErrorKind::TooFewContains { .. } if is_last("minContains") => {
                 crate::diagnostics::MIN_CONTAINS
@@ -1150,7 +1178,8 @@ impl ValidationErrorKind {
             ValidationErrorKind::DisallowedUnevaluatedProperty { .. } => {
                 crate::diagnostics::UNEVALUATED_PROPERTIES
             }
-            ValidationErrorKind::RefCycle { .. } => crate::diagnostics::REF_CYCLE,
+            ValidationErrorKind::RefCycle { .. }
+            | ValidationErrorKind::UndecidableRequires { .. } => crate::diagnostics::REF_CYCLE,
             ValidationErrorKind::DepthLimitExceeded { .. } => {
                 crate::diagnostics::INSTANCE_DEPTH_LIMIT
             }

@@ -14,9 +14,9 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 
 | Tool | What it does |
 |---|---|
-| Validator | Validates JSON against a schema on any of the five drafts, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
+| Validator | Validates JSON against a schema of draft 0 to 2020-12, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
 | Codegen | Generates Rust types from a schema: a library call, the `jsonschemars generate` CLI, or the `json_schema_to_rust!` macro. Generated types are **self-validating**: they check the whole schema, not just its shape. |
-| Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 4 to 2020-12 or OpenAPI 3.0 and 3.1. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
+| Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 0 to 2020-12 or OpenAPI 3.0 and 3.1. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
 | Lint | `jsonschemars lint` and `json_schema_rs::lint::lint` report likely mistakes a schema's validation silently accepts: misspelt or other-draft keywords, a `required` property `additionalProperties: false` forbids, keywords ignored beside a `$ref`, a `format` that does not fit its `type`, unused definitions and more. |
 | CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference`, `canonicalize` and `lint`. |
 
@@ -583,7 +583,7 @@ playgrounds):
 | Setting | CLI | Reads |
 |---|---|---|
 | `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<`, `>`, `[` or `]` (`#/$defs/Line Item`) as if percent-encoded; `bundle` and `canonicalize` write it encoded |
-| `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}`; draft 3 always refuses one |
+| `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}`; drafts 0 to 3 always refuse one |
 | `lenient_draft3_keywords` | `--jss-lenient-draft3-keywords` | in draft 3, the draft 4 keywords it does not define (`allOf`, `anyOf`, `oneOf`, `not`, `minProperties`, `maxProperties`, `multipleOf`, `definitions`) as draft 4 does, an array `required`, and numeric `exclusiveMinimum` / `exclusiveMaximum` |
 
 Without the first two such a schema is an error that names the setting. Without the third the keywords are
@@ -636,6 +636,9 @@ The optional tests we fail through Bowtie, every one of them by every implementa
 
 Bowtie skips the suite's `format-assertion` cases; `make test` runs every suite test in both builds,
 those included.
+
+The suite starts at draft 3, so no figure above counts drafts 0 to 2: our own tests, rule by rule from the
+spec texts, cover them.
 
 ## Performance
 

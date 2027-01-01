@@ -3,14 +3,19 @@
 
 use super::{
     Copies, Document, Entered, INSTANCE_KEYWORDS, Node, ReferenceTargets, Registry, Resource,
-    Scope, Segment, Target, Uri, encoded_spelling, holds_subschemas, is_schema_content, parse_uri,
-    raw_entries_mut, raw_get, resolve_ref, resolve_uri, without_fragment,
+    Scope, Segment, Target, Uri, encode_disallowed, encoded_spelling, holds_subschemas,
+    is_schema_content, parse_uri, raw_entries_mut, raw_get, resolve_ref, resolve_uri,
+    without_fragment,
 };
-use crate::json_pointer::{fragment_to_pointer, push_fragment_char, push_percent_encoded};
+use crate::json_pointer::{
+    delimited_segments, fragment_to_pointer, push_delimited_fragment, push_fragment_char,
+    push_percent_encoded,
+};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
 use crate::json_schema::draft3;
 use crate::json_schema::json_schema::SchemaRef;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// One document of the bundle: where its value goes, what it is called there, and how its
@@ -34,7 +39,12 @@ pub(super) enum Moved {
     Renamed(Uri),
     /// The keywords beside the document's root `$ref` are under this name in its `definitions`
     /// ([`ref_into_all_of`]), all but `definitions` itself.
-    Siblings(String),
+    Siblings {
+        name: String,
+        /// What separates the names of a fragment in the document's draft, when it has no JSON
+        /// Pointer ([`Dialect::fragment_delimiter`]).
+        delimiter: Option<char>,
+    },
 }
 
 /// What the bundle names otherwise than the registry.
@@ -158,7 +168,10 @@ impl Registry<'_> {
                 let place: Moved = Moved::Renamed(part.canonical.clone());
                 moves.documents.insert(retrieval, place);
             } else if parts.len() > 1 && moves_root_ref(&value, part.dialect) {
-                let place: Moved = Moved::Siblings(siblings_name(&value));
+                let place: Moved = Moved::Siblings {
+                    name: siblings_name(&value),
+                    delimiter: part.dialect.fragment_delimiter(),
+                };
                 moves.documents.insert(retrieval, place);
             }
             values.push(value);
@@ -477,7 +490,10 @@ fn siblings_name(document: &Value) -> String {
 /// of its own, so the keywords beside it count: `{"$schema", "allOf": [{"$ref"}], "definitions"}`
 /// (`extends` in draft 3) is the same schema. Its other siblings had no effect: they are dropped,
 /// or when `used`, since references lead into them, become (without the ignored id) one more entry
-/// of `definitions` ([`siblings_name`]), a schema that applies to nothing, as before.
+/// of `definitions` ([`siblings_name`]), a schema that applies to nothing, as before. In drafts 0
+/// to 2 that entry keeps the `$ref` and is always there: the `$ref`s to the document name it
+/// ([`rewrite_reference`]), so a property behind one still reads the `optional` and `requires` of
+/// the schema the root's names.
 fn ref_into_all_of(value: &mut Value, dialect: Dialect, used: bool) {
     let name: String = siblings_name(value);
     let Value::Object(object) = value else {
@@ -487,6 +503,10 @@ fn ref_into_all_of(value: &mut Value, dialect: Dialect, used: bool) {
     let Some(reference) = siblings.remove("$ref") else {
         return;
     };
+    let keeps_ref: bool = dialect.before_draft3();
+    if keeps_ref {
+        siblings.insert("$ref".to_string(), reference.clone());
+    }
     if let Some(schema) = siblings.remove("$schema") {
         object.insert("$schema".to_string(), schema);
     }
@@ -500,7 +520,7 @@ fn ref_into_all_of(value: &mut Value, dialect: Dialect, used: bool) {
     if let Some(definitions) = siblings.remove("definitions") {
         object.insert("definitions".to_string(), definitions);
     }
-    if !used {
+    if !used && !keeps_ref {
         return;
     }
     // An id would name the definition.
@@ -848,16 +868,16 @@ fn rewrite_reference(
     };
     // A copy naming itself.
     if moves.copies.contains_key(&scope) && without_fragment(&resolved) == without_fragment(base) {
-        let fragment: &str = resolved.fragment().map_or("", |fragment| fragment.as_str());
+        let fragment: Cow<'_, str> = kept_fragment(reference, &resolved).unwrap_or_default();
         *reference = strict_reference(format!("#{fragment}"));
         return;
     }
     let place: Option<&Moved> = moves.documents.get(&without_fragment(&resolved));
     if let Some(Moved::Renamed(target)) = place {
         let mut rewritten: String = relative_uri(&without_fragment(base), target);
-        if let Some(fragment) = resolved.fragment() {
+        if let Some(fragment) = kept_fragment(reference, &resolved) {
             rewritten.push('#');
-            rewritten.push_str(fragment.as_str());
+            rewritten.push_str(&fragment);
         }
         *reference = strict_reference(rewritten);
         return;
@@ -865,7 +885,32 @@ fn rewrite_reference(
     if let Some(encoded) = encoded_spelling(reference) {
         *reference = strict_reference(encoded);
     }
-    if let Some(Moved::Siblings(name)) = place
+    if let Some(Moved::Siblings {
+        name,
+        delimiter: Some(delimiter),
+    }) = place
+    {
+        // The name of the schema the root was: a property reads its `optional` and `requires`.
+        let (uri, fragment) = reference
+            .split_once('#')
+            .unwrap_or((reference.as_str(), ""));
+        let names: Vec<String> = delimited_segments(fragment, *delimiter).unwrap_or_default();
+        if names.first().is_none_or(|first| first != "definitions") {
+            let place = ["definitions", name.as_str()].into_iter();
+            let mut rewritten: String = format!("{uri}#");
+            push_delimited_fragment(
+                place.chain(names.iter().map(String::as_str)),
+                *delimiter,
+                &mut rewritten,
+            );
+            *reference = strict_reference(rewritten);
+        }
+        return;
+    }
+    if let Some(Moved::Siblings {
+        name,
+        delimiter: None,
+    }) = place
         && let Some((uri, fragment)) = reference.split_once('#')
         && let Some(pointer) = fragment_to_pointer(fragment)
         && pointer.starts_with('/')
@@ -874,6 +919,19 @@ fn rewrite_reference(
     {
         *reference = strict_reference(format!("{uri}#/definitions/{name}{fragment}"));
     }
+}
+
+/// The fragment of `reference`, which resolves to `resolved`, for a strict reader. Resolving
+/// decodes a `%2E`, but in drafts 0 and 1 a `.` separates the names of a fragment: one that holds
+/// it is kept as written.
+fn kept_fragment<'r>(reference: &'r str, resolved: &'r Uri) -> Option<Cow<'r, str>> {
+    let (_, written) = reference.split_once('#')?;
+    if written.contains("%2E") || written.contains("%2e") {
+        return Some(encode_disallowed(written).map_or(Cow::Borrowed(written), Cow::Owned));
+    }
+    resolved
+        .fragment()
+        .map(|fragment| Cow::Borrowed(fragment.as_str()))
 }
 
 /// A value [`rewrite_refs`] has yet to walk.
@@ -1076,7 +1134,7 @@ fn is_typed_field(keyword: &str, value: &Value, dialect: Dialect) -> bool {
             !dialect.strict_draft3() && items.iter().all(schema)
         }
         ("extends", value) => dialect.strict_draft3() && draft3::are_schemas(value),
-        ("type", value) => dialect.strict_draft3() && draft3::is_union(value),
+        ("type", value) => dialect.strict_draft3() && draft3::is_union(value, dialect),
         ("items" | "additionalProperties", value) => schema(value),
         _ => false,
     }
@@ -1118,9 +1176,10 @@ fn push_position<'v>(
 /// Rewrites the bounds the model normalises draft 4's boolean form into back into draft 4's own,
 /// as `dialect` says, so a draft-4 implementation reads the bundle: under
 /// [`ExclusiveBounds::BooleanModifier`] a numeric `exclusiveMinimum` without `minimum` becomes
-/// `minimum` with `exclusiveMinimum: true` (likewise for `exclusiveMaximum`). Iterative.
+/// `minimum` with `exclusiveMinimum: true` (likewise for `exclusiveMaximum`). Drafts 0 to 2 do not
+/// define these keywords. Iterative.
 pub(super) fn restore_draft4_bounds(value: &mut Value, dialect: Dialect) {
-    if dialect.exclusive_bounds != ExclusiveBounds::BooleanModifier {
+    if dialect.exclusive_bounds != ExclusiveBounds::BooleanModifier || dialect.before_draft3() {
         return;
     }
     let mut stack: Vec<&mut Value> = vec![value];
