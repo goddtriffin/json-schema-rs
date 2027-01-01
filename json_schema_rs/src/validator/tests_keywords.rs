@@ -3896,6 +3896,18 @@ fn draft_3_checks_its_own_formats() {
     assert_eq!(expected, actual);
 }
 
+/// `hostname` and `ipv4` are draft 4's names, unknown in draft 3.
+#[test]
+fn draft_3_does_not_check_draft_4s_names_of_its_formats() {
+    let expected: [bool; 2] = [true, true];
+    let actual: [bool; 2] = ["hostname", "ipv4"].map(|name| {
+        let schema: Value =
+            json!({"$schema": "http://json-schema.org/draft-03/schema#", "format": name});
+        is_valid_in_its_draft(&schema, &json!("-not a member-"))
+    });
+    assert_eq!(expected, actual);
+}
+
 /// A document that names draft 5 is read by draft 4's keywords: a boolean `exclusiveMinimum`, an
 /// array `required`, `id`, and no `const`.
 #[test]
@@ -4765,6 +4777,72 @@ fn unknown_formats_reject_fails_on_format_the_draft_does_not_define() {
     let actual: Result<(), CompileErrors> = compile_rejecting_unknown_formats(
         r#"{"$schema":"http://json-schema.org/draft-07/schema#","format":"uuid"}"#,
     );
+    assert_eq!(expected, actual);
+}
+
+/// A format the draft lists without a grammar is known, and accepts every string. The names other
+/// drafts give a format stay unknown.
+#[test]
+fn unknown_formats_reject_compiles_every_format_the_draft_lists() {
+    let names: [&str; 12] = [
+        "color",
+        "country",
+        "host-name",
+        "http://example.com/format",
+        "image/png",
+        "ip-address",
+        "ipv4",
+        "phone",
+        "style",
+        "uri-reference",
+        "uriref",
+        "utc-millisec",
+    ];
+    let early: Vec<&str> = vec![
+        "color",
+        "country",
+        "image/png",
+        "ip-address",
+        "phone",
+        "style",
+        "utc-millisec",
+    ];
+    let expected: Vec<(&str, Vec<&str>)> = vec![
+        ("draft-00", early.clone()),
+        ("draft-01", early.clone()),
+        ("draft-02", early),
+        (
+            "draft-03",
+            vec![
+                "color",
+                "host-name",
+                "ip-address",
+                "phone",
+                "style",
+                "utc-millisec",
+            ],
+        ),
+        ("draft-04", vec!["ipv4"]),
+        ("draft-05", vec!["ipv4", "uriref"]),
+        ("draft-06", vec!["ipv4", "uri-reference"]),
+        ("draft-07", vec!["ipv4", "uri-reference"]),
+    ];
+    let actual: Vec<(&str, Vec<&str>)> = expected
+        .iter()
+        .map(|(draft, _)| {
+            let known: Vec<&str> = names
+                .into_iter()
+                .filter(|name| {
+                    let schema: Value = json!({
+                        "$schema": format!("http://json-schema.org/{draft}/schema#"),
+                        "format": name
+                    });
+                    compile_rejecting_unknown_formats(&schema.to_string()).is_ok()
+                })
+                .collect();
+            (*draft, known)
+        })
+        .collect();
     assert_eq!(expected, actual);
 }
 

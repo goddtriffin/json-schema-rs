@@ -696,7 +696,8 @@ fn formats() {
         checked("date", "2010-01-02", "2010-13-02"),
         // `hh:mm:ss`, not the RFC 3339 time that later drafts mean.
         checked("time", "08:30:06", "08:30:06Z"),
-        checked("color", "#FF0000", "puce"),
+        // It names no zone, and a leap second ends any minute in some zone.
+        checked("time", "08:30:60", "08:30:61"),
         checked("regex", "a+", "("),
         checked("uri", "http://example.com/", "a b"),
         checked("email", "a@example.com", "a"),
@@ -704,6 +705,8 @@ fn formats() {
         checked("ipv6", "::1", ":::1"),
     ];
     for format in [
+        // "A CSS color", of no CSS version: later ones have more forms.
+        "color",
         "utc-millisec",
         "style",
         "phone",

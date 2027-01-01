@@ -687,14 +687,45 @@ impl Dialect {
         }
     }
 
-    /// Whether this dialect's specification defines the format `name`. A format a draft does
-    /// not define is an unknown format there (drafts 4 to 7: ignored), even when a later draft
-    /// defines it.
+    /// Whether this dialect's specification defines the format `name`, whether or not its text says
+    /// enough to check it (`phone` in drafts 0 to 3). A format a draft does not define is an
+    /// unknown format there (drafts 4 to 7: ignored), even when a later draft defines it. Drafts
+    /// 0 to 2 also define every media type (`image/png`) as a format.
     #[must_use]
     pub fn defines_format(&self, name: &str) -> bool {
-        const DRAFT4: [&str; 6] = ["date-time", "email", "hostname", "ipv4", "ipv6", "uri"];
-        const DRAFT6: [&str; 3] = ["json-pointer", "uri-reference", "uri-template"];
-        const DRAFT7: [&str; 8] = [
+        self.formats().any(|format| format == name) || (self.before_draft3() && is_media_type(name))
+    }
+
+    /// The names of the formats this dialect's specification lists.
+    pub(crate) fn formats(self) -> impl Iterator<Item = &'static str> {
+        // Draft 0 §5.19, draft 3 §5.23.
+        const DRAFTS_0_TO_3: &[&str] = &[
+            "color",
+            "date",
+            "date-time",
+            "email",
+            "ip-address",
+            "ipv6",
+            "phone",
+            "regex",
+            "style",
+            "time",
+            "uri",
+            "utc-millisec",
+        ];
+        const DRAFTS_0_TO_2: &[&str] = &[
+            "country",
+            "locality",
+            "postal-code",
+            "region",
+            "street-address",
+        ];
+        const DRAFT3: &[&str] = &["host-name"];
+        const DRAFT4: &[&str] = &["date-time", "email", "hostname", "ipv4", "ipv6", "uri"];
+        // Draft 6 renamed it `uri-reference`.
+        const DRAFT5: &[&str] = &["uriref"];
+        const DRAFT6: &[&str] = &["json-pointer", "uri-reference", "uri-template"];
+        const DRAFT7: &[&str] = &[
             "date",
             "idn-email",
             "idn-hostname",
@@ -704,33 +735,21 @@ impl Dialect {
             "relative-json-pointer",
             "time",
         ];
-        const DRAFT2019: [&str; 2] = ["duration", "uuid"];
-        // Drafts 0 to 3 (draft 0 §5.19, draft 3 §5.23) write `ip-address` for `ipv4`, and their
-        // `time` is `hh:mm:ss` without an offset. Of their other formats (`phone`, `style`...) the
-        // texts give no grammar to check.
-        const DRAFT0: [&str; 9] = [
-            "color",
-            "date",
-            "date-time",
-            "email",
-            "ip-address",
-            "ipv6",
-            "regex",
-            "time",
-            "uri",
-        ];
-        let draft: Draft = Draft::of(self.spec_version);
-        if draft <= Draft::Draft2 {
-            return DRAFT0.contains(&name);
-        }
-        DRAFT4.contains(&name)
-            // Draft 6 renamed it `uri-reference`.
-            || (self.spec_version == SpecVersion::Draft05 && name == "uriref")
-            // Draft 3 has the names above, one for host names, and draft 4's spellings of both.
-            || (draft == Draft::Draft3 && (name == "host-name" || DRAFT0.contains(&name)))
-            || (draft >= Draft::Draft6 && DRAFT6.contains(&name))
-            || (draft >= Draft::Draft7 && DRAFT7.contains(&name))
-            || (draft >= Draft::Draft201909 && DRAFT2019.contains(&name))
+        const DRAFT2019: &[&str] = &["duration", "uuid"];
+        let lists: &'static [&'static [&'static str]] = match self.spec_version {
+            SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 => {
+                &[DRAFTS_0_TO_3, DRAFTS_0_TO_2]
+            }
+            SpecVersion::Draft03 => &[DRAFTS_0_TO_3, DRAFT3],
+            SpecVersion::Draft04 => &[DRAFT4],
+            SpecVersion::Draft05 => &[DRAFT4, DRAFT5],
+            SpecVersion::Draft06 => &[DRAFT4, DRAFT6],
+            SpecVersion::Draft07 => &[DRAFT4, DRAFT6, DRAFT7],
+            SpecVersion::Draft201909 | SpecVersion::Draft202012 => {
+                &[DRAFT4, DRAFT6, DRAFT7, DRAFT2019]
+            }
+        };
+        lists.iter().copied().flatten().copied()
     }
 
     /// Every keyword this dialect's metaschema defines, sorted by name.
@@ -850,6 +869,18 @@ impl crate::diagnostics::HasDiagnostic for DialectWarning {
             }
         }
     }
+}
+
+/// Whether `name` is a media type without parameters: two RFC 2045 §5.1 tokens around a `/`.
+fn is_media_type(name: &str) -> bool {
+    let token = |text: &str| -> bool {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b))
+    };
+    name.split_once('/')
+        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
 }
 
 #[cfg(test)]

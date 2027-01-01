@@ -11,6 +11,7 @@ mod nfc_table;
 mod uts46_table;
 
 use super::ecma_regex;
+use crate::json_schema::dialect::Dialect;
 
 use idna_table::{
     BIDI_AN, BIDI_EN, BIDI_L, BIDI_MASK, BIDI_NEUTRAL, BIDI_NSM, BIDI_RTL, GREEK, HEBREW,
@@ -33,7 +34,7 @@ pub(crate) enum Format {
     Time,
     /// `time` of drafts 0 to 3: `hh:mm:ss`, without an offset.
     LocalTime,
-    /// `color` of drafts 0 to 3: a CSS 2.1 color.
+    /// `color` of draft 3: a CSS 2.1 color.
     Color,
     /// RFC 3339 Appendix A `duration`.
     Duration,
@@ -98,9 +99,23 @@ impl Format {
         Some(format)
     }
 
+    /// The check of the format `name` in `dialect`: `None` when its draft does not define `name`
+    /// ([`Dialect::defines_format`]), or does not say what to check.
+    pub(crate) fn in_dialect(name: &str, dialect: Dialect) -> Option<Format> {
+        if !dialect.defines_format(name) {
+            None
+        } else if dialect.draft3_forms() {
+            Format::from_early_name(name, dialect)
+        } else {
+            Format::from_name(name)
+        }
+    }
+
     /// The format drafts 0 to 3 name `name`: some have a name or a meaning of their own there.
-    pub(crate) fn from_early_name(name: &str) -> Option<Format> {
+    fn from_early_name(name: &str, dialect: Dialect) -> Option<Format> {
         match name {
+            // Drafts 0 to 2 name no CSS version, so any version's color is one.
+            "color" if dialect.before_draft3() => None,
             "color" => Some(Format::Color),
             "host-name" => Some(Format::Hostname),
             "ip-address" => Some(Format::Ipv4),
@@ -345,7 +360,8 @@ fn is_valid_time(bytes: &[u8]) -> bool {
     true
 }
 
-/// `hh:mm:ss`. With no offset to tell the time in UTC, second 60 is valid only at 23:59.
+/// `hh:mm:ss`. Second 60 is valid in every minute: the time names no zone, and a leap second ends
+/// any minute in some zone.
 fn is_valid_local_time(bytes: &[u8]) -> bool {
     bytes.len() == 8
         && bytes[2] == b':'
@@ -356,7 +372,7 @@ fn is_valid_local_time(bytes: &[u8]) -> bool {
                 two_digits(bytes, 3),
                 two_digits(bytes, 6)
             ),
-            (Some(0..=23), Some(0..=59), Some(0..=59)) | (Some(23), Some(59), Some(60))
+            (Some(0..=23), Some(0..=59), Some(0..=60))
         )
 }
 
@@ -1482,6 +1498,8 @@ fn is_valid_uuid(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Format, punycode_encode};
+    use crate::json_schema::SpecVersion;
+    use crate::json_schema::dialect::Dialect;
 
     const ALL_FORMATS: [Format; 19] = [
         Format::DateTime,
@@ -1542,29 +1560,78 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The formats each draft lists and does not check.
     #[test]
-    fn from_early_name_reads_the_names_of_drafts_0_to_3() {
-        let expected: [Option<Format>; 6] = [
+    fn in_dialect_checks_every_format_a_draft_lists_but_those_without_a_grammar() {
+        let addresses: [&str; 5] = [
+            "country",
+            "locality",
+            "postal-code",
+            "region",
+            "street-address",
+        ];
+        let early: Vec<&str> = ["color", "phone", "style", "utc-millisec"]
+            .into_iter()
+            .chain(addresses)
+            .collect();
+        let expected: Vec<(SpecVersion, Vec<&str>)> = vec![
+            (SpecVersion::Draft00, early.clone()),
+            (SpecVersion::Draft01, early.clone()),
+            (SpecVersion::Draft02, early),
+            (SpecVersion::Draft03, vec!["phone", "style", "utc-millisec"]),
+            (SpecVersion::Draft04, Vec::new()),
+            (SpecVersion::Draft05, Vec::new()),
+            (SpecVersion::Draft06, Vec::new()),
+            (SpecVersion::Draft07, Vec::new()),
+            (SpecVersion::Draft201909, Vec::new()),
+            (SpecVersion::Draft202012, Vec::new()),
+        ];
+        let actual: Vec<(SpecVersion, Vec<&str>)> = expected
+            .iter()
+            .map(|(version, _)| {
+                let dialect: Dialect = Dialect::for_spec_version(*version);
+                let unchecked: Vec<&str> = dialect
+                    .formats()
+                    .filter(|name| Format::in_dialect(name, dialect).is_none())
+                    .collect();
+                (*version, unchecked)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn in_dialect_reads_the_names_of_draft_3() {
+        let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft03);
+        let expected: [Option<Format>; 7] = [
             Some(Format::Color),
             Some(Format::Hostname),
             Some(Format::Ipv4),
             Some(Format::LocalTime),
             Some(Format::Date),
             None,
+            None,
         ];
-        let actual: [Option<Format>; 6] =
-            ["color", "host-name", "ip-address", "time", "date", "phone"]
-                .map(Format::from_early_name);
+        let actual: [Option<Format>; 7] = [
+            "color",
+            "host-name",
+            "ip-address",
+            "time",
+            "date",
+            "hostname",
+            "ipv4",
+        ]
+        .map(|name| Format::in_dialect(name, dialect));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn local_time_is_hours_minutes_and_seconds_only() {
-        let expected: Vec<&str> = vec!["00:00:00", "08:30:06", "23:59:59", "23:59:60"];
+        let expected: Vec<&str> = vec!["00:00:00", "08:30:06", "08:30:60", "23:59:60"];
         let actual: Vec<&str> = [
             "00:00:00",
             "08:30:06",
-            "23:59:59",
+            "08:30:60",
             "23:59:60",
             "",
             "8:30:06",
@@ -1574,7 +1641,7 @@ mod tests {
             "08-30-06",
             "24:00:00",
             "00:60:00",
-            "08:30:60",
+            "08:30:61",
             "ab:cd:ef",
         ]
         .into_iter()
