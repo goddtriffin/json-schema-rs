@@ -3326,15 +3326,15 @@ A schema is compiled once and validates any number of instances. Usage is in
   addressed by 32-bit positions, and what few objects have (patterns, `propertyNames`, `dependent*`) in a list of its
   own. Sharing and packing cost a small document up to a tenth of its `validate` time, against a plan with its own
   copy of everything.
-- **The evaluator alone decides** where the plan could not give the same answer or error location: a node that
-  reaches a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its
-  members and items have plans); a node whose members have a `requires` with a schema, or one behind a `$ref` or
-  `extends`, since whether such a check is already being made is part of the answer, and everything that leads to
-  that node; a node with more than 1024 pairs of a listed name and a pattern, whose table would take
-  time and memory that grow with their product; a schema with a loop that stays at one value; an instance type without
-  `UNIQUE_NAMES`; an instance of a recursive schema that is large or may reach the depth limit, which a look at its
-  nesting rules out beforehand, only in the members that can lead to a loop; and the limited and trace modes outside
-  union branches.
+- **The evaluator alone decides** where the plan could not give the same answer or error location: a node that reaches
+  a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its members and
+  items have plans); a node whose members have a `requires` with a schema, or one behind a `$ref` or `extends`, since
+  these add levels to the depth and the error at the limit names its location, neither of which the plan keeps, and
+  everything that leads to that node; a node with more than 1024 pairs of a listed name and a pattern, whose table
+  would take time and memory that grow with their product; a schema with a loop that stays at one value; an instance
+  type without `UNIQUE_NAMES`; an instance of a recursive schema that is large or may reach the depth limit, which a
+  look at its nesting rules out beforehand, only in the members that can lead to a loop; and the limited and trace
+  modes outside union branches.
 - **Generated types use the same plan, and it records their union choices** (see
   [Self-validating types](#self-validating-types)). In a schema compiled for them, a union on an object or an array
   is an operation of its own (`Op::Choose`), which keeps every branch under its number and notes the one that

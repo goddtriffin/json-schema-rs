@@ -18,7 +18,8 @@
 //! The evaluator alone decides, without a plan:
 //! - a node from which a dynamic reference can be reached, as its target depends on the way there,
 //!   or a pattern that may exceed the memory limit, whose error names its location, or a
-//!   `requires` with a schema, whose verdict rests on what is under way for the same object;
+//!   `requires` with a schema, or one behind a `$ref` or `extends`, which adds levels to the depth
+//!   and names its location where these reach the limit;
 //! - a node with `unevaluatedProperties` or `unevaluatedItems`, which need annotations. Its
 //!   members and items have their plans ([`Op::Node`]);
 //! - any value that may reach the depth limit, whose error names its location too (see
@@ -614,8 +615,8 @@ fn push<T>(list: &mut Vec<T>, value: T) -> u32 {
     position(list.len() - 1)
 }
 
-/// Per node, whether it holds a dynamic reference or a pattern that may exceed the memory limit:
-/// only the evaluator can decide it and what leads to it.
+/// Per node, whether it holds a dynamic reference, a pattern that may exceed the memory limit, or a
+/// `requires` that takes levels of the depth: only the evaluator can decide it and what leads to it.
 fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
     let over_limit = |id: &RegexId| schema.pattern(*id).may_exceed_limit();
     schema
@@ -624,8 +625,9 @@ fn unplanned(schema: &CompiledSchema) -> Vec<bool> {
         .map(|node| {
             node.keywords.iter().any(|keyword| match keyword {
                 Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. } => true,
-                // Its schemas rest on what is under way for the same object and can stop
-                // undecided, and each step to one is a level of the depth.
+                // Its schema, and each step on the way to what it asks, take levels of the depth, and
+                // where these reach the limit the error names the location. The plan keeps neither.
+                // A loop through one is no reason: such a schema has no plan at all.
                 Keyword::Requires(requires) => requires.iter().any(|entry: &Requires| {
                     !entry.path.is_empty() || matches!(entry.asks, Asked::Schema { .. })
                 }),
