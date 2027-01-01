@@ -50,7 +50,8 @@ use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, Vocabu
 use super::draft3::{has_draft3_object, rewritten_places, subschemas_under, write_type_branches};
 use super::error::{JsonSchemaParseError, JsonSchemaParseResult};
 use super::json_schema::{
-    JsonSchema, Schema, SchemaRef, opens_embedded_resource, read_unparsed_model,
+    JsonSchema, Schema, SchemaRef, boolean_draft3_document, opens_embedded_resource,
+    read_unparsed_model,
 };
 use super::keyword_value::checked_shape;
 use super::openapi::OpenApiSource;
@@ -1845,11 +1846,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             return;
         }
         let document: &Document<'a> = &self.registry.documents[before.documents];
-        let Some(schema) = document.root.schema_ref().as_object() else {
-            return;
-        };
         // The document's own resource, in the dialect discovery gave it.
         let dialect: Dialect = self.registry.resources[before.resources].dialect;
+        let Some(schema) = document.root.schema_ref().as_object() else {
+            self.errors
+                .push(unread_error(&uri, &boolean_draft3_document()));
+            return;
+        };
         match read_unparsed_model(schema, Some(dialect)) {
             Ok(None) => {}
             Ok(Some(schema)) => {

@@ -1970,6 +1970,9 @@ fn parse_value_with_keywords(
     openapi_keywords: OpenApiKeywords,
     root: RootKind,
 ) -> JsonSchemaParseResult<Schema> {
+    if value.is_boolean() && resolved.dialect.draft3_forms() {
+        return Err(boolean_draft3_document().into());
+    }
     // An embedded resource of draft 4 has draft-4 shapes and counts of its own.
     let embeds_draft4: bool = embeds_draft4_resource(&value, resolved.dialect, settings);
     let checks: KeywordChecks = KeywordChecks {
@@ -2049,6 +2052,13 @@ fn parse_value_with_keywords(
         None => Ok(finish_parse(schema, resolved, settings)),
         Some(found) => Err(found),
     }
+}
+
+/// The error of a document that is a boolean, read in draft 3: a schema is an object there.
+pub(super) fn boolean_draft3_document() -> JsonSchemaParseError {
+    JsonSchemaParseError::Serde(de::Error::custom(
+        "a draft 3 schema is an object, not a boolean: write true as {} and false as {\"disallow\": \"any\"}",
+    ))
 }
 
 /// Whether the vocabularies of the dialect `resolved` parses a document in are known: its root
@@ -3477,19 +3487,16 @@ fn check_typed_booleans(
 /// [`JsonSchemaSettings::lenient_booleans`]: `true` as `{}`, `false` as `{"not": {}}`.
 fn boolean_as_object(value: bool) -> JsonSchema {
     let mut schema: JsonSchema = JsonSchema::default();
-    if let Value::Object(map) = boolean_as_value(value, false) {
+    if let Value::Object(map) = boolean_as_value(value) {
         schema.extensions.extend(map);
     }
     schema
 }
 
-/// [`boolean_as_object`] as a raw value; in draft 3, which does not define `not`
-/// (`strict_draft3`), `false` is `{"disallow": [{}]}`.
-pub(super) fn boolean_as_value(value: bool, strict_draft3: bool) -> Value {
+/// [`boolean_as_object`] as a raw value.
+pub(super) fn boolean_as_value(value: bool) -> Value {
     if value {
         Value::Object(serde_json::Map::new())
-    } else if strict_draft3 {
-        serde_json::json!({"disallow": [{}]})
     } else {
         serde_json::json!({"not": {}})
     }
@@ -3539,7 +3546,7 @@ fn rewrite_typed_booleans(schema: &mut JsonSchema, frame: Frame) {
 fn rewrite_raw_booleans(position: SubschemaPosition, value: &mut Value) {
     let rewrite = |child: &mut Value| {
         if let Value::Bool(b) = *child {
-            *child = boolean_as_value(b, false);
+            *child = boolean_as_value(b);
         }
     };
     match (position, value) {

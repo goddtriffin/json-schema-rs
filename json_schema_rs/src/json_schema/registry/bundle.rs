@@ -394,12 +394,10 @@ fn embedded(
     let mut object: Map<String, Value> = match value {
         Value::Object(object) => object,
         Value::Bool(true) => Map::new(),
-        Value::Bool(false) => {
-            match super::super::json_schema::boolean_as_value(false, dialect.strict_draft3()) {
-                Value::Object(object) => object,
-                other => return other,
-            }
-        }
+        Value::Bool(false) => match super::super::json_schema::boolean_as_value(false) {
+            Value::Object(object) => object,
+            other => return other,
+        },
         other => return other,
     };
     // A document of a draft that ignores the siblings of `$ref` has none at its root by now

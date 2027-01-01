@@ -3493,6 +3493,22 @@ impl<'r, 'a> Compiler<'r, 'a> {
         };
         let entry: usize = self.target_location(resolved.pointer);
         let source: Source<'r> = Source::from_schema_ref(resolved.schema);
+        // Draft 3 has no boolean schemas. A document that is one is refused when it is read.
+        if matches!(source, Source::Bool(_))
+            && self.registry.dialect(resolved.scope).draft3_forms()
+            && let Some((key, holder)) = resolved.pointer.split_last()
+        {
+            let error: CompileError = CompileError::InvalidKeywordValue {
+                location: JsonPointer::from(holder.to_vec()).to_string(),
+                keyword: key.clone(),
+                expected: ValueShape::Schema.expected_in(false),
+            };
+            // Several references may name it.
+            if !self.errors.contains(&error) {
+                self.errors.push(error);
+            }
+            return None;
+        }
         let id: NodeId = self.node_for(source, resolved.scope, entry);
         self.record_target_uri(id, source, resolved.scope, resolved.pointer);
         Some(id)
