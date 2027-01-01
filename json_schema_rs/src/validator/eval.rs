@@ -2568,11 +2568,11 @@ impl CompiledSchema {
             | Keyword::Maximum(_)
             | Keyword::ExclusiveMinimum(_)
             | Keyword::ExclusiveMaximum(_)
-            | Keyword::MultipleOf(_)
-            | Keyword::Renamed(_) => match instance.view() {
+            | Keyword::MultipleOf(_) => match instance.view() {
                 InstanceRef::Number(n) => self.numeric::<M, _>(keyword, &n, at, cx),
                 _ => true,
             },
+            Keyword::Renamed(renamed) => self.renamed::<M, _>(renamed, at, cx),
             Keyword::MinLength(_)
             | Keyword::MaxLength(_)
             | Keyword::Pattern(_)
@@ -2669,10 +2669,7 @@ impl CompiledSchema {
                 ),
                 _ => true,
             },
-            Keyword::Requires(requires) => match instance.view() {
-                InstanceRef::Object(object) => self.requires::<M, _>(requires, object, at, cx),
-                _ => true,
-            },
+            Keyword::Requires(requires) => self.requires::<M, _>(requires, at, cx),
             Keyword::UnevaluatedProperties(node) => match instance.view() {
                 InstanceRef::Object(object) => {
                     self.unevaluated_properties::<M, _>(*node, object, at, cx, evaluated)
@@ -3106,19 +3103,23 @@ impl CompiledSchema {
                         }
                     )
             }
-            Keyword::Renamed(renamed) => self.renamed::<M, I>(renamed, n, at, cx),
             _ => true,
         }
     }
 
-    /// A bound of drafts 0 to 2, named in an error by the keyword the schema writes.
+    /// A bound of drafts 0 to 2, named in an error by the keyword the schema writes. Kept out of
+    /// line like [`user_format_check`](Self::user_format_check).
+    #[inline(never)]
     fn renamed<M: Mode, I: Instance>(
         &self,
         renamed: &Renamed,
-        n: &Number,
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
+        let InstanceRef::Number(n) = at.instance.view() else {
+            return true;
+        };
+        let n: &Number = &n;
         match &renamed.check {
             Keyword::ExclusiveMinimum(limit) => {
                 number::cmp_num(n, limit) == Ordering::Greater
@@ -4100,14 +4101,18 @@ impl CompiledSchema {
     }
 
     /// The `requires` of drafts 0 to 2. It is a condition that a member puts on the object and does
-    /// not describe the object, so `unevaluated*` counts nothing its schema evaluates.
+    /// not describe the object, so `unevaluated*` counts nothing its schema evaluates. Kept out of
+    /// line like [`user_format_check`](Self::user_format_check).
+    #[inline(never)]
     fn requires<M: Mode, I: Instance>(
         &self,
         requires: &[Requires],
-        object: &I::Object,
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
+        let InstanceRef::Object(object) = at.instance.view() else {
+            return true;
+        };
         each!(M, requires, |entry| {
             let (member, via): (Option<&str>, Via<'_>) = match &entry.member {
                 RequiringMember::Named(name) => (
