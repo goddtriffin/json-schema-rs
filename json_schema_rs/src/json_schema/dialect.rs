@@ -1526,16 +1526,26 @@ mod tests {
 
     #[test]
     fn keyword_lookup_finds_every_keyword_of_every_draft() {
+        let lenient_draft3: Dialect = Dialect {
+            lenient_draft3_keywords: true,
+            ..Dialect::for_spec_version(SpecVersion::Draft03)
+        };
         let dialects: Vec<Dialect> = [
+            SpecVersion::Draft00,
+            SpecVersion::Draft01,
+            SpecVersion::Draft02,
             SpecVersion::Draft03,
             SpecVersion::Draft04,
+            SpecVersion::Draft05,
             SpecVersion::Draft06,
             SpecVersion::Draft07,
             SpecVersion::Draft201909,
             SpecVersion::Draft202012,
         ]
+        .into_iter()
         .map(Dialect::for_spec_version)
-        .into();
+        .chain([lenient_draft3])
+        .collect();
         let expected: Vec<Option<&Keyword>> = dialects
             .iter()
             .flat_map(|dialect| dialect.keywords().iter().map(Some))
