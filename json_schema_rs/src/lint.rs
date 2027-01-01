@@ -1103,6 +1103,7 @@ fn keyword_findings(
                 SpecVersion::Draft02,
                 SpecVersion::Draft03,
                 SpecVersion::Draft04,
+                SpecVersion::Draft05,
                 SpecVersion::Draft06,
                 SpecVersion::Draft07,
                 SpecVersion::Draft201909,
@@ -1739,9 +1740,13 @@ fn inapplicable_keywords(node: &SchemaNode<'_>, types: &[&str], findings: &mut V
 
 /// The types `format` describes: the formats of JSON Schema and of the `OpenAPI` Format Registry
 /// (<https://spec.openapis.org/registry/format/>), whose numeric ones are common in plain JSON
-/// Schema too. `None` for any other name, which may mean anything.
-fn format_types(format: &str) -> Option<&'static [&'static str]> {
+/// Schema too. `None` for any other name, which may mean anything, such as another draft's name
+/// for a format.
+fn format_types(format: &str, dialect: Dialect) -> Option<&'static [&'static str]> {
     Some(match format {
+        "color" | "host-name" | "ip-address" | "uriref" if dialect.defines_format(format) => {
+            &["string"]
+        }
         "date-time"
         | "date"
         | "time"
@@ -1793,7 +1798,7 @@ fn inapplicable_format(node: &SchemaNode<'_>, types: &[&str], findings: &mut Vec
     let Some(format) = node.map.get("format").and_then(Value::as_str) else {
         return;
     };
-    let Some(described) = format_types(format) else {
+    let Some(described) = format_types(format, node.dialect) else {
         return;
     };
     let applies: bool = types.iter().any(|name: &&str| {
@@ -2474,7 +2479,7 @@ mod tests {
                 "\"propertyNames\" is not a draft 4 keyword, so it is ignored (drafts 6, 7, 2019-09 and 2020-12 define it)".to_string(),
             ],
             vec![
-                "\"id\" is not a draft 6 keyword, so it is ignored (draft 4 defines it); use \"$id\"".to_string(),
+                "\"id\" is not a draft 6 keyword, so it is ignored (drafts 4 and 5 define it); use \"$id\"".to_string(),
                 "\"if\" is not a draft 6 keyword, so it is ignored (drafts 7, 2019-09 and 2020-12 define it)".to_string(),
             ],
             vec![
@@ -2487,7 +2492,7 @@ mod tests {
             ],
             vec![
                 "\"$recursiveRef\" is not a draft 2020-12 keyword, so it is ignored (draft 2019-09 defines it); use \"$dynamicRef\"".to_string(),
-                "\"additionalItems\" is not a draft 2020-12 keyword, so it is ignored (drafts 4, 6, 7 and 2019-09 define it); use \"items\" after \"prefixItems\"".to_string(),
+                "\"additionalItems\" is not a draft 2020-12 keyword, so it is ignored (drafts 4, 5, 6, 7 and 2019-09 define it); use \"items\" after \"prefixItems\"".to_string(),
             ],
         ];
         let actual: Vec<Vec<String>> = schemas
@@ -2737,17 +2742,17 @@ mod tests {
             (
                 "/additionalItems",
                 "other-draft-keyword",
-                "\"additionalItems\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7 and 2019-09 define it); use \"additionalProperties\", which holds for the items after an array \"items\" too",
+                "\"additionalItems\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7 and 2019-09 define it); use \"additionalProperties\", which holds for the items after an array \"items\" too",
             ),
             (
                 "/allOf",
                 "other-draft-keyword",
-                "\"allOf\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it); use \"extends\"",
+                "\"allOf\" is not a draft {draft} keyword, so it is ignored (drafts 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"extends\"",
             ),
             (
                 "/anyOf",
                 "other-draft-keyword",
-                "\"anyOf\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it); use an array \"type\" of schemas",
+                "\"anyOf\" is not a draft {draft} keyword, so it is ignored (drafts 4, 5, 6, 7, 2019-09 and 2020-12 define it); use an array \"type\" of schemas",
             ),
             (
                 "/const",
@@ -2757,32 +2762,32 @@ mod tests {
             (
                 "/dependencies",
                 "other-draft-keyword",
-                "\"dependencies\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"requires\" in the property's schema",
+                "\"dependencies\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"requires\" in the property's schema",
             ),
             (
                 "/exclusiveMaximum",
                 "other-draft-keyword",
-                "\"exclusiveMaximum\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"maximumCanEqual\": false beside \"maximum\"",
+                "\"exclusiveMaximum\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"maximumCanEqual\": false beside \"maximum\"",
             ),
             (
                 "/exclusiveMinimum",
                 "other-draft-keyword",
-                "\"exclusiveMinimum\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"minimumCanEqual\": false beside \"minimum\"",
+                "\"exclusiveMinimum\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"minimumCanEqual\": false beside \"minimum\"",
             ),
             (
                 "/not",
                 "other-draft-keyword",
-                "\"not\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it); use \"disallow\", which takes only type names",
+                "\"not\" is not a draft {draft} keyword, so it is ignored (drafts 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"disallow\", which takes only type names",
             ),
             (
                 "/patternProperties",
                 "other-draft-keyword",
-                "\"patternProperties\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it)",
+                "\"patternProperties\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it)",
             ),
             (
                 "/required",
                 "other-draft-keyword",
-                "\"required\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"optional\": true in the schema of each property that may be missing (the others are required)",
+                "\"required\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"optional\": true in the schema of each property that may be missing (the others are required)",
             ),
         ]);
         let actual = found_before_draft_3(&schema);
@@ -2805,7 +2810,7 @@ mod tests {
                     "/uniqueItems".to_string(),
                     "other-draft-keyword",
                     format!(
-                        "\"uniqueItems\" is not a draft {draft} keyword, so it is ignored (drafts 2, 3, 4, 6, 7, 2019-09 and 2020-12 define it)"
+                        "\"uniqueItems\" is not a draft {draft} keyword, so it is ignored (drafts 2, 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it)"
                     ),
                 ),
             ]
@@ -2874,7 +2879,7 @@ mod tests {
             "required": ["a"],
             "properties": {"b": {"type": "string", "required": true}}
         });
-        let message: &str = "\"required\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 6, 7, 2019-09 and 2020-12 define it); use \"optional\": true in the schema of each property that may be missing (the others are required)";
+        let message: &str = "\"required\" is not a draft {draft} keyword, so it is ignored (drafts 3, 4, 5, 6, 7, 2019-09 and 2020-12 define it); use \"optional\": true in the schema of each property that may be missing (the others are required)";
         let expected = in_each_old_draft(&[
             ("/properties/b/required", "other-draft-keyword", message),
             ("/required", "other-draft-keyword", message),
@@ -2950,7 +2955,7 @@ mod tests {
         let expected = in_each_old_draft(&[(
             "/definitions",
             "other-draft-keyword",
-            "\"definitions\" is not a draft {draft} keyword, so it is ignored (drafts 4, 6, 7, 2019-09 and 2020-12 define it)",
+            "\"definitions\" is not a draft {draft} keyword, so it is ignored (drafts 4, 5, 6, 7, 2019-09 and 2020-12 define it)",
         )]);
         let actual = found_before_draft_3(&schema);
         assert_eq!(expected, actual);
@@ -4777,6 +4782,42 @@ mod tests {
         let actual: Vec<String> = found_by_default(&schema)
             .iter()
             .map(ToString::to_string)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Names only some drafts give a format, for a string where the draft has them.
+    #[test]
+    fn a_format_only_some_drafts_name_never_applies_to_an_integer_there() {
+        let names: [&str; 4] = ["color", "host-name", "ip-address", "uriref"];
+        let early: Vec<&str> = vec!["color", "ip-address"];
+        let expected: Vec<(&str, Vec<&str>)> = vec![
+            ("draft-00", early.clone()),
+            ("draft-01", early.clone()),
+            ("draft-02", early),
+            ("draft-03", vec!["color", "host-name", "ip-address"]),
+            ("draft-04", Vec::new()),
+            ("draft-05", vec!["uriref"]),
+            ("draft-06", Vec::new()),
+        ];
+        let actual: Vec<(&str, Vec<&str>)> = expected
+            .iter()
+            .map(|(draft, _)| {
+                let reported: Vec<&str> = names
+                    .into_iter()
+                    .filter(|name| {
+                        let schema: Value = json!({
+                            "$schema": format!("http://json-schema.org/{draft}/schema#"),
+                            "type": "integer",
+                            "format": name
+                        });
+                        found(&schema)
+                            .iter()
+                            .any(|(_, rule)| *rule == "inapplicable-format")
+                    })
+                    .collect();
+                (*draft, reported)
+            })
             .collect();
         assert_eq!(expected, actual);
     }
