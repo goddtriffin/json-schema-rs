@@ -29,8 +29,8 @@ pub enum MetaschemaCheck {
     /// Validate the document against the metaschema of the draft it is parsed in before building
     /// the model, and refuse it with one [`JsonSchemaParseError::Metaschema`] per failure. An
     /// embedded schema resource whose own `$schema` names another draft is validated against that
-    /// draft's metaschema instead. A document whose `$schema` this library does not recognise is not checked, except for the
-    /// embedded resources of other drafts it holds.
+    /// draft's metaschema instead. A document whose `$schema` this library does not recognise is
+    /// not checked, except for the embedded resources of other drafts it holds.
     Validate,
 }
 
