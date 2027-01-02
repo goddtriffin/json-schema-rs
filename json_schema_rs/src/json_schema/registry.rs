@@ -312,6 +312,10 @@ pub(crate) const METASCHEMAS: &[(&str, &str)] = &[
         include_str!("../../metaschemas/draft-02/schema.json"),
     ),
     (
+        "http://json-schema.org/draft-03/schema",
+        include_str!("../../metaschemas/draft-03/schema.json"),
+    ),
+    (
         "http://json-schema.org/draft-04/schema",
         include_str!("../../metaschemas/draft-04/schema.json"),
     ),
@@ -8126,6 +8130,40 @@ mod tests {
             .build();
         let expected: bool = true;
         let actual: bool = Registry::builder().settings(settings).build(&root).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_reference_to_the_draft3_metaschema_needs_no_retriever() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .metaschema_check(MetaschemaCheck::Validate)
+            .build();
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 3];
+        let actual: Vec<Vec<bool>> = [
+            json!({"$ref": "http://json-schema.org/draft-03/schema#"}),
+            json!({
+                "$schema": "http://json-schema.org/draft-03/schema#",
+                "$ref": "http://json-schema.org/draft-03/schema"
+            }),
+            json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "$ref": "http://json-schema.org/draft-03/schema#"
+            }),
+        ]
+        .iter()
+        .map(|root: &Value| {
+            let root: JsonSchema = parse(root);
+            let registry: Registry<'_> = Registry::builder()
+                .settings(settings.clone())
+                .build(&root)
+                .expect("registry");
+            let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("it compiles");
+            [json!({"divisibleBy": 2}), json!({"divisibleBy": 0})]
+                .iter()
+                .map(|instance: &Value| compiled.is_valid(instance))
+                .collect()
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 

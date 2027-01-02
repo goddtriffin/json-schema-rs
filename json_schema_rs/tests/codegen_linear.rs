@@ -1,7 +1,7 @@
 //! Generating Rust takes time close to linear in the size of a schema whose one keyword lists
 //! many values or subschemas (`enum`, `oneOf`, `allOf`), whose many types all want one name, or
 //! whose definitions form a long `$ref` chain, which in drafts 0 to 2 decides of each member
-//! whether the object must have it. So does writing a schema of drafts 0 to 2, whose `requires`
+//! whether the object must have it and what else it must have then. So does writing a schema of drafts 0 to 2, whose `requires`
 //! each get a definition, for a later draft.
 //!
 //! These tests time themselves, so they are ignored by default: in a debug build, or next to other
@@ -207,11 +207,39 @@ fn ref_chain_generation_time_grows_linearly_with_definitions() {
 /// A draft-2 object of `n` members, each a `$ref` to the first of `n` definitions, which are each
 /// a `$ref` to the next, the last optional.
 fn members_of_one_chain(n: usize) -> Value {
+    members_that_share_a_chain(
+        n,
+        |next: Value| next,
+        &json!({"type": "string", "optional": true}),
+    )
+}
+
+/// As [`members_of_one_chain`], with a `requires` at the end of the chain.
+fn members_of_one_chain_to_a_requires(n: usize) -> Value {
+    members_that_share_a_chain(
+        n,
+        |next: Value| next,
+        &json!({"type": "string", "optional": true, "requires": "m1"}),
+    )
+}
+
+/// As [`members_of_one_chain_to_a_requires`], but each definition `extends` the next.
+fn members_of_one_extends_chain_to_a_requires(n: usize) -> Value {
+    members_that_share_a_chain(
+        n,
+        |next: Value| json!({"extends": next}),
+        &json!({"type": "string", "optional": true, "requires": "m1"}),
+    )
+}
+
+/// A draft-2 object of `n` members, each a `$ref` to the first of `n` definitions, which are each
+/// the `link` of a `$ref` to the next, and lead to `last`.
+fn members_that_share_a_chain(n: usize, link: fn(Value) -> Value, last: &Value) -> Value {
     let to = |i: usize| json!({"$ref": format!("#definitions/D{i}")});
     let members: Map<String, Value> = (0..n).map(|i| (format!("m{i}"), to(0))).collect();
     let mut definitions: Map<String, Value> =
-        (0..n).map(|i| (format!("D{i}"), to(i + 1))).collect();
-    definitions.insert(format!("D{n}"), json!({"type": "string", "optional": true}));
+        (0..n).map(|i| (format!("D{i}"), link(to(i + 1)))).collect();
+    definitions.insert(format!("D{n}"), last.clone());
     json!({
         "$schema": "http://json-schema.org/draft-02/schema#",
         "type": "object",
@@ -233,6 +261,37 @@ fn compile_time_grows_linearly_with_members_of_one_ref_chain() {
 #[ignore = "timing"]
 fn generation_time_grows_linearly_with_members_of_one_ref_chain() {
     let ratio: f64 = growth(MEMBERS_N, members_of_one_chain);
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(expected, actual, "{ratio:.1}x");
+}
+
+#[test]
+#[ignore = "timing"]
+fn compile_time_grows_linearly_with_members_that_inherit_one_requires() {
+    let ratio: f64 = growth_of(compilation, MEMBERS_N, members_of_one_chain_to_a_requires);
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(expected, actual, "{ratio:.1}x");
+}
+
+#[test]
+#[ignore = "timing"]
+fn compile_time_grows_linearly_with_members_that_extend_to_one_requires() {
+    let ratio: f64 = growth_of(
+        compilation,
+        MEMBERS_N,
+        members_of_one_extends_chain_to_a_requires,
+    );
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(expected, actual, "{ratio:.1}x");
+}
+
+#[test]
+#[ignore = "timing"]
+fn generation_time_grows_linearly_with_members_that_inherit_one_requires() {
+    let ratio: f64 = growth(MEMBERS_N, members_of_one_chain_to_a_requires);
     let expected: bool = true;
     let actual: bool = ratio < MAX_RATIO;
     assert_eq!(expected, actual, "{ratio:.1}x");

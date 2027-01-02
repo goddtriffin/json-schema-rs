@@ -26,12 +26,11 @@ pub enum MetaschemaCheck {
     /// metaschema forbids it (`"required": ["a", "a"]`, `"enum": []`).
     #[default]
     Skip,
-    /// Validate the document against the metaschema of the draft it is parsed in (every
-    /// draft but 3) before building the model, and refuse it with one
-    /// [`JsonSchemaParseError::Metaschema`] per failure. An embedded schema resource whose own
-    /// `$schema` names another draft is validated against that draft's metaschema instead. A
-    /// document whose `$schema` this library does not recognise, or that is parsed under draft
-    /// 3, is not checked, except for the embedded resources of other drafts it holds.
+    /// Validate the document against the metaschema of the draft it is parsed in before building
+    /// the model, and refuse it with one [`JsonSchemaParseError::Metaschema`] per failure. An
+    /// embedded schema resource whose own `$schema` names another draft is validated against that
+    /// draft's metaschema instead. A document whose `$schema` this library does not recognise is
+    /// not checked, except for the embedded resources of other drafts it holds.
     Validate,
 }
 
@@ -232,7 +231,9 @@ pub struct JsonSchemaSettings {
     /// define; a `$ref` into `#/definitions/...` resolves either way. It also accepts two later
     /// forms, which are errors without it: `required` as an array of names (draft 4) and
     /// `exclusiveMinimum` / `exclusiveMaximum` as numbers (draft 6). The other drafts are not
-    /// affected. Documents a `$ref` loads inherit it.
+    /// affected. Documents a `$ref` loads inherit it. With [`MetaschemaCheck::Validate`] a document
+    /// is checked as written, so the two later forms still fail: the draft 3 metaschema takes only
+    /// booleans there. It does not look at keywords draft 3 does not define.
     pub lenient_draft3_keywords: bool,
 }
 

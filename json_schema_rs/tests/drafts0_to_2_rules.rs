@@ -365,6 +365,161 @@ fn a_chain_of_requires_compiles_in_linear_size() {
     );
 }
 
+/// Draft-2 objects whose members share inherited `requires`, by a chain, a diamond and a loop, each
+/// with the locations of the errors of an object that has the members only.
+fn members_sharing_requires() -> Vec<(Value, Vec<&'static str>)> {
+    let to = |name: &str| json!({"$ref": format!("#definitions/{name}")});
+    let document = |members: Value, definitions: Value| {
+        in_draft(
+            2,
+            json!({"properties": members, "definitions": definitions}),
+        )
+    };
+    let chain: Value = json!({
+        "start": to("middle"),
+        "middle": {"optional": true, "requires": "x", "extends": to("end")},
+        "end": {"optional": true, "requires": "y"}
+    });
+    let diamond: Value = json!({
+        "top": {"optional": true, "extends": [to("left"), to("right")]},
+        "left": {"requires": "x", "extends": to("bottom")},
+        "right": {"requires": "y", "extends": to("bottom")},
+        "bottom": {"requires": "z"}
+    });
+    let circle: Value = json!({
+        "one": {"optional": true, "requires": "x", "extends": [{}, to("two")]},
+        "two": {"requires": "y", "extends": to("one")}
+    });
+    vec![
+        (
+            document(
+                json!({"a": to("start"), "b": to("start"), "c": {"extends": to("start")}}),
+                chain.clone(),
+            ),
+            vec![
+                "/properties/a/$ref/$ref/requires",
+                "/properties/a/$ref/$ref/allOf/0/$ref/requires",
+                "/properties/b/$ref/$ref/requires",
+                "/properties/b/$ref/$ref/allOf/0/$ref/requires",
+                "/properties/c/allOf/0/$ref/$ref/requires",
+                "/properties/c/allOf/0/$ref/$ref/allOf/0/$ref/requires",
+            ],
+        ),
+        (
+            document(
+                json!({"a": to("middle"), "b": to("start"), "c": to("end")}),
+                chain,
+            ),
+            vec![
+                "/properties/a/$ref/requires",
+                "/properties/a/$ref/allOf/0/$ref/requires",
+                "/properties/b/$ref/$ref/requires",
+                "/properties/b/$ref/$ref/allOf/0/$ref/requires",
+                "/properties/c/$ref/requires",
+            ],
+        ),
+        (
+            document(
+                json!({
+                    "a": to("top"),
+                    "b": {"requires": "w", "extends": to("top")},
+                    "c": {"extends": [to("bottom"), to("top")]}
+                }),
+                diamond,
+            ),
+            vec![
+                "/properties/a/$ref/allOf/0/$ref/requires",
+                "/properties/a/$ref/allOf/0/$ref/allOf/0/$ref/requires",
+                "/properties/a/$ref/allOf/1/$ref/requires",
+                "/properties/b/requires",
+                "/properties/b/allOf/0/$ref/allOf/0/$ref/requires",
+                "/properties/b/allOf/0/$ref/allOf/0/$ref/allOf/0/$ref/requires",
+                "/properties/b/allOf/0/$ref/allOf/1/$ref/requires",
+                "/properties/c/allOf/0/$ref/requires",
+                "/properties/c/allOf/1/$ref/allOf/0/$ref/requires",
+                "/properties/c/allOf/1/$ref/allOf/1/$ref/requires",
+            ],
+        ),
+        (
+            document(
+                json!({
+                    "a": to("one"),
+                    "b": {"optional": true, "requires": "w", "extends": to("two")}
+                }),
+                circle,
+            ),
+            vec![
+                "/properties/a/$ref/allOf/1/$ref/allOf/0/$ref",
+                "/properties/b/allOf/0/$ref/allOf/0/$ref/allOf/1/$ref",
+                "/properties/a/$ref/requires",
+                "/properties/a/$ref/allOf/1/$ref/requires",
+                "/properties/b/requires",
+                "/properties/b/allOf/0/$ref/requires",
+                "/properties/b/allOf/0/$ref/allOf/0/$ref/requires",
+            ],
+        ),
+    ]
+}
+
+/// Members that reach the same `requires` by the same or by different ways each name their own way,
+/// in the order the schema has them: a member's own before what it extends and refers to, each
+/// schema once by its first way, and a loop ends where it started.
+#[test]
+fn members_that_share_inherited_requires_each_name_their_way() {
+    let cases: Vec<(Value, Vec<&str>)> = members_sharing_requires();
+    let expected: Vec<Vec<&str>> = cases.iter().map(|(_, ways)| ways.clone()).collect();
+    let actual: Vec<Vec<String>> = cases
+        .iter()
+        .map(|(document, _)| {
+            errors(document, &json!({"a": 1, "b": 1, "c": 1}))
+                .into_iter()
+                .map(|(location, _)| location)
+                .collect()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// A member whose base extends it back has its own `requires` once, not again by way of the loop.
+#[test]
+fn a_member_in_a_loop_of_extends_has_its_own_requires_once() {
+    let expected: Vec<(u8, Vec<(String, String)>)> = DELIMITERS
+        .iter()
+        .map(|(draft, delimiter)| {
+            let looped: String = format!(
+                "/a: $ref \"#definitions{delimiter}D\" loops back to itself without consuming the instance"
+            );
+            let missing: &str = "root: missing required property \"x\"";
+            let errors: Vec<(String, String)> = vec![
+                ("/properties/a/allOf/0/$ref/allOf/0/$ref/allOf/0/$ref".to_string(), looped),
+                ("/properties/a/requires/required".to_string(), missing.to_string()),
+            ];
+            (*draft, errors)
+        })
+        .collect();
+    let actual: Vec<(u8, Vec<(String, String)>)> = DELIMITERS
+        .iter()
+        .map(|(draft, delimiter)| {
+            let document: Value = in_draft(
+                *draft,
+                json!({
+                    "properties": {"a": {
+                        "optional": true,
+                        "requires": {"properties": {"x": {}}},
+                        "extends": {"$ref": format!("#definitions{delimiter}D")}
+                    }},
+                    "definitions": {"D": {
+                        "optional": true,
+                        "extends": {"$ref": format!("#properties{delimiter}a")}
+                    }}
+                }),
+            );
+            (*draft, errors(&document, &json!({"a": 1})))
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 /// A `requires` that no object reads is checked too, so that no output writes a wrong one.
 #[test]
 fn a_requires_nothing_asks_is_checked() {
