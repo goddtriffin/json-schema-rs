@@ -69,7 +69,8 @@ use super::{REFERENCE_KEYWORDS, escape_pointer_token, is_provisional_ref, same_d
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::draft3;
 use crate::json_schema::registry::{
-    INSTANCE_KEYWORDS, has_id_in_effect, is_schema_content, names_schema_container,
+    COULD_NOT_RETRIEVE, INSTANCE_KEYWORDS, has_id_in_effect, is_schema_content,
+    names_schema_container,
 };
 use crate::json_schema::{
     Dialect, ExclusiveBounds, JsonSchema, JsonSchemaSettings, RefSiblings, Registry, RegistryError,
@@ -822,7 +823,7 @@ fn dropped_dangling_refs(
             };
             !is_provisional_ref(reference)
                 && !matches!(error, RegistryError::UnresolvableRef { reason, .. }
-                    if reason.starts_with("could not retrieve"))
+                    if reason.starts_with(COULD_NOT_RETRIEVE))
                 && ancestors(location)
                     .chain([location])
                     .rev()
