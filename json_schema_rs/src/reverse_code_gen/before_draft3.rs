@@ -833,7 +833,8 @@ impl Translation<'_> {
         {
             added.push(("$schema", json!(SpecVersion::Draft03.schema_uri())));
         }
-        map.retain(|key, _| !is_taken_away(key, dialect));
+        // An `id` that is no string names nothing here, and later drafts refuse it.
+        map.retain(|key, value| !is_taken_away(key, dialect) && (key != "id" || value.is_string()));
         map.extend(
             added
                 .into_iter()
@@ -1530,5 +1531,36 @@ mod tests {
         let expected: usize = 1;
         let actual: usize = lost(&document).len();
         assert_eq!(expected, actual);
+    }
+
+    /// Draft 3 refuses such an `id`, which drafts 0 to 2 ignore.
+    #[test]
+    fn an_id_that_is_no_string_is_dropped() {
+        let document: Value = json!({
+            "id": 5,
+            "type": "object",
+            "properties": {"id": {"id": {}, "type": "string"}}
+        });
+        let kept: Value = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"]
+        });
+        for draft in 0..3 {
+            let document: Value = in_draft(draft, &document);
+            for target in [TargetDialect::Draft04, TargetDialect::Draft07] {
+                let mut root: Value = kept.clone();
+                root["$schema"] = json!(target.schema_uri());
+                let expected: [Value; 2] = [root, kept.clone()];
+                let actual: [Value; 2] = [
+                    generated(target, &document).expect("generated").to_value(),
+                    generated_member(target, &document)
+                        .expect("generated")
+                        .to_value()["properties"]["v"]
+                        .take(),
+                ];
+                assert_eq!(expected, actual);
+            }
+        }
     }
 }
