@@ -61,6 +61,8 @@ pub enum ReverseCodeGenError {
     /// Also a `$ref` that names nothing, where the document would lose it (it is in a keyword the
     /// draft ignores) or give it a target (`#/definitions/a` in drafts 0 to 2): the schema rejects
     /// every value, and the document would not.
+    /// Also a schema whose `$schema` names an older draft, which ignores a keyword of a schema the
+    /// generator made in it, such as the `prefixItems` of a tuple.
     InvalidSchema {
         /// The JSON: as written, or the standalone or rewritten schema's.
         json: String,

@@ -5140,6 +5140,13 @@ as a separate document.
   too, and rejects every value when one has no target. The document would lose that ref and accept values, so it
   is an `InvalidSchema` that names the ref (`upgrade::dropped_dangling_refs`, which asks the validator's
   registry). Limit: a ref to another document is not checked, as the generator loads none.
+- **An older draft cannot hold a newer keyword the generator made.** A body whose `$schema` names an older draft
+  is read wholly in it, so a tuple's `prefixItems` from `json_schema_with` would be lost. That is an
+  `InvalidSchema` that names the keyword. A newer keyword written by hand is still dropped without an error. To
+  tell them apart, the generator remembers the newer keywords, with a hash of their values, of the schemas it
+  hands out in place (`handed_out.rs`). An inlined schema counts only those made while its type was being built;
+  a root counts all but those in definitions. Limits: a value edited after it was made is not recognised, and a
+  hand-written keyword equal to one that counts is refused.
 - **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
   so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
   value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
