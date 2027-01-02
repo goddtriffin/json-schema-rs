@@ -5133,10 +5133,13 @@ as a separate document.
   (`#/properties/x/properties`) is an `UnrepresentableKeyword`: no draft calls the map a schema, and moved into
   the definitions it would become one. So is a ref to such a map inside a data value that another ref moves
   there. An empty hidden `properties`, which the model omits, is no error: the ref dangles, and the document
-  rejects every value it applies to. Limit: the validator resolves a hidden ref too, and rejects every value
-  when it has no target, while the document has dropped that ref. Rejected: holding a hidden keyword under an
+  rejects every value it applies to. Rejected: holding a hidden keyword under an
   inert key. The reserved keys would grow to every keyword, and the converter would have to tell a hidden
   sibling from one the model means when it wraps the `$ref` in an `allOf`.
+- **A ref that names nothing in a dropped keyword is an error.** The validator resolves ignored and hidden refs
+  too, and rejects every value when one has no target. The document would lose that ref and accept values, so it
+  is an `InvalidSchema` that names the ref (`upgrade::dropped_dangling_refs`, which asks the validator's
+  registry). Limit: a ref to another document is not checked, as the generator loads none.
 - **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
   so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
   value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
@@ -5600,7 +5603,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   the way of a draft-3 one ([above](#draft-5-and-draft-3)). `optional`, its own or inherited, becomes the
   parent's `required`, a member's `requires` the object's `dependencies`, and a delimited fragment a JSON
   Pointer. What draft 3 cannot hold is an error, except `contentEncoding`, an annotation, which is left
-  out. Rejected: reading it straight into draft 4, which needs every one of draft 3's rewrites a second time.
+  out. A `$ref` that names nothing in its own draft but would in draft 3 (`#/definitions/A`) is an
+  `InvalidSchema`, as the document would resolve it. Rejected: reading it straight into draft 4, which needs
+  every one of draft 3's rewrites a second time.
 - **Drafts 0 to 2 are the draft-3 pass with a different spelling.** The same pass (`draft_03.rs`) takes
   the draft as a parameter. Draft 0 and draft 1 differ only in wording; draft 2 adds `divisibleBy` and
   `uniqueItems` and drops `maxDecimal`. Their tests read each document back with the loader

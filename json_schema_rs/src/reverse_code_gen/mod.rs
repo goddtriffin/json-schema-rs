@@ -200,6 +200,12 @@ const RESOURCE_REF_PREFIX: &str = "#/$id/#";
 /// [`SchemaGenerator::inline_subschema`] reads as a ref into the standalone schema's own body.
 const SELF_RESOURCE_REF: &str = "#/$id/#self";
 
+/// Whether `reference` is one of the generator's that [`SchemaGenerator::into_root_schema`] still
+/// has to place.
+fn is_provisional_ref(reference: &str) -> bool {
+    reference.starts_with(PROVISIONAL_REF_PREFIX) || reference.starts_with(RESOURCE_REF_PREFIX)
+}
+
 /// How serde reads the value a schema being built describes, where that changes what it
 /// accepts.
 ///
@@ -1486,6 +1492,8 @@ impl SchemaGenerator {
     ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`],
     ///   [`ReverseCodeGenError::InvalidWrittenType`]), and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
+    /// - a [`ReverseCodeGenError::InvalidSchema`] per `$ref` of a `body` with an older `$schema`
+    ///   that names nothing and that the document would lose or give a target;
     /// - a [`ReverseCodeGenError::InvalidSchema`] per schema whose `$recursiveRef` or
     ///   `$dynamicAnchor` rewrite does not read back, nested past
     ///   [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT);
@@ -2328,7 +2336,8 @@ impl SchemaGenerator {
     /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` names nothing there, and is
     /// dropped; a `$ref` only it (or, on draft 4, a fragment `$id`) would satisfy is reported as
     /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
-    /// [`drop_inert_anchors`]).
+    /// [`drop_inert_anchors`]). A `$ref` that names nothing and sits in a keyword that is dropped
+    /// is a [`ReverseCodeGenError::InvalidSchema`].
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         self.read_drafts_before_3(&mut schema);
         let read_in_target_draft: bool = schema
@@ -3537,7 +3546,7 @@ const BUFFERED_TWIN_SUFFIX: &str = "Buffered";
 /// (`#a`), a ref with any other part, a fragment that does not decode, and the generator's own
 /// refs (provisional definition and resource refs, and [`SELF_RESOURCE_REF`]).
 fn same_document_pointer(reference: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if reference.starts_with(PROVISIONAL_REF_PREFIX) || reference.starts_with(RESOURCE_REF_PREFIX) {
+    if is_provisional_ref(reference) {
         return None;
     }
     if reference.is_empty() {

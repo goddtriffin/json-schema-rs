@@ -58,6 +58,9 @@ pub enum ReverseCodeGenError {
     /// Also a standalone that holds the key `json-schema-rs:inert:<keyword>` on a draft 4 to
     /// 2019-09 target whose draft ignores that keyword: the model holds the keyword there
     /// ([`GeneratedSchema::schema`](super::GeneratedSchema::schema)).
+    /// Also a `$ref` that names nothing, where the document would lose it (it is in a keyword the
+    /// draft ignores) or give it a target (`#/definitions/a` in drafts 0 to 2): the schema rejects
+    /// every value, and the document would not.
     InvalidSchema {
         /// The JSON: as written, or the standalone or rewritten schema's.
         json: String,
