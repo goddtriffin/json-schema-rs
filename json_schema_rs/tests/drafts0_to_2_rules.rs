@@ -480,6 +480,46 @@ fn members_that_share_inherited_requires_each_name_their_way() {
     assert_eq!(expected, actual);
 }
 
+/// A member whose base extends it back has its own `requires` once, not again by way of the loop.
+#[test]
+fn a_member_in_a_loop_of_extends_has_its_own_requires_once() {
+    let expected: Vec<(u8, Vec<(String, String)>)> = DELIMITERS
+        .iter()
+        .map(|(draft, delimiter)| {
+            let looped: String = format!(
+                "/a: $ref \"#definitions{delimiter}D\" loops back to itself without consuming the instance"
+            );
+            let missing: &str = "root: missing required property \"x\"";
+            let errors: Vec<(String, String)> = vec![
+                ("/properties/a/allOf/0/$ref/allOf/0/$ref/allOf/0/$ref".to_string(), looped),
+                ("/properties/a/requires/required".to_string(), missing.to_string()),
+            ];
+            (*draft, errors)
+        })
+        .collect();
+    let actual: Vec<(u8, Vec<(String, String)>)> = DELIMITERS
+        .iter()
+        .map(|(draft, delimiter)| {
+            let document: Value = in_draft(
+                *draft,
+                json!({
+                    "properties": {"a": {
+                        "optional": true,
+                        "requires": {"properties": {"x": {}}},
+                        "extends": {"$ref": format!("#definitions{delimiter}D")}
+                    }},
+                    "definitions": {"D": {
+                        "optional": true,
+                        "extends": {"$ref": format!("#properties{delimiter}a")}
+                    }}
+                }),
+            );
+            (*draft, errors(&document, &json!({"a": 1})))
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 /// A `requires` that no object reads is checked too, so that no output writes a wrong one.
 #[test]
 fn a_requires_nothing_asks_is_checked() {
