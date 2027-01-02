@@ -2102,21 +2102,15 @@ fn finish_checked(
 /// Validates `value` against the metaschema of the draft `resolved` parses it in, and each
 /// embedded resource of another draft against its own draft's (see
 /// [`crate::meta::validate_resources`]). A root whose `$schema` was not recognised (parsed in a
-/// fallback draft), or parsed under a draft with no embedded metaschema (3), is not
-/// checked: its own metaschema is not the one at hand.
+/// fallback draft) is not checked: its own metaschema is not the one at hand.
 fn check_metaschema(
     value: &Value,
     resolved: &ResolvedDialect,
     settings: &JsonSchemaSettings,
 ) -> ValidationResult {
-    let spec_version: SpecVersion = resolved.dialect.spec_version;
-    let fallback: bool = resolved
-        .warnings
-        .iter()
-        .any(|warning| matches!(warning, DialectWarning::UnknownSchemaUri { .. }));
-    let check_root: bool = !fallback && crate::meta::has_metaschema(spec_version);
+    let check_root: bool = vocabularies_known(resolved);
     if !check_root {
-        log::debug!("not checked against a metaschema: parsed as {spec_version:?} without its own");
+        log::debug!("not checked against a metaschema: its `$schema` is not recognised");
     }
     crate::meta::validate_resources(value, resolved.dialect, check_root, settings)
 }
@@ -8385,10 +8379,48 @@ mod metaschema_check_tests {
     }
 
     #[test]
-    fn validate_skips_a_draft_without_an_embedded_metaschema() {
-        let expected: Result<(), Vec<String>> = Ok(());
+    fn validate_checks_a_draft3_schema_as_written_whatever_the_lenient_settings() {
+        let both: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .metaschema_check(MetaschemaCheck::Validate)
+            .lenient_draft3_keywords(true)
+            .lenient_booleans(true)
+            .build();
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Ok(()),
+            Err(vec![
+                "does not conform to its metaschema: /required: expected boolean, got array"
+                    .to_string(),
+            ]),
+            Err(vec![
+                r#"does not conform to its metaschema: root: missing property "minimum", required when "exclusiveMinimum" is present"#
+                    .to_string(),
+                "does not conform to its metaschema: /exclusiveMinimum: expected boolean, got number"
+                    .to_string(),
+            ]),
+            Err(vec![
+                "does not conform to its metaschema: /required: expected boolean, got string"
+                    .to_string(),
+            ]),
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = [
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","allOf":[{"type":"string"}],"multipleOf":2}"#,
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","required":["a"]}"#,
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","exclusiveMinimum":1}"#,
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","required":"true"}"#,
+        ]
+        .into_iter()
+        .map(|schema: &str| parse(schema, &both))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_a_draft3_schema() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "does not conform to its metaschema: /title: expected string, got number".to_string(),
+        ]);
         let actual: Result<(), Vec<String>> = parse(
-            r#"{"$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"required":true}}}"#,
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","title":1,"properties":{"a":{"required":true}}}"#,
             &validating(),
         );
         assert_eq!(expected, actual);
@@ -8520,13 +8552,15 @@ mod metaschema_check_tests {
     }
 
     #[test]
-    fn validate_skips_an_embedded_draft3_resource_but_not_its_enclosing_document() {
+    fn validate_checks_an_embedded_draft3_resource_against_draft3() {
         let expected: Result<(), Vec<String>> = Err(vec![
             r#"does not conform to its metaschema: /required: array has duplicate items (value: "a")"#
                 .to_string(),
+            "does not conform to its metaschema: /$defs/d/properties/b/required: expected boolean, got array"
+                .to_string(),
         ]);
         let actual: Result<(), Vec<String>> = parse(
-            r#"{"required":["a","a"],"$defs":{"d":{"$schema":"http://json-schema.org/draft-03/schema#","$id":"https://e.com/d.json","required":true}}}"#,
+            r#"{"required":["a","a"],"$defs":{"d":{"$schema":"http://json-schema.org/draft-03/schema#","$id":"https://e.com/d.json","properties":{"a":{"required":true},"b":{"required":["c"]}}}}}"#,
             &validating(),
         );
         assert_eq!(expected, actual);

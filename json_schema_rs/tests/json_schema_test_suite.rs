@@ -30,13 +30,16 @@
 //! canonicalized ([`Registry::canonicalize`]): the canonical form must canonicalize to itself
 //! and give every case the same verdict.
 //!
+//! Each schema, and each of a group's `externalSchemas`, must also conform to its draft's
+//! metaschema ([`MetaschemaCheck::Validate`]).
+//!
 //! The suite must be cloned at `research/json-schema-test-suite/` (`make vendor_test_suite`);
 //! the run hard-fails when it is missing. `make update_suite_xfail` rewrites both manifests from
 //! the current results (sets `JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1`, once per build).
 
 use json_schema_rs::{
-    CompiledSchema, DereferenceError, FormatMode, JsonSchemaSettings, Registry, Schema,
-    SpecVersion, ValidateError, ValidationError, validate,
+    CompiledSchema, DereferenceError, FormatMode, JsonSchemaSettings, MetaschemaCheck, Registry,
+    Schema, SpecVersion, ValidateError, ValidationError, validate,
 };
 use libtest_mimic::{Arguments, Failed, Trial};
 use serde::Deserialize;
@@ -339,8 +342,29 @@ fn tagged_format_mode(tags: &[String]) -> Result<Option<FormatMode>, String> {
     Ok(mode)
 }
 
-/// Evaluates every test in every draft. Errors are reasons the suite itself is unusable.
-fn evaluate_suite(root: &Path) -> Result<Vec<Case>, String> {
+/// Why the schemas of `group` do not conform to the metaschema of their draft, if they do not.
+fn metaschema_failures(group: &SuiteGroup, settings: &JsonSchemaSettings) -> Vec<String> {
+    let checking: JsonSchemaSettings = JsonSchemaSettings {
+        metaschema_check: MetaschemaCheck::Validate,
+        ..settings.clone()
+    };
+    std::iter::once(&group.schema)
+        .chain(group.external_schemas.values())
+        .filter_map(|schema| Schema::new_from_serde_value(schema, &checking).err())
+        .map(|error| format!("{}: {error}", group.description))
+        .collect()
+}
+
+/// The evaluated suite.
+#[derive(Debug, Default)]
+struct Evaluated {
+    cases: Vec<Case>,
+    /// For each draft, the schemas that do not conform to its metaschema.
+    nonconforming: Vec<(&'static str, Vec<String>)>,
+}
+
+/// The groups of every suite file, with its name. Errors are reasons the suite itself is unusable.
+fn read_suite(root: &Path) -> Result<Vec<(String, Vec<SuiteGroup>)>, String> {
     let tests_dir: PathBuf = root.join("validation").join("tests");
     if !tests_dir.is_dir() {
         return Err(format!(
@@ -361,13 +385,20 @@ fn evaluate_suite(root: &Path) -> Result<Vec<Case>, String> {
             .map_err(|e| format!("failed to parse {}: {e}", file_path.display()))?;
         suite.push((relative_file_name(&tests_dir, file_path), file.tests));
     }
-    let mut cases: Vec<Case> = Vec::new();
+    Ok(suite)
+}
+
+/// Evaluates every test in every draft. Errors are reasons the suite itself is unusable.
+fn evaluate_suite(root: &Path) -> Result<Evaluated, String> {
+    let suite: Vec<(String, Vec<SuiteGroup>)> = read_suite(root)?;
+    let mut evaluated: Evaluated = Evaluated::default();
     for (draft, release, spec_version) in DRAFTS {
         // Default settings, as consumers run: the suite uses keys a draft does not define
         // (`$comment` in draft 4) to check that they are ignored, which strict parsing rejects.
         let draft_settings: JsonSchemaSettings = JsonSchemaSettings::builder()
             .default_spec_version(spec_version)
             .build();
+        let mut nonconforming: Vec<String> = Vec::new();
         for (file, groups) in suite.iter().filter(|(file, _)| applies(file, spec_version)) {
             for group in groups {
                 if !compatible(group.compatibility.as_deref(), release)
@@ -381,6 +412,11 @@ fn evaluate_suite(root: &Path) -> Result<Vec<Case>, String> {
                         .or(draft_settings.format_mode),
                     ..draft_settings.clone()
                 };
+                nonconforming.extend(
+                    metaschema_failures(group, settings)
+                        .into_iter()
+                        .map(|failure| format!("{file}: {failure}")),
+                );
                 let remotes: &HashMap<String, serde_json::Value> = &group.external_schemas;
                 let parsed = catch_unwind(AssertUnwindSafe(|| {
                     Schema::new_from_serde_value(&group.schema, settings)
@@ -428,7 +464,7 @@ fn evaluate_suite(root: &Path) -> Result<Vec<Case>, String> {
                         }
                         (Err(reason), _) => Outcome::Failed(reason.clone()),
                     };
-                    cases.push(Case {
+                    evaluated.cases.push(Case {
                         key: CaseKey {
                             draft: draft.to_string(),
                             file: file.clone(),
@@ -440,8 +476,9 @@ fn evaluate_suite(root: &Path) -> Result<Vec<Case>, String> {
                 }
             }
         }
+        evaluated.nonconforming.push((draft, nonconforming));
     }
-    Ok(cases)
+    Ok(evaluated)
 }
 
 fn read_manifest() -> Result<XfailManifest, String> {
@@ -553,7 +590,11 @@ fn setup_failure(name: &str, message: String) -> Vec<Trial> {
     vec![Trial::test(name, move || Err(Failed::from(message)))]
 }
 
-fn build_trials(cases: Vec<Case>, manifest: &XfailManifest) -> Vec<Trial> {
+fn build_trials(evaluated: Evaluated, manifest: &XfailManifest) -> Vec<Trial> {
+    let Evaluated {
+        cases,
+        nonconforming,
+    } = evaluated;
     let mut expected_failures: BTreeSet<CaseKey> = manifest_keys(manifest);
     let mut trials: Vec<Trial> = Vec::with_capacity(cases.len() + 1);
     let mut seen: BTreeSet<CaseKey> = BTreeSet::new();
@@ -587,6 +628,18 @@ fn build_trials(cases: Vec<Case>, manifest: &XfailManifest) -> Vec<Trial> {
         } else {
             trial
         });
+    }
+    for (draft, failures) in nonconforming {
+        trials.push(Trial::test(
+            format!("{draft}: every schema conforms to the metaschema"),
+            move || {
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Failed::from(failures.join("\n  ")))
+                }
+            },
+        ));
     }
     let only_optional: Result<(), Failed> = check_only_optional(manifest);
     trials.push(Trial::test(
@@ -628,21 +681,23 @@ fn main() {
     let args: Arguments = Arguments::from_args();
     let trials: Vec<Trial> = match evaluate_suite(&suite_root()) {
         Err(message) => setup_failure("json schema test suite is present", message),
-        Ok(cases) if std::env::var_os(UPDATE_ENV).is_some() => match write_manifest(&cases) {
-            Ok(count) => {
-                eprintln!(
-                    "wrote {} ({count} known failures of {} suite tests)",
-                    xfail_path().display(),
-                    cases.len()
-                );
-                let manifest: XfailManifest =
-                    read_manifest().unwrap_or_else(|message| panic!("{message}"));
-                build_trials(cases, &manifest)
+        Ok(evaluated) if std::env::var_os(UPDATE_ENV).is_some() => {
+            match write_manifest(&evaluated.cases) {
+                Ok(count) => {
+                    eprintln!(
+                        "wrote {} ({count} known failures of {} suite tests)",
+                        xfail_path().display(),
+                        evaluated.cases.len()
+                    );
+                    let manifest: XfailManifest =
+                        read_manifest().unwrap_or_else(|message| panic!("{message}"));
+                    build_trials(evaluated, &manifest)
+                }
+                Err(message) => setup_failure(&format!("{XFAIL_FILE} is writable"), message),
             }
-            Err(message) => setup_failure(&format!("{XFAIL_FILE} is writable"), message),
-        },
-        Ok(cases) => match read_manifest() {
-            Ok(manifest) => build_trials(cases, &manifest),
+        }
+        Ok(evaluated) => match read_manifest() {
+            Ok(manifest) => build_trials(evaluated, &manifest),
             Err(message) => setup_failure(&format!("{XFAIL_FILE} is readable"), message),
         },
     };

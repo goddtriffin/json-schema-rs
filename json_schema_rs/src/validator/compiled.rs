@@ -585,8 +585,9 @@ pub(crate) struct Renamed {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Requires {
     pub(crate) member: RequiringMember,
-    /// What leads from the member's schema to the one with the `requires`.
-    pub(crate) path: Box<[StandsFor]>,
+    /// What leads from the member's schema to the one with the `requires`, shared by the members
+    /// it is the same for.
+    pub(crate) path: Arc<[StandsFor]>,
     pub(crate) asks: Asked,
 }
 
@@ -604,7 +605,7 @@ impl Requires {
 }
 
 /// A step from a member's schema to another that speaks for it in drafts 0 to 2.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum StandsFor {
     /// To the schema its `$ref` names.
     Ref,
@@ -2497,6 +2498,8 @@ struct Compiler<'r, 'a> {
     properties: Vec<PropertyTable>,
     /// What the member schemas of drafts 0 to 2 say of their object, each worked out once.
     member_summaries: MemberSummaries,
+    /// Every `requires` that members share by naming one schema, found once.
+    shared_requires: HashMap<ReferencedFrom, Vec<MemberRequires<'r>>>,
     /// [`DialectFacts`] of each dialect met so far.
     facts: Vec<(Dialect, DialectFacts)>,
     /// See [`maps_are_sorted`].
@@ -2643,20 +2646,25 @@ impl Disallowed {
 struct RequiresPart<'r> {
     /// The property whose schema has it, or `None` for `additionalProperties`.
     property: Option<&'r str>,
-    value: &'r Value,
-    /// The schema that holds it.
-    holder: MemberSchema<'r>,
+    found: MemberRequires<'r>,
 }
 
-/// A schema that speaks for a member: its own, or one that its `$ref`s and `extends` lead to.
-struct MemberSchema<'r> {
-    source: Source<'r>,
-    /// The resource `source` is read in.
+/// A `requires` that holds for a member, found in the schema of the member or in one that its
+/// `$ref`s and `extends` lead to.
+#[derive(Clone)]
+struct MemberRequires<'r> {
+    value: &'r Value,
+    /// The resource the schema that holds it is read in.
     scope: Scope,
-    path: Vec<StandsFor>,
+    /// What leads from the member's schema to that one.
+    path: Arc<[StandsFor]>,
     /// Where the schema the last `$ref` of `path` names is in its document.
     target: &'r [String],
 }
+
+/// The steps from a member's schema to the target of its first `$ref`, and that target (its key
+/// and the resource it was met in).
+type ReferencedFrom = (Vec<StandsFor>, usize, Scope);
 
 /// The draft-3 forms of a schema object that hold schemas, as [`draft3::normalize`] writes them.
 struct Draft3Forms<'r> {
@@ -2835,6 +2843,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             enum_ids: IntMap::default(),
             properties: Vec::new(),
             member_summaries: MemberSummaries::default(),
+            shared_requires: HashMap::new(),
             facts: Vec::new(),
             sorted_maps: maps_are_sorted(),
             dynamic_names: BTreeSet::new(),
@@ -3759,7 +3768,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
     /// properties already, but for those that leave it to another schema (see
     /// [`draft3::is_required_property`]).
     fn read_member_forms(
-        &self,
+        &mut self,
         parts: &mut Parts<'r>,
         is_raw: bool,
         dialect: Dialect,
@@ -3781,13 +3790,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 let summary: MemberSummary = self.member_summaries.of(self.registry, source, scope);
                 required |= stated.is_none() && summary.optional != Some(true);
                 if summary.requires {
-                    for (value, holder) in self.member_requires(source, scope) {
-                        parts.requires.push(RequiresPart {
-                            property,
-                            value,
-                            holder,
-                        });
-                    }
+                    let found: Vec<MemberRequires<'r>> = self.member_requires(source, scope);
+                    parts.requires.extend(
+                        found
+                            .into_iter()
+                            .map(|found| RequiresPart { property, found }),
+                    );
                 }
             }
             if let Some(name) = property
@@ -3800,62 +3808,127 @@ impl<'r, 'a> Compiler<'r, 'a> {
 
     /// Every `requires` that holds for the object whose member has the schema `source`, in the
     /// resource `scope`: its own and those of the schemas that speak for it (see
-    /// [`MemberSummaries`]), each with the schema that holds it. One that leads to others is read
-    /// once, so circles end; compiling or evaluating the schema reports them, and the `$ref`s
-    /// that lead nowhere.
-    fn member_requires(
+    /// [`MemberSummaries`]). What lies behind the first `$ref` is searched once for all the
+    /// members that get there by the same steps.
+    fn member_requires(&mut self, source: Source<'r>, scope: Scope) -> Vec<MemberRequires<'r>> {
+        let mut own: Vec<MemberRequires<'r>> = Vec::new();
+        let mut path: Vec<StandsFor> = Vec::new();
+        let mut at: (Source<'r>, Scope) = (source, scope);
+        loop {
+            at.1 = at.0.enter(self.registry, at.1);
+            if let Some(ref_str) = at.0.reference() {
+                let Ok(resolved) = self.registry.resolve(at.1, ref_str) else {
+                    return own;
+                };
+                path.push(StandsFor::Ref);
+                let target: Source<'r> = Source::from_schema_ref(resolved.schema);
+                let from: ReferencedFrom = (path, target.key(), resolved.scope);
+                if !self.shared_requires.contains_key(&from) {
+                    let found: Vec<MemberRequires<'r>> =
+                        self.search_requires(target, resolved.scope, &from.0, resolved.pointer);
+                    self.shared_requires.insert(from.clone(), found);
+                }
+                // A circle leads back to those the member has itself.
+                let count: usize = own.len();
+                for found in &self.shared_requires[&from] {
+                    if !own[..count]
+                        .iter()
+                        .any(|own| std::ptr::eq(own.value, found.value) && own.scope == found.scope)
+                    {
+                        own.push(found.clone());
+                    }
+                }
+                return own;
+            }
+            let mut bases = self.bases_with_requires(at.0, at.1).into_iter();
+            let (Some((index, base)), None) = (bases.next(), bases.next()) else {
+                return self.search_requires(source, scope, &[], &[]);
+            };
+            if let Some(value) = at.0.raw("requires") {
+                own.push(MemberRequires {
+                    value,
+                    scope: at.1,
+                    path: path.as_slice().into(),
+                    target: &[],
+                });
+            }
+            path.push(StandsFor::Base(index));
+            at.0 = base;
+        }
+    }
+
+    /// The schemas `source`, read in the resource `scope`, extends that have a `requires` or lead
+    /// to one, each with its index.
+    fn bases_with_requires(&self, source: Source<'r>, scope: Scope) -> Vec<(u32, Source<'r>)> {
+        (0..)
+            .zip(source.bases())
+            .filter(|(_, base)| {
+                self.member_summaries
+                    .of(self.registry, *base, scope)
+                    .requires
+            })
+            .collect()
+    }
+
+    /// Every `requires` of `source`, met in the resource `scope`, and of the schemas that speak
+    /// for it. `before` leads to `source`, whose place is `target` when its last step is a `$ref`.
+    /// A schema that several lead to is read once, so circles end; compiling or evaluating the
+    /// schema reports them, and the `$ref`s that lead nowhere.
+    fn search_requires(
         &self,
         source: Source<'r>,
         scope: Scope,
-    ) -> Vec<(&'r Value, MemberSchema<'r>)> {
-        let mut requires: Vec<(&'r Value, MemberSchema<'r>)> = Vec::new();
+        before: &[StandsFor],
+        target: &'r [String],
+    ) -> Vec<MemberRequires<'r>> {
+        let mut found: Vec<MemberRequires<'r>> = Vec::new();
         let mut seen: IntSet<(usize, Scope)> = IntSet::default();
-        let mut stack: Vec<MemberSchema<'r>> = vec![MemberSchema {
-            source,
-            scope,
-            path: Vec::new(),
-            target: &[],
-        }];
-        while let Some(mut at) = stack.pop() {
-            at.scope = at.source.enter(self.registry, at.scope);
-            if !seen.insert((at.source.key(), at.scope))
+        // Each step taken, with the position of the one before it.
+        let mut steps: Vec<(Option<usize>, StandsFor)> = Vec::new();
+        let mut stack: Vec<(Source<'r>, Scope, Option<usize>, &'r [String])> =
+            vec![(source, scope, None, target)];
+        while let Some((source, scope, last, target)) = stack.pop() {
+            let scope: Scope = source.enter(self.registry, scope);
+            if !seen.insert((source.key(), scope))
                 || !self
                     .member_summaries
-                    .of(self.registry, at.source, at.scope)
+                    .of(self.registry, source, scope)
                     .requires
             {
                 continue;
             }
-            if let Some(ref_str) = at.source.reference() {
-                if let Ok(resolved) = self.registry.resolve(at.scope, ref_str) {
-                    at.path.push(StandsFor::Ref);
-                    stack.push(MemberSchema {
-                        source: Source::from_schema_ref(resolved.schema),
-                        scope: resolved.scope,
-                        target: resolved.pointer,
-                        ..at
-                    });
+            if let Some(ref_str) = source.reference() {
+                if let Ok(resolved) = self.registry.resolve(scope, ref_str) {
+                    steps.push((last, StandsFor::Ref));
+                    stack.push((
+                        Source::from_schema_ref(resolved.schema),
+                        resolved.scope,
+                        Some(steps.len() - 1),
+                        resolved.pointer,
+                    ));
                 }
                 continue;
             }
-            for (index, base) in at.source.bases().into_iter().enumerate().rev() {
-                let mut path: Vec<StandsFor> = at.path.clone();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "fewer than u32::MAX schemas fit in memory"
-                )]
-                path.push(StandsFor::Base(index as u32));
-                stack.push(MemberSchema {
-                    source: base,
-                    path,
-                    ..at
+            if let Some(value) = source.raw("requires") {
+                let mut path: Vec<StandsFor> =
+                    std::iter::successors(last, |position: &usize| steps[*position].0)
+                        .map(|position: usize| steps[position].1)
+                        .collect();
+                path.extend(before.iter().rev());
+                path.reverse();
+                found.push(MemberRequires {
+                    value,
+                    scope,
+                    path: path.into(),
+                    target,
                 });
             }
-            if let Some(value) = at.source.raw("requires") {
-                requires.push((value, at));
+            for (index, base) in self.bases_with_requires(source, scope).into_iter().rev() {
+                steps.push((last, StandsFor::Base(index)));
+                stack.push((base, scope, Some(steps.len() - 1), target));
             }
         }
-        requires
+        found
     }
 
     /// Compiles `pattern`, written under `keyword` of the schema at `location` (`pattern`, or
@@ -4272,7 +4345,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 .requires
                 .iter()
                 .filter(|part| {
-                    part.value
+                    part.found
+                        .value
                         .as_str()
                         .is_none_or(|name: &str| named.insert((part.property, name)))
                 })
@@ -4459,13 +4533,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
         known: impl FnOnce() -> KnownProperties,
         location: usize,
     ) -> Option<Requires> {
-        let MemberSchema {
+        let MemberRequires {
+            value,
             scope,
             path,
             target,
-            ..
-        } = &part.holder;
-        let asks: Asked = match part.value {
+        } = &part.found;
+        let asks: Asked = match value {
             Value::String(name) => Asked::Property(Box::from(name.as_str())),
             Value::Object(schema) => {
                 let after_ref: usize = path
@@ -4502,7 +4576,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 Some(name) => RequiringMember::Named(Box::from(name)),
                 None => RequiringMember::Additional(known()),
             },
-            path: path.as_slice().into(),
+            path: Arc::clone(path),
             asks,
         })
     }

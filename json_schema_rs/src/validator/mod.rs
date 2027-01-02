@@ -63,7 +63,7 @@ pub use generated::{
     EmbeddedDocument, EmbeddedDocumentError, EmbeddedDocumentKind, EmbeddedSchemaError,
     NewtypeValue, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,
 };
-pub(crate) use instance::DISPLAY_LIMIT;
+pub(crate) use instance::{DISPLAY_LIMIT, push_display_value};
 pub use instance::{Instance, InstanceObject, InstanceRef};
 pub use instance_text::{
     InstanceParseError, InstanceSettings, InstanceSettingsBuilder, instance_value_from_slice,
