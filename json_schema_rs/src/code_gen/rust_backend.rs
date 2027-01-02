@@ -19915,6 +19915,46 @@ json_schema_rs::deserialize_untagged!(D3 { D1Variant1(D1Variant1), D2Variant1(D2
     }
 
     #[test]
+    fn optional_variant_of_a_looping_wrapper_has_only_the_wrappers_types() {
+        // `D1` also takes arrays, which the wrapper's `type` leaves out.
+        let arrays = |self_validating: bool, reversed: bool| -> bool {
+            let mut branches: Vec<serde_json::Value> = vec![
+                serde_json::json!({"$ref": "#/$defs/D1"}),
+                serde_json::json!({"type": "null"}),
+            ];
+            if reversed {
+                branches.reverse();
+            }
+            let root: serde_json::Value = serde_json::json!({
+                "$ref": "#/$defs/D0",
+                "$defs": {
+                    "D0": {
+                        "properties": {"p0": {"type": "string"}},
+                        "anyOf": [{"type": ["object", "null"], "anyOf": branches}]
+                    },
+                    "D1": {"minItems": 0, "anyOf": [{"$ref": "#/$defs/D0"}]}
+                }
+            });
+            let settings: CodeGenSettings = CodeGenSettings::builder()
+                .self_validating(self_validating)
+                .build();
+            let code: String =
+                buffers(generate_rust(&schemas_of(&[root]), &settings).expect("generate"))
+                    .1
+                    .remove(0);
+            code.contains("Vec<")
+        };
+        let expected: [bool; 4] = [false; 4];
+        let actual: [bool; 4] = [
+            arrays(false, false),
+            arrays(false, true),
+            arrays(true, false),
+            arrays(true, true),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     #[expect(clippy::too_many_lines)]
     fn null_of_a_looping_wrapper_with_required_stays_a_variant_golden() {
         let actual: String = self_validating_buffers(&[serde_json::json!({
