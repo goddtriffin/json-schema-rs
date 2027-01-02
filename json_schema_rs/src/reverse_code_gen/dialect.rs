@@ -24,7 +24,7 @@ use crate::json_schema::draft3;
 use crate::json_schema::registry::has_id_in_effect;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
-    SubschemaPosition, embedded_spec_version,
+    SubschemaPosition, embedded_spec_version, normalize_raw_bounds,
 };
 use crate::number::{cmp_num, least_common_multiple};
 use serde_json::{Map, Number, Value};
@@ -1105,6 +1105,10 @@ impl<'a> Converter<'a> {
                 .any(|(key, value)| draft3::is_form(key, value, dialect))
         {
             draft3::spell_as_draft4(map);
+        }
+        // Parsing makes draft 4's boolean bounds numbers. A schema read with serde still has them.
+        if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier && !as_written {
+            normalize_raw_bounds(map);
         }
 
         // The identifier of an embedded resource is hidden by a `$ref` beside it before

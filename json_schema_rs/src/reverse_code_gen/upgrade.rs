@@ -574,6 +574,15 @@ pub(super) fn read_in_own_draft(
         }
         return Vec::new();
     }
+    convert_from_draft(schema, dialect, target)
+}
+
+/// Rewrites `schema`, read as `dialect`, into the model, without its `$schema`.
+pub(super) fn convert_from_draft(
+    schema: &mut JsonSchema,
+    dialect: Dialect,
+    target: TargetDialect,
+) -> Vec<ReverseCodeGenError> {
     let mut original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, error.to_string())],
@@ -3047,6 +3056,185 @@ mod tests {
                 [own, model, document]
             })
             .collect()
+    }
+
+    /// Every draft, oldest first.
+    const DRAFTS: [TargetDialect; 9] = [
+        TargetDialect::Draft00,
+        TargetDialect::Draft01,
+        TargetDialect::Draft02,
+        TargetDialect::Draft03,
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+        TargetDialect::Draft201909,
+        TargetDialect::Draft202012,
+    ];
+
+    /// `body` with the `$schema` of `draft`.
+    fn in_draft(draft: TargetDialect, body: &Value) -> Value {
+        let mut body: Value = body.clone();
+        body["$schema"] = json!(draft.schema_uri());
+        body
+    }
+
+    /// The document written for `target` with `body` as the root.
+    fn root_document(
+        target: TargetDialect,
+        body: &Value,
+    ) -> Result<Value, Vec<ReverseCodeGenError>> {
+        let body: JsonSchema = serde_json::from_value(body.clone()).expect("a schema");
+        SchemaGenerator::new(ReverseCodeGenSettings::builder().dialect(target).build())
+            .into_root_schema(body)
+            .map(|generated: GeneratedSchema| generated.to_value())
+            .map_err(|errors| errors.into_iter().collect())
+    }
+
+    /// Asserts that `body`, as the root in each of `drafts`, accepts and rejects the same
+    /// `instances` in that draft as in the document written for the draft and each later one.
+    #[track_caller]
+    fn assert_root_keeps_its_draft(drafts: &[TargetDialect], body: &Value, instances: &[Value]) {
+        let accepted = |schema: &Value| -> Vec<bool> {
+            let schema: Schema = Schema::try_from(schema.to_string().as_str()).expect("a schema");
+            instances
+                .iter()
+                .map(|instance: &Value| crate::validate(&schema, instance).is_ok())
+                .collect()
+        };
+        let mut expected: Vec<(String, Vec<bool>)> = Vec::new();
+        let mut actual: Vec<(String, Vec<bool>)> = Vec::new();
+        for draft in drafts {
+            let body: Value = in_draft(*draft, body);
+            for target in DRAFTS.iter().skip_while(|target| *target != draft) {
+                let written: Value = root_document(*target, &body)
+                    .unwrap_or_else(|errors| panic!("{draft:?} to {target:?}: {errors:?}"));
+                let name: String = format!("{draft:?} to {target:?}: {written}");
+                expected.push((name.clone(), accepted(&body)));
+                actual.push((name, accepted(&written)));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_root_body_of_drafts_0_to_2_is_read_in_its_draft() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[..3],
+            &json!({
+                "minimum": 3, "minimumCanEqual": false, "const": 5, "exclusiveMinimum": 9,
+                "properties": {"a": {"type": "integer"}, "b": {"optional": true}}
+            }),
+            &[
+                json!(3),
+                json!(4),
+                json!({"a": 1}),
+                json!({"b": 1}),
+                json!({"a": "x"}),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_root_body_of_draft_3_is_read_in_its_draft() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[3..4],
+            &json!({
+                "id": "http://example.com/r", "divisibleBy": 2, "multipleOf": 5,
+                "disallow": "string", "minimum": 2, "exclusiveMinimum": true,
+                "properties": {"a": {"required": true}}
+            }),
+            &[json!(2), json!(4), json!("x"), json!({}), json!({"a": 1})],
+        );
+    }
+
+    #[test]
+    fn the_boolean_bounds_of_a_root_body_stay_exclusive() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[3..5],
+            &json!({
+                "minimum": 3, "exclusiveMinimum": true, "maximum": 9, "exclusiveMaximum": false
+            }),
+            &[json!(3), json!(4), json!(9), json!(10)],
+        );
+    }
+
+    #[test]
+    fn the_later_keywords_of_a_root_body_are_ignored() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[4..8],
+            &json!({
+                "const": 1, "if": {"type": "string"}, "then": false, "contains": {"const": 7},
+                "prefixItems": [{"type": "null"}], "dependentRequired": {"a": ["b"]}
+            }),
+            &[
+                json!(1),
+                json!(2),
+                json!("x"),
+                json!([7]),
+                json!([null, 7]),
+                json!({"a": 1}),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_array_items_of_a_root_body_stay_a_tuple() {
+        for id in [
+            json!({}),
+            json!({"id": "http://example.com/r", "$id": "http://example.com/r"}),
+        ] {
+            let mut body: Value = id;
+            body["items"] = json!([{"type": "string"}, {"$ref": "#/items/0"}]);
+            body["additionalItems"] = json!(false);
+            assert_root_keeps_its_draft(
+                &DRAFTS[3..8],
+                &body,
+                &[
+                    json!(["a", "b"]),
+                    json!(["a", 1]),
+                    json!([1]),
+                    json!(["a", "b", "c"]),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_ref_hides_in_a_root_body_stays_hidden() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[4..8],
+            &json!({
+                "$ref": "#/definitions/A", "minimum": 5,
+                "properties": {"x": {"type": "null"}, "y": {"type": "string"}},
+                "definitions": {"A": {"properties": {"z": {"$ref": "#/properties/y"}}}}
+            }),
+            &[
+                json!(1),
+                json!({"x": 1}),
+                json!({"z": "a"}),
+                json!({"z": 1}),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_resource_of_an_older_draft_in_a_root_body_is_read_in_its_draft() {
+        for (draft, exclusive) in [
+            (TargetDialect::Draft02, json!({"minimumCanEqual": false})),
+            (TargetDialect::Draft04, json!({"exclusiveMinimum": true})),
+        ] {
+            let mut resource: Value = in_draft(draft, &exclusive);
+            resource["id"] = json!("http://example.com/r");
+            resource["minimum"] = json!(3);
+            assert_root_keeps_its_draft(
+                &DRAFTS[4..5],
+                &json!({
+                    "properties": {"x": {"$ref": "http://example.com/r"}},
+                    "definitions": {"R": resource}
+                }),
+                &[json!({"x": 3}), json!({"x": 4})],
+            );
+        }
     }
 
     #[test]

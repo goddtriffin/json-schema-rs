@@ -5065,7 +5065,8 @@ as a separate document.
   resource (needs a minted `$id`, an identifier no outer document chose). Deliberately not converted, so
   verdicts can differ from the source draft: a schema under a key no draft defines reached by `$ref`;
   `format` that asserts in draft 4-7; draft 4's integer that rejects `1.0`. A draft-04 standalone that its `id` makes a
-  resource is kept as written.
+  resource is kept as written. A root body that names an older draft is read the same way
+  (`SchemaGenerator::read_root_in_own_draft`), with or without an id: the document has one `$schema`, the target's.
 - **A standalone without `$schema` names its identifiers in the target's draft.** On a draft-04 target,
   `inline_subschema` first spells every draft-04 `id` of such a standalone as the model's `$id`, at any depth
   outside an embedded resource with its own `$schema`, so the walks that read the model's `$id` (embedding a
@@ -5198,7 +5199,8 @@ as a separate document.
     model, whose registry reads all of it once a ref passes through it, refs in nested unknown keywords
     included. So such a ref enters every unknown keyword below it, in all four walks
     (`unknown_keywords::is_opaque`).
-- **A hand-written body's keywords are the model's.** A root body, a `schema_with` body or a hand-written
+- **A hand-written body's keywords are the model's,** unless it is a root body whose `$schema` names an older
+  draft (above). A root body, a `schema_with` body or a hand-written
   `json_schema_with` body is a Rust `JsonSchema` value: the model's own vocabulary, which the derive also
   writes (a positional tuple emits `prefixItems`). The two cannot be told apart, so such a body's `prefixItems`
   (and `const`, `dependentRequired`, `dependentSchemas`) is never held inert; `into_root_schema` reads only its
@@ -5543,9 +5545,10 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   writes the draft-04 document byte for byte, `$schema` `http://json-schema.org/draft-04/schema#` included.
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
-- **A draft-3 schema given to the generator** (a type's `json_schema()` or a root body that names draft 3 or
+- **A draft-3 schema given to the generator** (a type's `json_schema()` that names draft 3, or a body that
   carries the parser's mark) is first spelled in draft 4's keywords, and the draft 4 keywords it wrote, which
-  draft 3 ignores, are dropped (`draft3::read_as_draft4`): the generator's own model has draft 4's.
+  draft 3 ignores, are dropped (`draft3::read_as_draft4`): the generator's own model has draft 4's. A root body
+  that names draft 3 is read as any older draft's, which follows its refs.
   A `$ref` by JSON Pointer into a keyword respelled or dropped there (`#/extends/0`, `#/allOf/0`) is an
   `UnrepresentableKeyword`: it would name nothing, or the schema another keyword puts at that place.
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass

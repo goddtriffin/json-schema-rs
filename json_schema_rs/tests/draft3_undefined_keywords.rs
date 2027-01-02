@@ -643,9 +643,53 @@ fn a_keyword_an_embedded_draft_3_resource_ignores_cannot_be_written_in_draft_7()
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn a_reference_into_a_keyword_the_generator_respells_keeps_its_target() {
+    let instances: [Value; 4] = [
+        json!({"a": {}}),
+        json!({"a": null}),
+        json!({"a": "x"}),
+        json!(1),
+    ];
+    let verdicts = |document: &Value| -> Vec<Result<bool, String>> {
+        instances
+            .iter()
+            .map(|instance: &Value| accepts(document, instance, &default()))
+            .collect()
+    };
+    let documents: [Value; 3] =
+        ["#/extends/0", "#/allOf/0", "#/definitions/extends"].map(|reference: &str| {
+            in_draft(
+                DRAFT3,
+                json!({
+                    "allOf": [{"type": "null"}],
+                    "definitions": {"extends": {"type": "string"}},
+                    "extends": [{"type": "object"}],
+                    "properties": {"a": {"$ref": reference}}
+                }),
+            )
+        });
+    let expected: Vec<[Vec<Result<bool, String>>; 3]> =
+        vec![documents.each_ref().map(verdicts); TARGETS.len()];
+    let actual: Vec<[Vec<Result<bool, String>>; 3]> = TARGETS
+        .into_iter()
+        .map(|target: TargetDialect| {
+            documents.each_ref().map(|document: &Value| {
+                let schema: JsonSchema =
+                    serde_json::from_value(document.clone()).expect("the model reads the document");
+                let generated: GeneratedSchema = generator(target)
+                    .into_root_schema(schema)
+                    .expect("generates");
+                verdicts(&generated.to_value())
+            })
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 /// The keyword it names is spelled another way in the generator's model, or dropped there.
 #[test]
-fn a_reference_into_a_keyword_the_generator_respells_is_reported() {
+fn a_reference_in_a_piece_into_a_keyword_the_generator_respells_is_reported() {
     let into: fn(&str) -> Value = |reference: &str| {
         json!({
             "allOf": [{"type": "null"}],
@@ -671,9 +715,12 @@ fn a_reference_into_a_keyword_the_generator_respells_is_reported() {
             ["#/extends/0", "#/allOf/0", "#/definitions/extends"]
                 .into_iter()
                 .map(|reference: &str| {
-                    let schema: JsonSchema =
-                        serde_json::from_value(in_draft(DRAFT3, into(reference)))
-                            .expect("the model reads the document");
+                    let document: Value = in_draft(DRAFT3, into(reference));
+                    let mut schema: JsonSchema = parsed(&document, &default())
+                        .as_object()
+                        .expect("an object")
+                        .clone();
+                    schema.schema = None;
                     generator(target)
                         .into_root_schema(schema)
                         .err()

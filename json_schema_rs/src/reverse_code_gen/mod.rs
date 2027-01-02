@@ -1472,6 +1472,9 @@ impl SchemaGenerator {
     /// resource carries its own copy in its `$defs`, where the copy resolves against it. Two
     /// types whose `$id`s resolve to the same URI with identical schemas are embedded once.
     ///
+    /// A `body` whose `$schema` names a draft before 2020-12 is read as a whole in that draft, as
+    /// [`SchemaGenerator::inline_subschema`] reads a schema, then written in the target's.
+    ///
     /// # Errors
     ///
     /// Every problem found, one per instance:
@@ -1510,12 +1513,14 @@ impl SchemaGenerator {
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
         self.read_drafts_before_3(&mut body);
-        if self.resolve_self_refs(&mut body) || draft3::names_draft3(&body) {
+        // A body that names draft 3 is read in it as a whole below.
+        if self.resolve_self_refs(&mut body) && !draft3::names_draft3(&body) {
             self.read_draft3_forms(&mut body);
         }
         // Dropping first: a draft-04 `$schema` dropped beside a `$ref` leaves the `id`s it held to
         // be read in the target's draft.
         self.drop_hand_written_ids_beside_refs(&mut body, spec);
+        self.read_root_in_own_draft(&mut body);
         self.read_ids_in_target_draft_in_place(&mut body, spec);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
@@ -2424,6 +2429,31 @@ impl SchemaGenerator {
             ));
         }
         inlined
+    }
+
+    /// Reads the root `body` in the draft its `$schema` names, as
+    /// [`SchemaGenerator::inline_subschema`] reads a standalone in its own. It is converted with its
+    /// identifier: the document has one draft, its target.
+    fn read_root_in_own_draft(&mut self, body: &mut JsonSchema) {
+        let target: TargetDialect = self.settings.target();
+        let source: SpecVersion = match body
+            .schema
+            .as_deref()
+            .and_then(SpecVersion::from_schema_uri)
+        {
+            // 2020-12 is the model's own draft.
+            None | Some(SpecVersion::Draft202012) => return,
+            Some(source) => source,
+        };
+        let errors: Vec<ReverseCodeGenError> =
+            upgrade::convert_from_draft(body, Dialect::for_spec_version(source), target);
+        self.report_new_errors(errors);
+        if source == SpecVersion::Draft201909
+            && target.spec_version() != Some(SpecVersion::Draft201909)
+        {
+            self.settle_2019_09_standalone(body);
+        }
+        collect_model_anchors(body, target.spec_version(), &mut self.model_anchors);
     }
 
     /// Settles the `$recursiveRef`s of a standalone read in its own 2019-09 (its `$schema` gone)
