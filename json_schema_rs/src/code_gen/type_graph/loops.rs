@@ -426,6 +426,82 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// [`wrapped_unions`] through `{"anyOf": [X, {"type": "null"}]}`, with `validation` beside
+    /// each wrapper's `anyOf` and `keyword` in place of each object's.
+    fn validating_wrappers(n: usize, keyword: &str, validation: &Value) -> Value {
+        let mut root: Value = wrapped_unions(n, |_, _| vec![json!({"type": "null"})]);
+        for i in 0..n {
+            let definition: &mut Map<String, Value> = root["$defs"][format!("D{i}")]
+                .as_object_mut()
+                .expect("definition");
+            let mut branches: Value = definition.remove("anyOf").expect("branches");
+            for wrapper in branches.as_array_mut().expect("array") {
+                let wrapper: &mut Map<String, Value> = wrapper.as_object_mut().expect("wrapper");
+                wrapper.extend(validation.as_object().expect("keywords").clone());
+            }
+            definition.insert(keyword.to_string(), branches);
+        }
+        root
+    }
+
+    #[test]
+    fn mutual_any_ofs_through_a_wrapper_with_required_stay_quadratic() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 10, 7), (4, 17, 11), (8, 65, 37), (16, 257, 137)];
+        let actual: Vec<(usize, usize, usize)> =
+            type_counts(|n: usize| validating_wrappers(n, "anyOf", &json!({"required": ["q"]})));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mutual_one_ofs_through_a_wrapper_with_required_stay_quadratic() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 10, 7), (4, 17, 11), (8, 65, 37), (16, 257, 137)];
+        let actual: Vec<(usize, usize, usize)> =
+            type_counts(|n: usize| validating_wrappers(n, "oneOf", &json!({"required": ["q"]})));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mutual_unions_grow_alike_whichever_validation_keyword_their_wrappers_have() {
+        let count = |validation: Value| -> usize {
+            type_count(&validating_wrappers(8, "anyOf", &validation), true)
+        };
+        let expected: Vec<usize> = vec![count(json!({"required": ["q"]})); 5];
+        let actual: Vec<usize> = vec![
+            count(json!({"const": {"q": 1}})),
+            count(json!({"enum": [{"q": 1}, {"q": 2}]})),
+            count(json!({"minimum": 1, "maxLength": 2})),
+            count(json!({"items": {"type": "string"}})),
+            count(json!({"required": ["q"], "minItems": 1, "pattern": "a"})),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mutual_unions_through_wrappers_with_required_and_an_exit_each_stay_polynomial() {
+        let expected: Vec<(usize, usize, usize)> =
+            vec![(3, 58, 16), (4, 185, 27), (5, 466, 41), (6, 997, 58)];
+        let actual: Vec<(usize, usize, usize)> = [3, 4, 5, 6]
+            .into_iter()
+            .map(|n: usize| {
+                let mut root: Value = wrapped_unions(n, |i: usize, j: usize| {
+                    vec![json!({"type": "object", "required": [format!("x{i}{j}")]})]
+                });
+                for i in 0..n {
+                    for wrapper in root["$defs"][format!("D{i}")]["anyOf"]
+                        .as_array_mut()
+                        .expect("branches")
+                    {
+                        wrapper["required"] = json!(["q"]);
+                    }
+                }
+                (n, type_count(&root, true), type_count(&root, false))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn mutual_unions_through_inline_unions_with_an_exit_each_stay_polynomial() {
         let expected: Vec<(usize, usize, usize)> =

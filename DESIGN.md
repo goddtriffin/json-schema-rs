@@ -1595,9 +1595,12 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
   `patternProperties`, `propertyNames`, `min/maxProperties`, `dependent*`, `unevaluated*`, `not`,
   `if`/`then`/`else`, `enum`/`const`, dynamic refs), so each side reads only its own keys and validation is
   unchanged. Anything else merges. A nullable target is held without its `Option`, since the struct reads
-  only objects. The flattened type reads the keys S leaves (`flattened!` implements `AdditionalProperties`
-  for it, collecting them into a map). Rejected: a flattened field for every `$ref`, which changes the
-  shape of every merged struct for no size gain.
+  only objects. A nullable target whose one other branch is no object type of its own (an array, a string, a
+  number, any value) is not held, since no struct can read its other keys into such a type: that branch
+  merges with S, and as S reads only objects, an array or a string leaves an enum with no variants. The
+  flattened type reads the keys S leaves (`flattened!` implements `AdditionalProperties` for it, collecting
+  them into a map). Rejected: a flattened field for every `$ref`, which changes the shape of every merged
+  struct for no size gain.
 - **Cycles:** flattening keeps a visited set, so a circular `allOf` / `$ref` chain contributes each schema
   once; a loop with no keywords (`{"$ref": "#"}`) is any value.
 - **Unsatisfiable is not an error.** A conjunction no value satisfies (disjoint types, empty enum
@@ -4034,17 +4037,30 @@ of them. The builder finds the loops as the strongly connected components of the
 is not a step, since a union there shapes another type or none).
 
 **Rule.** The branches of a union with a branch that leads back to its owner are first read through the unions
-inside them: a branch on the loop that is only a union (besides a `type` and annotations), written in place or
-named by a `$ref`, stands for its own branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as
-`{"$ref": X}` is; left whole, the wrapper is a schema of its own that no conjunction holds, and every set of
-wrappers gets a type.
+inside them: a branch on the loop that is only a union (besides a `type`, annotations and keywords that only
+validate, such as `required`, `enum` or `minLength`), written in place or named by a `$ref`, stands for its own
+branches. `{"anyOf": [{"$ref": X}, {"type": "null"}]}` is then decided as `{"$ref": X}` is; left whole, the wrapper
+is a schema of its own that no conjunction holds, and every set of wrappers gets a type.
+
+A wrapper's validation keywords go with each of its branches: a variant's conjunction holds the wrapper too, its
+union consumed, so the variant validates at the whole wrapper and a property the wrapper requires is a required
+field. They have no say in whether a union is answered, which the branches alone decide. With
+self-validating types, a `null` branch with such keywords around it stays a variant, since an `Option` would read
+`null` without checking them.
 
 The union is *answered* when one of these branches is in the conjunction, or the same union was distributed into it
 before. An answered union adds only the branches that add something to the type:
 
 - a branch that leaves the loop;
-- a branch on the loop through which a value can be valid without returning to a schema of the conjunction, and that
-  no union distributed before offered (that union has a variant for it);
+- a branch on the loop through which a value can be valid without returning to a schema of the conjunction, unless a
+  union distributed before offered it. That union may have offered it only to some values (under a `required`, say):
+  the others still read, with the branch's properties as unknown keys, since asking for the same keywords too would
+  build a type for each set of them;
+- a branch for values the rest would refuse. A conjunction of untyped objects is a struct
+  ([inferred type](#type)), and a loop can admit `null` or a string beside it. So a branch off the loop that
+  adds nothing but such a type stays a variant, and when a branch was offered only to some values, so do those by
+  which the loop's other schemas leave it; neither when a union distributed before has the same variant for the same
+  values;
 - when the conjunction holds no branch that leaves the loop yet, those by which the loop's other schemas leave it
   (the schemas in the conjunction, and those with a way out). The last variant takes the values that leave there,
   before a union further out is asked, and would leave their properties untyped.
@@ -4057,7 +4073,8 @@ variants are those branches, then the conjunction without the union, which reads
 | a base and n children that name it | n + 1, and one per child definition when self-validating |
 | n definitions that each name all the others | one struct per pair, one union per definition |
 | the same, each reference inside a union with `null` | the same |
-| the same, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
+| the same, with validation keywords beside each of those unions | the same |
+| n definitions that each name all the others, each reference inside a union with a way out of its own | a pair's struct per way out: about n^4 / 2 when self-validating, else about 3n^2 / 2 |
 
 - **Sound for `anyOf` and `oneOf` alike.** A type may read more than its schema accepts, never less, and the verdict
   is the validator's, which still applies the whole keyword (`oneOf`'s exactly one included). Leaving out a branch
@@ -4066,14 +4083,19 @@ variants are those branches, then the conjunction without the union, which reads
   union inside a `oneOf` can overlap, so such a union is written as an `anyOf`, and it has no discriminator tags;
   the tags on the union that is distributed first are unaffected.
 - **Independent of order.** A union is answered by what the conjunction holds, and all unions of a conjunction are
-  decided at once, round by round. The branches kept stay in schema order, those of other schemas after them, then
+  decided at once, round by round. A wrapper named twice, each time beside another `type`, is read for the types of
+  both places. The branches kept stay in schema order, those of other schemas after them, then
   what adds nothing: the conjunction without the union, or a branch that is the union's owner again.
 - **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown,
-  and a value that holds through several branches keeps the properties of the first variant that takes it, as in any
-  `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like any
-  other of the loop. The number of types stays exponential where the combinations are real: a loop with
-  exponentially many paths on which no schema names an earlier one, and definitions that name only later ones (no
-  loop). Every combination is then a set of typed properties that a value can have.
+  and a value that holds through several branches keeps the properties of the first variant that takes it, as in
+  any `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like
+  any other of the loop, and so is a union reached a second time with other validation keywords around it: opened
+  once per path, a chain of n unions that each name the next under two sets of `required` would have 2^n branches.
+  Wrappers that name each other, each with its own `required`, therefore give more types than wrappers without (still
+  polynomially many).
+  The number of types stays exponential where the combinations are real: a loop with exponentially many paths on
+  which no schema names an earlier one, and definitions that name only later ones (no loop). Every combination is
+  then a set of typed properties that a value can have.
 - Rejected: `serde_json::Value` for a branch that leads back (small loops lose their typed variants); a limit on
   the number of types; answering a union by any branch in the conjunction without a loop, which changes types that
   are small and exact.
