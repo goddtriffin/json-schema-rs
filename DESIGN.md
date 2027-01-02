@@ -653,9 +653,11 @@ counts one more from §5.13 on):
   field is an `Option` exactly where the validator lets the property be absent. The answer is kept per schema:
   members that share a long chain would otherwise cost members times its length. For the same reason the
   compiler searches what lies behind a `$ref` for `requires` once for all the members that get there by the same
-  steps. Each member still has an entry of its own for each `requires` it inherits, since errors name the member
-  and the way, so many `requires` in one chain cost members times `requires`. Codegen checks every root
-  `definitions` entry, as it writes a type for each, and the validator only those a `$ref` reaches, as in draft 3.
+  steps. A member that itself extends several schemas that lead to a `requires` is searched on its own, so such
+  members cost their number times the length of the chains. Each member still has an entry of its own for each
+  `requires` it inherits, since errors name the member and the way, so many `requires` in one chain cost members
+  times `requires`. Codegen checks every root `definitions` entry, as it writes a type for each, and the
+  validator only those a `$ref` reaches, as in draft 3.
 - **`requires` speaks of the object that holds the member,** whichever keyword gives the member its schema:
   `properties`, or `additionalProperties` for a member the object has. Items are no members. It is compiled
   once per schema, and where nothing asks it too, so a wrong value in it is refused before an output writes
