@@ -182,7 +182,7 @@ pub fn external_enum_schema(
     variants: &[VariantSpec<'_>],
     flattened: bool,
 ) -> JsonSchema {
-    enum_schema(
+    let schema: JsonSchema = enum_schema(
         generator,
         &EnumSpec {
             tagging: Tagging::External,
@@ -190,7 +190,18 @@ pub fn external_enum_schema(
             denies: false,
             flattened,
         },
-    )
+    );
+    if let Some(branches) = &schema.one_of
+        && let Ok(branches) = crate::json_schema::to_value_unchecked(branches)
+    {
+        generator.hand_out("oneOf", &branches);
+        for branch in branches.as_array().into_iter().flatten() {
+            if let Some(name) = branch.get("const") {
+                generator.hand_out("const", name);
+            }
+        }
+    }
+    schema
 }
 
 /// The keys serde takes out of its parent's map for an externally tagged enum of the variants

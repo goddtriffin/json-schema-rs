@@ -5065,7 +5065,8 @@ as a separate document.
   resource (needs a minted `$id`, an identifier no outer document chose). Deliberately not converted, so
   verdicts can differ from the source draft: a schema under a key no draft defines reached by `$ref`;
   `format` that asserts in draft 4-7; draft 4's integer that rejects `1.0`. A draft-04 standalone that its `id` makes a
-  resource is kept as written.
+  resource is kept as written. A root body that names an older draft is read the same way
+  (`SchemaGenerator::read_root_in_own_draft`), with or without an id: the document has one `$schema`, the target's.
 - **A standalone without `$schema` names its identifiers in the target's draft.** On a draft-04 target,
   `inline_subschema` first spells every draft-04 `id` of such a standalone as the model's `$id`, at any depth
   outside an embedded resource with its own `$schema`, so the walks that read the model's `$id` (embedding a
@@ -5132,10 +5133,20 @@ as a separate document.
   (`#/properties/x/properties`) is an `UnrepresentableKeyword`: no draft calls the map a schema, and moved into
   the definitions it would become one. So is a ref to such a map inside a data value that another ref moves
   there. An empty hidden `properties`, which the model omits, is no error: the ref dangles, and the document
-  rejects every value it applies to. Limit: the validator resolves a hidden ref too, and rejects every value
-  when it has no target, while the document has dropped that ref. Rejected: holding a hidden keyword under an
+  rejects every value it applies to. Rejected: holding a hidden keyword under an
   inert key. The reserved keys would grow to every keyword, and the converter would have to tell a hidden
   sibling from one the model means when it wraps the `$ref` in an `allOf`.
+- **A ref that names nothing in a dropped keyword is an error.** The validator resolves ignored and hidden refs
+  too, and rejects every value when one has no target. The document would lose that ref and accept values, so it
+  is an `InvalidSchema` that names the ref (`upgrade::dropped_dangling_refs`, which asks the validator's
+  registry). Limit: a ref to another document is not checked, as the generator loads none.
+- **An older draft cannot hold a newer keyword the generator made.** A body whose `$schema` names an older draft
+  is read wholly in it, so a tuple's `prefixItems` from `json_schema_with` would be lost. That is an
+  `InvalidSchema` that names the keyword. A newer keyword written by hand is still dropped without an error. To
+  tell them apart, the generator remembers the newer keywords, with a hash of their values, of the schemas it
+  hands out in place (`handed_out.rs`). An inlined schema counts only those made while its type was being built;
+  a root counts all but those in definitions. Limits: a value edited after it was made is not recognised, nor is the
+  `anyOf` of an `IpAddr` (ignored in drafts 0 to 3), and a hand-written keyword equal to one that counts is refused.
 - **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
   so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
   value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second
@@ -5198,7 +5209,8 @@ as a separate document.
     model, whose registry reads all of it once a ref passes through it, refs in nested unknown keywords
     included. So such a ref enters every unknown keyword below it, in all four walks
     (`unknown_keywords::is_opaque`).
-- **A hand-written body's keywords are the model's.** A root body, a `schema_with` body or a hand-written
+- **A hand-written body's keywords are the model's,** unless it is a root body whose `$schema` names an older
+  draft (above). A root body, a `schema_with` body or a hand-written
   `json_schema_with` body is a Rust `JsonSchema` value: the model's own vocabulary, which the derive also
   writes (a positional tuple emits `prefixItems`). The two cannot be told apart, so such a body's `prefixItems`
   (and `const`, `dependentRequired`, `dependentSchemas`) is never held inert; `into_root_schema` reads only its
@@ -5543,9 +5555,10 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   writes the draft-04 document byte for byte, `$schema` `http://json-schema.org/draft-04/schema#` included.
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
-- **A draft-3 schema given to the generator** (a type's `json_schema()` or a root body that names draft 3 or
+- **A draft-3 schema given to the generator** (a type's `json_schema()` that names draft 3, or a body that
   carries the parser's mark) is first spelled in draft 4's keywords, and the draft 4 keywords it wrote, which
-  draft 3 ignores, are dropped (`draft3::read_as_draft4`): the generator's own model has draft 4's.
+  draft 3 ignores, are dropped (`draft3::read_as_draft4`): the generator's own model has draft 4's. A root body
+  that names draft 3 is read as any older draft's, which follows its refs.
   A `$ref` by JSON Pointer into a keyword respelled or dropped there (`#/extends/0`, `#/allOf/0`) is an
   `UnrepresentableKeyword`: it would name nothing, or the schema another keyword puts at that place.
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
@@ -5597,7 +5610,9 @@ Each conversion is exact, except `integer` on OpenAPI 3.0 (below the table). Row
   the way of a draft-3 one ([above](#draft-5-and-draft-3)). `optional`, its own or inherited, becomes the
   parent's `required`, a member's `requires` the object's `dependencies`, and a delimited fragment a JSON
   Pointer. What draft 3 cannot hold is an error, except `contentEncoding`, an annotation, which is left
-  out. Rejected: reading it straight into draft 4, which needs every one of draft 3's rewrites a second time.
+  out. A `$ref` that names nothing in its own draft but would in draft 3 (`#/definitions/A`) is an
+  `InvalidSchema`, as the document would resolve it. Rejected: reading it straight into draft 4, which needs
+  every one of draft 3's rewrites a second time.
 - **Drafts 0 to 2 are the draft-3 pass with a different spelling.** The same pass (`draft_03.rs`) takes
   the draft as a parameter. Draft 0 and draft 1 differ only in wording; draft 2 adds `divisibleBy` and
   `uniqueItems` and drops `maxDecimal`. Their tests read each document back with the loader
