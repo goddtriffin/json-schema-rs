@@ -56,7 +56,11 @@
 //!
 //! The type of a variant can be narrower than what an outer resource makes of its schema. An
 //! accepted value that the chosen variant cannot hold is read once more without the recorded
-//! choices, as any variant that holds it.
+//! choices, as any variant that holds it. That second read tries the next variant after any failure,
+//! also one below the value, so each variant of a union reads all the unions below it. They keep
+//! what they found, by value: a union given an equal value again fails at once, or reads the variant
+//! that held it. Without that, a value no variant holds would be read twice as often per level of
+//! two-variant unions. The first read keeps nothing.
 //!
 //! # In-place loops
 //!
@@ -104,6 +108,7 @@ use serde::de::{DeserializeOwned, Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -119,13 +124,85 @@ thread_local! {
     /// The unions the current thread is reading, innermost last (see the module docs, *In-place
     /// loops*).
     static READING: RefCell<Vec<Reading>> = const { RefCell::new(Vec::new()) };
+
+    /// What the unions of a second read found, while the current thread is in one (see the module
+    /// docs, *Dynamic scope*).
+    static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
+}
+
+/// A union's name: its validators' address and its type's name.
+type UnionName = (usize, &'static str);
+
+/// What unions found for the values they read, by value.
+type Found = HashMap<Value, Vec<FoundVariant>>;
+
+/// The variant of a union that holds a value.
+#[derive(Debug, Clone, Copy)]
+enum Holder {
+    /// The one at this position.
+    Variant(usize),
+    /// None does.
+    Nothing,
+}
+
+/// What a union found for a value.
+struct FoundVariant {
+    union: UnionName,
+    /// The unions that were reading the same value around it: it cannot read them again, so what it
+    /// finds depends on them.
+    around: Vec<UnionName>,
+    holder: Holder,
+}
+
+impl FoundVariant {
+    /// What `union` found for `value` inside the unions `around`, when it read it before.
+    fn of(union: UnionName, around: &[UnionName], value: &Value) -> Option<Holder> {
+        FOUND.with(|cell: &RefCell<Option<Found>>| {
+            cell.borrow()
+                .as_ref()?
+                .get(value)?
+                .iter()
+                .find(|found: &&FoundVariant| found.union == union && found.around == around)
+                .map(|found: &FoundVariant| found.holder)
+        })
+    }
+
+    /// Keeps this for `value`.
+    fn keep(self, value: &Value) {
+        FOUND.with(|cell: &RefCell<Option<Found>>| {
+            if let Some(found) = cell.borrow_mut().as_mut() {
+                if let Some(variants) = found.get_mut(value) {
+                    variants.push(self);
+                } else {
+                    found.insert(value.clone(), vec![self]);
+                }
+            }
+        });
+    }
+}
+
+/// Runs `read` as a second read, whose unions keep what they find, restoring what an outer one kept
+/// after, also when `read` panics.
+#[cold]
+fn finding<R>(read: impl FnOnce() -> R) -> R {
+    /// Puts back what was kept before when dropped.
+    struct Restore(Option<Found>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FOUND.with(|cell: &RefCell<Option<Found>>| cell.replace(self.0.take()));
+        }
+    }
+
+    let _restore: Restore =
+        Restore(FOUND.with(|cell: &RefCell<Option<Found>>| cell.replace(Some(Found::new()))));
+    read()
 }
 
 /// A union being read (see the module docs, *In-place loops*).
 #[derive(Debug, Clone, Copy)]
 struct Reading {
-    /// The union: its validators' address and its type's name.
-    union: (usize, &'static str),
+    union: UnionName,
     /// The value it reads: the address of the first instance of it on the stack.
     value: usize,
     /// The address its variants read: the value given, or the union's buffered copy of it.
@@ -135,7 +212,7 @@ struct Reading {
 impl Reading {
     /// Where a union starting to read the value at `address` stands: the value it reads (the
     /// innermost union's when they read the same one), and whether it is already reading it.
-    fn start(union: (usize, &'static str), address: usize) -> (usize, bool) {
+    fn start(union: UnionName, address: usize) -> (usize, bool) {
         READING.with(|cell: &RefCell<Vec<Reading>>| {
             let reading = cell.borrow();
             // Only the innermost union's value can be read again: any other value read inside
@@ -152,6 +229,18 @@ impl Reading {
                 .take_while(|outer: &&Reading| outer.value == value)
                 .any(|outer: &Reading| outer.union == union);
             (value, again)
+        })
+    }
+
+    /// The unions reading the value `value`, innermost first.
+    fn around(value: usize) -> Vec<UnionName> {
+        READING.with(|cell: &RefCell<Vec<Reading>>| {
+            cell.borrow()
+                .iter()
+                .rev()
+                .take_while(|outer: &&Reading| outer.value == value)
+                .map(|outer: &Reading| outer.union)
+                .collect()
         })
     }
 
@@ -381,6 +470,12 @@ fn keep_variant<T: UnionVariants>(
 enum Held<'h> {
     /// A value of the union of type `union`, whose variants the dynamic scope can choose.
     Scoped { union: usize, value: &'h Value },
+    /// A value read in a second read, which stands for the value `same` as in
+    /// [`UnionReader::read_buffered`].
+    Again {
+        value: &'h Value,
+        same: Option<usize>,
+    },
     /// A copy of the value at `address`, which its recorded variant cannot hold: `error` is that
     /// variant's.
     Misfit {
@@ -443,6 +538,7 @@ impl UnionReader<'_, '_> {
     fn read_value(&self, held: &Held<'_>, read: &mut ReadVariant<'_>) -> Result<(), String> {
         match held {
             Held::Scoped { union, value } => self.read_in_scope(*union, value, read),
+            Held::Again { value, same } => self.read_again(value, *same, read),
             Held::Misfit {
                 address,
                 value,
@@ -480,7 +576,7 @@ impl UnionReader<'_, '_> {
     }
 
     /// The union, as [`Reading`] names it.
-    fn union_name(&self) -> (usize, &'static str) {
+    fn union_name(&self) -> UnionName {
         (std::ptr::from_ref(self.validators).addr(), self.name)
     }
 
@@ -574,8 +670,8 @@ impl UnionReader<'_, '_> {
         value: &Value,
         same: Option<usize>,
     ) -> Result<T, String> {
-        if let Some(union) = self.scoped() {
-            return self.read_held(&Held::Scoped { union, value });
+        if let Some(held) = self.held(value, same) {
+            return self.read_held(&held);
         }
         if !IN_PLACE {
             return self.read_union(value, |position: usize, value: &Value| {
@@ -589,15 +685,63 @@ impl UnionReader<'_, '_> {
         })
     }
 
-    /// The union's type, when a value not known to be valid is read and the schemas track the
-    /// dynamic scope.
-    fn scoped(&self) -> Option<usize> {
+    /// How to read a buffered value when its variants' schemas are not all there is to it.
+    fn held<'h>(&self, value: &'h Value, same: Option<usize>) -> Option<Held<'h>> {
+        if trusted() {
+            // A read with choices of its own can be inside a second read.
+            let again: bool = FOUND.with(|cell: &RefCell<Option<Found>>| cell.borrow().is_some())
+                && CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().is_empty());
+            return again.then_some(Held::Again { value, same });
+        }
         let (schema, _) = self.validators.compiled().ok()?;
         self.union
-            .filter(|_| schema.uses_dynamic_scope && !trusted())
+            .filter(|_| schema.uses_dynamic_scope)
+            .map(|union: usize| Held::Scoped { union, value })
     }
 
-    /// Reads a value of the union of type `union` when [`UnionReader::scoped`]: validates it at the
+    /// Reads a value in a second read, as the variant found before for an equal one when there is
+    /// one (see the module docs, *Dynamic scope*).
+    #[cold]
+    fn read_again(
+        &self,
+        value: &Value,
+        same: Option<usize>,
+        read: &mut ReadVariant<'_>,
+    ) -> Result<(), String> {
+        let union: UnionName = self.union_name();
+        let around: Vec<UnionName> = same.map_or_else(Vec::new, Reading::around);
+        let address: usize = std::ptr::from_ref(value).addr();
+        let _entered: Option<Entered> =
+            self.enter(self.in_place.then(|| same.unwrap_or(address)), address);
+        match FoundVariant::of(union, &around, value) {
+            Some(Holder::Variant(position)) => {
+                return read(position, value).map_err(|error: serde_json::Error| error.to_string());
+            }
+            Some(Holder::Nothing) => return Err(unheld(self.name, None)),
+            None => {}
+        }
+        let mut tried: Vec<usize> = Vec::new();
+        let result: Result<(), String> =
+            self.read_union(value, |position: usize, value: &Value| {
+                tried.push(position);
+                read(position, value)
+            });
+        // The first variant tried costs no more to find again.
+        if result.is_err() || tried.len() > 1 {
+            FoundVariant {
+                union,
+                around,
+                holder: match tried.last() {
+                    Some(position) if result.is_ok() => Holder::Variant(*position),
+                    _ => Holder::Nothing,
+                },
+            }
+            .keep(value);
+        }
+        result
+    }
+
+    /// Reads a value of the union of type `union` that is not known to be valid: validates it at the
     /// union, so that its variants are chosen in its scope and not each in its own, then reads it
     /// trusted. A refused value may still be valid where the union is read (see the module docs,
     /// *Dynamic scope*).
@@ -953,8 +1097,9 @@ fn read_accepted<T, E>(
     if result.is_err() {
         forget_misfit();
         if chosen {
-            let again: Result<T, E> =
-                with_choices(UnionChoices::default(), || read_trusted(&mut read));
+            let again: Result<T, E> = with_choices(UnionChoices::default(), || {
+                finding(|| read_trusted(&mut read))
+            });
             forget_misfit();
             if again.is_ok() {
                 result = again;
@@ -2287,9 +2432,9 @@ impl crate::diagnostics::HasDiagnostic for TypeValidationError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHOICES, EmbeddedDocument, EmbeddedDocumentKind, Entered, READING, Reading, TRUSTED,
-        TypeValidationError, TypeValidators, UnionMatch, UnionVariants, read_accepted,
-        read_trusted, trusted, with_choices,
+        CHOICES, EmbeddedDocument, EmbeddedDocumentKind, Entered, FOUND, Found, READING, Reading,
+        TRUSTED, TypeValidationError, TypeValidators, UnionMatch, UnionVariants, finding,
+        read_accepted, read_trusted, trusted, with_choices,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{
@@ -3425,9 +3570,9 @@ mod tests {
         };
         let document: Value = json!({"v": value});
         let text: String = document.to_string();
-        // Each level reads its recorded variant once. The second read, without choices, reads both
-        // variants per level: 2 + 4 + ... + 2^LEVELS.
-        let once: usize = LEVELS + (1 << (LEVELS + 1)) - 2;
+        // Each level reads its recorded variant once, and both variants in the second read,
+        // without choices.
+        let once: usize = LEVELS + 2 * LEVELS;
         let expected: [(bool, usize); 2] = [(false, once); 2];
         let actual: [(bool, usize); 2] = [
             reads(&|| {
@@ -3437,6 +3582,106 @@ mod tests {
             }),
             reads(&|| serde_json::from_str::<UnheldRoot>(&text).is_ok()),
         ];
+        assert_eq!(expected, actual);
+    }
+
+    /// [`UNHELD_VALIDATORS`]'s union, whose second variant reads any `z`.
+    #[derive(Debug)]
+    #[expect(dead_code, reason = "only read")]
+    enum LateHeld {
+        Numbers(Box<LateHeldVariant<Vec<Value>>>),
+        Any(Box<LateHeldVariant<Value>>),
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[expect(dead_code, reason = "only read")]
+    struct LateHeldVariant<Z> {
+        k: Option<LateHeld>,
+        z: Option<Z>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[expect(dead_code, reason = "only read")]
+    struct LateHeldRoot {
+        v: LateHeld,
+    }
+
+    impl UnionVariants for LateHeld {
+        fn read_variant<'de, D: Deserializer<'de>>(
+            position: usize,
+            deserializer: D,
+        ) -> Result<Self, D::Error> {
+            UNHELD_READS.with(|count: &Cell<usize>| count.set(count.get() + 1));
+            if position == 0 {
+                LateHeldVariant::deserialize(deserializer)
+                    .map(|variant: LateHeldVariant<Vec<Value>>| Self::Numbers(Box::new(variant)))
+            } else {
+                LateHeldVariant::deserialize(deserializer)
+                    .map(|variant: LateHeldVariant<Value>| Self::Any(Box::new(variant)))
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for LateHeld {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            UNHELD_VALIDATORS.deserialize_union(
+                deserializer,
+                "LateHeld",
+                UnionMatch::AnyOf,
+                Some(1),
+                &[2, 3],
+            )
+        }
+    }
+
+    #[test]
+    fn a_union_does_not_try_a_variant_that_failed_when_it_reads_an_equal_value_again() {
+        const LEVELS: usize = 6;
+        // `k` is read before `z`, which the first variant of each level cannot hold.
+        let mut value: Value = json!({"z": "s"});
+        for _ in 1..LEVELS {
+            value = json!({"k": value, "z": "s"});
+        }
+        UNHELD_READS.set(0);
+        let read: bool = UNHELD_VALIDATORS
+            .deserialize::<LateHeldRoot>(0, json!({"v": value}))
+            .is_ok();
+        // The first read takes each level's recorded variant. In the second, each variant of a
+        // level reads the levels below it, whose variant is known after the first of them.
+        let first: usize = LEVELS;
+        let second: usize = LEVELS * (LEVELS + 1) / 2 + LEVELS;
+        let expected: (bool, usize) = (true, first + second);
+        let actual: (bool, usize) = (read, UNHELD_READS.get());
+        assert_eq!(expected, actual);
+    }
+
+    /// A [`LateHeldRoot`] read from a copy of the value, where no choice is recorded.
+    #[derive(Debug)]
+    struct LateHeldCopy;
+
+    impl<'de> Deserialize<'de> for LateHeldCopy {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value: Value = Value::deserialize(deserializer)?;
+            LateHeldRoot::deserialize(value)
+                .map(|_| Self)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+
+    #[test]
+    fn a_read_with_choices_inside_a_second_read_keeps_nothing_for_it() {
+        let expected: (bool, usize) = (true, 0);
+        let actual: (bool, usize) = finding(|| {
+            read_trusted(|| {
+                let read: bool = UNHELD_VALIDATORS
+                    .deserialize::<LateHeldCopy>(0, json!({"v": {"z": "s"}}))
+                    .is_ok();
+                let kept: usize = FOUND.with(|cell: &RefCell<Option<Found>>| {
+                    cell.borrow().as_ref().map_or(0, Found::len)
+                });
+                (read, kept)
+            })
+        });
         assert_eq!(expected, actual);
     }
 

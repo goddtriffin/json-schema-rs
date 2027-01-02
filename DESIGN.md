@@ -4515,7 +4515,9 @@ from it.
 - **A type can be narrower than what an outer resource makes of its schema.** Codegen types a branch by the keywords
   beside its `$dynamicRef`, so the variant the document's scope chose may not hold the value. Such a value, already
   accepted, is read a second time without the recorded choices, as any variant that holds it, since the validator's
-  verdict decides what is refused.
+  verdict decides what is refused. Every union below tries its variants then, so what a union found for a value is
+  kept until that read ends; without it, the time would double with each level of nesting. It is kept by the value's
+  content, as the variants read copies that share no address. Only this read pays for it.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
