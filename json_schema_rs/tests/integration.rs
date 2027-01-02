@@ -5284,7 +5284,9 @@ fn main() {
         for value in &values {
             let instance: serde_json::Value = serde_json::json!({field: [value]});
             let valid: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-            if valid || VALIDATES {
+            // A plain type refuses at least the types that the schema leaves out.
+            let refused: bool = field.starts_with("optional") && !value.is_object();
+            if valid || VALIDATES || refused {
                 expected.push((instance.to_string(), valid.then(|| instance.clone())));
                 actual.push((instance.to_string(), read(instance)));
             }
@@ -5307,7 +5309,8 @@ fn main() {
 /// - `null`, `text`: the branch for the other type is that of a definition whose union the other
 ///   definition answers;
 /// - `nested`: the same through a third definition;
-/// - `partly`: the definition with that branch was offered before, but only for short strings.
+/// - `partly`: the definition with that branch was offered before, but only for short strings;
+/// - `optional`: a wrapper with a `type` leaves one branch beside `null`, which also takes arrays.
 #[expect(clippy::too_many_lines)]
 fn union_loop_types_schema() -> String {
     let leaf: serde_json::Value = serde_json::json!({
@@ -5355,6 +5358,10 @@ fn union_loop_types_schema() -> String {
         let objects: serde_json::Value =
             serde_json::json!({"type": "object", "allOf": [to("narrowed", 1)]});
         let any: Vec<serde_json::Value> = vec![to("narrowed", 0), leaf.clone(), text.clone()];
+        let null: serde_json::Value = serde_json::json!({"type": "null"});
+        let mut optional: serde_json::Value =
+            wrapper(vec![to("optional", 1), null], "required", required.clone());
+        optional["type"] = serde_json::json!(["object", "null"]);
         let loops: Vec<(&str, Vec<serde_json::Value>)> = vec![
             (
                 "narrowed",
@@ -5400,6 +5407,13 @@ fn union_loop_types_schema() -> String {
                     ),
                     own("p1", vec![to("partly", 0), text.clone()]),
                     own("p2", vec![to("partly", 1), leaf.clone()]),
+                ],
+            ),
+            (
+                "optional",
+                vec![
+                    own("p0", vec![optional]),
+                    serde_json::json!({"minItems": 0, "anyOf": [to("optional", 0)]}),
                 ],
             ),
         ];
