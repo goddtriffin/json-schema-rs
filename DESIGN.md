@@ -179,10 +179,11 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   document is unresolvable.
 - **Each resource by its own draft.** An embedded resource of another draft (see *Embedded resources of
   another draft*) is checked against its own draft's metaschema, and the enclosing resource is checked with
-  `{}` in its place, so each keyword is judged once, by the draft that reads it. Failures point into the whole
-  document. A metaschema's recursion into subschemas (`$ref: "#"`, `$recursiveRef`, `$dynamicRef: "#meta"`)
-  ignores an embedded `$schema` and carries the enclosing draft into the resource, which is why the check
-  splits the document rather than validating it in one pass.
+  a placeholder in its place, so each keyword is judged once, by the draft that reads it. Placeholders are equal
+  exactly when their resources are, since drafts 2 and 3 want the schemas of a `type` distinct. Failures point
+  into the whole document. A metaschema's recursion into subschemas (`$ref: "#"`, `$recursiveRef`,
+  `$dynamicRef: "#meta"`) ignores an embedded `$schema` and carries the enclosing draft into the resource, which
+  is why the check splits the document rather than validating it in one pass.
 - **Lenient settings do not loosen it.** The check reads what the document says, not what a setting makes of
   it: with `lenient_booleans` a `"true"` still fails, and with `lenient_draft3_keywords` so do an array
   `required` and a numeric exclusive bound in draft 3, whose metaschema takes only booleans there. Draft 4's

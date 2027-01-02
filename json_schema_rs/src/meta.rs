@@ -17,6 +17,7 @@
 //! ```
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
@@ -26,7 +27,11 @@ use crate::json_schema::dialect::{Dialect, SubschemaPosition};
 use crate::json_schema::json_schema::embedded_dialect;
 use crate::json_schema::registry::METASCHEMAS;
 use crate::json_schema::{JsonSchemaSettings, Registry, Schema, SpecVersion};
-use crate::validator::{CompiledSchema, ValidationError, ValidationResult};
+use crate::number::first_duplicate;
+use crate::validator::{
+    CompiledSchema, ValidationError, ValidationErrorKind, ValidationErrorParts, ValidationResult,
+    push_display_value,
+};
 
 /// Validates `schema` against the metaschema of the draft its `$schema` names, or of Draft
 /// 2020-12 when `$schema` is absent or names none of them. An embedded schema resource whose own
@@ -73,6 +78,7 @@ pub(crate) fn validate_resources(
     for resource in resources(document, dialect, check_root, settings) {
         if let Err(found) = metaschema(resource.version).validate(resource.value.as_ref()) {
             errors.extend(found.into_iter().map(|error: ValidationError| {
+                let error: ValidationError = resource.quoting_the_document(error);
                 if resource.at.is_empty() {
                     return error;
                 }
@@ -97,20 +103,58 @@ pub(crate) fn validate_resources(
 struct CheckedResource<'a> {
     /// Where the part is in the document.
     at: JsonPointer,
-    /// The part as checked: the resource itself, or a copy with each embedded resource of
-    /// another metaschema replaced by `{}`.
+    /// The part as the document has it.
+    written: &'a Value,
+    /// The part as checked: `written` itself, or a copy with a placeholder for each embedded
+    /// resource of another metaschema (see [`with_placeholders`]).
     value: Cow<'a, Value>,
     /// The draft whose metaschema checks it.
     version: SpecVersion,
 }
 
+impl CheckedResource<'_> {
+    /// `error`, found in `value`, with the document's own text where it quotes a placeholder. Only
+    /// `uniqueItems` quotes a value that may hold schemas, and it finds the same duplicates in
+    /// `written`, as placeholders are equal exactly when their resources are.
+    fn quoting_the_document(&self, error: ValidationError) -> ValidationError {
+        if matches!(self.value, Cow::Borrowed(_))
+            || !matches!(
+                error.kind(),
+                ValidationErrorKind::DuplicateArrayItems { .. }
+            )
+        {
+            return error;
+        }
+        let Some(duplicate) = self
+            .written
+            .pointer(error.instance_location().as_str())
+            .and_then(Value::as_array)
+            .and_then(|items| first_duplicate(items))
+        else {
+            return error;
+        };
+        let mut duplicate_value: String = String::new();
+        push_display_value(duplicate, &mut duplicate_value);
+        let parts: ValidationErrorParts = error.into_parts();
+        let error: ValidationError = ValidationError::new(
+            ValidationErrorKind::DuplicateArrayItems { duplicate_value },
+            parts.instance_location,
+            parts.keyword_location,
+        );
+        match parts.absolute_keyword_location {
+            Some(uri) => error.with_absolute_keyword_location(uri),
+            None => error,
+        }
+    }
+}
+
 /// The parts of `document`, read in `dialect` with `settings`, to check, each against its own
 /// draft's metaschema, in walk order: the root resource (when `check_root`), then each embedded
 /// schema resource whose `$schema` names a draft with another metaschema ([`embedded_dialect`]),
-/// breadth first. Each part holds `{}` in place of the resources of other metaschemas it
-/// embeds, which every metaschema accepts as a subschema, so each resource is checked once, by
-/// its own draft's rules; the resource of the same metaschema stays part of the enclosing one. A
-/// document with no `$schema` below its root is one part, not copied. Iterative.
+/// breadth first. Each part holds placeholders for the resources of other metaschemas it embeds
+/// ([`with_placeholders`]), so each resource is checked once, by its own draft's rules; the
+/// resource of the same metaschema stays part of the enclosing one. A document with no `$schema`
+/// below its root is one part, not copied. Iterative.
 fn resources<'a>(
     document: &'a Value,
     dialect: Dialect,
@@ -121,6 +165,7 @@ fn resources<'a>(
         return if check_root {
             vec![CheckedResource {
                 at: JsonPointer::root(),
+                written: document,
                 value: Cow::Borrowed(document),
                 version: dialect.spec_version,
             }]
@@ -137,20 +182,14 @@ fn resources<'a>(
         let others: Vec<(JsonPointer, &'a Value, Dialect)> =
             other_metaschema_resources(value, dialect, settings);
         if check {
-            let value: Cow<'a, Value> = if others.is_empty() {
-                Cow::Borrowed(value)
-            } else {
-                let mut copy: Value = value.clone();
-                for (inner, _, _) in &others {
-                    if let Some(slot) = copy.pointer_mut(inner.as_str()) {
-                        *slot = Value::Object(Map::new());
-                    }
-                }
-                Cow::Owned(copy)
-            };
             checked.push(CheckedResource {
                 at: at.clone(),
-                value,
+                written: value,
+                value: if others.is_empty() {
+                    Cow::Borrowed(value)
+                } else {
+                    Cow::Owned(with_placeholders(value, &others))
+                },
                 version: dialect.spec_version,
             });
         }
@@ -160,6 +199,43 @@ fn resources<'a>(
         }));
     }
     checked
+}
+
+/// A copy of `resource` with each of `others`, the resources of other metaschemas it embeds, under
+/// a key that no metaschema knows, in an object of its own. Every metaschema accepts such an object
+/// wherever a schema may stand, and looks no further into it. Drafts 2 and 3 want the schemas of a
+/// `type` or `disallow` distinct: as `resource` has the key nowhere, a placeholder equals no schema
+/// written there, and another placeholder only when their resources are equal.
+fn with_placeholders(resource: &Value, others: &[(JsonPointer, &Value, Dialect)]) -> Value {
+    let key: String = unused_key(resource);
+    let mut copy: Value = resource.clone();
+    for (at, _, _) in others {
+        if let Some(slot) = copy.pointer_mut(at.as_str()) {
+            let other: Value = slot.take();
+            *slot = Value::Object(Map::from_iter([(key.clone(), other)]));
+        }
+    }
+    copy
+}
+
+/// The lowest number that, as text, is the key of no object in `root`. Iterative.
+fn unused_key(root: &Value) -> String {
+    let mut keys: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&Value> = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                keys.extend(map.keys().map(String::as_str));
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    (0..=keys.len())
+        .map(|number: usize| number.to_string())
+        .find(|key: &String| !keys.contains(key.as_str()))
+        .expect("one more number is tried than there are keys")
 }
 
 /// The embedded schema resources directly in `resource` (a resource of `dialect`, not inside
@@ -611,6 +687,131 @@ mod tests {
         schema["$defs"]["b"]["required"] = json!(["x"]);
         let expected: (bool, bool) = (true, true);
         let actual: (bool, bool) = (validate(&schema).is_ok(), is_valid(&schema));
+        assert_eq!(expected, actual);
+    }
+
+    /// The errors of `schema`, as text, with `is_valid`'s verdict.
+    fn checked(schema: &Value) -> (Vec<String>, bool) {
+        let errors: Vec<String> = validate(schema)
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(ValidationError::to_string)
+            .collect();
+        (errors, is_valid(schema))
+    }
+
+    /// A draft-4 resource with the `id` `http://e.com/{name}`.
+    fn draft4_resource(name: &str) -> Value {
+        json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "id": format!("http://e.com/{name}"),
+            "type": "string"
+        })
+    }
+
+    /// The keywords whose schemas a metaschema wants distinct, each with the draft.
+    const DISTINCT_SCHEMAS: [(&str, &str); 3] =
+        [("02", "type"), ("03", "type"), ("03", "disallow")];
+
+    /// A document of `draft` with `schemas` under `keyword`.
+    fn listing(draft: &str, keyword: &str, schemas: &Value) -> Value {
+        let uri: String = format!("http://json-schema.org/draft-{draft}/schema#");
+        json!({"$schema": uri, keyword: schemas})
+    }
+
+    /// Each list holds schemas that differ: two resources, one beside `{}`, one beside schemas
+    /// that hold it or are written like its placeholder, and schemas that differ in a resource
+    /// inside them.
+    #[test]
+    fn validate_tells_embedded_resources_of_another_draft_apart() {
+        let (a, b): (Value, Value) = (draft4_resource("a"), draft4_resource("b"));
+        let lists: [Value; 4] = [
+            json!([a, b]),
+            json!([a, {}]),
+            json!([a, {"default": a}, {"0": a}, {"1": a}, {"0": 0}]),
+            json!([{"items": a}, {"items": b}, {"items": {}}]),
+        ];
+        let expected: Vec<(Vec<String>, bool)> =
+            vec![(Vec::new(), true); DISTINCT_SCHEMAS.len() * lists.len()];
+        let actual: Vec<(Vec<String>, bool)> = DISTINCT_SCHEMAS
+            .iter()
+            .flat_map(|(draft, keyword)| {
+                lists
+                    .iter()
+                    .map(move |list: &Value| checked(&listing(draft, keyword, list)))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The error quotes the resource as written, at any depth of the document.
+    #[test]
+    fn validate_finds_an_embedded_resource_of_another_draft_listed_twice() {
+        let a: Value = draft4_resource("a");
+        let inside: Value = json!({"items": {"id": "http://e.com/a"}});
+        let mut nested: Value = inside.clone();
+        nested["items"]["$schema"] = json!("http://json-schema.org/draft-04/schema#");
+        let duplicate = |at: &str, value: &Value| {
+            let message: String = format!("{at}: array has duplicate items (value: {value})");
+            (vec![message], false)
+        };
+        let expected: Vec<(Vec<String>, bool)> = DISTINCT_SCHEMAS
+            .iter()
+            .flat_map(|(_, keyword)| {
+                [
+                    duplicate(&format!("/{keyword}"), &a),
+                    duplicate(&format!("/properties/p/{keyword}"), &nested),
+                ]
+            })
+            .collect();
+        let actual: Vec<(Vec<String>, bool)> = DISTINCT_SCHEMAS
+            .iter()
+            .flat_map(|(draft, keyword)| {
+                let mut deep: Value = listing(draft, "properties", &json!({"p": {}}));
+                deep["properties"]["p"][*keyword] = json!([inside, nested, nested]);
+                [
+                    checked(&listing(draft, keyword, &json!([a, {}, a]))),
+                    checked(&deep),
+                ]
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema of each draft with a resource of each other draft as its `items`, a property's
+    /// schema and its `additionalProperties`.
+    #[test]
+    fn validate_accepts_a_resource_of_any_other_draft_where_a_schema_may_stand() {
+        let drafts: Vec<&str> = METASCHEMAS
+            .iter()
+            .map(|(uri, _)| *uri)
+            .filter(|uri| uri.ends_with("/schema"))
+            .collect();
+        let pairs: Vec<(&str, &str)> = drafts
+            .iter()
+            .flat_map(|outer| drafts.iter().map(move |inner| (*outer, *inner)))
+            .collect();
+        let expected: Vec<(&str, &str, Vec<String>)> = pairs
+            .iter()
+            .map(|(outer, inner)| (*outer, *inner, Vec::new()))
+            .collect();
+        let actual: Vec<(&str, &str, Vec<String>)> = pairs
+            .iter()
+            .map(|(outer, inner)| {
+                let resource = |name: &str| {
+                    let id: String = format!("http://e.com/{name}");
+                    json!({"$schema": inner, "$id": id, "id": id})
+                };
+                let (errors, _) = checked(&json!({
+                    "$schema": outer,
+                    "items": resource("items"),
+                    "properties": {"p": resource("property")},
+                    "additionalProperties": resource("others")
+                }));
+                (*outer, *inner, errors)
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
