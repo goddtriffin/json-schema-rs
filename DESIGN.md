@@ -172,10 +172,9 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   costs a large share of parse, registry and compile time on every load, and most schemas come from their
   author's own repository, already checked. Competitors differ (ajv checks by default; jsonschema, boon and
   python-jsonschema's `validate()` check, their lower-level entry points do not), so it is a setting.
-- **Not checked:** a custom metaschema (known only once the registry loads it), and draft 3, whose
-  metaschema is not embedded (such a document gets its keyword values checked by shape, as in every
-  draft). Drafts 0 to 2 are checked against `schema`, not `hyper-schema`, which adds only keywords that are not
-  for validation. The embedded standard metaschemas are trusted and never checked.
+- **Not checked:** a custom metaschema (known only once the registry loads it). Drafts 0 to 2 are checked
+  against `schema`, not `hyper-schema`, which adds only keywords that are not for validation. The embedded
+  standard metaschemas are trusted and never checked.
 - Documents the registry loads are checked with the builder's settings, so a `$ref` to a nonconforming
   document is unresolvable.
 - **Each resource by its own draft.** An embedded resource of another draft (see *Embedded resources of
@@ -183,8 +182,16 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   `{}` in its place, so each keyword is judged once, by the draft that reads it. Failures point into the whole
   document. A metaschema's recursion into subschemas (`$ref: "#"`, `$recursiveRef`, `$dynamicRef: "#meta"`)
   ignores an embedded `$schema` and carries the enclosing draft into the resource, which is why the check
-  splits the document rather than validating it in one pass. An embedded resource of draft 3 is left unchecked,
-  as such a root is.
+  splits the document rather than validating it in one pass.
+- **Lenient settings do not loosen it.** The check reads what the document says, not what a setting makes of
+  it: with `lenient_booleans` a `"true"` still fails, and with `lenient_draft3_keywords` so do an array
+  `required` and a numeric exclusive bound in draft 3, whose metaschema takes only booleans there. Draft 4's
+  other keywords are unknown to it, so they pass. Rejected: a looser metaschema for each setting, which would
+  be nobody's published one.
+- **Draft 3's `format: "uri"` is not asked of `id` and `$ref`.** The published metaschema sets it, but the text
+  lets both be relative (§5.27, §5.28), a relative reference is no `uri`, and the metaschema itself writes
+  `{"$ref": "#"}`. The check leaves that format out when it compiles the document; the embedded copy is as
+  published, so a user's `$ref` to it asserts the format, as the document says.
 
 #### Strict parsing
 
@@ -521,6 +528,11 @@ stack, pre-order):
     they are numbers, and a boolean is refused.
   - `"type": []` is allowed and rejects every value, since none is of a listed type. `"disallow": []` is
     allowed and forbids nothing.
+  - Where the metaschema is stricter than the text, the metaschema counts: the text lets an `enum` be empty or
+    repeat a value (§5.19), only advises against `divisibleBy: 0` (§5.24), and says nothing of a negative
+    `divisibleBy`, `minItems`, `maxItems` or `minLength`, of repeats in `type` and `disallow`, or of an exclusive
+    bound without its bound. Where it is looser, it counts too: a `type` list of fewer than two entries (§5.1),
+    `additionalItems: true` (§5.6) and a negative `maxLength` load.
   - Not checked at load: a `pattern` that is no regular expression and a `$ref` that finds nothing, which
     are found when the schema is compiled or resolved.
 
@@ -1254,7 +1266,7 @@ anchor.
 A URI no resource has is looked up, in order, in:
 
 1. the parsed documents given to the builder, by retrieval URI and root `$id`;
-2. the embedded standard metaschemas (every draft but draft 3, with their vocabulary metaschemas);
+2. the embedded standard metaschemas (every draft's, with their vocabulary metaschemas);
 3. the raw documents given to the builder, by URI;
 4. the `$id`s embedded in the given documents, parsed or raw;
 5. the `Retrieve`r.

@@ -1,5 +1,5 @@
-//! Comparing what the loader takes with what an official metaschema accepts, for the tests of each
-//! draft whose metaschema the library does not embed.
+//! Comparing what the loader takes with what an official metaschema accepts, for the tests of
+//! drafts 0 to 3.
 
 use json_schema_rs::{
     CodeGenSettings, CompiledSchema, FormatMode, JsonSchemaSettings, Registry, Schema,
