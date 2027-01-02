@@ -148,8 +148,8 @@ enum Holder {
 /// What a union found for a value.
 struct FoundVariant {
     union: UnionName,
-    /// The unions that were reading the same value around it: it cannot read them again, so what it
-    /// finds depends on them.
+    /// The unions that were reading the same value around it, sorted: it cannot read them again, so
+    /// what it finds depends on them.
     around: Vec<UnionName>,
     holder: Holder,
 }
@@ -232,16 +232,19 @@ impl Reading {
         })
     }
 
-    /// The unions reading the value `value`, innermost first.
+    /// The unions reading the value `value`, sorted: what a union finds does not depend on the order
+    /// they were entered in.
     fn around(value: usize) -> Vec<UnionName> {
-        READING.with(|cell: &RefCell<Vec<Reading>>| {
+        let mut around: Vec<UnionName> = READING.with(|cell: &RefCell<Vec<Reading>>| {
             cell.borrow()
                 .iter()
                 .rev()
                 .take_while(|outer: &&Reading| outer.value == value)
                 .map(|outer: &Reading| outer.union)
                 .collect()
-        })
+        });
+        around.sort_unstable();
+        around
     }
 
     /// While `copy` is read in place of the value at `address`: a union being read at that value

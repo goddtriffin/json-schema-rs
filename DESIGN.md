@@ -1598,10 +1598,10 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
   only objects. Where S has no `type`, that is the [inferred type](#type): a string that a branch of the target
   takes is refused, which a distributed union would hold; exactness there would cost the growth above. A nullable
   target whose one other branch is no object type of its own (an array, a string, a number, any value) is not
-  held, since no struct can read its other keys into such a type: that branch merges with S, and as S reads only objects, an array or a string leaves an enum with no variants. The
-  flattened type reads the keys S leaves (`flattened!` implements `AdditionalProperties` for it, collecting
-  them into a map). Rejected: a flattened field for every `$ref`, which changes the shape of every merged
-  struct for no size gain.
+  held, since no struct can read its other keys into such a type: that branch merges with S, and as S reads only
+  objects, an array or a string leaves an enum with no variants. The flattened type reads the keys S leaves
+  (`flattened!` implements `AdditionalProperties` for it, collecting them into a map). Rejected: a flattened field for
+  every `$ref`, which changes the shape of every merged struct for no size gain.
 - **Cycles:** flattening keeps a visited set, so a circular `allOf` / `$ref` chain contributes each schema
   once; a loop with no keywords (`{"$ref": "#"}`) is any value.
 - **Unsatisfiable is not an error.** A conjunction no value satisfies (disjoint types, empty enum
@@ -4062,7 +4062,7 @@ before. An answered union adds only the branches that add something to the type:
   keywords say another type, and add nothing else, stays a variant, and when a branch was offered only to some
   values, so do those by which the loop's other schemas leave it; neither when a union distributed before has the
   same variant for the same values. A branch that says no type (`{}`) is that struct again, in a loop or not, so
-  `null` and strings are refused although it accepts them;
+  values that are no objects are refused although it accepts them;
 - when the conjunction holds no branch that leaves the loop yet, those by which the loop's other schemas leave it
   (the schemas in the conjunction, and those with a way out). The last variant takes the values that leave there,
   before a union further out is asked, and would leave their properties untyped.
@@ -4080,10 +4080,10 @@ variants are those branches, then the conjunction without the union, which reads
 
 - **Sound for `anyOf` and `oneOf` alike.** Beyond the inferred type of untyped objects, a type may read more than its
   schema accepts, never less, and the verdict is the validator's, which still applies the whole keyword (`oneOf`'s
-  exactly one included). Leaving out a branch only leaves out properties: a value that has them keeps them as unknown keys, as a value of two `anyOf` branches
-  keeps those of the branch not taken. The last variant also accepts what the others do, and branches read through a
-  union inside a `oneOf` can overlap, so such a union is written as an `anyOf`, and it has no discriminator tags;
-  the tags on the union that is distributed first are unaffected.
+  exactly one included). Leaving out a branch only leaves out properties: a value that has them keeps them as unknown
+  keys, as a value of two `anyOf` branches keeps those of the branch not taken. The last variant also accepts what the
+  others do, and branches read through a union inside a `oneOf` can overlap, so such a union is written as an `anyOf`,
+  and it has no discriminator tags; the tags on the union that is distributed first are unaffected.
 - **Independent of order.** A union is answered by what the conjunction holds, and all unions of a conjunction are
   decided at once, round by round. A wrapper named twice, each time beside another `type`, is read for the types of
   both places. The branches kept stay in schema order, those of other schemas after them, then
