@@ -65,15 +65,17 @@ use super::resource_uri::{
 };
 use super::settings::TargetDialect;
 use super::unknown_keywords::{data_schema_depth, is_opaque, tokens_of, value_at_mut};
-use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
+use super::{REFERENCE_KEYWORDS, escape_pointer_token, is_provisional_ref, same_document_pointer};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::draft3;
 use crate::json_schema::registry::{
-    INSTANCE_KEYWORDS, has_id_in_effect, is_schema_content, names_schema_container,
+    COULD_NOT_RETRIEVE, INSTANCE_KEYWORDS, has_id_in_effect, is_schema_content,
+    names_schema_container,
 };
 use crate::json_schema::{
-    Dialect, ExclusiveBounds, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition,
-    embedded_spec_version, normalize_raw_bounds,
+    Dialect, ExclusiveBounds, JsonSchema, JsonSchemaSettings, RefSiblings, Registry, RegistryError,
+    RegistryErrors, Schema, SpecVersion, SubschemaPosition, embedded_spec_version,
+    normalize_raw_bounds,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -574,6 +576,15 @@ pub(super) fn read_in_own_draft(
         }
         return Vec::new();
     }
+    convert_from_draft(schema, dialect, target)
+}
+
+/// Rewrites `schema`, read as `dialect`, into the model, without its `$schema`.
+pub(super) fn convert_from_draft(
+    schema: &mut JsonSchema,
+    dialect: Dialect,
+    target: TargetDialect,
+) -> Vec<ReverseCodeGenError> {
     let mut original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, error.to_string())],
@@ -750,6 +761,11 @@ fn rewrite(
     };
     let mut errors: Vec<ReverseCodeGenError> =
         rewrite_refs(&mut value, original, &walked, &lifted, pass);
+    errors.extend(
+        dropped_dangling_refs(original, &walked, &lifted, dialect)
+            .into_iter()
+            .map(|reason: String| invalid_schema(schema, reason)),
+    );
     match serde_json::from_value::<JsonSchema>(value) {
         Ok(converted) => {
             *schema = JsonSchema {
@@ -761,6 +777,61 @@ fn rewrite(
         Err(error) => errors.push(invalid_schema(schema, error.to_string())),
     }
     errors
+}
+
+/// Why each `$ref` of `original` (read as `dialect`) that names nothing does so, when the
+/// conversion dropped the keyword that holds it: the validator rejects every instance for such a
+/// ref, which the result would not. A ref the generator still has to place is none, nor is one to
+/// another document, which is not loaded here.
+fn dropped_dangling_refs(
+    original: &Value,
+    walked: &Walked,
+    lifted: &BTreeSet<String>,
+    dialect: Dialect,
+) -> Vec<String> {
+    let holds_ref = |keyword: &DroppedKeyword| -> bool {
+        let mut stack: Vec<&Value> = vec![&keyword.value];
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Object(object) if object.contains_key("$ref") => return true,
+                Value::Object(object) => stack.extend(object.values()),
+                Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        false
+    };
+    if !walked.drops.values().any(holds_ref) {
+        return Vec::new();
+    }
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .default_spec_version(dialect.spec_version)
+        .build();
+    // What the draft cannot read at all has no verdict to keep.
+    let Ok(schema) = Schema::new_from_serde_value(original, &settings) else {
+        return Vec::new();
+    };
+    Registry::builder()
+        .settings(settings)
+        .build(&schema)
+        .err()
+        .into_iter()
+        .flat_map(RegistryErrors::into_vec)
+        .filter(|error: &RegistryError| {
+            let (Some(reference), Some(location)) = (error.ref_str(), error.ref_location()) else {
+                return false;
+            };
+            !is_provisional_ref(reference)
+                && !matches!(error, RegistryError::UnresolvableRef { reason, .. }
+                    if reason.starts_with(COULD_NOT_RETRIEVE))
+                && ancestors(location)
+                    .chain([location])
+                    .rev()
+                    .find(|at: &&str| lifted.contains(*at) || walked.drops.contains_key(*at))
+                    .is_some_and(|at: &str| !lifted.contains(at))
+        })
+        .map(|error: RegistryError| error.to_string())
+        .collect()
 }
 
 /// The error for a standalone `schema` that does not convert into the model.
@@ -3047,6 +3118,273 @@ mod tests {
                 [own, model, document]
             })
             .collect()
+    }
+
+    /// Every draft, oldest first.
+    const DRAFTS: [TargetDialect; 9] = [
+        TargetDialect::Draft00,
+        TargetDialect::Draft01,
+        TargetDialect::Draft02,
+        TargetDialect::Draft03,
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+        TargetDialect::Draft201909,
+        TargetDialect::Draft202012,
+    ];
+
+    /// `body` with the `$schema` of `draft`.
+    fn in_draft(draft: TargetDialect, body: &Value) -> Value {
+        let mut body: Value = body.clone();
+        body["$schema"] = json!(draft.schema_uri());
+        body
+    }
+
+    /// The document written for `target` with `body` as the root.
+    fn root_document(
+        target: TargetDialect,
+        body: &Value,
+    ) -> Result<Value, Vec<ReverseCodeGenError>> {
+        let body: JsonSchema = serde_json::from_value(body.clone()).expect("a schema");
+        SchemaGenerator::new(ReverseCodeGenSettings::builder().dialect(target).build())
+            .into_root_schema(body)
+            .map(|generated: GeneratedSchema| generated.to_value())
+            .map_err(|errors| errors.into_iter().collect())
+    }
+
+    /// Asserts that `body`, as the root in each of `drafts`, accepts and rejects the same
+    /// `instances` in that draft as in the document written for the draft and each later one.
+    #[track_caller]
+    fn assert_root_keeps_its_draft(drafts: &[TargetDialect], body: &Value, instances: &[Value]) {
+        let accepted = |schema: &Value| -> Vec<bool> {
+            let schema: Schema = Schema::try_from(schema.to_string().as_str()).expect("a schema");
+            instances
+                .iter()
+                .map(|instance: &Value| crate::validate(&schema, instance).is_ok())
+                .collect()
+        };
+        let mut expected: Vec<(String, Vec<bool>)> = Vec::new();
+        let mut actual: Vec<(String, Vec<bool>)> = Vec::new();
+        for draft in drafts {
+            let body: Value = in_draft(*draft, body);
+            for target in DRAFTS.iter().skip_while(|target| *target != draft) {
+                let written: Value = root_document(*target, &body)
+                    .unwrap_or_else(|errors| panic!("{draft:?} to {target:?}: {errors:?}"));
+                let name: String = format!("{draft:?} to {target:?}: {written}");
+                expected.push((name.clone(), accepted(&body)));
+                actual.push((name, accepted(&written)));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_root_body_of_drafts_0_to_2_is_read_in_its_draft() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[..3],
+            &json!({
+                "minimum": 3, "minimumCanEqual": false, "const": 5, "exclusiveMinimum": 9,
+                "properties": {"a": {"type": "integer"}, "b": {"optional": true}}
+            }),
+            &[
+                json!(3),
+                json!(4),
+                json!({"a": 1}),
+                json!({"b": 1}),
+                json!({"a": "x"}),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_root_body_of_draft_3_is_read_in_its_draft() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[3..4],
+            &json!({
+                "id": "http://example.com/r", "divisibleBy": 2, "multipleOf": 5,
+                "disallow": "string", "minimum": 2, "exclusiveMinimum": true,
+                "properties": {"a": {"required": true}}
+            }),
+            &[json!(2), json!(4), json!("x"), json!({}), json!({"a": 1})],
+        );
+    }
+
+    #[test]
+    fn the_boolean_bounds_of_a_root_body_stay_exclusive() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[3..5],
+            &json!({
+                "minimum": 3, "exclusiveMinimum": true, "maximum": 9, "exclusiveMaximum": false
+            }),
+            &[json!(3), json!(4), json!(9), json!(10)],
+        );
+    }
+
+    #[test]
+    fn the_later_keywords_of_a_root_body_are_ignored() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[4..8],
+            &json!({
+                "const": 1, "if": {"type": "string"}, "then": false, "contains": {"const": 7},
+                "prefixItems": [{"type": "null"}], "dependentRequired": {"a": ["b"]}
+            }),
+            &[
+                json!(1),
+                json!(2),
+                json!("x"),
+                json!([7]),
+                json!([null, 7]),
+                json!({"a": 1}),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_array_items_of_a_root_body_stay_a_tuple() {
+        for id in [
+            json!({}),
+            json!({"id": "http://example.com/r", "$id": "http://example.com/r"}),
+        ] {
+            let mut body: Value = id;
+            body["items"] = json!([{"type": "string"}, {"$ref": "#/items/0"}]);
+            body["additionalItems"] = json!(false);
+            assert_root_keeps_its_draft(
+                &DRAFTS[3..8],
+                &body,
+                &[
+                    json!(["a", "b"]),
+                    json!(["a", 1]),
+                    json!([1]),
+                    json!(["a", "b", "c"]),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_ref_hides_in_a_root_body_stays_hidden() {
+        assert_root_keeps_its_draft(
+            &DRAFTS[4..8],
+            &json!({
+                "$ref": "#/definitions/A", "minimum": 5,
+                "properties": {"x": {"type": "null"}, "y": {"type": "string"}},
+                "definitions": {"A": {"properties": {"z": {"$ref": "#/properties/y"}}}}
+            }),
+            &[
+                json!(1),
+                json!({"x": 1}),
+                json!({"z": "a"}),
+                json!({"z": 1}),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_resource_of_an_older_draft_in_a_root_body_is_read_in_its_draft() {
+        for (draft, exclusive) in [
+            (TargetDialect::Draft02, json!({"minimumCanEqual": false})),
+            (TargetDialect::Draft04, json!({"exclusiveMinimum": true})),
+        ] {
+            let mut resource: Value = in_draft(draft, &exclusive);
+            resource["id"] = json!("http://example.com/r");
+            resource["minimum"] = json!(3);
+            assert_root_keeps_its_draft(
+                &DRAFTS[4..5],
+                &json!({
+                    "properties": {"x": {"$ref": "http://example.com/r"}},
+                    "definitions": {"R": resource}
+                }),
+                &[json!({"x": 3}), json!({"x": 4})],
+            );
+        }
+    }
+
+    /// The reasons of the [`ReverseCodeGenError::InvalidSchema`]s of `written`, and any other error
+    /// as it prints.
+    fn reasons(written: Result<Value, Vec<ReverseCodeGenError>>) -> Vec<String> {
+        written
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|error: ReverseCodeGenError| match error {
+                ReverseCodeGenError::InvalidSchema { reason, .. } => reason,
+                other => other.to_string(),
+            })
+            .collect()
+    }
+
+    /// For each target among drafts 4 to 7, what [`reasons`] gives for `body`: as the root in that
+    /// draft, inlined in it, and inlined without a `$schema`.
+    fn dangling_reasons(body: &Value) -> Vec<[Vec<String>; 3]> {
+        DRAFTS[4..7]
+            .iter()
+            .map(|target: &TargetDialect| {
+                let marked: Value = in_draft(*target, body);
+                [
+                    reasons(root_document(*target, &marked)),
+                    reasons(document(*target, &marked)),
+                    reasons(document(*target, body)),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_that_names_nothing_in_a_keyword_a_ref_hides_is_an_error() {
+        let reason: String = "$ref \"#/nope\" at /properties/x (\"json-schema:///#/nope\") points at a value that is not a schema"
+            .to_string();
+        let expected: Vec<[Vec<String>; 3]> =
+            vec![[vec![reason.clone()], vec![reason.clone()], vec![reason]]; 3];
+        let actual: Vec<[Vec<String>; 3]> = dangling_reasons(&json!({
+            "$ref": "#/definitions/A",
+            "properties": {"x": {"$ref": "#/nope"}},
+            "definitions": {"A": {}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_that_names_nothing_in_an_ignored_keyword_is_an_error() {
+        let reason: String = "$ref \"#/nope\" at /additionalItems (\"json-schema:///#/nope\") points at a value that is not a schema"
+            .to_string();
+        // Without `$schema` the document keeps the keyword as written, ref included.
+        let expected: Vec<[Vec<String>; 3]> = vec![[vec![reason.clone()], vec![reason], vec![]]; 3];
+        let actual: Vec<[Vec<String>; 3]> =
+            dangling_reasons(&json!({"additionalItems": {"$ref": "#/nope"}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_document_keeps_an_ignored_ref_that_names_nothing_without_schema() {
+        let expected: Vec<[Vec<bool>; 2]> = vec![[vec![false], vec![false]]; 3];
+        let actual: Vec<[Vec<bool>; 2]> = verdicts_beside_target_reading_on(
+            &DRAFTS[4..7],
+            &json!({"additionalItems": {"$ref": "#/nope"}}),
+            &[json!(1)],
+        )
+        .into_iter()
+        .map(|[own, _, document]: [Vec<bool>; 3]| [own, document])
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_another_document_in_a_dropped_keyword_is_no_error() {
+        let expected: Vec<[Vec<String>; 3]> = vec![[vec![], vec![], vec![]]; 3];
+        let actual: Vec<[Vec<String>; 3]> = dangling_reasons(&json!({
+            "additionalItems": {"$ref": "http://example.com/other#/definitions/a"}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_that_names_nothing_in_a_schema_that_moves_stays() {
+        let expected: Vec<[Vec<String>; 3]> = vec![[vec![], vec![], vec![]]; 3];
+        let actual: Vec<[Vec<String>; 3]> = dangling_reasons(&json!({
+            "properties": {"a": {"$ref": "#/additionalItems"}},
+            "additionalItems": {"$ref": "#/nope"}
+        }));
+        assert_eq!(expected, actual);
     }
 
     #[test]
@@ -6940,23 +7278,6 @@ mod tests {
         let expected: Vec<Vec<[Vec<bool>; 3]>> = agreeing(1, &[false, true]);
         let actual: Vec<Vec<[Vec<bool>; 3]>> =
             verdicts_on_drafts_04_to_07(&standalones, &[json!({"y": 1}), json!({"y": "a"})]);
-        assert_eq!(expected, actual);
-    }
-
-    /// The validator still resolves a hidden ref, and rejects everything when it has no target. The
-    /// document drops it.
-    #[test]
-    fn a_dangling_ref_beside_a_ref_is_dropped_on_drafts_04_to_07() {
-        let standalones: [Value; 1] = [x_beside(
-            &json!({"allOf": [{"$ref": "#/nope"}]}),
-            &json!({}),
-        )];
-        let expected: Vec<Vec<[Vec<bool>; 3]>> = vec![vec![
-            [vec![false], vec![true], vec![true]];
-            DRAFTS_04_TO_07.len()
-        ]];
-        let actual: Vec<Vec<[Vec<bool>; 3]>> =
-            verdicts_on_drafts_04_to_07(&standalones, &[json!({})]);
         assert_eq!(expected, actual);
     }
 

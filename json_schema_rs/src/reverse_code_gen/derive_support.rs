@@ -99,11 +99,11 @@ impl SchemaRef<'_> {
     /// The schema.
     #[inline]
     pub fn call(self, generator: &mut SchemaGenerator) -> JsonSchema {
-        match self {
+        generator.handing_out(|generator: &mut SchemaGenerator| match self {
             SchemaRef::Static(schema) => schema(generator),
             SchemaRef::Dyn(ty) => ty.schema(generator),
             SchemaRef::DynFlattened(ty) => ty.flattened(generator),
-        }
+        })
     }
 }
 
@@ -4822,7 +4822,11 @@ pub fn tuple_schema(
     } else {
         required
     };
-    sequence_schema(items, required)
+    let schema: JsonSchema = sequence_schema(items, required);
+    if let Some(items) = schema.extensions.get("prefixItems") {
+        generator.hand_out("prefixItems", items);
+    }
+    schema
 }
 
 /// The array serde writes for a tuple whose fields it may leave out where `omitted` says so

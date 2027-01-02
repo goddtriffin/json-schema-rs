@@ -14,6 +14,7 @@ mod error;
 #[cfg(feature = "from-rust")]
 pub mod from_rust;
 mod generated;
+mod handed_out;
 mod inlined_unknown_keywords;
 #[cfg_attr(
     not(feature = "from-rust"),
@@ -199,6 +200,12 @@ const RESOURCE_REF_PREFIX: &str = "#/$id/#";
 /// `#`; until then it is told apart from a `#` written by hand, which
 /// [`SchemaGenerator::inline_subschema`] reads as a ref into the standalone schema's own body.
 const SELF_RESOURCE_REF: &str = "#/$id/#self";
+
+/// Whether `reference` is one of the generator's that [`SchemaGenerator::into_root_schema`] still
+/// has to place.
+fn is_provisional_ref(reference: &str) -> bool {
+    reference.starts_with(PROVISIONAL_REF_PREFIX) || reference.starts_with(RESOURCE_REF_PREFIX)
+}
 
 /// How serde reads the value a schema being built describes, where that changes what it
 /// accepts.
@@ -637,6 +644,8 @@ pub struct SchemaGenerator {
     /// document: the generator's own (a type's fragment-only `$id`), and those a standalone
     /// [`SchemaGenerator::inline_subschema`] already read keeps.
     model_anchors: HashSet<String>,
+    /// The schemas written in place so far, which a hand-written body may hold.
+    handed_out: handed_out::HandedOut,
     /// How serde reads the value being built.
     reader: Reader,
     /// The bytes the schemas of the twins ([`SchemaGenerator::flattened_twin`]) take, which
@@ -739,6 +748,7 @@ impl SchemaGenerator {
         if inline && let Some(body) = scope.inline_bodies[slot].get(schema_id) {
             let body: InlineBody = body.clone();
             self.set_closure(&body.schema, body.closure);
+            self.hand_out_named(schema_id);
             return body.schema;
         }
         let index: usize = if let Some(&index) = scope.type_definitions[slot].get(schema_id) {
@@ -785,6 +795,7 @@ impl SchemaGenerator {
                     },
                 );
                 self.set_closure(&body, closure);
+                self.hand_out_named(schema_id);
                 return body;
             }
             scope.definitions[index].body = Some(body.into());
@@ -833,6 +844,7 @@ impl SchemaGenerator {
             self.inlined_name = Some(name.definition_name().into_owned());
             self.flattened_option = body.option;
             self.set_closure(&body.schema, body.closure);
+            self.hand_out_named(schema_id);
             return body.schema;
         }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
@@ -882,6 +894,7 @@ impl SchemaGenerator {
             self.depends_on(outside);
         }
         self.inlined_name = Some(name.definition_name().into_owned());
+        self.hand_out_named(schema_id);
         body
     }
 
@@ -1096,7 +1109,7 @@ impl SchemaGenerator {
     /// (see [`Forwarding`]).
     fn build_named(&mut self, build: impl FnOnce(&mut Self) -> JsonSchema) -> JsonSchema {
         let outer: Forwarding = std::mem::take(&mut self.forwarding);
-        let body: JsonSchema = build(self);
+        let body: JsonSchema = self.handing_out_named(build);
         self.forwarding = outer;
         body
     }
@@ -1472,6 +1485,12 @@ impl SchemaGenerator {
     /// resource carries its own copy in its `$defs`, where the copy resolves against it. Two
     /// types whose `$id`s resolve to the same URI with identical schemas are embedded once.
     ///
+    /// A `body` whose `$schema` names a draft before 2020-12 is read as a whole in that draft, as
+    /// [`SchemaGenerator::inline_subschema`] reads a schema, then written in the target's. Keywords
+    /// newer than that draft are ignored. One that comes from a schema this generator made is an
+    /// error (except the `anyOf` of an `IpAddr` in drafts 0 to 3): leave `$schema` off such a body,
+    /// because the settings choose the draft.
+    ///
     /// # Errors
     ///
     /// Every problem found, one per instance:
@@ -1483,6 +1502,10 @@ impl SchemaGenerator {
     ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`],
     ///   [`ReverseCodeGenError::InvalidWrittenType`]), and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
+    /// - a [`ReverseCodeGenError::InvalidSchema`] per `$ref` of a `body` with an older `$schema`
+    ///   that names nothing and that the document would lose or give a target;
+    /// - a [`ReverseCodeGenError::InvalidSchema`] for a `body` with an older `$schema` whose draft
+    ///   ignores a keyword of a schema this generator made;
     /// - a [`ReverseCodeGenError::InvalidSchema`] per schema whose `$recursiveRef` or
     ///   `$dynamicAnchor` rewrite does not read back, nested past
     ///   [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT);
@@ -1508,14 +1531,17 @@ impl SchemaGenerator {
     ///   hand-written `$anchor` (on draft 4, a fragment `$id`) would satisfy, which names nothing
     ///   in a draft 4-7 target's draft.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
+        self.report_lost_pieces(&body, handed_out::BodyOf::Root);
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
         self.read_drafts_before_3(&mut body);
-        if self.resolve_self_refs(&mut body) || draft3::names_draft3(&body) {
+        // A body that names draft 3 is read in it as a whole below.
+        if self.resolve_self_refs(&mut body) && !draft3::names_draft3(&body) {
             self.read_draft3_forms(&mut body);
         }
         // Dropping first: a draft-04 `$schema` dropped beside a `$ref` leaves the `id`s it held to
         // be read in the target's draft.
         self.drop_hand_written_ids_beside_refs(&mut body, spec);
+        self.read_root_in_own_draft(&mut body);
         self.read_ids_in_target_draft_in_place(&mut body, spec);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
@@ -1551,13 +1577,7 @@ impl SchemaGenerator {
             }));
         }
         let model_path: &str = model_definitions_path(target, &path);
-        let aliases: ModelAliases = if model_path != path {
-            ModelAliases::HandWrittenAndGenerated
-        } else if is_draft_4_to_7(target) {
-            ModelAliases::HandWritten
-        } else {
-            ModelAliases::None
-        };
+        let aliases: ModelAliases = model_aliases(target, model_path, &path);
         let lone_root: bool = self.check_lone_root_resource(&mut errors);
         let existing: ExistingDefinitions = existing_definitions(&settings, &path, &body);
         let (mut schema, mut definitions): (JsonSchema, BTreeMap<String, Schema>) =
@@ -2323,8 +2343,11 @@ impl SchemaGenerator {
     /// naming its resources and anchors. On a draft 4-7 target, a hand-written `$anchor` names nothing there, and is
     /// dropped; a `$ref` only it (or, on draft 4, a fragment `$id`) would satisfy is reported as
     /// [`ReverseCodeGenError::RefToInertAnchor`] when the document is finished (see
-    /// [`drop_inert_anchors`]).
+    /// [`drop_inert_anchors`]). A `$ref` that names nothing and sits in a keyword that is dropped
+    /// is a [`ReverseCodeGenError::InvalidSchema`]. So is a keyword that the draft its `$schema`
+    /// names ignores, when it comes from a schema this generator made.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
+        self.report_lost_pieces(&schema, handed_out::BodyOf::Inlined);
         self.read_drafts_before_3(&mut schema);
         let read_in_target_draft: bool = schema
             .schema
@@ -2424,6 +2447,31 @@ impl SchemaGenerator {
             ));
         }
         inlined
+    }
+
+    /// Reads the root `body` in the draft its `$schema` names, as
+    /// [`SchemaGenerator::inline_subschema`] reads a standalone in its own. It is converted with its
+    /// identifier: the document has one draft, its target.
+    fn read_root_in_own_draft(&mut self, body: &mut JsonSchema) {
+        let target: TargetDialect = self.settings.target();
+        let source: SpecVersion = match body
+            .schema
+            .as_deref()
+            .and_then(SpecVersion::from_schema_uri)
+        {
+            // 2020-12 is the model's own draft.
+            None | Some(SpecVersion::Draft202012) => return,
+            Some(source) => source,
+        };
+        let errors: Vec<ReverseCodeGenError> =
+            upgrade::convert_from_draft(body, Dialect::for_spec_version(source), target);
+        self.report_new_errors(errors);
+        if source == SpecVersion::Draft201909
+            && target.spec_version() != Some(SpecVersion::Draft201909)
+        {
+            self.settle_2019_09_standalone(body);
+        }
+        collect_model_anchors(body, target.spec_version(), &mut self.model_anchors);
     }
 
     /// Settles the `$recursiveRef`s of a standalone read in its own 2019-09 (its `$schema` gone)
@@ -3507,7 +3555,7 @@ const BUFFERED_TWIN_SUFFIX: &str = "Buffered";
 /// (`#a`), a ref with any other part, a fragment that does not decode, and the generator's own
 /// refs (provisional definition and resource refs, and [`SELF_RESOURCE_REF`]).
 fn same_document_pointer(reference: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if reference.starts_with(PROVISIONAL_REF_PREFIX) || reference.starts_with(RESOURCE_REF_PREFIX) {
+    if is_provisional_ref(reference) {
         return None;
     }
     if reference.is_empty() {
@@ -4059,6 +4107,18 @@ enum ModelAliases {
     /// Also the generated definitions, which the model keeps in `$defs` while the document
     /// places them in `definitions`: `#/definitions/G` is `#/$defs/G`.
     HandWrittenAndGenerated,
+}
+
+/// How a document for `target`, with its definitions at `path`, writes the model's refs to those
+/// at `model_path`.
+fn model_aliases(target: TargetDialect, model_path: &str, path: &str) -> ModelAliases {
+    if model_path != path {
+        ModelAliases::HandWrittenAndGenerated
+    } else if is_draft_4_to_7(target) {
+        ModelAliases::HandWritten
+    } else {
+        ModelAliases::None
+    }
 }
 
 /// The hand-written entry names of a scope's root, in the two containers a draft 4-7
@@ -7375,7 +7435,11 @@ macro_rules! non_zero_schema {
                         // Read from a buffered copy, a 128-bit integer accepts nothing already.
                         return schema;
                     }
-                    non_zero(schema)
+                    let schema: JsonSchema = non_zero(schema);
+                    if schema.extensions.contains_key("not") {
+                        generator.hand_out("const", &serde_json::Value::from(0));
+                    }
+                    schema
                 }
             }
         )*

@@ -586,6 +586,10 @@ impl Retrieve for BTreeMap<String, Value> {
 /// Every problem building one [`Registry`] found, one [`RegistryError`] each.
 pub type RegistryErrors = ErrorList<RegistryError>;
 
+/// How the message of a [`RegistryError::Retrieve`] starts, and so the reason of a `$ref` to a
+/// document that could not be loaded.
+pub(crate) const COULD_NOT_RETRIEVE: &str = "could not retrieve";
+
 /// Why a [`Registry`] could not be built.
 ///
 /// New reasons may be added, so a `match` needs a wildcard arm.
@@ -835,7 +839,7 @@ impl fmt::Display for RegistryError {
                 write!(f, "{error}; did you mean \"{suggestion}\"?")
             }
             RegistryError::Retrieve { uri, error } => {
-                write!(f, "could not retrieve \"{uri}\": {error}")
+                write!(f, "{COULD_NOT_RETRIEVE} \"{uri}\": {error}")
             }
             RegistryError::Parse { uri, reason } => {
                 write!(f, "\"{uri}\" is not a valid schema: {reason}")

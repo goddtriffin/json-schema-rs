@@ -61,7 +61,8 @@ fn is_before_draft3(version: SpecVersion) -> bool {
 ///
 /// # Errors
 ///
-/// Why a schema is no valid one of its draft.
+/// Why a schema is no valid one of its draft, or why a `$ref` leads nowhere that would lead
+/// somewhere in draft 3 (`#/definitions/a`).
 pub(super) fn read_as_draft3(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
@@ -217,6 +218,7 @@ fn translate(
         to_value_unchecked(&parse(document)?).map_err(|error| error.to_string())?;
     let mut document: Value = written.clone();
     // A registry takes no `$ref` that leads nowhere. Nothing counts beside one in these drafts.
+    let mut dangling: BTreeMap<String, String> = BTreeMap::new();
     let schema: Schema = loop {
         let schema: Schema = parse(&document)?;
         let Err(errors) = registry(&schema, settings) else {
@@ -224,11 +226,13 @@ fn translate(
         };
         let mut changed: bool = false;
         for error in &errors {
-            if let Some(Value::Object(map)) = error
-                .ref_location()
-                .and_then(|location: &str| document.pointer_mut(location))
+            if let Some(location) = error.ref_location()
+                && let Some(Value::Object(map)) = document.pointer_mut(location)
             {
-                changed |= map.remove("$ref").is_some();
+                if map.remove("$ref").is_some() {
+                    changed = true;
+                    dangling.insert(location.to_string(), error.to_string());
+                }
                 for keyword in ["extends", "optional", "requires"] {
                     map.remove(keyword);
                 }
@@ -258,6 +262,11 @@ fn translate(
     translation.place_hidden_targets();
     let mut translated: Value = written;
     translation.write(&mut translated);
+    if standalone
+        && let Some(reason) = gained_target(&translation, &translated, dangling, settings)?
+    {
+        return Err(reason);
+    }
     lost.extend(translation.lost);
     let root: Dialect = registry.dialect(registry.root_scope());
     let root: Dialect = if root.before_draft3() {
@@ -267,6 +276,31 @@ fn translate(
     };
     draft3::keep_distinct(&mut translated, root, settings);
     Ok(translated)
+}
+
+/// Why one of `dangling` (each `$ref` that leads nowhere, by location, with the reason) does so,
+/// when it leads somewhere in `translated`.
+fn gained_target(
+    translation: &Translation<'_>,
+    translated: &Value,
+    dangling: BTreeMap<String, String>,
+    settings: &JsonSchemaSettings,
+) -> Result<Option<String>, String> {
+    if dangling.is_empty() {
+        return Ok(None);
+    }
+    let schema: Schema =
+        Schema::new_from_serde_value(translated, settings).map_err(|errors| errors.to_string())?;
+    let still: HashSet<String> = registry(&schema, settings)
+        .err()
+        .into_iter()
+        .flat_map(RegistryErrors::into_vec)
+        .filter_map(|error| Some(error.ref_location()?.to_string()))
+        .collect();
+    Ok(dangling.into_iter().find_map(|(at, reason)| {
+        let at: String = translation.relocated(&at, "").unwrap_or(at);
+        (!still.contains(&at)).then_some(reason)
+    }))
 }
 
 fn registry<'s>(
@@ -799,7 +833,8 @@ impl Translation<'_> {
         {
             added.push(("$schema", json!(SpecVersion::Draft03.schema_uri())));
         }
-        map.retain(|key, _| !is_taken_away(key, dialect));
+        // An `id` that is no string names nothing here, and later drafts refuse it.
+        map.retain(|key, value| !is_taken_away(key, dialect) && (key != "id" || value.is_string()));
         map.extend(
             added
                 .into_iter()
@@ -1381,6 +1416,47 @@ mod tests {
     const DRAFT2: &str = "http://json-schema.org/draft-02/schema#";
 
     #[test]
+    fn a_ref_that_only_draft_3_would_resolve_is_an_error() {
+        let document: Value = json!({
+            "properties": {"a": {"optional": true, "$ref": "#/definitions/s"}},
+            "definitions": {"s": {"type": "string"}}
+        });
+        let expected: Vec<usize> = vec![1; 6];
+        let actual: Vec<usize> = (0..3)
+            .flat_map(|draft: u8| {
+                let document: Value = in_draft(draft, &document);
+                [
+                    generated(TargetDialect::Draft04, &document),
+                    generated_member(TargetDialect::Draft202012, &document),
+                ]
+            })
+            .map(|written| {
+                written
+                    .expect_err("errors")
+                    .iter()
+                    .filter(|error| error.to_string().contains("$ref \"#/definitions/s\" at"))
+                    .count()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_that_names_nothing_in_draft_3_either_stays() {
+        let document: Value = json!({"properties": {"a": {"$ref": "#definitions~s"}}});
+        let expected: Vec<bool> = vec![false; 3];
+        let actual: Vec<bool> = (0..3)
+            .flat_map(|draft: u8| {
+                let written: Value = generated(TargetDialect::Draft04, &in_draft(draft, &document))
+                    .expect("generates")
+                    .to_value();
+                verdicts(&written, &[json!({"a": 1})])
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn a_schema_below_that_names_its_draft_is_read_in_it() {
         let document: Value = json!({"properties": {"x": {
             "$schema": DRAFT2,
@@ -1455,5 +1531,36 @@ mod tests {
         let expected: usize = 1;
         let actual: usize = lost(&document).len();
         assert_eq!(expected, actual);
+    }
+
+    /// Draft 3 refuses such an `id`, which drafts 0 to 2 ignore.
+    #[test]
+    fn an_id_that_is_no_string_is_dropped() {
+        let document: Value = json!({
+            "id": 5,
+            "type": "object",
+            "properties": {"id": {"id": {}, "type": "string"}}
+        });
+        let kept: Value = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"]
+        });
+        for draft in 0..3 {
+            let document: Value = in_draft(draft, &document);
+            for target in [TargetDialect::Draft04, TargetDialect::Draft07] {
+                let mut root: Value = kept.clone();
+                root["$schema"] = json!(target.schema_uri());
+                let expected: [Value; 2] = [root, kept.clone()];
+                let actual: [Value; 2] = [
+                    generated(target, &document).expect("generated").to_value(),
+                    generated_member(target, &document)
+                        .expect("generated")
+                        .to_value()["properties"]["v"]
+                        .take(),
+                ];
+                assert_eq!(expected, actual);
+            }
+        }
     }
 }
