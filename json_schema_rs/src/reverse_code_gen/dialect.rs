@@ -75,7 +75,7 @@ const OPENAPI_30_KEYWORDS: &[&str] = &[
 
 /// Keywords that only annotate: a draft that does not define them ignores them without losing
 /// any assertion, so drafts 4 to 7 keep them as unknown keywords.
-const ANNOTATIONS: &[&str] = &[
+pub(super) const ANNOTATIONS: &[&str] = &[
     "$comment",
     "contentEncoding",
     "contentMediaType",

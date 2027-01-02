@@ -5145,8 +5145,8 @@ as a separate document.
   `InvalidSchema` that names the keyword. A newer keyword written by hand is still dropped without an error. To
   tell them apart, the generator remembers the newer keywords, with a hash of their values, of the schemas it
   hands out in place (`handed_out.rs`). An inlined schema counts only those made while its type was being built;
-  a root counts all but those in definitions. Limits: a value edited after it was made is not recognised, and a
-  hand-written keyword equal to one that counts is refused.
+  a root counts all but those in definitions. Limits: a value edited after it was made is not recognised, nor is the
+  `anyOf` of an `IpAddr` (ignored in drafts 0 to 3), and a hand-written keyword equal to one that counts is refused.
 - **One conversion follows every ref into a dropped keyword.** A moved schema can name another dropped one, and
   so on, so `upgrade::follow_refs` moves each as soon as a ref names it and reads its refs in turn. When a
   value moves after a part of it did, what was read in that part is forgotten: it may be data there. A second

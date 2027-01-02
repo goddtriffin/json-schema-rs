@@ -191,10 +191,10 @@ pub fn external_enum_schema(
             flattened,
         },
     );
-    if let Ok(written) = crate::json_schema::to_value_unchecked(&schema)
-        && let Some(branches) = written.get("oneOf")
+    if let Some(branches) = &schema.one_of
+        && let Ok(branches) = crate::json_schema::to_value_unchecked(branches)
     {
-        generator.hand_out("oneOf", branches);
+        generator.hand_out("oneOf", &branches);
         for branch in branches.as_array().into_iter().flatten() {
             if let Some(name) = branch.get("const") {
                 generator.hand_out("const", name);

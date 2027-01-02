@@ -1488,7 +1488,8 @@ impl SchemaGenerator {
     /// A `body` whose `$schema` names a draft before 2020-12 is read as a whole in that draft, as
     /// [`SchemaGenerator::inline_subschema`] reads a schema, then written in the target's. Keywords
     /// newer than that draft are ignored. One that comes from a schema this generator made is an
-    /// error: leave `$schema` off such a body, because the settings choose the draft.
+    /// error (except the `anyOf` of an `IpAddr` in drafts 0 to 3): leave `$schema` off such a body,
+    /// because the settings choose the draft.
     ///
     /// # Errors
     ///

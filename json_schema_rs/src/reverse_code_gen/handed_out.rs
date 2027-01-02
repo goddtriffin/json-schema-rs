@@ -1,6 +1,7 @@
 //! Which newer keywords a hand-written body holds because of a schema this generator made: a body
 //! that names an older draft in `$schema` is read wholly in that draft, which would ignore them.
 
+use super::dialect::ANNOTATIONS;
 use super::{SchemaGenerator, Scope, SpecVersion, is_provisional_ref, upgrade};
 use crate::json_schema::{Dialect, JsonSchema, embedded_spec_version, to_value_unchecked};
 use serde_json::{Map, Value};
@@ -36,10 +37,11 @@ fn hash_of(keyword: &str, value: &Value) -> u64 {
     hasher.finish()
 }
 
-/// Whether `key` is a keyword of another draft that `dialect` ignores.
+/// Whether `key` is a keyword of another draft that `dialect` ignores, losing more than a note.
 fn is_ignored(key: &str, dialect: Dialect) -> bool {
     Dialect::is_standard_keyword(key)
         && dialect.keyword(key).is_none()
+        && !ANNOTATIONS.contains(&key)
         && !["$defs", "definitions"].contains(&key)
 }
 
@@ -433,6 +435,23 @@ mod tests {
             "const",
             &BEFORE_2020_12[4..5],
         );
+    }
+
+    /// Draft 7 has no `deprecated`, but ignoring it loses no check.
+    #[test]
+    fn a_named_type_written_in_place_may_lose_an_annotation() {
+        let mut generator: SchemaGenerator = SchemaGenerator::new(
+            ReverseCodeGenSettings::builder()
+                .inline_subschemas(true)
+                .build(),
+        );
+        let old: JsonSchema = generator.named_subschema("Old", "Old", |_| {
+            schema(json!({"type": "string", "deprecated": true}))
+        });
+        let body: JsonSchema = body_with(TargetDialect::Draft07, old);
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = reasons(generator.into_root_schema(body));
+        assert_eq!(expected, actual);
     }
 
     /// Draft 3 has no `not`, but a property may have that name.
