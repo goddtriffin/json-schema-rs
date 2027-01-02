@@ -3423,6 +3423,10 @@ impl<'r> Builder<'_, 'r> {
                 .cloned()
                 .collect();
             conjuncts.extend(around.with(*index, value));
+            // The `Option` holds `null`, so its value's type need not.
+            let mask: TypeSet = around.types.get(index).map_or(mask, |types| {
+                mask_within(mask, *types).without(JsonType::Null)
+            });
             let inner: TypeId = self.request(
                 Request { conjuncts, mask },
                 &Context {
