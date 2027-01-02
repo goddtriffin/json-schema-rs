@@ -225,7 +225,7 @@ impl Registry<'_> {
 
     /// Where the resource `scope` is; `enclosing` is [`Registry::enclosing_dialects`].
     fn declared(&self, scope: Scope, enclosing: &HashMap<Scope, Dialect>) -> Declared {
-        let resource: &Resource = &self.resources[scope.0];
+        let resource: &Resource = &self.resources[scope.index()];
         Declared {
             pointer: resource.pointer.clone(),
             id_keyword: enclosing
@@ -233,14 +233,14 @@ impl Registry<'_> {
                 .unwrap_or(&resource.dialect)
                 .id_keyword(),
             dialect: resource.dialect,
-            base: self.resources[self.anchor_scope(scope).0].uri.clone(),
+            base: self.resources[self.anchor_scope(scope).index()].uri.clone(),
         }
     }
 
     /// The retrieval URI of the document `scope` is in.
     fn retrieval_uri(&self, scope: Scope) -> &Uri {
-        let document: usize = self.resources[scope.0].document;
-        &self.resources[self.documents[document].scope.0].uri
+        let document: usize = self.resources[scope.index()].document;
+        &self.resources[self.documents[document].scope.index()].uri
     }
 }
 
@@ -525,14 +525,17 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 if reference.starts_with('#') {
                     continue;
                 }
-                let Ok(target) = self.registry.target_uri(Scope(index), reference) else {
+                let Ok(target) = self
+                    .registry
+                    .target_uri(Scope::from_index(index), reference)
+                else {
                     continue;
                 };
                 let uri: Uri = without_fragment(&target);
                 if uri != resource.uri
                     && (searched || named.contains(&uri) || loaded.contains_key(&uri))
                 {
-                    asked.push((Scope(index), reference.clone(), uri));
+                    asked.push((Scope::from_index(index), reference.clone(), uri));
                 }
             }
         }
@@ -581,7 +584,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 let [first_uri, copy_uri]: [Uri; 2] =
                     [*first, *copy].map(|scope| self.registry.retrieval_uri(scope).clone());
                 differing
-                    .entry(self.registry.resources[first.0].uri.clone())
+                    .entry(self.registry.resources[first.index()].uri.clone())
                     .or_insert_with(|| Box::new((first_uri, copy_uri)));
             }
         }
@@ -595,7 +598,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         enclosing: &HashMap<Scope, Dialect>,
         written: &mut Written,
     ) -> Option<Content> {
-        let document: usize = self.registry.resources[scope.0].document;
+        let document: usize = self.registry.resources[scope.index()].document;
         written.content(
             (None, document),
             &self.registry.documents[document].root,
@@ -605,8 +608,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
 
     /// Whether the document `from` is in has a resource with `uri`, which the resource `known` has.
     fn declares(&self, from: Scope, known: Scope, uri: &Uri) -> bool {
-        let document: usize = self.registry.resources[from.0].document;
-        self.registry.resources[known.0].document == document
+        let document: usize = self.registry.resources[from.index()].document;
+        self.registry.resources[known.index()].document == document
             || self.copy_at.contains_key(&(document, uri.clone()))
     }
 
@@ -614,13 +617,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// that a `$ref` in `from` needs: the one the document of `known` was read in, if it has no
     /// `$schema` either.
     fn inherited_beside(&self, known: Scope, from: Scope) -> Dialect {
-        let document: usize = self.registry.resources[known.0].document;
+        let document: usize = self.registry.resources[known.index()].document;
         let document: &Document<'_> = &self.registry.documents[document];
         let scope: Scope = match document.root.schema_ref() {
             SchemaRef::Object(root) if root.schema.is_some() => from,
             _ => document.scope,
         };
-        self.registry.resources[scope.0].dialect
+        self.registry.resources[scope.index()].dialect
     }
 
     /// The document of `known`, whose URI is `uri`, and the first given document not loaded that has
@@ -635,7 +638,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         enclosing: &HashMap<Scope, Dialect>,
         written: &mut Written,
     ) -> Option<Differing> {
-        let document: usize = self.registry.resources[known.0].document;
+        let document: usize = self.registry.resources[known.index()].document;
         self.registry.documents[document].kind?;
         let index: Arc<Index<'b>> = self.embedded_index(inherited);
         let mut classes: HashSet<usize> = HashSet::new();
@@ -679,7 +682,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         };
         for walk in 0..self.walks.len() {
             self.replay_nodes(walk, |_, scope, node, location| {
-                let dialect: Dialect = self.registry.resources[scope.0].dialect;
+                let dialect: Dialect = self.registry.resources[scope.index()].dialect;
                 for reference in references(node, dialect) {
                     if let Some(needed) = needing.remove(&(scope, reference.to_string())) {
                         report(reference, needed, location());
@@ -689,7 +692,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         // Entries, and `$ref`s in values that only another `$ref` makes a schema.
         for ((scope, reference), needed) in needing {
-            let pointer: &[String] = &self.registry.resources[scope.0].pointer;
+            let pointer: &[String] = &self.registry.resources[scope.index()].pointer;
             let pointer: JsonPointer = JsonPointer::from(pointer.to_vec());
             report(&reference, needed, pointer.to_string());
         }

@@ -235,6 +235,8 @@ struct Edge {
     /// Edges of one node in one group never apply to the same value twice: the names of a
     /// `properties` list, `items` and `additionalProperties`, `then` and `else`.
     group: u32,
+    /// How many levels deeper than the node the target is entered: more than one for a `requires`.
+    levels: u16,
     /// Whether it applies to a member or an item, not in place.
     child: bool,
 }
@@ -257,14 +259,15 @@ fn push_edges(
     edges: &mut Vec<Edge>,
 ) {
     let mut group: u32 = CHILDREN;
-    let mut push = |target: usize, group: u32, child: bool| {
-        edges.push(Edge {
-            target,
-            group,
-            child,
-        });
-    };
     for keyword in &node.keywords {
+        let mut push = |target: usize, group: u32, child: bool| {
+            edges.push(Edge {
+                target,
+                group,
+                levels: 1,
+                child,
+            });
+        };
         group += 1;
         match keyword {
             Keyword::Ref { target, .. } => push(target.index(), group, false),
@@ -315,7 +318,13 @@ fn push_edges(
                 for entry in requires {
                     if let Asked::Schema { node: target, .. } = &entry.asks {
                         group += 1;
-                        push(target.index(), group, false);
+                        edges.push(Edge {
+                            target: target.index(),
+                            group,
+                            // More than any limit allows when it does not fit.
+                            levels: u16::try_from(entry.levels() + 1).unwrap_or(u16::MAX),
+                            child: false,
+                        });
                     }
                 }
             }
@@ -433,6 +442,7 @@ impl Graph {
             edges.extend(targets.iter().map(|target| Edge {
                 target: *target,
                 group: 0,
+                levels: 1,
                 child: false,
             }));
         }
@@ -515,29 +525,148 @@ impl Graph {
     }
 }
 
-/// Per node, the subschemas it applies by itself: `propertyNames` included, and no target of a
-/// dynamic reference.
-pub(super) fn static_targets(schema: &CompiledSchema) -> Vec<Vec<usize>> {
+/// How deep an evaluation can go for each level the instance nests, for the plan (see
+/// [`plan`](super::plan)).
+pub(super) struct Shape {
+    /// The nodes that lead back to themselves.
+    pub(super) cyclic: Vec<bool>,
+    /// The most levels a path that enters no cyclic node through a member or an item takes: what
+    /// one level of the instance adds to the depth at most, and the whole depth without a cyclic
+    /// node. A name that `propertyNames` applies to adds one more.
+    pub(super) segment: usize,
+}
+
+/// Marks the nodes that remember their verdicts (see [`Node::remembers`]) and gives the [`Shape`]
+/// of `schema`; `None` when a cycle can stay at one value.
+pub(super) fn analyse(schema: &mut CompiledSchema) -> Option<Shape> {
+    let graph: Graph = Graph::new(schema);
+    let component: Option<Vec<usize>> = graph.may_have_cycles().then(|| graph.components());
+    if let Some(component) = &component {
+        schema.remembers = mark_remembered(schema, &graph, component);
+    }
+    shape(&graph, component.as_deref())
+}
+
+/// The [`Shape`] of `graph`, given the components of one that may have cycles; `None` when a
+/// cycle can stay at one value.
+fn shape(graph: &Graph, component: Option<&[usize]>) -> Option<Shape> {
+    let count: usize = graph.starts.len() - 1;
+    let mut cyclic: Vec<bool> = vec![false; count];
+    let mut longest: Vec<usize> = vec![1; count];
+    let Some(component) = component else {
+        // Every edge goes to a later node.
+        for node in 0..count {
+            for edge in graph.of(node) {
+                longest[edge.target] =
+                    longest[edge.target].max(longest[node] + usize::from(edge.levels));
+            }
+        }
+        return Some(Shape {
+            segment: longest.into_iter().max().unwrap_or(1),
+            cyclic,
+        });
+    };
+    let mut turns: Vec<bool> = vec![false; count];
+    for node in 0..count {
+        let inside: bool = graph
+            .of(node)
+            .iter()
+            .any(|edge| component[edge.target] == component[node]);
+        turns[component[node]] |= inside;
+    }
+    for node in 0..count {
+        cyclic[node] = turns[component[node]];
+    }
+    let kept = |edge: &&Edge| !(edge.child && cyclic[edge.target]);
+    let mut incoming: Vec<usize> = vec![0; count];
+    for edge in graph.edges.iter().filter(kept) {
+        incoming[edge.target] += 1;
+    }
+    let mut ready: Vec<usize> = (0..count).filter(|node| incoming[*node] == 0).collect();
+    let mut done: usize = 0;
+    while let Some(node) = ready.pop() {
+        done += 1;
+        for edge in graph.of(node).iter().filter(kept) {
+            longest[edge.target] =
+                longest[edge.target].max(longest[node] + usize::from(edge.levels));
+            incoming[edge.target] -= 1;
+            if incoming[edge.target] == 0 {
+                ready.push(edge.target);
+            }
+        }
+    }
+    (done == count).then(|| Shape {
+        segment: longest.into_iter().max().unwrap_or(1),
+        cyclic,
+    })
+}
+
+/// Per node, the subschemas it applies by itself, each with whether that is to members or items:
+/// `propertyNames` included, and no target of a dynamic reference.
+#[derive(Default)]
+pub(super) struct Targets {
+    /// Those of every node end to end: `i`'s are `all[starts[i]..starts[i + 1]]`.
+    all: Vec<(usize, bool)>,
+    starts: Vec<usize>,
+}
+
+impl Targets {
+    pub(super) fn of(&self, node: usize) -> &[(usize, bool)] {
+        &self.all[self.starts[node]..self.starts[node + 1]]
+    }
+}
+
+pub(super) fn static_targets(schema: &CompiledSchema) -> Targets {
+    let count: usize = schema.nodes.len();
     let mut edges: Vec<Edge> = Vec::new();
-    schema
-        .nodes
-        .iter()
-        .map(|node: &Node| {
-            push_edges(schema, node, None, &mut edges);
-            let names = node
-                .keywords
-                .iter()
-                .filter_map(|keyword: &Keyword| match keyword {
-                    Keyword::PropertyNames(names) => Some(names.index()),
-                    _ => None,
-                });
-            edges
-                .drain(..)
-                .map(|edge: Edge| edge.target)
-                .chain(names)
-                .collect()
-        })
-        .collect()
+    let mut all: Vec<(usize, bool)> = Vec::with_capacity(count);
+    let mut starts: Vec<usize> = Vec::with_capacity(count + 1);
+    for node in &schema.nodes {
+        starts.push(all.len());
+        push_edges(schema, node, None, &mut edges);
+        all.extend(edges.drain(..).map(|edge: Edge| (edge.target, edge.child)));
+        all.extend(node.keywords.iter().filter_map(|keyword| match keyword {
+            Keyword::PropertyNames(names) => Some((names.index(), false)),
+            _ => None,
+        }));
+    }
+    starts.push(all.len());
+    Targets { all, starts }
+}
+
+/// The nodes from which one of the `found` can be reached through
+/// `targets` (see [`static_targets`]), those included.
+pub(super) fn leading_to(targets: &Targets, mut found: Vec<bool>) -> Vec<bool> {
+    let mut open: Vec<usize> = (0..found.len()).filter(|node| found[*node]).collect();
+    if open.is_empty() {
+        return found;
+    }
+    // The nodes that apply each one, end to end: `i`'s are `parents[starts[i]..starts[i + 1]]`
+    // once each start has moved back over them.
+    let mut starts: Vec<usize> = vec![0; found.len() + 1];
+    for (target, _) in &targets.all {
+        starts[*target] += 1;
+    }
+    let mut end: usize = 0;
+    for start in &mut starts {
+        end += *start;
+        *start = end;
+    }
+    let mut parents: Vec<usize> = vec![0; targets.all.len()];
+    for node in 0..found.len() {
+        for (target, _) in targets.of(node) {
+            starts[*target] -= 1;
+            parents[starts[*target]] = node;
+        }
+    }
+    while let Some(node) = open.pop() {
+        for parent in &parents[starts[node]..starts[node + 1]] {
+            if !std::mem::replace(&mut found[*parent], true) {
+                open.push(*parent);
+            }
+        }
+    }
+    found
 }
 
 /// Marks each `requires` whose schema is in a loop through a `requires` on the same object (see
@@ -616,23 +745,7 @@ pub(super) fn mark_requires_loops(schema: &mut CompiledSchema) -> bool {
 /// of many levels it spells out doubles its evaluations too: at most as often as it has levels,
 /// and telling it from the many that reach a definition by different members takes more than it
 /// is worth.
-pub(crate) fn mark_remembered(schema: &mut CompiledSchema) -> bool {
-    // Only a reference can close a cycle.
-    if !schema.nodes.iter().any(|node| {
-        node.keywords.iter().any(|keyword| {
-            matches!(
-                keyword,
-                Keyword::Ref { .. } | Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. }
-            )
-        })
-    }) {
-        return false;
-    }
-    let graph: Graph = Graph::new(schema);
-    if !graph.may_have_cycles() {
-        return false;
-    }
-    let component: Vec<usize> = graph.components();
+fn mark_remembered(schema: &mut CompiledSchema, graph: &Graph, component: &[usize]) -> bool {
     let count: usize = component.len();
     let inside = |node: usize, edge: &Edge| component[edge.target] == component[node];
     let mut cyclic: Vec<bool> = vec![false; count];
@@ -756,6 +869,34 @@ mod tests {
     /// An `anyOf` whose first branch adds `cheap`, which fails, to the recursive member.
     fn first_branch_fails(cheap: &Value) -> Value {
         json!({"anyOf": [with_child(cheap), with_child(&json!({}))]})
+    }
+
+    /// The plan keeps no depth, so what the shape counts must be what the evaluator takes.
+    #[test]
+    fn a_segment_is_the_least_depth_limit_that_suffices_for_a_requires() {
+        let asked: Value = json!({"properties": {"b": {"type": "string", "optional": true}}});
+        let members: [Value; 4] = [
+            json!({"requires": asked}),
+            json!({"extends": {"requires": asked}}),
+            json!({"$ref": "#definitions/base"}),
+            json!({"extends": {"$ref": "#definitions/base"}}),
+        ];
+        let expected: [(usize, usize); 4] = [(5, 5), (6, 6), (6, 6), (7, 7)];
+        let actual: [(usize, usize); 4] = members.map(|member| {
+            let mut compiled: CompiledSchema = compile(&json!({
+                "$schema": "http://json-schema.org/draft-02/schema#",
+                "properties": {"a": member},
+                "definitions": {"base": {"requires": asked}}
+            }));
+            compiled.plan = None;
+            let segment: usize = super::analyse(&mut compiled).expect("no loop").segment;
+            let least: Option<usize> = (1..20).find(|limit| {
+                compiled.max_depth = *limit;
+                compiled.is_valid(&json!({"a": 1, "b": "x"}))
+            });
+            (segment, least.expect("a limit that suffices"))
+        });
+        assert_eq!(expected, actual, "(segment, least limit)");
     }
 
     #[test]

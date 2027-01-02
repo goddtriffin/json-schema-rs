@@ -166,7 +166,6 @@ impl NodeId {
         self.0 as usize
     }
 
-    #[cfg(test)]
     pub(crate) fn from_index(index: usize) -> NodeId {
         NodeId(u32::try_from(index).unwrap_or(u32::MAX))
     }
@@ -184,6 +183,13 @@ pub(crate) struct EnumId(u32);
 /// `additionalProperties`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PropertiesId(u32);
+
+impl PropertiesId {
+    /// Its position in [`CompiledSchema::properties`].
+    pub(crate) fn position(self) -> u32 {
+        self.0
+    }
+}
 
 /// The index of a user-defined format in a [`CompiledSchema`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,7 +501,13 @@ pub(crate) struct Node {
     /// the node at one location once per way through a recursive schema (see
     /// [`recursion`]).
     pub(crate) remembers: bool,
+    /// The position of its table among those of the [`plan`](super::plan), or [`NO_TABLE`]. Kept
+    /// here as the evaluator has the node at hand where it asks, and it takes only padding.
+    pub(crate) table: u32,
 }
+
+/// [`Node::table`] of a node without one.
+pub(crate) const NO_TABLE: u32 = u32::MAX;
 
 impl Node {
     /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
@@ -577,6 +589,19 @@ pub(crate) struct Requires {
     /// it is the same for.
     pub(crate) path: Arc<[StandsFor]>,
     pub(crate) asks: Asked,
+}
+
+impl Requires {
+    /// How many levels of the depth limit it takes before what it asks is looked at: one for each
+    /// step on the way, as for the member's own value, and two for what a schema takes of the
+    /// stack before it is entered.
+    pub(crate) fn levels(&self) -> usize {
+        self.path.len()
+            + match self.asks {
+                Asked::Property(_) => 0,
+                Asked::Schema { .. } => 2,
+            }
+    }
 }
 
 /// A step from a member's schema to another that speaks for it in drafts 0 to 2.
@@ -807,18 +832,41 @@ impl EnumList {
     #[inline]
     pub(crate) fn contains<I: Instance>(&self, instance: &I) -> bool {
         match instance.view() {
-            InstanceRef::String(string) => match &self.strings {
-                Some(index) => index
-                    .find(string, |position| {
-                        self.values[position].as_str().unwrap_or_default()
-                    })
-                    .is_some(),
-                None => self
-                    .values
-                    .iter()
-                    .any(|value| value.as_str() == Some(string)),
-            },
+            InstanceRef::String(string) => self.contains_string(string),
             _ => !self.only_strings && self.contains_other(instance),
+        }
+    }
+
+    /// The kinds of the values: a bit for each position in the order null, boolean, number, string,
+    /// array, object.
+    pub(crate) fn kinds(&self) -> u8 {
+        self.values.iter().fold(0, |kinds, value| {
+            kinds
+                | match value {
+                    Value::Null => 1,
+                    Value::Bool(_) => 1 << 1,
+                    Value::Number(_) => 1 << 2,
+                    Value::String(_) => 1 << 3,
+                    Value::Array(_) => 1 << 4,
+                    Value::Object(_) => 1 << 5,
+                }
+        })
+    }
+
+    /// Whether `string` is one of the values.
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "as `NameIndex::find`")]
+    pub(crate) fn contains_string(&self, string: &str) -> bool {
+        match &self.strings {
+            Some(index) => index
+                .find(string, |position| {
+                    self.values[position].as_str().unwrap_or_default()
+                })
+                .is_some(),
+            None => self
+                .values
+                .iter()
+                .any(|value| value.as_str() == Some(string)),
         }
     }
 
@@ -979,25 +1027,107 @@ pub(crate) enum Keyword {
 impl Keyword {
     /// Whether the keyword asserts on the instance alone, without applying a subschema,
     /// collecting annotations or reading anything but the instance and its own payload.
-    fn is_leaf(&self) -> bool {
-        matches!(
-            self,
+    pub(super) fn is_leaf(&self) -> bool {
+        match self {
             Keyword::False
-                | Keyword::Type { .. }
-                | Keyword::Const(_)
-                | Keyword::Enum(_)
-                | Keyword::Minimum(_)
-                | Keyword::Maximum(_)
-                | Keyword::ExclusiveMinimum(_)
-                | Keyword::ExclusiveMaximum(_)
-                | Keyword::MultipleOf(_)
-                | Keyword::MinLength(_)
-                | Keyword::MaxLength(_)
-                | Keyword::Pattern(_)
-                | Keyword::Format(_)
-                | Keyword::UserFormat(_)
-                | Keyword::Custom(_)
-        )
+            | Keyword::Type { .. }
+            | Keyword::Const(_)
+            | Keyword::Enum(_)
+            | Keyword::Minimum(_)
+            | Keyword::Maximum(_)
+            | Keyword::ExclusiveMinimum(_)
+            | Keyword::ExclusiveMaximum(_)
+            | Keyword::MultipleOf(_)
+            | Keyword::MinLength(_)
+            | Keyword::MaxLength(_)
+            | Keyword::Pattern(_)
+            | Keyword::Format(_)
+            | Keyword::UserFormat(_)
+            | Keyword::Custom(_) => true,
+            Keyword::Renamed(_)
+            | Keyword::Requires(_)
+            | Keyword::Content(_)
+            | Keyword::MinItems(_)
+            | Keyword::MaxItems(_)
+            | Keyword::UniqueItems
+            | Keyword::Required(_)
+            | Keyword::MinProperties(_)
+            | Keyword::MaxProperties(_)
+            | Keyword::DependentRequired { .. }
+            | Keyword::NoAdditionalProperties(_)
+            | Keyword::Ref { .. }
+            | Keyword::DynamicRef(_)
+            | Keyword::RecursiveRef { .. }
+            | Keyword::Properties(_)
+            | Keyword::ClosedProperties(_)
+            | Keyword::PatternProperties(_)
+            | Keyword::AdditionalProperties { .. }
+            | Keyword::PropertyNames(_)
+            | Keyword::DependentSchemas { .. }
+            | Keyword::Items { .. }
+            | Keyword::PrefixItems(_)
+            | Keyword::Contains(_)
+            | Keyword::AllOf(_)
+            | Keyword::AnyOf(_)
+            | Keyword::OneOf(_)
+            | Keyword::Not(_)
+            | Keyword::IfThenElse { .. }
+            | Keyword::UnevaluatedProperties(_)
+            | Keyword::UnevaluatedItems(_) => false,
+        }
+    }
+
+    /// Whether the keyword is about members by their names, so that one walk of the
+    /// [`plan`](super::plan) checks all such keywords of a node.
+    #[inline]
+    pub(super) fn checks_members(&self) -> bool {
+        match self {
+            Keyword::NoAdditionalProperties(_)
+            | Keyword::Properties(_)
+            | Keyword::ClosedProperties(_)
+            | Keyword::PatternProperties(_)
+            | Keyword::AdditionalProperties { .. } => true,
+            Keyword::False
+            | Keyword::Type { .. }
+            | Keyword::Const(_)
+            | Keyword::Enum(_)
+            | Keyword::Minimum(_)
+            | Keyword::Maximum(_)
+            | Keyword::ExclusiveMinimum(_)
+            | Keyword::ExclusiveMaximum(_)
+            | Keyword::MultipleOf(_)
+            | Keyword::Renamed(_)
+            | Keyword::Requires(_)
+            | Keyword::MinLength(_)
+            | Keyword::MaxLength(_)
+            | Keyword::Pattern(_)
+            | Keyword::Format(_)
+            | Keyword::UserFormat(_)
+            | Keyword::Content(_)
+            | Keyword::MinItems(_)
+            | Keyword::MaxItems(_)
+            | Keyword::UniqueItems
+            | Keyword::Required(_)
+            | Keyword::MinProperties(_)
+            | Keyword::MaxProperties(_)
+            | Keyword::DependentRequired { .. }
+            | Keyword::Ref { .. }
+            | Keyword::DynamicRef(_)
+            | Keyword::RecursiveRef { .. }
+            | Keyword::PropertyNames(_)
+            | Keyword::DependentSchemas { .. }
+            | Keyword::Items { .. }
+            | Keyword::PrefixItems(_)
+            | Keyword::Contains(_)
+            | Keyword::AllOf(_)
+            | Keyword::AnyOf(_)
+            | Keyword::OneOf(_)
+            | Keyword::Not(_)
+            | Keyword::IfThenElse { .. }
+            | Keyword::UnevaluatedProperties(_)
+            | Keyword::UnevaluatedItems(_)
+            | Keyword::Custom(_) => false,
+        }
     }
 }
 
@@ -1215,6 +1345,8 @@ pub struct CompiledSchema {
     pub(crate) defaults: IntMap<NodeId, Value>,
     /// The changes [`CompiledSchema::validate_mut`] makes. Cold: read only by it.
     pub(crate) mutations: Mutations,
+    /// The verdict of each node, compiled further; `None` when only the evaluator can decide.
+    pub(crate) plan: Option<Box<super::plan::Plan>>,
 }
 
 /// The annotations a schema object produces when it passes.
@@ -2401,6 +2533,10 @@ struct Compiler<'r, 'a> {
     annotations: IntMap<NodeId, NodeAnnotations>,
     /// See [`CompiledSchema::defaults`].
     defaults: IntMap<NodeId, Value>,
+    /// Whether generated types will ask for the union choices (see [`Plan::chooses`]).
+    ///
+    /// [`Plan::chooses`]: super::plan::Plan::chooses
+    chooses: bool,
     /// The custom keywords compiled so far, by [`CustomKeywordId`].
     custom_keywords: Vec<CompiledCustomKeyword>,
     errors: Vec<CompileError>,
@@ -2731,6 +2867,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             collect_annotations: false,
             annotations: IntMap::default(),
             defaults: IntMap::default(),
+            chooses: false,
         }
     }
 
@@ -2799,6 +2936,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
         entries: &[&[&str]],
         inspect: impl FnOnce(&Compiler<'r, 'a>),
     ) -> Result<CompiledEntries, CompileErrors> {
+        self.chooses = true;
         let scope: Scope = self.registry.root_scope();
         let mut nodes: Vec<Box<[NodeId]>> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2892,6 +3030,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             annotations: self.annotations,
             defaults: self.defaults,
             mutations: Mutations::default(),
+            plan: None,
         };
         compiled.add_discriminators(&unions);
         let nodes: &mut [Node] = &mut compiled.nodes;
@@ -2902,7 +3041,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
         mark_reference_leaves(nodes);
         mark_bounded(nodes, &compiled.enums, &compiled.patterns);
         compiled.requires_schemas = recursion::mark_requires_loops(&mut compiled);
-        compiled.remembers = recursion::mark_remembered(&mut compiled);
+        let shape: Option<recursion::Shape> = recursion::analyse(&mut compiled);
+        compiled.plan =
+            shape.and_then(|shape| super::plan::Plan::build(&compiled, shape, self.chooses));
+        if let Some(plan) = &compiled.plan {
+            plan.number_tables(&mut compiled.nodes);
+        }
         Ok(compiled)
     }
 
@@ -3060,6 +3204,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 chooses: false,
                 bounded: false,
                 remembers: false,
+                table: NO_TABLE,
             };
         }
         let dialect: Dialect = self.registry.dialect(scope);
@@ -3136,6 +3281,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             chooses: false,
             bounded: false,
             remembers: false,
+            table: NO_TABLE,
         }
     }
 
@@ -4466,6 +4612,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             chooses: false,
             bounded: false,
             remembers: false,
+            table: NO_TABLE,
         }));
         id
     }

@@ -686,7 +686,8 @@ counts one more from §5.13 on):
     such keyword, but a `$ref` to a later draft may lead through `not`, `if` or `oneOf`. Such a loop
     gives `UndecidableRequires`, which names the member, as the whole result.
   - On the way to what it asks, a `requires` counts a level of the depth guard for each `$ref` and `extends` and two
-    for a schema, near what these take of the stack. So a long chain of members that require each other gives the
+    for a schema, near what these take of the stack. [The plan](#the-plan) counts the same levels when it rules
+    the limit out. So a long chain of members that require each other gives the
     depth error and never overflows a 2 MiB thread stack.
   - Rejected: an error for every such loop, which refuses objects the drafts allow;
     the [verdicts remembered](#remembered-verdicts) for schemas with unions, whose entries outlive the assumption.
@@ -3287,7 +3288,8 @@ A schema is compiled once and validates any number of instances. Usage is in
 
 ### Evaluator
 
-- **One evaluator, monomorphised per mode**: verdict (`is_valid`: stops at the first failing keyword,
+- **One evaluator, monomorphised per mode**, and the only code that builds errors; the [plan](#the-plan) saves
+  it work: verdict (`is_valid`: stops at the first failing keyword,
   allocates nothing for errors), collect (`validate`: every error), limited (see [Error
   limits](#error-limits-the-lazy-error-iterator-and-masked-errors)) and trace (see [Annotations and the kept
   rule](#annotations-and-the-kept-rule)). The suite gate runs the verdict and collect modes on every case and
@@ -3304,10 +3306,96 @@ A schema is compiled once and validates any number of instances. Usage is in
   evaluated positions (the first 64 inline), so schemas without `unevaluated*` pay nothing. The keywords'
   semantics are under [unevaluatedItems and unevaluatedProperties](#unevaluateditems-and-unevaluatedproperties).
 
+### The plan
+
+- **What:** compiling a schema also compiles each node into one ready-made operation per JSON kind
+  (`validator/plan.rs`). References and `allOf` are spliced in, union branches that reject the kind are
+  dropped, a tagged union picks its branch by the tag, and an object's keywords become one table, checked in one
+  walk over the members with the plain values decided on the spot. The walk counts the required names it meets;
+  a member that can take long (a union, a loop, a large list) waits until all of them are there.
+- **Why:** walking the keyword list of each node decides again, for each value, what the schema and the kind
+  of the value had already settled.
+- **For a verdict** (`is_valid`, and the branches of `anyOf`, `not`, `if` and the like) the plan answers alone. A
+  keyword without an operation of its own (`contains`, `prefixItems`, the `dependent*` family, `propertyNames`
+  with more than string keywords, the content keywords, custom keywords and formats, the bounds and `maxDecimal` of
+  drafts 0 to 2, a `requires` that names properties) runs as the evaluator's code for it.
+- **For all errors** (`validate`) the evaluator runs, and the plan's table replaces the member keywords
+  (`properties`, `patternProperties`, `additionalProperties`) of each object. The one walk decides the members that
+  pass and calls the evaluator for each that fails; the errors are then put in the order in which the keywords one
+  after the other would have given them. The plan also decides each union and `propertyNames` first, and the
+  evaluator runs them only to describe a failure. Measured on the nine benchmark fixtures of
+  [#143](https://github.com/goddtriffin/json-schema-rs/issues/143), against the evaluator alone: valid
+  documents take up to 48% less time (median 19%), invalid ones up to 22% less (median 12%). A
+  small document that fails at once can take a quarter more instructions to start the walk.
+- **The look at the nesting** comes first in a recursive schema, and reads the objects and arrays that can lead to a
+  loop, with all their members. The evaluator alone takes an instance where that is more than 16,384 values (small
+  flat members are not counted) or more than 256 nested ones. A larger instance does not
+  stay in the processor's cache, so after the look the plan would fetch it from memory again: on trees of 300,000
+  values that made `validate` up to 40% slower than the evaluator alone, though it ran a quarter fewer instructions.
+  In a long chain of small objects the look itself costs more than the plan saves. The bound also limits what an
+  instance costs that fails at once further in: at most one look, about 0.1 ms.
+- **`validate` without the plan is a mode of its own** (`Unplanned`). The plan calls back into the evaluator's
+  collect mode, and with these further callers the compiler no longer turns the evaluator into one function: up to
+  13% more instructions, and up to a quarter more time on large instances.
+- **At the error limit** the errors found so far may not be the first ones where the walk took an object's errors out
+  of the evaluator's order: one with patterns, or with rules for unlisted members. Only then does the evaluator
+  start again without the plan. Repeating after every reached limit doubled the time of such an instance.
+- **What it costs:** building the plan is part of compiling a schema, and the compiled schema takes 1.14 to 1.30 times
+  the memory. Keywords are looked up by their first letter, which saves more than the plan takes. Most of a naive plan
+  would be second copies, so it shares: the names of `properties` and their index are the evaluator's, and the strings
+  of an `enum` stay in its interned list. A union of strings makes one list of its branches', up to 64 strings and 1
+  KB from each: a branch can be a reference to strings that thousands of unions share. The rest sits in flat lists
+  addressed by 32-bit positions, and what few objects have (patterns, `propertyNames`, `dependent*`) in a list of its
+  own. Sharing and packing cost a small document up to a tenth of its `validate` time, against a plan with its own
+  copy of everything.
+- **The evaluator alone decides** where the plan could not give the same answer or error location: a node that reaches
+  a dynamic reference, or a pattern that may exceed the memory limit; a node with `unevaluated*` (its members and
+  items have plans); a node whose members have a `requires` with a schema, or one behind a `$ref` or `extends`, since
+  these add levels to the depth and the error at the limit names its location, neither of which the plan keeps, and
+  everything that leads to that node; a node with more than 1024 pairs of a listed name and a pattern, whose table
+  would take time and memory that grow with their product; a schema with a loop that stays at one value; an instance
+  type without `UNIQUE_NAMES`; an instance of a recursive schema that is large or may reach the depth limit, which a
+  look at its nesting rules out beforehand, only in the members that can lead to a loop; and the limited and trace
+  modes outside union branches.
+- **Generated types use the same plan, and it records their union choices** (see
+  [Self-validating types](#self-validating-types)). In a schema compiled for them, a union on an object or an array
+  is an operation of its own (`Op::Choose`), which keeps every branch under its number and notes the one that
+  passed. Where the schema has a dynamic reference, the evaluator records alone, since there the dynamic scope is
+  part of the choice. A schema compiled for `validate` alone has none of this and takes no more memory.
+  Rejected: letting the evaluator decide every value that may hold a choice and the plan the rest. In a schema whose
+  unions nest (circleci), that is nearly every value.
+- **Recursive unions stay linear** as in the evaluator: both share one table of remembered verdicts (see
+  [Remembered verdicts](#remembered-verdicts)). A value reached through a spliced reference counts as the two nodes
+  the evaluator would enter, so that remembering starts at the same point.
+- **Kept equal by a test:** `tests_plan.rs` compares random schemas of every draft, with and without the plan:
+  verdicts, whole error lists, limits, output formats, `validate_mut`, and the choices that generated types read. Each
+  instance is also compared with its members shuffled, since `serde_json`'s sorted maps hide an error order that
+  follows the names instead of the members.
+- Rejected:
+  - Running the plan first and, for an invalid instance, the evaluator from the beginning: small invalid
+    documents pay for two whole walks, up to a third more time than the evaluator alone.
+  - Asking the plan for a verdict on each container and building errors only for those that fail, with or without
+    the place of the failure: 28 to 60% more time on small invalid documents, whose failing path is walked at
+    every level.
+  - Building the errors in the plan: a second copy of every keyword's errors, and the plan's spliced references
+    no longer know their keyword locations.
+  - Running the plan first with a trail of what it decided, for the evaluator to resume from: 8 to 17% fewer
+    instructions on valid documents, 10 to 53% more on most small invalid ones.
+  - Letting the evaluator ask the plan for each small part of a large instance: up to a third less time on some
+    shapes, but 30 to 50% more on trees and wide objects, whose parts are too small to be worth a look each.
+  - Counting the depth inside the plan instead of looking at the nesting: a branch that the plan drops or leaves
+    early may be the one in which the evaluator reaches the limit.
+  - A compiled unit for chains of `if`/`then`/`else`: no gain.
+  - Leaving objects of at most one member to the evaluator's keyword loop, or compiling its dispatch into that loop,
+    to spare small invalid documents the fixed costs: the first made them slower, the second sped up two of them and
+    slowed most others by up to 15%.
+
 ### Fast paths
 
 Each fast path gives exactly the result and errors of the general path. Reasons are qualitative; the
-measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/143).
+measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/143). The evaluator's own still
+count where it decides without [the plan](#the-plan): the metaschema check, schemas with a loop at one value, the
+limited mode.
 
 - **Leaf nodes.** A node whose keywords all assert on the instance alone (type, `const`, `enum`, numeric,
   string length, `pattern`, `format`, custom keywords, `false`) is decided by one small function. A passing
@@ -3412,8 +3500,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   - Only when adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the
     `required` check on every failed walk instead of passing on whether the count was short, which slowed invalid
     objects.
-  - **`additionalProperties` with a schema stays a walk of its own.** In one walk the verdict mode would evaluate
-    an unlisted member before a listed one that fails, which in a recursive schema can take exponential time.
+  - **`additionalProperties` with a schema stays a walk of its own in the evaluator.** In one walk the verdict mode
+    would evaluate an unlisted member before a listed one that fails, which in a recursive schema can take
+    exponential time. The plan does take one walk, because a schema with two ways round a cycle
+    remembers its verdicts (see [Remembered verdicts](#remembered-verdicts)).
 - **`properties` + `additionalProperties: false`** (no `patternProperties`) compile to one keyword that looks
   each member up once. Collect mode moves the unknown members' errors ahead of the members' own (the two
   keywords' order). In the verdict mode, where `additionalProperties` would have failed before any member was

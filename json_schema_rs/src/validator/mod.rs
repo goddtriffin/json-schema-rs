@@ -25,6 +25,7 @@ mod name_index;
 mod outer_scope;
 mod output;
 mod packed;
+mod plan;
 mod recursion;
 mod simple_pattern;
 #[cfg(test)]
@@ -37,6 +38,8 @@ mod tests_instance;
 mod tests_keywords;
 #[cfg(test)]
 mod tests_mutate;
+#[cfg(test)]
+mod tests_plan;
 mod value_ref;
 
 pub use best_match::best_match;

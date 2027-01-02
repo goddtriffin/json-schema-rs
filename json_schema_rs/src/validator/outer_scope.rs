@@ -11,7 +11,7 @@
 //! matters (2020-12 core §8.2.3.2), so one that declares nothing new is left out.
 
 use super::compiled::{CompiledSchema, Keyword, NodeId, PropertiesId};
-use super::recursion::static_targets;
+use super::recursion::{Targets, leading_to, static_targets};
 use crate::json_schema::Scope;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +31,7 @@ pub(super) struct OuterScopes {
 
 impl OuterScopes {
     pub(super) fn new(schema: &CompiledSchema, types: &[Box<[NodeId]>]) -> OuterScopes {
-        let targets: Vec<Vec<usize>> = static_targets(schema);
+        let targets: Targets = static_targets(schema);
         let redirectable: Vec<bool> = leading_to_dynamic_references(schema, &targets);
         let mut walk: Walk<'_> = Walk {
             schema,
@@ -63,7 +63,7 @@ impl OuterScopes {
                     found[node] = None;
                 }
             }
-            stack.extend(targets[node].iter().map(|target: &usize| (*target, inside)));
+            stack.extend(targets.of(node).iter().map(|(target, _)| (*target, inside)));
         }
         let mut scopes: HashMap<NodeId, Option<Vec<Box<[Scope]>>>> = HashMap::new();
         for entry in types.iter().flatten() {
@@ -287,33 +287,19 @@ impl Possible<'_> {
 
 /// Per node, whether it holds a dynamic reference or leads to one through `targets`: what an outer
 /// scope can change. What a dynamic reference leads to needs no look, as the reference counts.
-fn leading_to_dynamic_references(schema: &CompiledSchema, targets: &[Vec<usize>]) -> Vec<bool> {
-    let mut sources: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
-    for (node, targets) in targets.iter().enumerate() {
-        for target in targets {
-            sources[*target].push(node);
-        }
-    }
-    let mut leading: Vec<bool> = vec![false; targets.len()];
-    let mut stack: Vec<usize> = (0..targets.len())
-        .filter(|node: &usize| {
-            schema.nodes[*node]
-                .keywords
-                .iter()
-                .any(|keyword: &Keyword| {
-                    matches!(
-                        keyword,
-                        Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. }
-                    )
-                })
-        })
+fn leading_to_dynamic_references(schema: &CompiledSchema, targets: &Targets) -> Vec<bool> {
+    let dynamic = |keyword: &Keyword| {
+        matches!(
+            keyword,
+            Keyword::DynamicRef(_) | Keyword::RecursiveRef { .. }
+        )
+    };
+    let holding: Vec<bool> = schema
+        .nodes
+        .iter()
+        .map(|node| node.keywords.iter().any(dynamic))
         .collect();
-    while let Some(node) = stack.pop() {
-        if !std::mem::replace(&mut leading[node], true) {
-            stack.extend(&sources[node]);
-        }
-    }
-    leading
+    leading_to(targets, holding)
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ use super::instance::{
 };
 use super::name_index::{Property, PropertyTable};
 use super::packed::{self, Details, PackedKind, Packer, SchemaPath};
+use super::plan::{Failure, Members, Plan};
 use super::recursion::{self, AddressHasher, REMEMBER_AFTER, Verdicts};
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{Scope, TypeSet};
@@ -56,6 +57,9 @@ thread_local! {
     /// How many nodes were evaluated in full on this thread, so tests can tell that the work
     /// grows with the instance and not with the ways through a recursive schema.
     pub(crate) static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many values the look at an instance's nesting read on this thread (see
+    /// [`Plan::fits`](super::plan::Plan::fits)), so tests can tell when it is cut short.
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How deeply schemas may nest during one evaluation (each subschema entered, in place or at a
@@ -103,7 +107,7 @@ enum Step<'a> {
 
 /// The schema path from a node to the subschema a [`Step`] enters.
 #[derive(Clone, Copy)]
-enum Via<'a> {
+pub(super) enum Via<'a> {
     /// No subschema: a member named by an error (a property `additionalProperties: false`
     /// rejects), whose keyword location is the parent's.
     None,
@@ -131,17 +135,36 @@ impl<'a> Location<'a> {
         step: Step::Root,
     };
 
-    fn key(&'a self, key: &'a str, via: Via<'a>) -> Location<'a> {
+    /// Where the plan runs a keyword: at a member or an item, so that what looks up the in-place
+    /// steps stops here.
+    const PLANNED: Location<'static> = Location {
+        parent: None,
+        step: Step::Index(0, Via::None),
+    };
+
+    pub(super) fn key(&'a self, key: &'a str, via: Via<'a>) -> Location<'a> {
         Location {
             parent: Some(self),
             step: Step::Key(key, via),
         }
     }
 
-    fn index(&'a self, index: usize, via: Via<'a>) -> Location<'a> {
+    pub(super) fn index(&'a self, index: usize, via: Via<'a>) -> Location<'a> {
         Location {
             parent: Some(self),
             step: Step::Index(index, via),
+        }
+    }
+
+    /// The reference `keyword` to `target` followed here, where no dynamic scope is kept.
+    pub(super) fn referred(&'a self, target: NodeId, keyword: Kw) -> Location<'a> {
+        Location {
+            parent: Some(self),
+            step: Step::Ref {
+                target,
+                keyword,
+                anchors: 0,
+            },
         }
     }
 
@@ -435,10 +458,14 @@ pub(crate) fn union_address(union: &Union) -> usize {
 
 /// Per-evaluation state.
 #[derive(Default)]
-struct Context {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags, each read alone on the hot path"
+)]
+pub(super) struct Context {
     /// Where union choices are recorded, when they are.
     choices: Option<UnionChoices>,
-    errors: Vec<ValidationError>,
+    pub(super) errors: Vec<ValidationError>,
     /// Starts at `DEPTH_LIMIT - max_depth`, so the guard compares with the constant whatever
     /// the limit in force (see [`CompiledSchema::context`]).
     depth: usize,
@@ -451,7 +478,7 @@ struct Context {
     ///
     /// In the collect modes also [`ValidationErrorKind::ErrorLimitReached`], which ends the
     /// evaluation the same way but follows the errors found instead of replacing them.
-    guard: Option<ValidationError>,
+    pub(super) guard: Option<ValidationError>,
     /// The trace mode's record, made on its first unit (`None` in the other modes, so their
     /// contexts stay a pointer larger than without the trace).
     trace: Option<Box<TraceRecord>>,
@@ -484,6 +511,21 @@ struct Context {
     guard_undone: bool,
     /// The verdicts remembered (see [`recursion`](super::recursion)), once there are any.
     verdicts: Option<Box<Verdicts>>,
+    /// Whether the [`plan`](super::plan) is asked for verdicts.
+    asks: bool,
+    /// Whether the next node evaluated was asked for already.
+    asked: bool,
+    /// The addresses of the last union to fail the plan and of the value it failed on, so that
+    /// building its errors does not try its branches again.
+    failed_union: Option<(usize, usize)>,
+    /// Whether, since this was last unset, the plan found a `oneOf` to fail as two of its branches
+    /// passed: the errors then count every one that does.
+    pub(super) passed_twice: bool,
+    /// Whether a guard fired in an object whose errors [`Plan::members`] finds in another order
+    /// than the evaluator, so that those found before it may not be the first ones.
+    pub(super) reordered: bool,
+    /// The failed members of the objects that [`Plan::members`] is walking, the innermost last.
+    pub(super) failures: Vec<Failure>,
     /// What is known of the schemas of `requires`, once one is checked.
     requires: Option<Box<RequiresChecks>>,
     /// The list that `errors` is now: 0 for the result's own, and a number of its own for the
@@ -494,6 +536,12 @@ struct Context {
 }
 
 impl Context {
+    /// Whether verdicts are remembered by now (see [`REMEMBER_AFTER`]).
+    #[inline]
+    pub(super) fn remembers(&self) -> bool {
+        self.work.get() >= self.remember_from
+    }
+
     /// What is known of the schemas of `requires`.
     fn requires(&mut self) -> &mut RequiresChecks {
         self.requires.get_or_insert_default()
@@ -539,6 +587,12 @@ pub(crate) trait Mode {
     ///
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     const LIMITED: bool = false;
+    /// Whether the evaluator, which records every error here, leaves members and unions to the
+    /// [`plan`](super::plan). The limited mode does not: the plan finds the errors of an object in
+    /// another order.
+    const PLANNED: bool = Self::COLLECT && !Self::LIMITED;
+    /// Whether the evaluator may ask the plan for a node.
+    const ASKS: bool = Self::PLANNED || !Self::ALL;
     /// The mode a combinator's branches run in, where only their outcome counts: the verdict
     /// mode, except in the trace, which records the branches too.
     type Branch: Mode;
@@ -549,6 +603,11 @@ pub(crate) struct Verdict;
 
 /// [`CompiledSchema::validate`]: collects every error.
 pub(crate) struct Collect;
+
+/// [`Collect`] for an instance that does not ask the plan. The plan's calls into the evaluator
+/// would else keep the compiler from inlining it into one function, which costs an eighth more
+/// instructions.
+pub(crate) struct Unplanned;
 
 /// The trace: evaluates everything and records every subschema and annotation, and every error
 /// (see [`TraceRecord::verbose`]).
@@ -567,6 +626,13 @@ impl Mode for Verdict {
 impl Mode for Collect {
     const COLLECT: bool = true;
     const TRACE: bool = false;
+    type Branch = Verdict;
+}
+
+impl Mode for Unplanned {
+    const COLLECT: bool = true;
+    const TRACE: bool = false;
+    const PLANNED: bool = false;
     type Branch = Verdict;
 }
 
@@ -940,7 +1006,7 @@ const MERGE_RATIO: usize = 4;
 
 /// The longest string and array a member's schema may read before the walk that checks
 /// `required` too has found every required name (see [`Node::bounded`]).
-const SHORT: usize = 64;
+pub(super) const SHORT: usize = 64;
 
 /// Whether the object (its keys in sorted order) has every one of the sorted, distinct `names`:
 /// one walk over both. It only asks whether a key is the name, which the lengths mostly decide:
@@ -1004,9 +1070,9 @@ enum KeywordRef<'a> {
 }
 
 /// The shared inputs of a keyword check.
-struct At<'i, 'l, I> {
-    instance: &'i I,
-    location: &'l Location<'l>,
+pub(super) struct At<'i, 'l, I> {
+    pub(super) instance: &'i I,
+    pub(super) location: &'l Location<'l>,
 }
 
 impl<I> Clone for At<'_, '_, I> {
@@ -1023,7 +1089,7 @@ impl CompiledSchema {
     /// `self.validate(instance).is_ok()`.
     #[must_use]
     pub fn is_valid<I: Instance>(&self, instance: &I) -> bool {
-        let mut cx: Context = self.context();
+        let mut cx: Context = self.context_for(&[self.root], instance);
         self.eval::<Verdict, _>(self.root, instance, &Location::ROOT, &mut cx, None)
             && cx.guard.is_none()
     }
@@ -1032,25 +1098,53 @@ impl CompiledSchema {
     /// [`CompiledSchema::with_entries`]): [`CompiledSchema::is_valid`] at each, stopping at the
     /// first that fails.
     pub(crate) fn is_valid_at<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
-        let mut cx: Context = self.context();
+        let mut cx: Context = self.context_for(nodes, instance);
         nodes.iter().all(|id| {
             self.eval::<Verdict, _>(*id, instance, &Location::ROOT, &mut cx, None)
                 && cx.guard.is_none()
         })
     }
 
+    /// Evaluates `instance` against node `id` in collect mode, as a whole.
+    #[inline]
+    fn collect<I: Instance>(&self, id: NodeId, instance: &I, cx: &mut Context) -> bool {
+        if cx.asks {
+            self.eval::<Collect, _>(id, instance, &Location::ROOT, cx, None)
+        } else {
+            self.eval::<Unplanned, _>(id, instance, &Location::ROOT, cx, None)
+        }
+    }
+
     /// The result of an evaluation in collect mode: the depth guard's error alone when it fired.
     #[inline]
-    fn collected(valid: bool, cx: Context) -> ValidationResult {
+    fn collected<I: Instance>(
+        &self,
+        nodes: &[NodeId],
+        instance: &I,
+        valid: bool,
+        cx: Context,
+    ) -> ValidationResult {
         if valid && cx.guard.is_none() && cx.errors.is_empty() {
             return Ok(());
         }
-        Err(Self::refused(cx))
+        Err(self.refused(nodes, instance, cx))
     }
 
-    /// The errors of a refused value: a crash guard's alone, the error limit's after those found.
+    /// The errors of a value refused at `nodes`: a crash guard's alone, the error limit's after
+    /// those found.
     #[cold]
-    fn refused(cx: Context) -> Vec<ValidationError> {
+    fn refused<I: Instance>(
+        &self,
+        nodes: &[NodeId],
+        instance: &I,
+        mut cx: Context,
+    ) -> Vec<ValidationError> {
+        if cx.reordered {
+            cx = self.context();
+            for id in nodes {
+                self.collect(*id, instance, &mut cx);
+            }
+        }
         let mut errors: Vec<ValidationError> = cx.errors;
         if let Some(error) = cx.guard {
             if error.is_guard() {
@@ -1124,7 +1218,7 @@ impl CompiledSchema {
             .trace
             .take()
             .map_or_else(TraceRecord::default, |trace| *trace);
-        Ok((Self::collected(valid, cx), trace))
+        Ok((self.collected(&[self.root], instance, valid, cx), trace))
     }
 
     /// One evaluation of `instance` in the trace mode, `verbose` or not, or of the subschemas
@@ -1166,11 +1260,10 @@ impl CompiledSchema {
         }
         // `validate_unlimited`'s body, written out: calling it measured up to 10% slower on
         // valid instances (`make benchmark`).
-        let mut cx: Context = self.context();
-        let valid: bool =
-            self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
+        let mut cx: Context = self.context_for(&[self.root], instance);
+        let valid: bool = self.collect(self.root, instance, &mut cx);
         if cx.guard.is_some() {
-            return Err(Self::refused(cx));
+            return Err(self.refused(&[self.root], instance, cx));
         }
         if valid && cx.errors.is_empty() {
             Ok(())
@@ -1184,20 +1277,27 @@ impl CompiledSchema {
     ///
     /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
     pub(crate) fn validate_unlimited<I: Instance>(&self, instance: &I) -> ValidationResult {
-        let mut cx: Context = self.context();
-        let valid: bool =
-            self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
-        Self::collected(valid, cx)
+        let mut cx: Context = self.context_for(&[self.root], instance);
+        let valid: bool = self.collect(self.root, instance, &mut cx);
+        self.collected(&[self.root], instance, valid, cx)
     }
 
     /// [`CompiledSchema::validate`] ending at the `limit`-th error.
     fn validate_limited<I: Instance>(&self, instance: &I, limit: usize) -> ValidationResult {
         let mut cx: Context = Context {
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            ..self.context()
+            ..self.context_for(&[self.root], instance)
         };
-        let valid: bool =
+        let mut valid: bool =
             self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
+        // As in `refused`: a union's causes may be the errors that reached the error limit.
+        if cx.reordered {
+            cx = Context {
+                limit: cx.limit,
+                ..self.context()
+            };
+            valid = self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
+        }
         // `required` and `additionalProperties` errors are put ahead of the `properties` ones
         // after the walk (see `closed_properties_failed`), so the list can run past the limit.
         cx.errors.truncate(limit);
@@ -1252,17 +1352,20 @@ impl CompiledSchema {
         nodes: &[NodeId],
         instance: &I,
     ) -> (ValidationResult, UnionChoices) {
-        let mut cx: Context = Context {
-            choices: Some(UnionChoices::default()),
-            ..self.context()
+        // Only a plan made for it records the choices.
+        let mut cx: Context = if self.plan.as_ref().is_some_and(|plan| plan.chooses) {
+            self.context_for(nodes, instance)
+        } else {
+            self.context()
         };
+        cx.choices = Some(UnionChoices::default());
         let mut valid: bool = true;
         for id in nodes {
-            valid &= self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
+            valid &= self.collect(*id, instance, &mut cx);
         }
         let mut choices: UnionChoices = cx.choices.take().unwrap_or_default();
         choices.finish();
-        (Self::collected(valid, cx), choices)
+        (self.collected(nodes, instance, valid, cx), choices)
     }
 
     /// Whether `instance` satisfies `node` entered from the dynamic scope `scope` (outermost
@@ -1319,6 +1422,25 @@ impl CompiledSchema {
         }
     }
 
+    /// [`CompiledSchema::context`] for `instance`, asking the plan where it may be.
+    #[inline]
+    fn context_for<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> Context {
+        Context {
+            asks: self.asks(nodes, instance),
+            ..self.context()
+        }
+    }
+
+    /// Whether the validation of `instance` against `nodes` asks the [`plan`](super::plan).
+    #[inline]
+    fn asks<I: Instance>(&self, nodes: &[NodeId], instance: &I) -> bool {
+        <I::Object as InstanceObject<I>>::UNIQUE_NAMES
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| nodes.iter().all(|node| plan.fits(self, *node, instance)))
+    }
+
     /// Validates `instance` against every node of `nodes` (entry points from
     /// [`CompiledSchema::with_entries`]): the errors of each node in order, each with keyword
     /// locations relative to its node, exactly as when it is the root. When the depth guard
@@ -1329,11 +1451,19 @@ impl CompiledSchema {
         instance: &I,
     ) -> ValidationResult {
         let mut cx: Context = self.context();
+        // The value of a generated newtype is a leaf.
+        if nodes
+            .iter()
+            .all(|id| self.leaf_verdict::<Collect, _>(*id, instance, &cx) == Some(true))
+        {
+            return Ok(());
+        }
+        cx.asks = self.asks(nodes, instance);
         let mut valid: bool = true;
         for id in nodes {
-            valid &= self.eval::<Collect, _>(*id, instance, &Location::ROOT, &mut cx, None);
+            valid &= self.collect(*id, instance, &mut cx);
         }
-        Self::collected(valid, cx)
+        self.collected(nodes, instance, valid, cx)
     }
 
     /// Records the error `make` builds, of `keyword` (`None`: of the subschema itself) evaluated
@@ -1569,7 +1699,7 @@ impl CompiledSchema {
     /// Evaluates node `id` against `instance` at `location`, adding the members / items it
     /// evaluates to `evaluated` when asked to.
     #[inline]
-    fn eval<M: Mode, I: Instance>(
+    pub(super) fn eval<M: Mode, I: Instance>(
         &self,
         id: NodeId,
         instance: &I,
@@ -1583,7 +1713,196 @@ impl CompiledSchema {
         if M::LIMITED && cx.stopped {
             return false;
         }
+        if M::ASKS && cx.asks && !std::mem::take(&mut cx.asked) && evaluated.is_none() {
+            if M::ALL {
+                if self.union_passes(id, instance, cx) {
+                    return true;
+                }
+            } else if let Some(valid) = self.ask(id, instance, cx) {
+                return valid;
+            }
+        }
         self.eval_node::<M, _>(id, instance, location, cx, evaluated)
+    }
+
+    /// The plan's verdict of node `id` on `instance`; `None` when it has none.
+    #[inline(never)]
+    fn ask<I: Instance>(&self, id: NodeId, instance: &I, cx: &mut Context) -> Option<bool> {
+        let plan: &Plan = self.plan.as_deref()?;
+        if cx.guard.is_some() {
+            return None;
+        }
+        plan.verdict(self, id, instance, cx)
+    }
+
+    /// For the collect mode, whether node `id` is nothing but a union that passes the plan, which
+    /// tries only the branches for the kind of `instance`.
+    #[inline]
+    fn union_passes<I: Instance>(&self, id: NodeId, instance: &I, cx: &mut Context) -> bool {
+        let [Keyword::AnyOf(union) | Keyword::OneOf(union)] = &*self.node(id).keywords else {
+            return false;
+        };
+        if Self::union_failed::<Collect, _>(union, instance, cx) {
+            return false;
+        }
+        cx.passed_twice = false;
+        let valid: Option<bool> = self.ask(id, instance, cx);
+        if valid == Some(false) {
+            self.note_failed_union(id, instance, cx);
+        }
+        valid == Some(true)
+    }
+
+    /// Notes that no branch passes of the union that node `id`, or the one it refers to, is beside
+    /// a `type`. The plan has just failed it on `instance`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_failed_union<I: Instance>(
+        &self,
+        mut id: NodeId,
+        instance: &I,
+        cx: &mut Context,
+    ) {
+        if cx.passed_twice {
+            return;
+        }
+        // No loop of references stays at one value under a plan.
+        while let [Keyword::Ref { target, .. }] = &*self.node(id).keywords {
+            id = *target;
+        }
+        if let [Keyword::AnyOf(union) | Keyword::OneOf(union)]
+        | [
+            Keyword::Type { .. },
+            Keyword::AnyOf(union) | Keyword::OneOf(union),
+        ] = &*self.node(id).keywords
+        {
+            cx.failed_union = Some((union_address(union), std::ptr::from_ref(instance).addr()));
+        }
+    }
+
+    /// Whether `union` is known to fail on `instance` (see [`Context::failed_union`]).
+    #[inline]
+    fn union_failed<M: Mode, I: Instance>(union: &Union, instance: &I, cx: &Context) -> bool {
+        M::PLANNED
+            && cx.failed_union == Some((union_address(union), std::ptr::from_ref(instance).addr()))
+    }
+
+    /// Records the errors of a value that failed node `id`: [`CompiledSchema::eval`], sparing a
+    /// leaf the check that it fails.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn explain<I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        location: &Location<'_>,
+        cx: &mut Context,
+    ) -> bool {
+        let node: &Node = self.node(id);
+        if node.is_leaf() && cx.guard.is_none() {
+            return self.keywords::<Collect, _>(node, At { instance, location }, cx, None);
+        }
+        self.eval::<Collect, _>(id, instance, location, cx, None)
+    }
+
+    /// Records the error of a member that `additionalProperties: false` rejects.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unknown_member<M: Mode>(
+        &self,
+        location: &Location<'_>,
+        key: &str,
+        cx: &mut Context,
+    ) {
+        self.report::<M>(
+            cx,
+            &location.key(key, Via::None),
+            Some(Kw::AdditionalProperties),
+            || key.len(),
+            |text| Details::quoting(PackedKind::AdditionalProperty, key, text),
+        );
+    }
+
+    /// Whether errors follow the order of the `listed` names, not the members' (see
+    /// [`CompiledSchema::listed_members`]).
+    #[inline]
+    pub(super) fn looks_names_up<I: Instance>(&self, listed: usize, object: &I::Object) -> bool {
+        if self.sorted_maps && <I::Object as InstanceObject<I>>::SORTED_KEYS {
+            object.len() > MERGE_RATIO * listed
+        } else {
+            listed <= object.len()
+        }
+    }
+
+    /// [`CompiledSchema::keywords`] in the collect mode, the plan evaluating the members of
+    /// `object` in one walk for all the keywords on them (see [`Plan::members`]).
+    pub(super) fn keywords_planned<I: Instance>(
+        &self,
+        (plan, table): (&Plan, Members<'_>),
+        node: &Node,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+    ) -> bool {
+        let (before, after): (&[Keyword], &[Keyword]) = Plan::around(table, &node.keywords);
+        let mut valid: bool = true;
+        for keyword in before {
+            valid &= plan.passes::<I>(self, table, keyword, object)
+                || self.keyword::<Collect, _>(keyword, at, cx, None);
+        }
+        valid &= plan.members(self, table, object, at, cx);
+        for keyword in after {
+            valid &= plan.passes::<I>(self, table, keyword, object)
+                || self.keyword::<Collect, _>(keyword, at, cx, None);
+        }
+        valid
+    }
+
+    /// Whether `instance` passes the leaf keywords of node `id` that every kind of value shares
+    /// one operation for, for the plan.
+    pub(super) fn leaf_keywords<I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        cx: &Context,
+    ) -> bool {
+        self.node(id)
+            .keywords
+            .iter()
+            .filter(|keyword| {
+                keyword.is_leaf() && !matches!(keyword, Keyword::UserFormat(_) | Keyword::Custom(_))
+            })
+            .all(|keyword| self.leaf_valid(std::slice::from_ref(keyword), instance, cx))
+    }
+
+    /// The verdict of the keyword at `index` of node `id`, for the plan. Its location is never
+    /// read: a plan leaves alone what could report one.
+    #[inline(never)]
+    pub(super) fn keyword_verdict<I: Instance>(
+        &self,
+        id: NodeId,
+        index: u16,
+        instance: &I,
+        cx: &mut Context,
+    ) -> bool {
+        let at: At<'_, '_, I> = At {
+            instance,
+            location: &Location::PLANNED,
+        };
+        let keyword: &Keyword = &self.node(id).keywords[usize::from(index)];
+        self.keyword::<Verdict, _>(keyword, at, cx, None)
+    }
+
+    /// The evaluator's own verdict of node `id`, for the plan. Its location is never read.
+    #[inline(never)]
+    pub(super) fn node_verdict<I: Instance>(
+        &self,
+        id: NodeId,
+        instance: &I,
+        cx: &mut Context,
+    ) -> bool {
+        cx.asked = true;
+        self.eval::<Verdict, _>(id, instance, &Location::PLANNED, cx, None)
     }
 
     /// [`CompiledSchema::eval`] in the trace mode: records the subschema's unit and its
@@ -1704,13 +2023,12 @@ impl CompiledSchema {
                 return false;
             }
         }
-        if self.remembers && !M::TRACE {
-            if cx.work.get() < cx.remember_from {
-                Self::count(1 + size(instance), cx);
-            } else if !std::mem::take(&mut cx.entering) {
+        if self.remembers && !M::TRACE && !std::mem::take(&mut cx.entering) {
+            if cx.remembers() {
                 // Out of line and cold: in `eval_node` it cost every schema 5 to 9% more instructions.
                 return self.eval_remembering::<M, _>(id, instance, location, cx, evaluated);
             }
+            Self::count(1 + size(instance), cx);
         }
         #[cfg(test)]
         NODES.with(|count| count.set(count.get() + 1));
@@ -1720,7 +2038,15 @@ impl CompiledSchema {
             cx.dynamic_scope.push(node.scope);
         }
         let at: At<'_, '_, I> = At { instance, location };
-        let valid: bool = if node.has_unevaluated {
+        let valid: bool = if M::PLANNED
+            && cx.asks
+            && evaluated.is_none()
+            && let InstanceRef::Object(object) = instance.view()
+            && let Some(plan) = self.plan.as_deref()
+            && let Some(table) = plan.table(node)
+        {
+            self.keywords_planned((plan, table), node, object, at, cx)
+        } else if node.has_unevaluated {
             self.keywords_with_unevaluated::<M, _>(node, at, cx, evaluated)
         } else {
             self.keywords::<M, _>(node, at, cx, evaluated)
@@ -1743,16 +2069,36 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
+        // Only what enters a member or an item is remembered.
+        let repeatable: bool =
+            self.node(id).remembers && matches!(location.step, Step::Key(..) | Step::Index(..));
+        self.remembered::<M, _>(id, instance, repeatable, cx, |cx| {
+            cx.entering = true;
+            cx.asked = M::ASKS && cx.asks;
+            self.eval::<M, _>(id, instance, location, cx, evaluated)
+        })
+    }
+
+    /// The verdict of `run`, which decides `instance` for `key` (a node, or what a plan has of
+    /// one): the one remembered, if any, and else remembered when `repeatable`. Counts the work.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn remembered<M: Mode, I: Instance>(
+        &self,
+        key: NodeId,
+        instance: &I,
+        mut repeatable: bool,
+        cx: &mut Context,
+        run: impl FnOnce(&mut Context) -> bool,
+    ) -> bool {
         let before: u64 = cx.work.get();
         let size: u64 = size(instance);
-        // Only what enters a member or an item is remembered.
-        let mut repeatable: bool =
-            self.node(id).remembers && matches!(location.step, Step::Key(..) | Step::Index(..));
         let verdicts: &mut Verdicts = cx.verdicts.get_or_insert_default();
         if repeatable {
             if let Some(resume) = verdicts.pause(before) {
                 cx.remember_from = resume;
-                return self.eval::<M, _>(id, instance, location, cx, evaluated);
+                Self::count(1 + size, cx);
+                return run(cx);
             }
             // Nor what holds nothing to come back to.
             repeatable = size != 0;
@@ -1760,14 +2106,13 @@ impl CompiledSchema {
         if !repeatable {
             Self::count(1 + size, cx);
             cx.deepest = cx.deepest.max(cx.depth + 1);
-            cx.entering = true;
-            return self.eval::<M, _>(id, instance, location, cx, evaluated);
+            return run(cx);
         }
         let address: usize = std::ptr::from_ref(instance).addr();
         self.anchor_scope(&cx.dynamic_scope, &mut verdicts.scope);
         // In the modes that collect errors only a passing verdict will do: a failing evaluation
         // has errors to give.
-        if let Some(found) = verdicts.recall(id, address, cx.depth, M::ALL) {
+        if let Some(found) = verdicts.recall(key, address, cx.depth, M::ALL) {
             Self::count(found.work, cx);
             cx.deepest = cx.deepest.max(cx.depth + found.levels);
             return found.valid;
@@ -1775,8 +2120,7 @@ impl CompiledSchema {
         let round: u32 = verdicts.round;
         Self::count(1 + size, cx);
         let deepest: usize = std::mem::replace(&mut cx.deepest, cx.depth + 1);
-        cx.entering = true;
-        let valid: bool = self.eval::<M, _>(id, instance, location, cx, evaluated);
+        let valid: bool = run(cx);
         let found: recursion::Verdict = recursion::Verdict {
             valid,
             depth: cx.depth,
@@ -1794,14 +2138,14 @@ impl CompiledSchema {
             && verdicts.round == round
         {
             self.anchor_scope(&cx.dynamic_scope, &mut verdicts.scope);
-            verdicts.remember(id, address, found);
+            verdicts.remember(key, address, found);
         }
         valid
     }
 
     /// Adds `work` to [`Context::work`].
     #[inline]
-    fn count(work: u64, cx: &Context) {
+    pub(super) fn count(work: u64, cx: &Context) {
         cx.work.set(cx.work.get().saturating_add(work));
     }
 
@@ -3544,7 +3888,7 @@ impl CompiledSchema {
     /// `errors`th on.
     #[cold]
     #[inline(never)]
-    fn missing_first<M: Mode, I: Instance>(
+    pub(super) fn missing_first<M: Mode, I: Instance>(
         &self,
         required: &Required,
         object: &I::Object,
@@ -3615,11 +3959,7 @@ impl CompiledSchema {
         // names.
         let by_name: bool = evaluated.is_none()
             && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
-            && if self.sorted_maps && <I::Object as InstanceObject<I>>::SORTED_KEYS {
-                object.len() > MERGE_RATIO * table.len()
-            } else {
-                table.len() <= object.len()
-            };
+            && self.looks_names_up::<I>(table.len(), object);
         if by_name {
             let valid: bool = each!(
                 M,
@@ -3920,13 +4260,7 @@ impl CompiledSchema {
                     .map(|(key, _)| key)
                     .filter(|key| !table.contains(key))
                 {
-                    self.report::<M>(
-                        cx,
-                        &at.location.key(key, Via::None),
-                        Some(Kw::AdditionalProperties),
-                        || key.len(),
-                        |text| Details::quoting(PackedKind::AdditionalProperty, key, text),
-                    );
+                    self.unknown_member::<M>(at.location, key, cx);
                 }
                 cx.errors.extend(properties);
                 cx.stopped = M::LIMITED && cx.at_limit();
@@ -4129,13 +4463,7 @@ impl CompiledSchema {
             };
             member.is_none_or(|member| {
                 let location: Location<'_> = at.location.in_place(via);
-                // Each step on the way is a level, as it is for the member's own value, and so is
-                // what a schema takes of the stack before it is entered.
-                let levels: usize = entry.path.len()
-                    + match entry.asks {
-                        Asked::Property(_) => 0,
-                        Asked::Schema { .. } => 2,
-                    };
+                let levels: usize = entry.levels();
                 if cx.depth + levels >= DEPTH_LIMIT {
                     self.depth_exceeded(&location, cx);
                     return false;
@@ -4503,7 +4831,7 @@ impl CompiledSchema {
     /// Only objects and arrays: a generated union reads a recorded choice for no other value
     /// (see `ValueRef`).
     #[inline]
-    fn record_choice<I: Instance>(
+    pub(super) fn record_choice<I: Instance>(
         &self,
         union: &Union,
         instance: &I,
@@ -4571,6 +4899,10 @@ impl CompiledSchema {
         mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
         let nodes: &[NodeId] = &union.nodes;
+        if Self::union_failed::<M, _>(union, at.instance, cx) {
+            self.no_match::<M, _>(Kw::AnyOf, nodes, at, cx, Vec::new());
+            return false;
+        }
         // Every other branch fails, so the one the discriminator picks decides. A failure is
         // evaluated again in full below when its errors are collected. The trace evaluates
         // every branch once, below.
@@ -4647,6 +4979,9 @@ impl CompiledSchema {
         mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
         let nodes: &[NodeId] = &union.nodes;
+        if Self::union_failed::<M, _>(union, at.instance, cx) {
+            return self.one_of_failed::<M, _>(nodes, at, cx, 0, Vec::new());
+        }
         // As in `any_of`: only the discriminated branch can pass, so it is the one match.
         let pick: Pick = Self::pick(union, at.instance);
         if pick != Pick::Undecided && !M::TRACE {
@@ -4902,7 +5237,7 @@ impl CompiledSchema {
 
 /// How many members or items `instance` holds.
 #[inline]
-fn size<I: Instance>(instance: &I) -> u64 {
+pub(super) fn size<I: Instance>(instance: &I) -> u64 {
     match instance.view() {
         InstanceRef::Array(items) => items.len() as u64,
         InstanceRef::Object(object) => object.len() as u64,
