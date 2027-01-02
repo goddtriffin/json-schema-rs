@@ -1736,6 +1736,8 @@ const SCENARIOS: &[&str] = &[
     "union_loop_shapes_plain",
     "union_loop_shapes_plain_captured",
     "union_loop_shapes_plain_dropped",
+    "union_loop_types",
+    "union_loop_types_plain",
     "union_loop_discriminators",
     "allof_ref_union_outer_required",
     "allof_ref_union_nullable",
@@ -5255,6 +5257,171 @@ fn union_loop_shapes_schema() -> String {
     .to_string()
 }
 
+/// The `main` of the `union_loop_types` scenarios, after `read` and `VALIDATES`.
+macro_rules! union_loop_types_main {
+    ($settings:literal) => {
+        concat!(
+            $settings,
+            r#"const SCHEMA: &str = include_str!("schema.json");
+
+fn main() {
+    let schema: json_schema_rs::Schema = json_schema_rs::Schema::try_from(SCHEMA).unwrap();
+    let text: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+    let values: Vec<serde_json::Value> = vec![
+        serde_json::json!(null),
+        serde_json::json!("a"),
+        serde_json::json!("bb"),
+        serde_json::json!(5),
+        serde_json::json!([]),
+        serde_json::json!({}),
+        serde_json::json!({"leaf": 1}),
+        serde_json::json!({"p0": "s", "q": "s"}),
+        serde_json::json!({"p0": "s", "p1": "s", "q": "s", "leaf": 1}),
+    ];
+    let mut expected: Vec<(String, Option<serde_json::Value>)> = Vec::new();
+    let mut actual: Vec<(String, Option<serde_json::Value>)> = Vec::new();
+    for field in text["properties"].as_object().unwrap().keys() {
+        for value in &values {
+            let instance: serde_json::Value = serde_json::json!({field: [value]});
+            let valid: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+            if valid || VALIDATES {
+                expected.push((instance.to_string(), valid.then(|| instance.clone())));
+                actual.push((instance.to_string(), read(instance)));
+            }
+        }
+    }
+    // Every field takes a value that is no object.
+    let others: usize = expected.iter().filter(|(i, v)| v.is_some() && !i.contains("[{")).count();
+    assert!(others >= text["properties"].as_object().unwrap().len());
+    assert_eq!(expected, actual);
+}
+"#
+        )
+    };
+}
+
+/// The schema of the `union_loop_types` scenarios: loops of unions through objects without a
+/// `type`, which take values that are no object. Each is an array property with and without a validation
+/// keyword beside its wrapper, in both orders of the branches:
+/// - `narrowed`: the first way to the wrapper lets only objects through, the second any value;
+/// - `null`, `text`: the branch for the other type is that of a definition whose union the other
+///   definition answers;
+/// - `nested`: the same through a third definition;
+/// - `partly`: the definition with that branch was offered before, but only for short strings.
+#[expect(clippy::too_many_lines)]
+fn union_loop_types_schema() -> String {
+    let leaf: serde_json::Value = serde_json::json!({
+        "type": "object",
+        "properties": {"leaf": {"type": "integer"}},
+        "required": ["leaf"]
+    });
+    let mut properties: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for (keyword, reversed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let suffix: String = format!(
+            "{}{}",
+            if keyword { "_keyword" } else { "" },
+            if reversed { "_reversed" } else { "" }
+        );
+        let ordered = |mut branches: Vec<serde_json::Value>| {
+            if reversed {
+                branches.reverse();
+            }
+            branches
+        };
+        let own = |name: &str, branches: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "properties": {name: {"type": "string"}},
+                "anyOf": ordered(branches)
+            })
+        };
+        let wrapper = |branches: Vec<serde_json::Value>, name: &str, value: serde_json::Value| {
+            let mut out: serde_json::Value = serde_json::json!({"anyOf": ordered(branches)});
+            if keyword {
+                out[name] = value;
+            }
+            out
+        };
+        let to = |name: &str, i: usize| serde_json::json!({"$ref": format!("#/$defs/{name}{suffix}{i}")});
+        let required: serde_json::Value = serde_json::json!(["q"]);
+        let text: serde_json::Value = serde_json::json!({"type": "string"});
+        let beside_other = |name: &str, other: serde_json::Value| {
+            let back: serde_json::Value = wrapper(vec![to(name, 0)], "required", required.clone());
+            vec![
+                own("p0", vec![to(name, 1), leaf.clone()]),
+                own("p1", vec![back, other]),
+            ]
+        };
+        let objects: serde_json::Value =
+            serde_json::json!({"type": "object", "allOf": [to("narrowed", 1)]});
+        let any: Vec<serde_json::Value> = vec![to("narrowed", 0), leaf.clone(), text.clone()];
+        let loops: Vec<(&str, Vec<serde_json::Value>)> = vec![
+            (
+                "narrowed",
+                vec![
+                    own("p0", vec![objects, to("narrowed", 1)]),
+                    wrapper(any, "maxLength", 1.into()),
+                ],
+            ),
+            (
+                "null",
+                beside_other("null", serde_json::json!({"type": "null"})),
+            ),
+            ("text", beside_other("text", text.clone())),
+            (
+                "nested",
+                vec![
+                    own(
+                        "p0",
+                        vec![
+                            wrapper(vec![to("nested", 1)], "required", required.clone()),
+                            leaf.clone(),
+                        ],
+                    ),
+                    own("p1", vec![to("nested", 0), to("nested", 2)]),
+                    own(
+                        "p2",
+                        vec![
+                            to("nested", 0),
+                            serde_json::json!({"type": ["null", "string"]}),
+                        ],
+                    ),
+                ],
+            ),
+            (
+                "partly",
+                vec![
+                    own(
+                        "p0",
+                        vec![
+                            wrapper(vec![to("partly", 1)], "maxLength", 1.into()),
+                            to("partly", 2),
+                        ],
+                    ),
+                    own("p1", vec![to("partly", 0), text.clone()]),
+                    own("p2", vec![to("partly", 1), leaf.clone()]),
+                ],
+            ),
+        ];
+        for (name, definitions) in loops {
+            properties.insert(
+                format!("{name}{suffix}"),
+                serde_json::json!({"type": "array", "items": to(name, 0)}),
+            );
+            for (i, definition) in definitions.into_iter().enumerate() {
+                defs.insert(format!("{name}{suffix}{i}"), definition);
+            }
+        }
+    }
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": properties,
+        "$defs": defs
+    })
+    .to_string()
+}
+
 /// The schema of the `self_validating` scenario: a constrained struct, an overlapping `anyOf`
 /// (serde's first match is wrong for `50`), an overlapping `oneOf` (`"abc"` matches both
 /// branches) and a `$defs` type with `not`.
@@ -5970,6 +6137,41 @@ const VALID: usize = 424;
 const VALIDATES: bool = false;
 const DROPS: bool = true;
 const VALID: usize = 424;
+"#
+            );
+            (
+                generate_single(&schema_json, &code_gen),
+                vec![(PathBuf::from("schema.json"), schema_json.into_bytes())],
+                main_rs,
+            )
+        }
+        "union_loop_types" => {
+            let schema_json: String = union_loop_types_schema();
+            let code_gen: CodeGenSettings = CodeGenSettings::builder().build();
+            let main_rs: &str = union_loop_types_main!(
+                r#"fn read(json: serde_json::Value) -> Option<serde_json::Value> {
+    let root: compile_test::Root = compile_test::Root::try_from(json).ok()?;
+    Some(serde_json::to_value(&root).unwrap())
+}
+const VALIDATES: bool = true;
+"#
+            );
+            (
+                generate_single(&schema_json, &code_gen),
+                vec![(PathBuf::from("schema.json"), schema_json.into_bytes())],
+                main_rs,
+            )
+        }
+        "union_loop_types_plain" => {
+            let schema_json: String = union_loop_types_schema();
+            let code_gen: CodeGenSettings =
+                CodeGenSettings::builder().self_validating(false).build();
+            let main_rs: &str = union_loop_types_main!(
+                r#"fn read(json: serde_json::Value) -> Option<serde_json::Value> {
+    let root: compile_test::Root = serde_json::from_value(json).ok()?;
+    Some(serde_json::to_value(&root).unwrap())
+}
+const VALIDATES: bool = false;
 "#
             );
             (

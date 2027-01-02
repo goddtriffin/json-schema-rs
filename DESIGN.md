@@ -4052,8 +4052,15 @@ The union is *answered* when one of these branches is in the conjunction, or the
 before. An answered union adds only the branches that add something to the type:
 
 - a branch that leaves the loop;
-- a branch on the loop through which a value can be valid without returning to a schema of the conjunction, and that
-  no union distributed before offered (that union has a variant for it);
+- a branch on the loop through which a value can be valid without returning to a schema of the conjunction, unless a
+  union distributed before offered it. That union may have offered it only to some values (under a `required`, say):
+  the others still read, with the branch's properties as unknown keys, since asking for the same keywords too would
+  build a type for each set of them;
+- a branch for values the rest would refuse. A conjunction of untyped objects is a struct
+  ([inferred type](#type)), and a loop can admit `null` or a string beside it. So a branch off the loop that
+  adds nothing but such a type stays a variant, and when a branch was offered only to some values, so do those by
+  which the loop's other schemas leave it; neither when a union distributed before has the same variant for the same
+  values;
 - when the conjunction holds no branch that leaves the loop yet, those by which the loop's other schemas leave it
   (the schemas in the conjunction, and those with a way out). The last variant takes the values that leave there,
   before a union further out is asked, and would leave their properties untyped.
@@ -4076,13 +4083,16 @@ variants are those branches, then the conjunction without the union, which reads
   union inside a `oneOf` can overlap, so such a union is written as an `anyOf`, and it has no discriminator tags;
   the tags on the union that is distributed first are unaffected.
 - **Independent of order.** A union is answered by what the conjunction holds, and all unions of a conjunction are
-  decided at once, round by round. The branches kept stay in schema order, those of other schemas after them, then
+  decided at once, round by round. A wrapper named twice, each time beside another `type`, is read for the types of
+  both places. The branches kept stay in schema order, those of other schemas after them, then
   what adds nothing: the conjunction without the union, or a branch that is the union's owner again.
 - **Limits.** With `UnknownProperties::Drop`, the properties of a branch that was left out are dropped as unknown,
   and a value that holds through several branches keeps the properties of the first variant that takes it, as in
   any `anyOf`. A wrapper that is more than a union (it has properties of its own, or two unions) is a schema like
   any other of the loop, and so is a union reached a second time with other validation keywords around it: opened
   once per path, a chain of n unions that each name the next under two sets of `required` would have 2^n branches.
+  Wrappers that name each other, each with its own `required`, therefore give more types than wrappers without (still
+  polynomially many).
   The number of types stays exponential where the combinations are real: a loop with exponentially many paths on
   which no schema names an earlier one, and definitions that name only later ones (no loop). Every combination is
   then a set of typed properties that a value can have.
